@@ -20,6 +20,18 @@ pub struct ChatOffer {
     pub unavailable_routes: std::collections::HashSet<(ProviderKind, String)>,
 }
 
+pub(super) fn automatic_route(
+    registry: &ModelRegistry,
+    model: &str,
+    is_configured: impl Fn(ProviderKind) -> bool,
+) -> Option<RouteEntry> {
+    let row = model_registry::routing_for(registry, model)?;
+    if !row.current() {
+        return None;
+    }
+    model_registry::resolve_registered_route(&row, None, is_configured).ok()
+}
+
 impl ChatOffer {
     fn catalogue_models(&self) -> Vec<String> {
         let mut ids: Vec<_> = self
@@ -33,14 +45,9 @@ impl ChatOffer {
     }
 
     pub fn available_route(&self, model: &str) -> Option<RouteEntry> {
-        let row = model_registry::routing_for(&self.routes.registry, model)?;
-        if row.successor.is_some() {
-            return None;
-        }
-        model_registry::resolve_route(&self.routes.registry, model, None, |kind| {
+        automatic_route(&self.routes.registry, model, |kind| {
             self.routes.configured.contains(&kind)
         })
-        .ok()
         .filter(|route| {
             !self
                 .unavailable_routes
@@ -58,7 +65,7 @@ impl SurfaceOffer for ChatOffer {
 
     fn offers(&self, model: &str, effort: &str) -> bool {
         model_registry::routing_for(&self.routes.registry, model).is_some_and(|row| {
-            row.successor.is_none()
+            row.current()
                 && row.routes.iter().any(|route| {
                     crate::llm::reasoning::supported_efforts(route.provider, &route.wire_id)
                         .contains(&effort)
@@ -195,7 +202,9 @@ pub(crate) fn upgraded_chat_ladder(
 pub(super) fn automatic_chat_model(offer: &ChatOffer, shipped_default: &str) -> String {
     let general_defaults: &[_] = &[
         shipped_default,
+        "claude-opus-5-5",
         "gpt-6.2-sol",
+        "claude-sonnet-5-6",
         "claude-sonnet-5-5",
         "gpt-6-luna",
     ];

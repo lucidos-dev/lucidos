@@ -68,13 +68,16 @@ cat "$CAPABILITIES_FIXTURE"
 
     roster(copilot, pi, codex, slots=[slot(pi, opus), slot(pi, astra), slot(pi, gemini)])
     roster(pi, cycle="harden", slots=[slot(pi, opus), slot(pi, astra, "high"), slot(pi, gemini)])
-    for billing in (True, None):
+    roster(pi, dict(claude, native_billing_is_plan=True), copilot,
+           slots=[slot(claude, opus), slot(pi, astra), slot(pi, gemini)])
+    for billing in (None, False):
         roster(pi, dict(claude, native_billing_is_plan=billing), copilot,
-               slots=[slot(claude, opus), slot(pi, astra), slot(pi, gemini)])
-    roster(pi, dict(claude, native_billing_is_plan=False),
-           slots=[slot(pi, opus), slot(pi, astra), slot(pi, gemini)])
-    gateway_opus = dict(opus, route_is_plan=True, route_provider="claude-gateway")
+               slots=[slot(pi, opus), slot(pi, astra), slot(pi, gemini)])
+    gateway_opus = dict(opus, route_is_plan=False, route_provider="claude-gateway")
     roster(harness("pi", gateway_opus, astra, gemini), claude,
+           slots=[slot(pi, opus), slot(pi, astra), slot(pi, gemini)])
+    plan_pi_opus = dict(opus, route_is_plan=True, route_provider="github-copilot")
+    roster(harness("pi", plan_pi_opus, astra, gemini), dict(claude, native_billing_is_plan=True),
            slots=[slot(pi, opus), slot(pi, astra), slot(pi, gemini)])
     roster(harness("pi", sol), copilot, cycle="harden",
            slots=[slot(copilot, opus), slot(pi, sol, "high"), slot(copilot, gemini)])

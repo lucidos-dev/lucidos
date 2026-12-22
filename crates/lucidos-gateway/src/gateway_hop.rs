@@ -20,6 +20,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 
+use crate::diagnostic_report::{accepts_send_progress, SEND_PROGRESS_MEDIA};
 use crate::gateway_protocol::{
     AuthenticatedGateway, ADMIN_PATH, ADMIN_PROTOCOL, CONTROL_PATH, CONTROL_PROTOCOL,
     DIAGNOSTIC_ADMIN_PROTOCOL, GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL, MANAGE_PATH,
@@ -357,6 +358,10 @@ async fn forward(
     let allow_binary_download = hop.path == ADMIN_PATH
         && req.method() == Method::POST
         && rest == "/diagnostic-bundles/download";
+    let allow_send_progress = hop.path == ADMIN_PATH
+        && req.method() == Method::POST
+        && rest == "/diagnostic-bundles/send"
+        && accepts_send_progress(req.headers());
     if is_diagnostics && !crate::diagnostic_report::is_owner_device(&state, &device, req.headers())
     {
         return refusal(
@@ -473,6 +478,11 @@ async fn forward(
             upstream = upstream.header(name, value);
         }
     }
+    if allow_send_progress {
+        for value in parts.headers.get_all(header::ACCEPT) {
+            upstream = upstream.header(header::ACCEPT, value);
+        }
+    }
     let unreachable = || {
         refusal(
             StatusCode::BAD_GATEWAY,
@@ -501,7 +511,8 @@ async fn forward(
         );
     }
     let headers = response.headers().clone();
-    if !is_inert(&headers, allow_binary_download) {
+    let Some(body_kind) = inert_body_kind(&headers, allow_binary_download, allow_send_progress)
+    else {
         lucidos_gateway_base::log_legacy!(
             "[Gateway] refused a {} answer from remote gateway '{name}': {:?}",
             hop.name(),
@@ -521,9 +532,13 @@ async fn forward(
             REASON_UNEXPECTED_ANSWER,
             format!("The remote gateway '{name}' answered with something other than data"),
         );
-    }
-    let Ok(bytes) = response.bytes().await else {
-        return unreachable();
+    };
+    let body = match body_kind {
+        InertBody::SendProgress => Body::from_stream(response.bytes_stream()),
+        InertBody::Buffered => match response.bytes().await {
+            Ok(bytes) => Body::from(bytes),
+            Err(_) => return unreachable(),
+        },
     };
     let mut out = Response::builder()
         .status(status)
@@ -547,33 +562,38 @@ async fn forward(
     {
         out = out.header(header::LOCATION, location);
     }
-    out.body(Body::from(bytes))
+    out.body(body)
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
 
-/// Can a browser on A take this answer without running anything of B's? JSON,
-/// plain text, or an untyped body without `Content-Disposition`; plus a typed
-/// binary attachment on diagnostic download, sent with `nosniff`.
-fn is_inert(headers: &HeaderMap, allow_binary_download: bool) -> bool {
+enum InertBody {
+    Buffered,
+    SendProgress,
+}
+
+/// Only diagnostic routes may return a download attachment or a progress stream.
+fn inert_body_kind(
+    headers: &HeaderMap,
+    allow_binary_download: bool,
+    allow_send_progress: bool,
+) -> Option<InertBody> {
     let has_disposition = headers.contains_key(header::CONTENT_DISPOSITION);
-    if has_disposition && !allow_binary_download {
-        return false;
-    }
     let Some(content_type) = headers.get(header::CONTENT_TYPE) else {
-        return !has_disposition;
+        return (!has_disposition).then_some(InertBody::Buffered);
     };
-    let Ok(value) = content_type.to_str() else {
-        return false;
-    };
-    let media = value.split(';').next().unwrap_or_default().trim();
-    if !has_disposition
-        && (media.eq_ignore_ascii_case("application/json")
-            || media.eq_ignore_ascii_case("text/plain"))
-    {
-        return true;
+    let media = content_type.to_str().ok()?.split(';').next()?.trim();
+    if !has_disposition {
+        if media.eq_ignore_ascii_case("application/json")
+            || media.eq_ignore_ascii_case("text/plain")
+        {
+            return Some(InertBody::Buffered);
+        }
+        if allow_send_progress && media.eq_ignore_ascii_case(SEND_PROGRESS_MEDIA) {
+            return Some(InertBody::SendProgress);
+        }
     }
     if !allow_binary_download {
-        return false;
+        return None;
     }
     let attachment = headers
         .get(header::CONTENT_DISPOSITION)
@@ -582,9 +602,10 @@ fn is_inert(headers: &HeaderMap, allow_binary_download: bool) -> bool {
             let lower = v.trim_start().to_ascii_lowercase();
             lower == "attachment" || lower.starts_with("attachment;")
         });
-    attachment
+    (attachment
         && (media.eq_ignore_ascii_case("application/octet-stream")
-            || media.eq_ignore_ascii_case("application/zstd"))
+            || media.eq_ignore_ascii_case("application/zstd")))
+    .then_some(InertBody::Buffered)
 }
 
 /// Refuse with [`REASON_TOO_OLD`] unless B serves `min_protocol`.

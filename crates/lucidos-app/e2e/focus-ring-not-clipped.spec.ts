@@ -2,6 +2,15 @@ import { test, expect } from './fixtures';
 import type { Page } from './fixtures';
 import { assertHealthy, navigateToApp, openSettingsView, waitForEventStream } from './helpers';
 import { formatClipped, walkFocusRings } from './focusRingClip';
+import { servedAsRemoteWorkspace } from './remote-workspace-fixture';
+import type { DeviceInfo } from '../src/api/types';
+
+const CURRENT_DEVICE: DeviceInfo = {
+  id: 'desktop', name: 'Lucidos desktop', pairing_label: null, user_agent: null, push_enabled: true,
+  created_at: '2025-11-01T00:00:00Z', last_seen_at: '2026-01-02T00:00:00Z',
+  access: { kind: 'paired-here', paired_at: '2025-11-01T00:00:00Z', last_seen_at: '2026-01-02T00:00:00Z', stale: false },
+  standing: 'current', opened_in_workspace: true, revoke_via: { route: 'this-gateway', device_id: 'desktop' },
+};
 
 const SETTINGS_VIEWS = [
   'main', 'system', 'system-overview', 'providers', 'models', 'intelligence', 'appearance', 'memory', 'devices',
@@ -59,12 +68,6 @@ test.describe('focus rings are never clipped', () => {
     await page.locator('.list-row-add-card', { hasText: 'Add Webhook' }).click();
     await page.locator('.accent-link', { hasText: 'This sender signs its deliveries' }).click();
     await expectNoCutRings(page, 'webhook form', '.list-row:has(.device-name-input)');
-
-    await openSettingsView(page, 'devices');
-    await settled(page);
-    await page.locator('.device-current .device-name').click();
-    await expect(page.locator('.device-current .device-name-input')).toBeFocused();
-    await expectNoCutRings(page, 'device rename', '.device-current');
   });
 
   test('in every sample dialog', async ({ page }) => {
@@ -79,5 +82,20 @@ test.describe('focus rings are never clipped', () => {
       await page.keyboard.press('Escape');
       await expect(dialog).toHaveCount(0);
     }
+  });
+});
+
+test.describe('focus rings in a gateway-served workspace', () => {
+  test('are never clipped in the device rename field', async ({ page }) => {
+    await assertHealthy(page);
+    await servedAsRemoteWorkspace(page, () => [CURRENT_DEVICE]);
+    await navigateToApp(page);
+    await waitForEventStream(page);
+    await openSettingsView(page, 'devices');
+    await settled(page);
+    await page.getByRole('button', { name: `Actions for ${CURRENT_DEVICE.name}` }).click();
+    await page.getByRole('menuitem', { name: 'Rename', exact: true }).click();
+    await expect(page.locator('.device-current .device-name-input')).toBeFocused();
+    await expectNoCutRings(page, 'device rename', '.device-current');
   });
 });

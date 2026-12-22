@@ -34,7 +34,7 @@ base64 = "0.22"
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono"] }
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
-async-compression = { version = "0.4", features = ["tokio", "gzip"] }
+async-compression = { version = "0.4", features = ["tokio", "gzip", "brotli"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures = "0.3"
 image = "0.25"

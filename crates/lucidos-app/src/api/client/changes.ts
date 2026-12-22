@@ -76,6 +76,7 @@ export interface ApiRestartGroup {
 }
 
 export interface ChangesState {
+  history_included?: boolean;
   pending: Change[];
   set_aside?: Change[];
   applied: Change[];
@@ -252,7 +253,18 @@ export interface EngineVersionStatus {
   build_queued?: QueuedBuild;
   pending_commits?: PendingCommits;
   frontend_refresh_elapsed_ms?: number;
-  frontend_build_watch_stopped?: { since_ms: number; cause: string | null };
+  frontend_build_watch?: FrontendBuildWatch;
+}
+
+export type FrontendBuildWatch =
+  | { state: 'stopped'; notice_id: string; since_ms: number; cause: string | null; acknowledged: boolean }
+  | { state: 'restarting'; restart_id: string; deadline_ms: number }
+  | { state: 'first_build_failed'; notice_id: string; restart_id: string; acknowledged: boolean }
+  | { state: 'restart_failed'; notice_id: string; restart_id: string; reason: string; acknowledged: boolean };
+
+export interface BuildWatchRestart {
+  restart_id: string;
+  deadline_ms: number;
 }
 
 export interface QueuedBuild {
@@ -302,4 +314,23 @@ export async function rebuildEngine(mode: 'join' | 'restart' = 'restart'): Promi
 
 export function getEngineBuildLog(signal?: AbortSignal): Promise<string> {
   return text(`${API}/engine/build-log`, { signal, credentials: 'same-origin' });
+}
+
+export function getBuildWatchLog(signal?: AbortSignal): Promise<string> {
+  return text(`${API}/engine/build-watch/log`, { signal, credentials: 'same-origin' });
+}
+
+export async function restartBuildWatch(): Promise<BuildWatchRestart> {
+  const res = await mutatingFetch(`${API}/engine/build-watch/restart`, { method: 'POST' });
+  await throwIfNotOk(res);
+  return res.json() as Promise<BuildWatchRestart>;
+}
+
+export async function acknowledgeBuildWatchNotice(noticeId: string): Promise<void> {
+  const res = await mutatingFetch(`${API}/engine/build-watch/ack`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ notice_id: noticeId }),
+  });
+  await throwIfNotOk(res);
 }

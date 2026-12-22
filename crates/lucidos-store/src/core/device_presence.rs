@@ -16,15 +16,22 @@ impl DevicePresenceStore {
         pool: &PgPool,
         device_id: &str,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let mut tx = pool.begin().await?;
+        // INVARIANT: Take the parent lock before touching presence, as forget does.
+        sqlx::query("SELECT 1 FROM devices WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await?;
         let inserted: bool = sqlx::query_scalar::<_, bool>(
             "INSERT INTO device_presence (device_id, visible_at) \
-             VALUES ($1, NOW()) \
-             ON CONFLICT (device_id) DO UPDATE SET visible_at = NOW() \
+             VALUES ($1, clock_timestamp()) \
+             ON CONFLICT (device_id) DO UPDATE SET visible_at = clock_timestamp() \
              RETURNING (xmax = 0) AS inserted",
         )
         .bind(device_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(inserted)
     }
 
@@ -42,15 +49,7 @@ impl DevicePresenceStore {
     pub async fn candidates(
         pool: &PgPool,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-        // INVARIANT: Compute the staleness cutoff with the DATABASE clock, not the
-        // process clock: `record_visible` writes `visible_at = NOW()` (the DB's
-        // clock), so the comparison must use that same clock. Computing the
-        // cutoff from `chrono::Utc::now()` here would mix two clocks — a fresh
-        // row would look stale (or vice-versa) whenever the engine host and
-        // Postgres disagree on the time (Docker VM clock drift in tests; a
-        // separate DB host with NTP skew in production). `$1` is the
-        // `PRESENCE_STALE_AFTER` window in seconds, kept as the single source
-        // of truth for the threshold.
+        // INVARIANT: Compare `visible_at` against the database clock, which stamps it.
         let stale_secs = PRESENCE_STALE_AFTER.num_seconds();
         let rows: Vec<(String,)> = sqlx::query_as(
             "SELECT device_id FROM device_presence \

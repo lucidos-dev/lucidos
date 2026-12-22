@@ -310,6 +310,7 @@ mod tests {
                     summary: "Read the working directory".into(),
                     auto_resolved: false,
                     grant_offer: None,
+                    judge_failure: None,
                 }
             } else {
                 sqlx::query("INSERT INTO thread_summaries (thread_id) VALUES ($1)")
@@ -358,6 +359,7 @@ mod tests {
                     reason: None,
                     persist_scope: None,
                     standing_deny: None,
+                    covered_by: None,
                 }
             } else {
                 ThreadEvent::CommandPermissionResolved {
@@ -366,6 +368,7 @@ mod tests {
                     reason: None,
                     persist_scope: None,
                     standing_deny: None,
+                    covered_by: None,
                 }
             };
             seed_thread_event(&bus, thread_id, answer).await;

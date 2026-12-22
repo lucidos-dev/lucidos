@@ -195,7 +195,9 @@ data safe?" at a glance; `get_backup_status` holds the detail.
 ## Backup key
 
 Each backup is sealed to the workspace's *backup recipient*, an age public key.
-Only the matching **backup key** (`AGE-SECRET-KEY-1…`) opens it. Lucidos never
+Only the matching **backup key** (`AGE-SECRET-KEY-…`) opens it. Lucidos mints
+post-quantum hybrid keys (`AGE-SECRET-KEY-PQ-1…` / `age1pq1…`) by default and
+also accepts classic X25519 keys (`AGE-SECRET-KEY-1…` / `age1…`). Lucidos never
 stores the backup key, so nothing on this machine can open a backup.
 
 - **Setup.** In Settings → System → Backup, the user creates a backup key.
@@ -218,7 +220,8 @@ stores the backup key, so nothing on this machine can open a backup.
 - **Lost key.** It **cannot be recovered**, and neither can the backups sealed
   to it. Tell the user to keep it in a password manager.
 - **Opening a backup without Lucidos.** It is a standard age file:
-  `age -d -i key.txt backup.age > backup.tar.zst`.
+  `age -d -i key.txt backup.age > backup.tar.zst`. Opening a post-quantum
+  archive outside Lucidos requires `age` v1.3.0 or newer.
 
 **Older workspaces.** Before age, each workspace had a base64 key that Lucidos
 stored and showed in Settings, and archives ended in `.enc`. Such a workspace

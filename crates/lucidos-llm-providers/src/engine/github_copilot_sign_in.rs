@@ -290,15 +290,20 @@ impl GitHubCopilotSignIn {
                         })
                         .await??;
                     }
-                    Err(CopilotTokenError::NoCopilotSeat(_)) => {
-                        self.fail(
-                            generation,
-                            event_bus,
-                            enterprise_domain,
-                            "This GitHub account has no active Copilot subscription.".to_string(),
-                            actor,
-                        )
-                        .await;
+                    Err(CopilotTokenError::NoCopilotSeat(detail)) => {
+                        let github_login =
+                            device_flow::fetch_github_login(&endpoints, &access_token).await;
+                        let account = github_login
+                            .as_deref()
+                            .map(|login| format!("GitHub account @{login}"))
+                            .unwrap_or_else(|| "This GitHub account".to_string());
+                        let message = if detail.trim().is_empty() {
+                            format!("{account} has no active Copilot subscription.")
+                        } else {
+                            format!("{account} could not obtain a Copilot token: {detail}")
+                        };
+                        self.fail(generation, event_bus, enterprise_domain, message, actor)
+                            .await;
                     }
                     Err(err) => {
                         self.fail(

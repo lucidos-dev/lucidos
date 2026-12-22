@@ -22,14 +22,21 @@ export function detachConfirmation(childTitle: string, parentTitle: string): Det
   };
 }
 
+function movableThread(threadId: string) {
+  const meta = threadMap.value.get(threadId)?.meta;
+  if (!meta?.parentThreadId || meta.codingAgentIntegrated) return null;
+  return { meta, parentId: meta.parentThreadId };
+}
+
 export function canMoveToTopLevel(threadId: string): boolean {
-  return !!threadMap.value.get(threadId)?.meta.parentThreadId;
+  return movableThread(threadId) !== null;
 }
 
 export async function handleDetachThread(threadId: string): Promise<void> {
-  const meta = threadMap.value.get(threadId)?.meta;
-  if (!meta?.parentThreadId) return;
-  const parentTitle = threadMap.value.get(meta.parentThreadId)?.meta.title
+  const target = movableThread(threadId);
+  if (!target) return;
+  const { meta, parentId } = target;
+  const parentTitle = threadMap.value.get(parentId)?.meta.title
     ?? meta.parentThreadTitle
     ?? '';
   const confirmation = detachConfirmation(meta.title ?? '', parentTitle);

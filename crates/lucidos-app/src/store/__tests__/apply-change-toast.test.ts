@@ -18,7 +18,8 @@ vi.mock('../actions/threads', () => ({
   focusThread: vi.fn(),
 }));
 
-import { applySingleChange, applyAllChanges, cancelApplyAllBatch } from '../actions/chat-changes';
+import { applySingleChange, cancelApplyAllBatch } from '../actions/chat-changes';
+import { applyAllChanges } from '../actions/changesViewBulkActions';
 import {
   applyChange as apiApply,
   applyAllChanges as apiApplyAll,

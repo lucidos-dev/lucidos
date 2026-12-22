@@ -1948,8 +1948,8 @@ const THREADS_OPS: &[Operation] = &[
     },
     Operation {
         action: "detach_child",
-        summary: "Stop waiting for YOUR direct child: it moves to top level and keeps \
-                  running, holding its slot until done. (requires: thread_id)",
+        summary: "Move YOUR independent direct child to top level. It runs on, holding its \
+                  slot. An integrated child cannot move. (requires: thread_id)",
         method: Method::Post,
         path: "/threads/:thread_id/detach",
         args: &[],

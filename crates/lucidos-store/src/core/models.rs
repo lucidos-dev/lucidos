@@ -4,7 +4,7 @@ use crate::engine::event_bus::{BusEvent, EventEmitter, SystemEvent};
 use crate::engine::thread_events::MessageOrigin;
 
 pub use super::model_types::{
-    validate_routes, Model, ModelFields, Route, SOURCE_BUILTIN, SOURCE_USER,
+    validate_routes, Model, ModelDefaults, ModelFields, Route, SOURCE_BUILTIN, SOURCE_USER,
 };
 
 type ModelRow = (
@@ -19,10 +19,13 @@ type ModelRow = (
     String,
     bool,
     chrono::DateTime<chrono::Utc>,
+    Option<sqlx::types::Json<ModelDefaults>>,
+    Option<String>,
 );
 
 const SELECT_COLS: &str = "id, label, routes, preferred_provider, vision, default_effort, \
-     successor, sort_order, source, enabled, created_at";
+     successor, sort_order, source, enabled, created_at, builtin_defaults, \
+     CASE WHEN model_overrides <> '{}' THEN settings_revision::text END";
 
 fn row_to_model(row: ModelRow) -> Model {
     let (
@@ -37,11 +40,15 @@ fn row_to_model(row: ModelRow) -> Model {
         source,
         enabled,
         created_at,
+        builtin_defaults,
+        override_revision,
     ) = row;
     Model {
         id,
         label,
         routes: routes.0,
+        builtin_defaults: builtin_defaults.map(|d| d.0),
+        override_revision,
         preferred_provider,
         vision,
         default_effort,
@@ -186,9 +193,43 @@ impl ModelStore {
         let updated = Self::update_row(pool, id, fields).await?;
         if updated {
             before_announce().await;
-            Self::announce_update(event_bus, id, actor).await;
+            Self::emit_update(event_bus, id, actor).await;
         }
         Ok(updated)
+    }
+
+    pub async fn restore_then<F, Fut>(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+        id: &str,
+        revision: &str,
+        actor: Option<MessageOrigin>,
+        before_announce: F,
+    ) -> Result<bool, sqlx::Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let result = sqlx::query(
+            "UPDATE models SET label=builtin_defaults->>'label', routes=builtin_defaults->'routes',
+             preferred_provider=builtin_defaults->>'preferred_provider',
+             vision=(builtin_defaults->>'vision')::boolean,
+             sort_order=(builtin_defaults->>'sort_order')::integer,
+             default_effort=builtin_defaults->>'default_effort',
+             model_overrides='{}', updated_at=NOW()
+             WHERE id=$1 AND source='builtin' AND builtin_defaults IS NOT NULL
+             AND model_overrides <> '{}' AND settings_revision::text=$2",
+        )
+        .bind(id)
+        .bind(revision)
+        .execute(pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        before_announce().await;
+        Self::emit_update(event_bus, id, actor).await;
+        Ok(true)
     }
 
     pub async fn update(
@@ -247,7 +288,7 @@ impl ModelStore {
             .await;
     }
 
-    async fn announce_update(
+    async fn emit_update(
         event_bus: &(impl EventEmitter + ?Sized),
         id: &str,
         actor: Option<MessageOrigin>,
@@ -285,6 +326,149 @@ mod tests {
     use super::*;
     use crate::core::prefs;
     use crate::test_support::{setup_test_db, teardown_test_db};
+
+    #[tokio::test]
+    async fn reconcile_builtin_collisions() {
+        let (pool, db) = setup_test_db().await;
+        let baseline: serde_json::Value = sqlx::query_scalar(
+            "SELECT jsonb_agg(builtin_defaults) FROM models WHERE source='builtin'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mismatch: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM models m WHERE source='builtin' AND
+                (builtin_defaults IS NULL OR model_overrides <> '{}' OR
+                 NOT builtin_defaults @> model_settings(m) OR
+                 successor IS DISTINCT FROM builtin_defaults->>'successor')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(mismatch, 0);
+        sqlx::raw_sql(
+            "INSERT INTO models(id,label,routes) VALUES ('private-model','Private','[{\"provider\":\"vertex\"}]');
+            UPDATE models SET builtin_defaults=NULL, model_overrides='{}',
+            source='user', label='Custom', default_effort=NULL, successor=NULL,
+            routes='[{\"provider\":\"github-copilot\"}]', preferred_provider='github-copilot'
+            WHERE id IN ('gpt-6.3-astra','gemini-4-hydrogen','gemini-4-argon');
+            UPDATE models SET successor=NULL WHERE id='gemini-3.8-flash';
+            DELETE FROM models WHERE id='gpt-6.2-sol';",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            sqlx::query("SELECT reconcile_model_defaults($1)")
+                .bind(&baseline)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for id in ["gpt-6.3-astra", "gemini-4-hydrogen", "gemini-4-argon"] {
+            let row = ModelStore::get(&pool, id).await.unwrap().unwrap();
+            assert!(row.is_builtin());
+            assert!(row.override_revision.is_some());
+            let defaults = row.builtin_defaults.unwrap();
+            assert_eq!(defaults.successor.is_some(), id == "gemini-4-argon");
+            if id == "gemini-4-hydrogen" {
+                assert_eq!(defaults.default_effort.as_deref(), Some("high"));
+            }
+            assert_eq!(row.label, "Custom");
+            assert_eq!(row.routes, vec![Route::bare("github-copilot")]);
+            assert_eq!(row.preferred_provider.as_deref(), Some("github-copilot"));
+            assert_eq!(row.default_effort, None);
+            assert_eq!(row.successor, None);
+        }
+        assert!(ModelStore::get(&pool, "gpt-6.2-sol")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_builtin());
+        assert_eq!(
+            ModelStore::get(&pool, "gemini-3.8-flash")
+                .await
+                .unwrap()
+                .unwrap()
+                .successor,
+            None
+        );
+        assert!(!ModelStore::get(&pool, "private-model")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_builtin());
+        sqlx::query(
+            "SELECT reconcile_model_defaults(jsonb_build_array(builtin_defaults ||
+            '{\"label\":\"New name\",\"sort_order\":99,\"default_effort\":\"medium\"}'::jsonb))
+            FROM models WHERE id='gemini-4-hydrogen'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let changed = ModelStore::get(&pool, "gemini-4-hydrogen")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed.label, "Custom");
+        assert_eq!(changed.sort_order, 99);
+        assert_eq!(changed.default_effort, None);
+        sqlx::raw_sql(
+            r#"UPDATE models SET preferred_provider='github-copilot' WHERE id='gpt-6.2-sol';
+            SELECT reconcile_model_defaults(jsonb_build_array(builtin_defaults ||
+            '{"routes":[{"provider":"openai"}]}'::jsonb))
+            FROM models WHERE id='gpt-6.2-sol'"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let pinned = ModelStore::get(&pool, "gpt-6.2-sol")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(routes_to(&pinned, "github-copilot"));
+        let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
+        sqlx::query("SELECT reconcile_model_defaults($1)")
+            .bind(&baseline)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let id = "gemini-4-hydrogen";
+        let before = ModelStore::get(&pool, id).await.unwrap().unwrap();
+        sqlx::query("UPDATE models SET label='Concurrent' WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!ModelStore::restore_then(
+            &pool,
+            &bus,
+            id,
+            before.override_revision.as_deref().unwrap(),
+            None,
+            || async { panic!("stale restore") }
+        )
+        .await
+        .unwrap());
+        let fresh = ModelStore::get(&pool, id).await.unwrap().unwrap();
+        assert_eq!(fresh.label, "Concurrent");
+        assert!(ModelStore::restore_then(
+            &pool,
+            &bus,
+            id,
+            fresh.override_revision.as_deref().unwrap(),
+            None,
+            || async {}
+        )
+        .await
+        .unwrap());
+        let restored = ModelStore::get(&pool, id).await.unwrap().unwrap();
+        assert_eq!(restored.default_effort.as_deref(), Some("high"));
+        assert_eq!(restored.override_revision, None);
+        assert_eq!(restored.routes, fresh.builtin_defaults.unwrap().routes);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
 
     fn routes_to(m: &Model, provider: &str) -> bool {
         m.routes.iter().any(|r| r.provider == provider)
@@ -431,6 +615,26 @@ mod tests {
             .find(|m| m.id == "claude-haiku-5-5")
             .expect("Haiku 5.5 builtin must be seeded");
         assert!(haiku55.is_builtin() && haiku55.vision);
+        for (id, router) in [
+            ("claude-opus-5-6", "anthropic/claude-opus-5.6"),
+            ("claude-sonnet-5-6", "anthropic/claude-sonnet-5.6"),
+        ] {
+            let m = models.iter().find(|m| m.id == id).unwrap();
+            assert!(m.enabled && m.is_builtin() && m.vision && m.successor.is_none());
+            assert_eq!(m.default_effort.as_deref(), Some("medium"));
+            assert_eq!(
+                m.routes
+                    .iter()
+                    .map(|r| (r.provider.as_str(), r.id.as_deref(), r.context_window))
+                    .collect::<Vec<_>>(),
+                [
+                    ("vertex", None, Some(1_000_000)),
+                    ("anthropic", None, Some(1_000_000)),
+                    ("claude-gateway", None, Some(1_000_000)),
+                    ("openrouter", Some(router), Some(1_000_000)),
+                ]
+            );
+        }
         assert_eq!(
             haiku55
                 .routes
@@ -1318,6 +1522,35 @@ mod tests {
         assert!(!custom.is_builtin());
         assert_eq!(custom.label, "Custom");
         pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn claude_56_seed_preserves_a_saved_55_model_and_user_rows() {
+        let (pool, db_name) = setup_test_db().await;
+        let chat = crate::core::prefs::CHAT_MODEL;
+        crate::test_support::seed_preference(&pool, chat.key(), "claude-opus-5-5")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE models SET source = 'user', label = 'Custom' WHERE id = 'claude-opus-5-6'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261221215124_seed_claude_opus_and_sonnet_5_6.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(chat.stored(&pool).await.as_deref(), Some("claude-opus-5-5"));
+        let custom = ModelStore::get(&pool, "claude-opus-5-6")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!custom.is_builtin());
+        assert_eq!(custom.label, "Custom");
         teardown_test_db(&db_name).await;
     }
 

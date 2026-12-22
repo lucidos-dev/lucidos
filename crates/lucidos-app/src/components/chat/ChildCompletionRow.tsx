@@ -15,6 +15,7 @@ interface Props {
   subThreadPendingChanges?: SubThreadPendingChange[];
   heldNote?: string;
   filed?: boolean;
+  neverStarted?: boolean;
 }
 
 export const FILED_REPORT_LINE = 'Filed without waking this thread';
@@ -54,11 +55,13 @@ export function ChildCompletionRow(props: Props) {
       name: props.filed ? 'ChildReportFiled' : 'ChildThreadCompleted',
       sentenceStart: true,
     }),
-    stateLabel: label,
+    stateLabel: props.neverStarted ? 'Canceled before start' : label,
     tone,
     heldNote: props.heldNote,
     facts: [
-      { kind: 'node' as const, node: threadLink(props.childThreadId, props.childThreadTitle) },
+      props.neverStarted
+        ? { kind: 'text', text: props.childThreadTitle?.trim() || 'Untitled thread' }
+        : { kind: 'node', node: threadLink(props.childThreadId, props.childThreadTitle) },
       props.filed ? { kind: 'text' as const, text: FILED_REPORT_LINE } : null,
       pending > 0
         ? { kind: 'text' as const, text: `${pending} pending change${pending === 1 ? '' : 's'}` }
@@ -134,6 +137,7 @@ export function ChildNoteRow({ note }: { note: ChildNoteEvent }) {
           summary={note.summary}
           pendingChangeIds={note.pending_change_ids}
           subThreadPendingChanges={note.sub_thread_pending_changes}
+          neverStarted={note.never_started}
           filed
         />
       );

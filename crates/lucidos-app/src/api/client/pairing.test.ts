@@ -2,10 +2,10 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 
 import { pairDesktopWindow, redeemPairingCode } from './pairing';
 import { isTauri } from '../../utils/platform';
-import { invoke } from '../../utils/tauri';
+import { invoke, rememberDesktopPairing } from '../../utils/tauri';
 
 vi.mock('../../utils/platform', () => ({ isTauri: vi.fn() }));
-vi.mock('../../utils/tauri', () => ({ invoke: vi.fn() }));
+vi.mock('../../utils/tauri', () => ({ invoke: vi.fn(), rememberDesktopPairing: vi.fn() }));
 
 const mockIsTauri = vi.mocked(isTauri);
 const mockInvoke = vi.mocked(invoke);
@@ -70,6 +70,16 @@ describe('pairDesktopWindow', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('hands the gateway renewal back to the desktop after redeem', async () => {
+    mockIsTauri.mockReturnValue(true);
+    mockInvoke.mockResolvedValue({ code: '12345678' });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({
+      paired: true, device_id: 'desktop', renewal_token: 'fixture',
+    })));
+    await pairDesktopWindow();
+    expect(rememberDesktopPairing).toHaveBeenCalledWith('desktop', 'fixture');
   });
 
   it('mints through the Rust side and redeems in the page', async () => {

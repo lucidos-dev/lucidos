@@ -642,7 +642,7 @@ pub(crate) impl LucidosEngine {
             crate::core::technical_literacy::read(&self.pool).await,
         );
         let memory = self.coding_agent_memory().await;
-        let widgets = self.coding_agent_widgets();
+        let widgets = self.coding_agent_widgets().await;
         let capabilities = self
             .agent_registry()
             .capabilities(&coding_agent.agent_id())
@@ -699,10 +699,11 @@ pub(crate) impl LucidosEngine {
 
 #[easy_ext::ext(AgentPromptDataExt)]
 pub(crate) impl LucidosEngine {
-    fn coding_agent_widgets(&self) -> String {
+    async fn coding_agent_widgets(&self) -> String {
         let widgets = self
             .app_manager
-            .list_reusable_widgets()
+            .list_reusable_widgets_async()
+            .await
             .unwrap_or_else(|e| {
                 log_legacy!(
                     "[AgentSession] The reusable widgets could not be read: {}",

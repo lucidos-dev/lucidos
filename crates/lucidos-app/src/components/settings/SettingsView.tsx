@@ -1,8 +1,8 @@
 import { PREF_EXTERNAL_LINK_TARGET, PREF_IMAGE_MODEL } from '@lucidos/preference-catalog';
-import { useState, useEffect, useCallback, useRef } from 'preact/hooks';
-import { aliasRetiredSettingsAnchor, currentModel, preferences, showToast, showConfirm, oauthAccounts, credentials, rawCredentialGrantsVersion, settingsSubview, settingsScrollTarget, settingsLinkedFragment, settingsSubviewLabel, repositories, knownOAuthProviders, oauthConnectPrefill, agentSandboxUnavailable, agentSandboxTruncationUnguarded, agentSandboxMetadataUnguarded, landerEligible } from '../../store/store';
-import { devices, getDeviceId, updateDeviceName, removeDevice } from '../../store/actions/devices';
-import { currentAgentIconColors, setAgentIconColors, type AgentIconColors, setImageModel, setThemeMode, setFontFamily, setChatModelSelection, setTriggerModelSelection, currentTriggerModel, accountChatEffort, currentThemeMode, currentFontFamily, currentUiScale, currentImageModel,  currentMemoryModule, currentCommandGuard, setCommandGuard, currentCommandGuardJudge, setCommandGuardJudge, currentCodingAgentAutoAnswer, setCodingAgentAutoAnswer, currentAgentsUnsandboxed, setAgentsUnsandboxed, currentNotificationToasts, setNotificationToasts, currentInAppBrowser, setInAppBrowser, currentExternalLinkTarget, setExternalLinkTarget, externalLinkTargetConfigurable, currentMaxToolCalls, setMaxToolCalls, estimateTurnDuration, MAX_TOOL_CALLS_DEFAULT, MAX_TOOL_CALLS_MIN, MAX_TOOL_CALLS_MAX, currentStyleOverrides, clearStyleOverrides, setMotion, setThemeEffects, type ExternalLinkTarget, type ThemeMode, type FontPreference } from '../../store/actions/preferences';
+import { useState, useEffect, useRef } from 'preact/hooks';
+import { aliasRetiredSettingsAnchor, preferences, showToast, showConfirm, oauthAccounts, credentials, rawCredentialGrantsVersion, settingsSubview, settingsScrollTarget, settingsLinkedFragment, settingsSubviewLabel, repositories, knownOAuthProviders, oauthConnectPrefill, agentSandboxUnavailable, agentSandboxTruncationUnguarded, agentSandboxMetadataUnguarded, landerEligible } from '../../store/store';
+import { devices, getDeviceId } from '../../store/actions/devices';
+import { currentAgentIconColors, setAgentIconColors, type AgentIconColors, setImageModel, setThemeMode, setFontFamily, setChatModelSelection, setTriggerModelSelection, currentChatModel, currentTriggerModel, accountChatEffort, currentThemeMode, currentFontFamily, currentUiScale, currentImageModel,  currentMemoryModule, currentCommandGuard, setCommandGuard, currentCommandGuardJudge, setCommandGuardJudge, currentCodingAgentAutoAnswer, setCodingAgentAutoAnswer, currentAgentsUnsandboxed, setAgentsUnsandboxed, currentNotificationToasts, setNotificationToasts, currentInAppBrowser, setInAppBrowser, currentExternalLinkTarget, setExternalLinkTarget, externalLinkTargetConfigurable, currentMaxToolCalls, setMaxToolCalls, estimateTurnDuration, MAX_TOOL_CALLS_DEFAULT, MAX_TOOL_CALLS_MIN, MAX_TOOL_CALLS_MAX, currentStyleOverrides, clearStyleOverrides, setMotion, setThemeEffects, type ExternalLinkTarget, type ThemeMode, type FontPreference } from '../../store/actions/preferences';
 import { DEFAULT_THEME_MODE, THEME_EFFECTS_PREFS, THEME_MODES, MOTION_PREFS, type ThemeEffectsPref, type MotionPref } from '@lucidos/appearance';
 
 import { openScaleModal } from '../shared/scaleModalState';
@@ -26,7 +26,6 @@ import {
 import { handleNavigationRequest } from '../../store/actions/navigation-request';
 import { settingsLinkAnchor } from '../search/searchIndex';
 import { setDevicePushEnabled } from '../../store/actions/push';
-import { useDelayedLoading } from '../../hooks/useDelayedLoading';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import { useVersionedRefresh } from '../../hooks/useVersionedRefresh';
 import { SETTINGS_SECTION_REFRESH } from './settingsSectionRefresh';
@@ -62,20 +61,8 @@ import { McpServersPage } from './McpServersPage';
 import { WebhooksPage } from './WebhooksPage';
 import { EventHooksPage } from './EventHooksPage';
 import { GatewayAccessPage, GatewayUpdatesPage, GatewayUsersPage } from './GatewayGroupPages';
-import { usePairedDevices, revokePaired } from './pairedDevices';
-import { pairedRows, pairingIsKnown } from '../../store/actions/pairedDevices';
-import { SectionHeader } from '../shared/SectionHeader';
-import { DeviceUserPicker } from './UsersSection';
-import {
-  PendingApprovalSection,
-  RemoteGatewayDevicesSection,
-  SettingsGatewaySwitcher,
-  ThisGatewayDevicesSection,
-  useRemoteGatewayLists,
-} from './remoteGatewaySections';
-import { remoteGatewaysPaired, settingsGateway } from '../../store/actions/settingsGateway';
-import { REMOTE_GATEWAY } from '../../utils/basePath';
-import { buildDeviceRows, isUnusedDevice, deviceRowName, deviceRowSummary, submittedDeviceName, type DeviceRowModel } from './deviceList';
+import { DevicesPage } from './DevicesPage';
+import { useRemoteGatewayLists } from './remoteGatewaySections';
 import { LocaleSection } from './LocaleSection';
 import { CodingAgentBinariesSection } from './CodingAgentBinariesSection';
 import { CodingAgentPermissionSection } from './CodingAgentPermissionSection';
@@ -86,7 +73,7 @@ import { IntelligenceLinkRow, IntelligencePage } from './IntelligencePage';
 import { SystemPage } from './SystemPage';
 import { SystemSubmenu } from './SystemSubmenu';
 import { warmSettingsReads } from '../../store/actions/settingsReads';
-import { isTauri, describeDeviceUserAgent } from '../../utils/platform';
+import { isTauri } from '../../utils/platform';
 import { viewportIsMobile } from '../../utils/viewport';
 import { CredentialItem } from '../credentials/CredentialItem';
 import { RawAccessList } from '../credentials/RawAccessList';
@@ -99,11 +86,8 @@ import { DirectoryPicker } from './DirectoryPicker';
 import { LoadableError } from '../shared/LoadableError';
 import { LoadableToggle } from '../shared/LoadableToggle';
 import { NotifyWhenNeededRow } from './NotifyWhenNeededRow';
-import { ListSkeletonOf, useSkeleton, SkText, SkBlock } from '../shared/Skeleton';
-import { LoadingFade } from '../shared/LoadingFade';
 import { openCommandJudgeModelSettings, openIntelligenceLadder, openSettingsSubview } from '../../store/actions/menu';
 import { focusFirstFocusableWithin } from '../layout/paneFocus';
-import { formatTimeAgo } from '../../utils/formatTime';
 import type { ImageModel } from '../../store/actions/preferences';
 import { Disclosure } from '../shared/Disclosure';
 import { errorDetail } from '../../utils/errorDetail';
@@ -203,131 +187,6 @@ const IMAGE_MODEL_CHOICES: ModelChoice[] = PREF_IMAGE_MODEL.values.map((model) =
   label: IMAGE_MODEL_LABELS[model],
   reasoningEfforts: [],
 }));
-
-function DeviceRow({ row, editingId, setEditingId, onRevoke, gatewayAnswered }: {
-  row?: DeviceRowModel;
-  editingId?: string | null;
-  setEditingId?: (id: string | null) => void;
-  onRevoke?: (row: DeviceRowModel) => void;
-  gatewayAnswered?: boolean;
-}) {
-  const sk = useSkeleton();
-  const [editValue, setEditValue] = useState('');
-  const device = row?.device;
-  const isCurrent = !sk && row?.isCurrent === true;
-  const displayName = row ? deviceRowName(row) : '';
-  const editing = !sk && device != null && editingId === device.id;
-  const inputRef = useCallback((el: HTMLInputElement | null) => {
-    if (el) { el.focus(); el.select(); }
-  }, []);
-  const closedRef = useRef(false);
-
-  function startEditing() {
-    if (!device) return;
-    closedRef.current = false;
-    setEditValue(displayName);
-    setEditingId?.(device.id);
-  }
-
-  function saveEdit() {
-    if (!device || closedRef.current) return;
-    closedRef.current = true;
-    setEditingId?.(null);
-    const next = submittedDeviceName(device.name ?? null, displayName, editValue);
-    if (next !== undefined) {
-      void updateDeviceName(device.id, next);
-    }
-  }
-
-  function cancelEdit() {
-    closedRef.current = true;
-    setEditingId?.(null);
-  }
-
-  const enableBlocked = !sk && (!device || (!isCurrent && !device.push_enabled));
-
-  return (
-    <div class={`list-row ${isCurrent ? 'device-current' : ''}`}>
-      <div class="list-row-info">
-        <div class="title list-row-name">
-          {sk ? (
-            <SkText class="device-name" w="9rem" />
-          ) : editing ? (
-            <input
-              class="device-name-input"
-              type="text"
-              value={editValue}
-              onInput={(e) => setEditValue((e.target as HTMLInputElement).value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') saveEdit();
-                if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
-              }}
-              onBlur={saveEdit}
-              data-escape-self
-              ref={inputRef}
-            />
-          ) : (
-            device ? (
-              <span class="device-name" onClick={startEditing}>{displayName}</span>
-            ) : (
-              <span>{displayName}</span>
-            )
-          )}
-          {isCurrent && <span class="device-badge">This device</span>}
-        </div>
-        <SkText class="list-row-details" as="div" w="14rem">
-          {(row
-            ? deviceRowSummary(row, describeDeviceUserAgent, gatewayAnswered === true, Date.now())
-            : [describeDeviceUserAgent(undefined)]
-          ).map((clause) => <span key={clause}>{clause}</span>)}
-          {device && (
-            <span data-tooltip={formatDateTime(new Date(device.last_seen_at))}>
-              {formatTimeAgo(new Date(device.last_seen_at))}
-            </span>
-          )}
-        </SkText>
-      </div>
-      <div class="list-row-actions">
-        {!sk && row?.paired && <DeviceUserPicker deviceId={row.paired.id} />}
-        {!sk && (
-          <span class={`device-push-label${device?.push_enabled ? '' : ' push-disabled'}`}>Push</span>
-        )}
-        <SkBlock w="2.25rem" h="1.25rem" round>
-          <label
-            class={`toggle-switch${enableBlocked ? ' toggle-switch-disabled' : ''}`}
-            data-tooltip={enableBlocked ? 'Open Lucidos on that device to enable push' : undefined}
-          >
-            <input
-              type="checkbox"
-              checked={device?.push_enabled ?? false}
-              disabled={enableBlocked}
-              onChange={() => {
-                if (device) void setDevicePushEnabled(device.id, !device.push_enabled);
-              }}
-            />
-            <span class="toggle-slider" />
-          </label>
-        </SkBlock>
-        {!sk && row?.paired && onRevoke && (
-          <button
-            class="action-btn action-btn-danger"
-            data-tooltip="Stop this device reaching the machine, on every workspace"
-            onClick={() => onRevoke(row)}
-          >Revoke</button>
-        )}
-        {(sk || (device && !isCurrent)) && (
-          <SkBlock w="4.5rem" h="2rem" round>
-            <button
-              class="action-btn action-btn-danger"
-              data-tooltip="Forget this device's push and preferences in this workspace"
-              onClick={() => { if (device) void removeDevice(device.id); }}
-            >Remove</button>
-          </SkBlock>
-        )}
-      </div>
-    </div>
-  );
-}
 
 function AddRepositoryForm() {
   const [adding, setAdding] = useState(false);
@@ -454,15 +313,10 @@ function landWhenRendered(anchor: string, land: (el: HTMLElement) => void, misse
 }
 
 export function SettingsView() {
-  const loadable = devices.value;
-  const showLoading = useDelayedLoading(loadable);
-  const paired = usePairedDevices();
-  useRemoteGatewayLists(settingsSubview.value === 'devices' || settingsSubview.value === 'users');
+  useRemoteGatewayLists(settingsSubview.value === 'users');
   const background = useBackgroundModels();
   usePanelRefresh('background models', background.refresh);
-  const [editingId, setEditingId] = useState<string | null>(null);
   const [changingAgentSandbox, setChangingAgentSandbox] = useState(false);
-  const [unusedDevicesOpen, setUnusedDevicesOpen] = useState(false);
   const [oauthProvider, setOauthProvider] = useState('');
   const [oauthConnecting, setOauthConnecting] = useState(false);
   const [oauthPurpose, setOauthPurpose] = useState<string | null>(null);
@@ -690,99 +544,6 @@ export function SettingsView() {
           {credentialsSection()}
         </div>
         <OnePasswordSection />
-      </>
-    );
-  }
-
-  function devicesSection() {
-    if (loadable.status === 'failed') {
-      return (
-        <div class="list-rows">
-          <LoadableError noun="devices" error={loadable.error} />
-        </div>
-      );
-    }
-    const rowsPaired = pairedRows(paired.paired);
-    function revoke(row: DeviceRowModel) {
-      if (!row.paired) return;
-      void revokePaired(row.paired, {
-        name: deviceRowName(row),
-        selfId: paired.selfId,
-        count: rowsPaired?.length ?? 0,
-        reload: paired.reload,
-      });
-    }
-    return (
-      <div class="list-rows" data-search-anchor="devices:list">
-        {paired.paired.status === 'failed' && (
-          <LoadableError noun="paired devices" error={paired.paired.error} />
-        )}
-        <LoadingFade showSkeleton={showLoading} skeleton={<ListSkeletonOf containerClass="list-rows" row={() => <DeviceRow />} />}>
-          {loadable.status === 'loaded'
-            ? (() => {
-                const rows = buildDeviceRows(loadable.data, rowsPaired, getDeviceId());
-                if (rows.length === 0) {
-                  return <div class="empty-state">No devices registered</div>;
-                }
-                const unused = rows.filter(isUnusedDevice);
-                const drawRow = (row: DeviceRowModel) => (
-                  <DeviceRow
-                    key={row.id}
-                    row={row}
-                    editingId={editingId}
-                    setEditingId={setEditingId}
-                    onRevoke={revoke}
-                    gatewayAnswered={pairingIsKnown(paired.paired)}
-                  />
-                );
-                return (
-                  <>
-                    {rows.filter((row) => !isUnusedDevice(row)).map(drawRow)}
-                    {unused.length > 0 && (
-                      <>
-                        <SectionHeader
-                          title="Unused devices"
-                          count={unused.length}
-                          collapsed={!unusedDevicesOpen}
-                          onToggle={() => setUnusedDevicesOpen((open) => !open)}
-                        />
-                        <Disclosure open={unusedDevicesOpen}>{unused.map(drawRow)}</Disclosure>
-                      </>
-                    )}
-                  </>
-                );
-              })()
-            : null}
-        </LoadingFade>
-      </div>
-    );
-  }
-
-  function devicesPage() {
-    const gateway = settingsGateway.value;
-    if (gateway === REMOTE_GATEWAY && gateway === null) {
-      return (
-        <>
-          {paired.selfId !== null && <PendingApprovalSection key={paired.selfId} />}
-          {remoteGatewaysPaired.value ? (
-            <div class="settings-section">
-              <div class="settings-section-title">On this gateway</div>
-              {devicesSection()}
-            </div>
-          ) : devicesSection()}
-        </>
-      );
-    }
-    if (gateway === null) return <ThisGatewayDevicesSection />;
-    return (
-      <>
-        <RemoteGatewayDevicesSection gateway={gateway} />
-        {gateway === REMOTE_GATEWAY && (
-          <div class="settings-section">
-            <div class="settings-section-title">In this workspace</div>
-            {devicesSection()}
-          </div>
-        )}
       </>
     );
   }
@@ -1105,6 +866,7 @@ export function SettingsView() {
 
   function modelsSection() {
     const maxToolCalls = currentMaxToolCalls();
+    const chatModel = currentChatModel();
     const triggerModel = currentTriggerModel();
 
     function handleMaxToolCallsChange(raw: string) {
@@ -1146,10 +908,10 @@ export function SettingsView() {
           <ModelSelectionRow
             label="Chat model"
             anchor="models:chat-model"
-            models={lucidosModelChoices(currentModel.value)}
+            models={lucidosModelChoices(chatModel)}
             vocabulary={LUCIDOS_TIER_VOCABULARY}
-            model={currentModel.value}
-            effort={accountChatEffort(currentModel.value)}
+            model={chatModel}
+            effort={accountChatEffort(chatModel)}
             effortFor={accountChatEffort}
             unsetEffortLabel={PROVIDER_DEFAULT_EFFORT_LABEL}
             defaultEffortLabel={(m) => defaultTierLabel(modelDefaultEffort(m))}
@@ -1508,6 +1270,7 @@ export function SettingsView() {
   }
 
   function notificationsSection() {
+    const loadable = devices.value;
     const currentId = getDeviceId();
     const current = loadable.status === 'loaded'
       ? loadable.data.find((d) => d.id === currentId)
@@ -1665,7 +1428,7 @@ export function SettingsView() {
       case 'intelligence': return <IntelligencePage />;
       case 'appearance': return appearanceSection();
       case 'memory': return <SystemPage panel="memory" />;
-      case 'devices': return <><SettingsGatewaySwitcher />{devicesPage()}</>;
+      case 'devices': return <DevicesPage />;
       case 'users': return <GatewayUsersPage />;
       case 'accounts': return accountsSection();
       case 'backup': return <SystemPage panel="backup" />;

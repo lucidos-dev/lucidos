@@ -17,6 +17,7 @@ use crate::server::GatewayState;
 use crate::stack::Health;
 use lucidos_gateway_base::auth::{self, ct_eq};
 use lucidos_gateway_base::error::ApiError;
+use lucidos_gateway_base::gateway_event_log::GatewayEvent;
 use lucidos_gateway_stamp::remote_start::RemoteStartSetting;
 use lucidos_gateway_stamp::WORKSPACE_CALLS_PATH;
 
@@ -60,6 +61,12 @@ pub const MANAGE_PATH: &str = "/manage";
 pub const CONTROL_PATH: &str = "/control";
 
 pub const ADMIN_PATH: &str = "/admin";
+
+/// The home gateway posts the ids of devices it revoked here, on each gateway
+/// it relays to. The serving gateway tombstones them under the caller's pairing.
+pub const REVOCATIONS_PATH: &str = "/revocations";
+
+pub const MAX_REVOCATIONS_PER_CALL: usize = 256;
 
 pub fn is_gateway_api_path(path: &str) -> bool {
     path.strip_prefix(GATEWAY_API_ROOT)
@@ -637,6 +644,7 @@ pub fn router(state: GatewayState) -> Router<GatewayState> {
             post(crate::badge_return::redeem),
         )
         .route(crate::nudge::NUDGE_PATH, post(crate::nudge::receive))
+        .route(REVOCATIONS_PATH, post(receive_revocations))
         .route(
             &format!("{}/:slug", crate::relay::RELAY_PATH),
             any(crate::relay::receive),
@@ -921,7 +929,8 @@ async fn list_peer_workspaces(
         label: d.label,
     };
     if let Some(user) = crate::relay::signed_user(&headers, credential) {
-        crate::relay::record_relayed_user(&state, &gateway, &device, user);
+        let facts = crate::relay::signed_access(&headers, credential).unwrap_or_default();
+        crate::relay::record_relayed_user(&state, &gateway, &device, user, facts);
     }
     let rows: Vec<ListedWorkspace> = state
         .list_status_for_device(Some(&device), true)
@@ -938,6 +947,52 @@ async fn list_peer_workspaces(
         Json(rows),
     )
         .into_response()
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Revocations {
+    pub device_ids: Vec<String>,
+}
+
+/// Tombstone each id under the caller's own pairing, so a peer can revoke
+/// only the devices it relays. A replay records nothing and signals nothing.
+/// An unusable id could never have relayed, so it is skipped, never refused:
+/// a refusal would stall the sender's cursor for good.
+async fn receive_revocations(
+    State(state): State<GatewayState>,
+    Extension(gateway): Extension<AuthenticatedGateway>,
+    Json(body): Json<Revocations>,
+) -> Result<StatusCode, ApiError> {
+    if body.device_ids.len() > MAX_REVOCATIONS_PER_CALL {
+        return Err(ApiError::with_status(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("send at most {MAX_REVOCATIONS_PER_CALL} revocations per call"),
+        ));
+    }
+    let revoked: Vec<String> = body
+        .device_ids
+        .iter()
+        .filter(|id| crate::relay::is_usable_device_id(id))
+        .map(|id| crate::relay::namespaced_device_id(&gateway.pairing_id, id))
+        .collect();
+    state
+        .record(|directory| {
+            let mut fresh: Vec<&String> = Vec::new();
+            for id in &revoked {
+                if !fresh.contains(&id) && !directory.tombstones.iter().any(|t| t.covers(id)) {
+                    fresh.push(id);
+                }
+            }
+            Ok(fresh
+                .into_iter()
+                .map(|id| GatewayEvent::RelayedDeviceRevoked {
+                    device_id: id.clone(),
+                })
+                .collect())
+        })
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn leave(

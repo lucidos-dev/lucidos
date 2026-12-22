@@ -80,6 +80,8 @@ For each finding, capture: **location**, **what's wrong**, **which reference own
 - **Historical path compared with a current thread summary.** A workspace move
   rebases `coding_agent_folder` in the summary, not immutable events. A mismatch
   by itself does not establish that a repository binding is broken.
+- **Thread existence inferred from the drawer's first page.** Flag callers that treat a missing row as proof of deletion. The first page includes only a bounded Archive window.
+  Verify the specific thread before reporting it missing. For callers walking the Archive, also flag pagination that omits `before_id` and can skip rows with equal timestamps.
 - **Removed thread-summary fields.** Check callers of `lucidos.threads.list`,
   `lucidos threads list` and `threads(action="list")` across the same four surfaces.
   Flag reads as **stale** in JS, where missing fields are falsy. Flag Python

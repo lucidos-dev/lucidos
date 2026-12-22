@@ -442,6 +442,7 @@ fn asks_the_coding_agent(request_id: &str) -> ThreadEvent {
         summary: "Bash git push".to_string(),
         auto_resolved: false,
         grant_offer: Some(git_offer()),
+        judge_failure: None,
     }
 }
 
@@ -464,6 +465,7 @@ fn stamped_command(request_id: &str, command: &str, summary: &str) -> LegacyCard
 fn a_command_answer(request_id: &str) -> ThreadEvent {
     ThreadEvent::CommandPermissionResolved {
         standing_deny: None,
+        covered_by: None,
         request_id: request_id.to_string(),
         allowed: true,
         reason: None,

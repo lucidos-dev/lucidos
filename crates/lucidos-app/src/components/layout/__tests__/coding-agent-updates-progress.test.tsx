@@ -43,12 +43,14 @@ import {
   clearRecentlyInstalled,
   codingAgentUpdates,
   codingAgentUpdatesAnchor,
+  codingAgentUpdatesRevision,
   handleCodingAgentInstallEvent,
   updateAgentProgress,
 } from '../../../store/codingAgentUpdates';
 import { ManagedAgentBinaryRow } from '../../settings/ManagedAgentBinaryRow';
 import { CodingAgentUpdatesButton } from '../CodingAgentUpdatesButton';
-import { CodingAgentUpdatesPopover } from '../CodingAgentUpdatesPopover';
+import { CodingAgentUpdatesPopover, CodingAgentUpdatesSlot } from '../CodingAgentUpdatesPopover';
+import { configuredProviders, connectionStatus } from '../../../store/store';
 
 function makeStatus(overrides: Partial<CodingAgentUpdateStatus>): CodingAgentUpdateStatus {
   return {
@@ -188,7 +190,7 @@ describe('managed coding agent progress UI', () => {
       handleCodingAgentInstallEvent('CodingAgentInstallStarted', { agent: 'claude-code', updating: true });
 
       render(<CodingAgentUpdatesPopover anchor={anchor} />, host);
-      expect(host.querySelector('.managed-progress-bar-indeterminate')).toBeNull();
+      expect(host.querySelector('.progress-bar-indeterminate')).toBeNull();
       expect(host.querySelector('.coding-agent-update-progress .progress-bar-fill')?.getAttribute('style')).toContain('0%');
 
       act(() => {
@@ -256,7 +258,7 @@ describe('managed coding agent progress UI', () => {
       });
     });
     expect(host.textContent).toContain('Verifying');
-    expect(host.querySelector('.managed-progress-bar-indeterminate')).not.toBeNull();
+    expect(host.querySelector('.progress-bar-indeterminate')).not.toBeNull();
   });
 
   it('uses a rotating DisclosureChevron and non-flex-gap wrapper for the binary override toggle', () => {
@@ -401,6 +403,117 @@ describe('managed coding agent progress UI', () => {
       expect(openSettingsSubviewMock).toHaveBeenCalledWith('coding-agents');
     } finally {
       anchor.remove();
+    }
+  });
+
+  it('CodingAgentUpdatesSlot skips connecting, treats null providers as unrestricted, and ignores identical provider arrays', async () => {
+    const prevStatus = connectionStatus.value;
+    const prevProviders = configuredProviders.value;
+    try {
+      connectionStatus.value = 'connecting';
+      configuredProviders.value = null;
+      getCodingAgentUpdatesMock.mockClear();
+
+      await act(async () => {
+        render(<CodingAgentUpdatesSlot />, host);
+      });
+      expect(getCodingAgentUpdatesMock).not.toHaveBeenCalled();
+
+      await act(async () => {
+        connectionStatus.value = 'connected';
+      });
+      expect(getCodingAgentUpdatesMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        codingAgentUpdatesRevision.value++;
+      });
+      expect(getCodingAgentUpdatesMock).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        configuredProviders.value = ['anthropic'];
+      });
+      expect(getCodingAgentUpdatesMock).toHaveBeenCalledTimes(3);
+
+      await act(async () => {
+        configuredProviders.value = ['anthropic'];
+      });
+      expect(getCodingAgentUpdatesMock).toHaveBeenCalledTimes(3);
+
+      await act(async () => {
+        configuredProviders.value = ['anthropic', 'openai'];
+      });
+      expect(getCodingAgentUpdatesMock).toHaveBeenCalledTimes(4);
+    } finally {
+      render(null, host);
+      connectionStatus.value = prevStatus;
+      configuredProviders.value = prevProviders;
+    }
+  });
+
+  it('CodingAgentUpdatesSlot retries across repeated timed-out provider readiness probes and stops once ready', async () => {
+    vi.useFakeTimers();
+    const prevStatus = connectionStatus.value;
+    const prevProviders = configuredProviders.value;
+    try {
+      connectionStatus.value = 'connected';
+      configuredProviders.value = ['openai'];
+      getCodingAgentUpdatesMock.mockReset();
+      const timedOut = [
+        makeStatus({
+          agent: 'pi',
+          state: 'installed',
+          update_pending: false,
+          provider_missing: true,
+          check_error: 'Checking Pi provider readiness timed out',
+        }),
+      ];
+      getCodingAgentUpdatesMock
+        .mockResolvedValueOnce(timedOut)
+        .mockResolvedValueOnce(timedOut)
+        .mockResolvedValueOnce([
+          makeStatus({
+            agent: 'pi',
+            state: 'installed',
+            update_pending: false,
+            provider_missing: false,
+            check_error: null,
+          }),
+        ]);
+
+      await act(async () => {
+        render(<CodingAgentUpdatesSlot />, host);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(getCodingAgentUpdatesMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(getCodingAgentUpdatesMock).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(getCodingAgentUpdatesMock).toHaveBeenCalledTimes(3);
+
+      await act(async () => {
+        configuredProviders.value = ['openai'];
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(getCodingAgentUpdatesMock).toHaveBeenCalledTimes(3);
+    } finally {
+      render(null, host);
+      connectionStatus.value = prevStatus;
+      configuredProviders.value = prevProviders;
+      vi.useRealTimers();
     }
   });
 });

@@ -268,6 +268,8 @@ A trigger's irreversible command runs when the trigger's program grant covers it
 When the command judge fails, the guard still requires permission or blocks the run.
 The permission card or trigger failure notification gives a reason and a **Change judge model** action.
 Changing the model does not approve or rerun the command.
+A trigger command with a Postgres password in its URL gets no Allow once, so its run fails instead.
+Name the database variable rather than writing the password.
 
 A Bash program grant can cover a command that starts with a proven move into the workspace, such as `cd data`. The guard checks the tool's launch environment and the directory on disk. An unproven move or a command that needs several grants may fail without a card. Read the refusal before telling the owner what happened.
 

@@ -1,4 +1,4 @@
-import { effect } from '@preact/signals';
+import { batch, effect } from '@preact/signals';
 import { showToast, showConfirm, threadMap, applyingNowThreadIds, discardingCCThreadIds, revealOnFocus, setFocusedThread, focusedThreadId, awaitedThreadId } from '../store';
 import { closeDashboardPanel } from '../dashboards';
 import { revealThreadPane } from './pane';
@@ -16,6 +16,7 @@ import { acknowledgeComposeEdits, knownComposeEpoch, noteLocalComposeEdit, type 
 import { scrollToEventAndPulse, scrollToChangeAndPulse, clearPendingEventScroll, stopFollowingBottom } from '../../components/chat/scrollStateHandle';
 import { pushThreadNavState } from './thread-navigation';
 import { currentPerfBaseline } from '../../utils/renderPhaseTimers';
+import { isBootNotificationNavigation, markBootTargetPainted } from '../../utils/bootTiming';
 import { markThreadOpenStart } from '../../utils/threadOpenMarks';
 import { errorDetail } from '../../utils/errorDetail';
 import { pruneRecents } from './searchRecents';
@@ -31,6 +32,7 @@ export interface FocusThreadOptions {
   revealPane?: boolean;
   source?: string;
   signal?: AbortSignal;
+  restoreMissingFocus?: boolean;
 }
 
 export function focusThread(threadId: string, options?: FocusThreadOptions): void {
@@ -113,6 +115,24 @@ export async function focusThreadOrBootstrapResult(
   if (options?.revealPane !== false) revealThreadPane();
   prefetchThreadEvents(threadId);
   const signal = options?.signal;
+  const stillAwaiting = () => !signal?.aborted && awaitedThreadId.peek() === threadId;
+  const releaseFailedLookup = async (destinationMissing: boolean) => {
+    if (!stillAwaiting()) return;
+    let restore = previousFocus;
+    let fetched: string | null = null;
+    if (options?.restoreMissingFocus && previousFocus && !threadMap.peek().has(previousFocus)) {
+      if (previousFocus === threadId) {
+        if (destinationMissing) restore = null;
+      } else {
+        const found = await ensureThreadByIdInMap(previousFocus).catch(() => undefined);
+        if (found === false) restore = null;
+        if (found) fetched = previousFocus;
+      }
+    }
+    if (!stillAwaiting()) return;
+    releaseAwait(threadId, restore);
+    if (fetched && focusedThreadId.peek() === fetched) void loadThreadEvents(fetched);
+  };
   const cancel = () => {
     if (awaitedThreadId.value === threadId) releaseAwait(threadId, previousFocus);
   };
@@ -122,7 +142,7 @@ export async function focusThreadOrBootstrapResult(
     try {
       found = await ensureThreadByIdInMap(threadId);
     } catch (error) {
-      if (!signal?.aborted) releaseAwait(threadId, previousFocus);
+      await releaseFailedLookup(false);
       return { kind: 'failed', error };
     }
     if (signal?.aborted) return { kind: 'awaiting' };
@@ -133,13 +153,13 @@ export async function focusThreadOrBootstrapResult(
         if (queued || signal?.aborted) return { kind: 'awaiting' };
         found = await ensureThreadByIdInMap(threadId);
       } catch (error) {
-        if (!signal?.aborted) releaseAwait(threadId, previousFocus);
+        await releaseFailedLookup(false);
         return { kind: 'failed', error };
       }
     }
     if (signal?.aborted) return { kind: 'awaiting' };
     if (!found) {
-      releaseAwait(threadId, previousFocus);
+      await releaseFailedLookup(true);
       pruneRecents(threadId, 'threads');
       return { kind: 'not-found' };
     }
@@ -158,8 +178,10 @@ export async function focusThreadOrBootstrapResult(
 function releaseAwait(threadId: string, previousFocus: string | null): void {
   discardPrefetchedThreadEvents(threadId);
   if (awaitedThreadId.value !== threadId) return;
-  awaitedThreadId.value = null;
-  if (focusedThreadId.value === threadId) setFocusedThread(previousFocus);
+  batch(() => {
+    awaitedThreadId.value = null;
+    if (focusedThreadId.value === threadId) setFocusedThread(previousFocus);
+  });
 }
 
 export function focusThreadOrBootstrap(threadId: string, options?: FocusThreadOptions): void {
@@ -187,9 +209,10 @@ export async function focusNotificationThread(
   eventId: string | undefined,
   source: string | undefined,
   signal: AbortSignal,
+  { coldStart = false } = {},
 ): Promise<void> {
   if (signal.aborted) return;
-  const outcome = await focusWithFeedback(threadId, { source, signal });
+  const outcome = await focusWithFeedback(threadId, { source, signal, restoreMissingFocus: coldStart });
   if (signal.aborted || outcome?.kind !== 'focused') return;
 
   let stopWatching: (() => void) | undefined;
@@ -206,6 +229,13 @@ export async function focusNotificationThread(
       });
     }
     await landed;
+    if (!eventId && isBootNotificationNavigation(signal)) {
+      markBootTargetPainted(() => {
+        const thread = threadMap.peek().get(threadId);
+        return isBootNotificationNavigation(signal) && focusedThreadId.peek() === threadId &&
+          !!thread?.eventsLoaded && !thread.eventsLoadFailed;
+      }, signal);
+    }
   } finally {
     signal.removeEventListener('abort', settle);
     stopWatching?.();

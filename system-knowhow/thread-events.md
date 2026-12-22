@@ -37,10 +37,14 @@ The command permission event may also carry optional `decision_trace` text.
 It records the deciding layer, static evidence and judge distribution without command text.
 It does not change triggerability.
 
-`CommandPermissionRequested` can carry `judge_failure: { reason, permanent }`.
+`CommandPermissionRequested` can carry `judge_failure: { reason, permanent, suggestion?, command? }`.
+`CodingAgentPermissionRequest` carries it when its auto-answer judge failed.
 A trigger grant card can carry the same field in `UserQuestionAsked.permission_request`.
 The reason explains why the command judge did not run, without quoting provider error text.
 `permanent` identifies an unserved model rather than a temporary outage.
+`suggestion` is the one `{ model, provider }` the card offers as **Switch judge to <model> (<provider>)**.
+`command` is the tool call, so a judge change can ask the new judge about it again.
+A card the new judge clears resolves with reason `"Checked by <judge>"`, never as an owner grant.
 
 Thread liveness is a derived read, not an event or subscription name. Its handoff eligibility follows the same start rules as successor sessions.
 An eligible automatic successor keeps the thread `running` and in In flight through the old session's idle/end and successor startup. This status does not prove a process still owns the thread. After the old turn ends, an owed successor that misses the start grace reads `stalled`; an active silent turn reads `quiet`.

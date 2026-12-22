@@ -299,6 +299,9 @@ lucidos.ui.focusedThread(): Promise<string | null>
 lucidos.ui.onFocusedThreadChange(callback: (threadId: string | null) => void): () => void
 lucidos.ui.Select.create(opts: SelectCreateOptions): SelectInstance
 lucidos.ui.enhanceSelects(root?: ParentNode): SelectInstance[]
+lucidos.ui.Disclosure.create(opts: DisclosureCreateOptions): DisclosureInstance
+lucidos.ui.Disclosure.group(disclosures: Iterable<DisclosureInstance>): () => void
+lucidos.ui.enhanceDisclosures(root?: ParentNode): DisclosureInstance[]
 lucidos.ui.disableTooltips(): void
 ```
 

@@ -19,7 +19,8 @@ const deepLinkLanded = signal(false);
 export const bootDeepLinkLanded: ReadonlySignal<boolean> = deepLinkLanded;
 
 const reached: Partial<Record<BootMilestone, number>> = {};
-let deepLink = false;
+let bootNotificationId: string | null = null;
+let bootNavigation: AbortSignal | 'superseded' | null = null;
 let preloadHit: boolean | null = null;
 let sent = false;
 let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -43,21 +44,57 @@ export function noteBootPreloadHit(hit: boolean): void {
   preloadHit = hit;
 }
 
-export function urlCarriesDeepLink(search: string, hash: string): boolean {
-  if (THREAD_HASH_RE.test(hash) || hash === '#notifications' || parseAppLandingHash(hash)) return false;
+function notificationFromUrl(search: string, hash: string): string | null {
+  if (THREAD_HASH_RE.test(hash) || hash === '#notifications' || parseAppLandingHash(hash)) return null;
   const hashNotification = new URLSearchParams(hash.slice(1)).get('notification');
-  return Boolean(hashNotification ?? new URLSearchParams(search).get('notification'));
+  return (hashNotification ?? new URLSearchParams(search).get('notification')) || null;
+}
+
+export function urlCarriesDeepLink(search: string, hash: string): boolean {
+  return notificationFromUrl(search, hash) !== null;
 }
 
 export function hasPendingBootLanding(): boolean {
-  return deepLink && !sent && !deepLinkLanded.peek();
+  return bootNotificationId !== null && !sent && !deepLinkLanded.peek();
+}
+
+export function bindBootNotificationNavigation(id: string | null | undefined, signal: AbortSignal): void {
+  if (id === bootNotificationId && bootNavigation === null && hasPendingBootLanding()) bootNavigation = signal;
+}
+
+export function supersedeBootNotificationNavigation(): void {
+  bootNavigation = 'superseded';
+}
+
+export function isBootNotificationNavigation(signal?: AbortSignal): signal is AbortSignal {
+  return !!signal && signal === bootNavigation && !signal.aborted && hasPendingBootLanding();
+}
+
+export function markBootTargetPainted(isStillActive: () => boolean, signal?: AbortSignal): void {
+  const eligible = () => !signal?.aborted && hasPendingBootLanding() && isStillActive();
+  if (!eligible()) return;
+  let frame: number;
+  const cancel = () => cancelAnimationFrame(frame);
+  const cleanup = () => signal?.removeEventListener('abort', cancel);
+  signal?.addEventListener('abort', cancel, { once: true });
+  frame = requestAnimationFrame(() => {
+    if (!eligible()) {
+      cleanup();
+      return;
+    }
+    markBoot('targetRendered');
+    frame = requestAnimationFrame(() => {
+      cleanup();
+      if (eligible()) markBoot('landed');
+    });
+  });
 }
 
 export function markBoot(milestone: BootMilestone): void {
   if (sent || reached[milestone] !== undefined) return;
-  if (milestone === 'clientStarted') deepLink = urlCarriesDeepLink(location.search, location.hash);
+  if (milestone === 'clientStarted') bootNotificationId = notificationFromUrl(location.search, location.hash);
   else if (reached.clientStarted === undefined) return;
-  if (DEEP_LINK_ONLY_MILESTONES.has(milestone) && !deepLink) return;
+  if (DEEP_LINK_ONLY_MILESTONES.has(milestone) && bootNotificationId === null) return;
   reached[milestone] = Math.round(performance.now());
   safePerfMark(`lucidos:boot:${milestone}`);
   if (milestone === 'splashLifted') graceTimer = setTimeout(send, LANDING_GRACE_MS);
@@ -73,7 +110,7 @@ function send(): void {
   clearTimeout(graceTimer);
   const nav = performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
   const sample: Record<string, unknown> = {
-    deepLink,
+    deepLink: bootNotificationId !== null,
     quiet: document.documentElement.hasAttribute('data-boot-splash-quiet'),
     documentMs: nav ? Math.round(nav.responseEnd) : null,
     domReadyMs: nav ? Math.round(nav.domContentLoadedEventEnd) : null,
@@ -85,7 +122,8 @@ function send(): void {
 
 export function _resetBootTimingForTesting(): void {
   for (const key of Object.keys(reached)) delete reached[key as BootMilestone];
-  deepLink = false;
+  bootNotificationId = null;
+  bootNavigation = null;
   preloadHit = null;
   deepLinkLanded.value = false;
   sent = false;

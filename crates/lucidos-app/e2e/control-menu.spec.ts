@@ -2,7 +2,7 @@ import { test, expect, Page } from './fixtures';
 import {
   apiRequest, assertHealthy, blurActiveElement, closeComposerFold, codingAgentCommandsReady, composerControl, ensureOnThreadPane,
   getHeaderTop, navigateToApp, newThread, pickComposeDestination, pickDropdownOption,
-  ensureSlashCommandsReported, openRungList, sendMessage, uniqueMessage, waitForActionPanel, waitForVisibleInput,
+  ensureSlashCommandsReported, openRungList, sendMessage, uniqueMessage, waitForActionPanel, waitForCCToFinish, waitForVisibleInput,
 } from './helpers';
 import { clearAllThreads } from './db-helpers';
 
@@ -178,6 +178,7 @@ test.describe('Coding-agent control menu', () => {
   });
 
   test('"/" opens control command dropdown in existing coding-agent thread', async ({ page }) => {
+    await ensureSlashCommandsReported(page);
     await navigateToApp(page);
     await newThread(page);
     await pickComposeDestination(page);
@@ -185,8 +186,10 @@ test.describe('Coding-agent control menu', () => {
     const msg = uniqueMessage('cc-slash');
     await sendMessage(page, `Say exactly: "hello ${msg}" and nothing else. Do not create any files.`);
 
+    await waitForCCToFinish(page, 120_000);
     await waitForActionPanel(page, 'Archive', 120_000);
     await ensureOnThreadPane(page);
+    await expect.poll(() => codingAgentCommandsReady(page), { timeout: 15_000 }).toBe(true);
 
     await typeSlash(page);
     await waitForVisible(page, '.control-dropdown');

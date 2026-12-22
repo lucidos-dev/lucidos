@@ -11,7 +11,7 @@ import { ListSkeletonOf, SkBlock, SkText } from '../shared/Skeleton';
 import { useDelayedLoading } from '../../hooks/useDelayedLoading';
 import { ChevronDownIcon, ChevronRightIcon, ImageIcon } from '../shared/icons';
 import {
-  setModelVision, deleteModel, submitNewModel, hasConfiguredRoute, resolvedRoute,
+  restoreModelDefaults, setModelVision, deleteModel, submitNewModel, hasConfiguredRoute, resolvedRoute,
   groupRegistryModels, providerSetupCount, addModelProviderOptions, isProviderConfigured,
 } from '../../store/actions/models';
 import { openProviderBlock, openSettingsSubview } from '../../store/actions/menu';
@@ -29,9 +29,14 @@ function served(m: ModelInfo) {
 export interface RouteEditing {
   id: string | null;
   open: (id: string | null) => void;
+  revision: string | null;
+  review: (revision: string | null) => void;
+  saving: boolean;
+  restore: (id: string, revision: string) => Promise<void>;
 }
 
 function modelRow(m?: ModelInfo, editing?: RouteEditing, needsProvider = false) {
+  const reviewing = !!m?.restore && editing?.revision === m.restore.revision;
   const editorOpen = !!m && editing?.id === m.id;
   return (
     <Fragment key={m?.id}>
@@ -41,11 +46,24 @@ function modelRow(m?: ModelInfo, editing?: RouteEditing, needsProvider = false) 
           <SkText class="model-manager-id" as="div" w="13rem">
             {m && <>{m.id} · {formatContextWindow(served(m)?.context_window ?? null)}</>}
           </SkText>
+          {m?.restore && <div class="model-manager-id">Built-in · Customized</div>}
         </div>
-        {m ? modelMeta(m, editorOpen, editing, needsProvider) : (
+        {m ? modelMeta(m, editorOpen, editing, needsProvider, reviewing) : (
           <div class="model-manager-meta"><SkBlock w="4.5rem" h="1.25rem" round /></div>
         )}
       </div>
+      <Disclosure open={reviewing}>
+        {m?.restore && editing && (
+          <div class="settings-section model-restore">
+            <strong>Restore {m.label} defaults?</strong>
+            <ModelComparison model={m} preview={m.restore} />
+            <div class="settings-row" style={{ justifyContent: 'flex-end', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button class="action-btn action-btn-secondary" disabled={editing.saving} onClick={() => editing.review(null)}>Cancel</button>
+              <button class="action-btn action-btn-confirm" disabled={editing.saving} onClick={() => void editing.restore(m.id, m.restore!.revision)}>Restore defaults</button>
+            </div>
+          </div>
+        )}
+      </Disclosure>
       <Disclosure open={editorOpen}>
         {m && editing && <ModelRoutesEditor model={m} onClose={() => editing.open(null)} />}
       </Disclosure>
@@ -73,7 +91,53 @@ function providerSetupLinks(m: ModelInfo) {
   );
 }
 
-function modelMeta(m: ModelInfo, editorOpen: boolean, editing?: RouteEditing, needsProvider = false) {
+function ModelComparison({ model, preview }: { model: ModelInfo; preview: NonNullable<ModelInfo['restore']> }) {
+  const { defaults, metered } = preview;
+  const name = (provider: string) => provider === 'openai' ? 'OpenAI API' : providerLabel(provider);
+  const pick = (provider: string | null) => provider ? name(provider) : 'First configured route';
+  const effort = (value: string | null) => value ? value[0].toUpperCase() + value.slice(1) : 'Provider default';
+  const changes: [string, string, string][] = [
+    ['order', model.routes.map(r => name(r.provider)).join(' → '), defaults.routes.map(r => name(r.provider)).join(' → ')],
+    ['preferred provider', pick(model.preferred_provider), pick(defaults.preferred_provider)],
+    ['label', model.label, defaults.label],
+    ['list position', String(model.sort_order), String(defaults.sort_order)],
+    ['vision', model.vision ? 'On' : 'Off', defaults.vision ? 'On' : 'Off'],
+    ['effort', effort(model.default_effort), effort(defaults.default_effort)],
+  ];
+  for (const provider of new Set([...model.routes, ...defaults.routes].map(r => r.provider))) {
+    const before = model.routes.find(r => r.provider === provider);
+    const after = defaults.routes.find(r => r.provider === provider);
+    const wire = after?.id ?? model.id;
+    if (before && after || before && before.id !== model.id || after && wire !== model.id) {
+      changes.push([name(provider) + ' model ID', before?.id ?? 'No route', after ? wire : 'No route']);
+    }
+    if (before?.context_window != null || after?.context_window != null) {
+      changes.push([name(provider) + ' context window',
+        before ? String(before.context_window ?? 'Automatic') : 'No route',
+        after ? String(after.context_window ?? 'Automatic') : 'No route']);
+    }
+  }
+  return <>
+    {changes.filter(([, a, b]) => a !== b).map(([field, a, b]) => (
+      <Fragment key={field}>
+        {[[`Current ${field}`, a], [`Default ${field}`, b]].map(([title, value]) => (
+          <div class="list-row" key={title}><div class="list-row-info">{title}
+            <div class="list-row-details list-row-details-prose">{value}</div>
+          </div></div>
+        ))}
+      </Fragment>
+    ))}
+    {metered.length > 0 && <div class="list-row-details list-row-details-prose">
+      {metered.map(name).join(', ')} may charge for requests, including fallbacks.
+    </div>}
+    {model.default_effort !== defaults.default_effort && <div class="list-row-details list-row-details-prose">
+      Higher reasoning effort may increase costs.
+    </div>}
+  </>;
+}
+
+function modelMeta(m: ModelInfo, editorOpen: boolean, editing: RouteEditing | undefined,
+  needsProvider: boolean, reviewing: boolean) {
   return (
     <div class="model-manager-meta">
       {needsProvider ? providerSetupLinks(m) : (
@@ -112,7 +176,7 @@ function modelMeta(m: ModelInfo, editorOpen: boolean, editing?: RouteEditing, ne
         <button
           class="action-btn"
           aria-expanded={editorOpen}
-          onClick={() => editing.open(editorOpen ? null : m.id)}
+          onClick={() => { editing.open(editorOpen ? null : m.id); }}
         >
           Routes
         </button>
@@ -122,7 +186,9 @@ function modelMeta(m: ModelInfo, editorOpen: boolean, editing?: RouteEditing, ne
           Delete
         </button>
       ) : (
-        <span class="list-row-details">builtin</span>
+        m.restore && editing
+          ? <button class="action-btn" aria-expanded={reviewing} onClick={() => editing.review(reviewing ? null : m.restore!.revision)}>Restore defaults</button>
+          : <span class="list-row-details">Built-in</span>
       )}
     </div>
   );
@@ -183,6 +249,22 @@ export function ModelsManager() {
   const [adding, setAdding] = useState(false);
   const [openGroups, setOpenGroups] = useState({ needs: false, retired: false });
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [revision, setRevision] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const editing: RouteEditing = {
+    id: editingId, revision, saving,
+    open(id) { setRevision(null); setEditingId(id); },
+    review(next) { setEditingId(null); setRevision(next); },
+    async restore(modelId, reviewed) {
+      if (saving || reviewed !== revision) return;
+      setSaving(true);
+      try {
+        if (await restoreModelDefaults(modelId, reviewed)) setRevision(null);
+      } finally {
+        setSaving(false);
+      }
+    },
+  };
   const [id, setId] = useState('');
   const [label, setLabel] = useState('');
   const [pickedProvider, setPickedProvider] = useState('');
@@ -229,7 +311,7 @@ export function ModelsManager() {
               loadable.data,
               openGroups,
               (group) => setOpenGroups((prev) => ({ ...prev, [group]: !prev[group] })),
-              { id: editingId, open: setEditingId },
+              editing,
             )}
             {adding ? (
               <div class="settings-section">

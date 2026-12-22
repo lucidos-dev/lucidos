@@ -41,7 +41,7 @@ The quality gate Lucidos-source *coding-agent threads* run via `/harden`. It cer
 
 If the latest commit is not certified, the work stays *unproposed* at turn end with reason `hardening_missing`. The *Not ready* strip offers **Harden**. If *Apply* selects an uncertified commit that requires hardening, it starts `/harden` before landing it.
 
-An *integrated sub-thread* runs the **fast tier**: the review, the lint and the frontend checks, with no engine suite, since its integrating parent runs every suite once over the merged work. A fast-tier marker counts only for an integrated sub-thread. Any other branch still needs the full run before Lucidos proposes it or Apply takes it.
+The **fast tier** is legacy hardening for older integrated sub-threads. It runs review, lint and frontend checks without the engine suite. Modern integrated sub-threads hand up the exact checked commit without a review cycle. A branch landing on its own still needs full hardening before proposal or Apply.
 See also: `.claude/commands/harden.md`, the playbook the agent runs. The engine system prompt owns the requirement to run it and states it to every session.
 
 ### Hold

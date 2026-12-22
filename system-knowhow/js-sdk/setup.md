@@ -76,20 +76,20 @@ later is counted on the next keystroke.
 | Text | `--text-primary`, `--text-secondary`, `--text-muted`, `--text-on-accent`, `--text-strong` (bold text where the UI font has no bold face). `<html>` carries `data-font-bold="none"` for such a font and `"face"` otherwise, and `sdk-iframe.css` then paints `strong` and `b` inside `.markdown-content` with it. Key your own bold on the same attribute: `html[data-font-bold="none"] .my-label b { color: var(--text-strong); }` |
 | Border | `--border-color` |
 | Accents | `--accent`, `--accent-light`, `--accent-green`, `--accent-yellow`, `--accent-red` |
-| Focus | `--focus-ring`: a ready-made `box-shadow` value (a soft accent band) for focus indicators. The `.action-btn`/`.icon-btn` classes use it, and your controls match the host with `:focus-visible { box-shadow: var(--focus-ring); }`. `--focus-ring-width` (`0.1875rem`) is the band's width. The band paints outside the control, so a box that scrolls or clips (`overflow` other than `visible`) cuts it at its edge. Give such a box that much edge padding, and hand it back with a negative margin if nothing should move. |
+| Focus | `--focus-ring`: a ready-made `box-shadow` value (a soft accent band) for focus indicators. The `.action-btn`/`.icon-btn` classes use it, and your controls match the host with `:focus-visible { box-shadow: var(--focus-ring); }`. `--focus-ring-width` (`round(nearest, 0.1875rem, 1px)`) is the band's width. The band paints outside the control, so a box that scrolls or clips (`overflow` other than `visible`) cuts it at its edge. Give such a box that much edge padding, and hand it back with a negative margin if nothing should move. |
 | Shadows | `--shadow-sm`, `--shadow-md`, `--shadow-lg` |
 | Shape | `--radius-control` (`0.5rem`), `--radius-surface` (`0.75rem`), `--radius-round` (`999px`): the theme's corner steps. The shared component classes round with them, so a square theme squares them. Scale one with `calc()` to follow the theme in your own CSS. |
 | Layout (theme-independent) | `--font-ui`, `--font-mono`, `--font-features-text`, `--font-features-code`, `--transition`, `--user-ui-scale`, plus the spacing / radius / motion scales below |
-| Stacking | `--z-tooltip` (`10000`), the layer the built-in tooltip paints on. Keep your own overlays under it, so a tooltip is never covered. |
+| Stacking | `--z-dropdown`, `--z-popover`, `--z-modal`, `--z-tooltip`. Keep custom overlays below the tooltip layer so a tooltip isn't covered. |
+| Shared control geometry | `--icon-tap-target` (`2.25rem`) is the smallest tap height on a coarse pointer. `.action-btn`, `.dropdown-trigger` and `.icon-btn` keep their desktop size and reach it through an invisible `::before`. It grows only vertically, so it never covers a neighbour in a row. `--disclosure-fade` (`1.5rem`) caps the roll's fade reach. |
 
 The user's **theme** retunes these values on top of the light and dark defaults, so style with the variables rather than copying their values. An app that lists or builds themes uses the routes in `system-knowhow/themes/themes-in-a-plugin.md` § For apps.
 
 The user's UI font is **`--font-ui`**, the canonical token. It is set live to the
 user's font pick, or to the theme's font when they follow the theme (the
 default). `sdk-iframe.css` already sets `body { font-family: var(--font-ui) }`,
-plus inputs and `.action-btn`, since form controls don't inherit the page font.
-So any inheriting element gets the right font. A *bare* unclassed `<button>`
-keeps the browser's control font: one more reason to use `.action-btn`.
+plus form controls, including bare buttons, since they don't inherit the page
+font reliably. Any inheriting element gets the right font.
 
 Re-declare `font-family` only to override it deliberately, with `var(--font-ui)`.
 `--font-family` and `--font` are tolerated **aliases** of `--font-ui`, so a

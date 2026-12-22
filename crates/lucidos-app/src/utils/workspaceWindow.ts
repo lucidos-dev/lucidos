@@ -82,7 +82,7 @@ export async function openWorkspaceIn(
   if (mode === 'in-place') {
     abortWarmRemoteWorkspaces();
     const route = parseWorkspaceRoute(id);
-    if (route?.gateway === null) markSplashQuiet(route.slug);
+    if (route?.gateway === null) markSplashQuiet(id);
     openWorkspace(id, landing);
     return;
   }

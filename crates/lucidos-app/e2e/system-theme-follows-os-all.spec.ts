@@ -13,7 +13,7 @@ async function setHidden(page: import('./fixtures').Page, hidden: boolean): Prom
   }, hidden);
 }
 
-const PREFERENCE_URL = /\/api\/v1\/preferences(\?|$)/;
+const PREFERENCE_URL = /\/api\/v1\/(?:preferences|bootstrap)(\?|$)/;
 
 function isPreferenceRead(request: Request): boolean {
   return request.method() === 'GET' && PREFERENCE_URL.test(request.url());
@@ -55,7 +55,7 @@ test.describe('system theme survives a late preference load', () => {
     await page.emulateMedia({ colorScheme: 'dark' });
     await gotoWithRetry(page, '/');
     await expect(page.locator('html')).toHaveAttribute('data-theme-mode', 'dark');
-    await expect.poll(() => sent, 'preference reads sent').toBeGreaterThanOrEqual(2);
+    await expect.poll(() => sent, 'preference reads sent').toBeGreaterThanOrEqual(1);
     await expect.poll(() => sent - held.length, 'preference reads that escaped the hold').toBe(0);
 
     await setHidden(page, true);

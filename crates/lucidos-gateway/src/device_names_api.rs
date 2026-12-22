@@ -7,9 +7,13 @@ use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::server::GatewayState;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use lucidos_gateway_base::auth::AuthenticatedLocalProcess;
 use lucidos_gateway_base::error::ApiError;
-use lucidos_gateway_base::gateway_event_log::{DeviceIdentity, ImportedDeviceName};
+use lucidos_gateway_base::gateway_event_log::{
+    Access, Approval, DeviceAccess, ImportedDeviceName, Tombstone,
+};
 
 pub const DEVICE_NAMES_PATH: &str = "/device-names";
 
@@ -18,6 +22,7 @@ pub const DEVICE_NAMES_PATH: &str = "/device-names";
 pub fn routes() -> Router<GatewayState> {
     Router::new()
         .route(DEVICE_NAMES_PATH, get(list))
+        .route("/device-directory", get(list))
         .route("/devices/:id/name", put(rename))
 }
 
@@ -29,17 +34,53 @@ pub fn import_routes() -> Router<GatewayState> {
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceNamesBody {
-    pub devices: Vec<DeviceIdentity>,
+    pub devices: Vec<DeviceAccess>,
+    pub version: String,
+    pub tombstones: Vec<Tombstone>,
 }
 
 fn body(state: &GatewayState) -> Json<DeviceNamesBody> {
-    Json(DeviceNamesBody {
-        devices: state.directory().device_identities(),
-    })
+    let directory = state.directory();
+    let mut devices = directory.device_identities();
+    let (generation, passkeys) = state.approval_keys().passkey_snapshot();
+    for device in &mut devices {
+        if matches!(device.access, Some(Access::PairedHere { .. })) && passkeys.contains(&device.id)
+        {
+            device.approval = Some(Approval::Passkey);
+        }
+    }
+    let mut body = DeviceNamesBody {
+        devices,
+        tombstones: directory.tombstones,
+        version: String::new(),
+    };
+    // Include the projected facts: crossing the stale threshold needs no event.
+    let digest = lucidos_gateway_base::auth::digest(
+        &serde_json::to_string(&body).expect("directory serializes"),
+    );
+    body.version = format!("\"{}-{generation}-{digest}\"", directory.sequence);
+    Json(body)
 }
 
-async fn list(State(state): State<GatewayState>) -> Json<DeviceNamesBody> {
-    body(&state)
+async fn list(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    let snapshot = body(&state);
+    let tag = snapshot.version.clone();
+    let response = if headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|v| v == tag.as_str())
+    {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        snapshot.into_response()
+    };
+    (
+        [
+            (header::ETAG, tag),
+            (header::CACHE_CONTROL, "private, no-cache".into()),
+        ],
+        response,
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

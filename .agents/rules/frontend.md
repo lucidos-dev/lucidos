@@ -37,7 +37,7 @@ type Loadable<T> =
 - Store signals: `signal<Loadable<T>>({ status: 'not-loaded' })`, never bare arrays.
 - Handle **all four states**. `loaded ? data : []` is a bug (masks loading as empty).
 - Failed draws `<LoadableError>`, never empty. Never fake errors as `loaded` with empty data.
-- Tab data loads on page reload via `store/startup.ts`. Use `ApiError` + `toFailed()`.
+- Reload uses `store/bootstrap.ts`; narrow reads refresh or fall back. Use `ApiError` + `toFailed()`.
 - **Never render a loader immediately.** Gate it on `useDelayedLoading(loadable)` or `useDelayedFlag(active, delayMs?)`. A shown loader stays up `LOADER_MIN_VISIBLE_MS`, owned by `<LoadingFade>` (ADR 0555).
 - **Data loading draws a skeleton, always.** No page spinner, no "Loading…" text. `.mini-spinner` is only for an indeterminate working state, or a multi-read list's trailing row. Wrap the skeleton in `<LoadingFade>`. Full-screen surfaces gate it too.
 - **The delay gate has NO exception.** Never "hold" a skeleton ahead of it (ADR 0081). Cut the render cost instead.

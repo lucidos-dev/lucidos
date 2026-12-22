@@ -1,6 +1,6 @@
 import { pinnedApps, showToast } from '../store';
 import type { Loadable, PinnedAppEntry } from '../types';
-import { loadedOr, toFailed } from '../types';
+import { failedIfFresh, loadedOr, toFailed } from '../types';
 import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 import { getPinnedAppUis, pinAppApi, unpinAppApi } from '../../api/client';
 import { getDeviceId } from './devices';
@@ -43,7 +43,7 @@ export const pinnedAppsSlice: SliceOf<'pinned_apps'> = {
   },
   fail: (e) => {
     showToast(`Failed to load pinned apps: ${errorDetail(e)}`, 'error');
-    pinnedApps.value = toFailed(e);
+    pinnedApps.value = failedIfFresh(pinnedApps.value, e);
   },
 };
 

@@ -457,6 +457,69 @@ async fn engine_build_log(
     Ok(([(header::CACHE_CONTROL, "no-store")], output))
 }
 
+/// Restart the shared build-watch, or join the restart already in progress.
+async fn engine_build_watch_restart(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = super::actor::require_user_actor(&headers, &state.pool, None).await?;
+    match state.engine.request_build_watch_restart(actor).await {
+        Ok(Some(restart)) => Ok((StatusCode::ACCEPTED, Json(restart))),
+        Ok(None) => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "This engine serves no build-watch checkout.",
+        )),
+        Err(e) => Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct BuildWatchAckRequest {
+    notice_id: String,
+}
+
+const BUILD_WATCH_NOTICE_ID_MAX: usize = 200;
+
+/// Whether `notice_id` has the shape the engine gives build-watch notices.
+fn build_watch_notice_id_valid(notice_id: &str) -> bool {
+    let (prefix, rest) = notice_id.split_once(':').unwrap_or(("", ""));
+    matches!(prefix, "stop" | "restart")
+        && !rest.is_empty()
+        && notice_id.len() <= BUILD_WATCH_NOTICE_ID_MAX
+}
+
+/// OK on a build-watch notice: hides it on every device.
+async fn engine_build_watch_ack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<BuildWatchAckRequest>,
+) -> Result<StatusCode, ApiError> {
+    if !build_watch_notice_id_valid(&body.notice_id) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "notice_id is not a build-watch notice id.",
+        ));
+    }
+    let actor = super::actor::require_user_actor(&headers, &state.pool, None).await?;
+    state
+        .engine
+        .acknowledge_build_watch_notice(body.notice_id, actor)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn engine_build_watch_log(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let path = state.engine.build_watch_log_path().ok_or((
+        StatusCode::NOT_FOUND,
+        "This engine serves no build-watch checkout.".to_string(),
+    ))?;
+    let output = read_build_log(&path).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], output))
+}
+
 const BUILD_LOG_BYTES: u64 = 64 * 1024;
 
 async fn read_build_log(path: &std::path::Path) -> Result<String, (StatusCode, String)> {
@@ -629,6 +692,10 @@ async fn fetch_gateway_diagnostic_log(
         .await
         .map_err(|_| unreachable)?;
     if !result.sources.keys().copied().eq(query.machine_sources())
+        || !result
+            .partial_sources
+            .keys()
+            .all(|source| result.sources.contains_key(source))
         || result.lines.iter().any(|line| {
             !line
                 .source
@@ -1230,6 +1297,12 @@ pub(super) fn router() -> Router<AppState> {
         .route("/engine/changelog", get(engine_changelog))
         .route("/engine/rebuild", post(engine_rebuild))
         .route("/engine/build-log", get(engine_build_log))
+        .route("/engine/build-watch/ack", post(engine_build_watch_ack))
+        .route("/engine/build-watch/log", get(engine_build_watch_log))
+        .route(
+            "/engine/build-watch/restart",
+            post(engine_build_watch_restart),
+        )
         .route("/engine/diagnostic-log", get(engine_diagnostic_log))
         .route("/events", get(global_events))
         .route("/history", get(get_history))

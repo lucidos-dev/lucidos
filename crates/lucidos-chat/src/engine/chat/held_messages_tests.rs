@@ -568,6 +568,7 @@ async fn an_agent_message_is_held_behind_a_pending_permission_card() {
             summary: "Edit /tmp/x".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
     )
     .await;
@@ -583,6 +584,7 @@ async fn an_agent_message_is_held_behind_a_pending_permission_card() {
             reason: None,
             persist_scope: None,
             standing_deny: None,
+            covered_by: None,
         },
     )
     .await;

@@ -335,13 +335,10 @@ fn an_ended_pairing_takes_only_its_own_relayed_users() {
         let event = directory.relayed_seen(seen).unwrap();
         directory.apply(&LoggedEvent::now(event));
     }
-    assert_eq!(
-        directory.pairing_forgotten("pair-3"),
-        None,
-        "it relayed nobody"
-    );
+    let unseen = directory.pairing_forgotten("pair-3").unwrap();
+    directory.apply(&LoggedEvent::now(unseen));
+    assert!(directory.pairing_forgotten("pair-3").is_none());
     let forgotten = directory.pairing_forgotten("pair-1").unwrap();
-    assert!(forgotten.changes_identity(), "engines hear of it");
     directory.apply(&LoggedEvent::now(forgotten));
     let left: Vec<&str> = directory
         .relayed
@@ -349,18 +346,37 @@ fn an_ended_pairing_takes_only_its_own_relayed_users() {
         .map(|r| r.device_id.as_str())
         .collect();
     assert_eq!(left, vec!["pair-2:d1"]);
+    assert!(directory.tombstones.iter().any(|t| t.covers("pair-1:d2")));
+    assert!(!directory.tombstones.iter().any(|t| t.covers("pair-10:d2")));
 }
 
 #[test]
-fn only_a_seen_stamp_leaves_identity_alone() {
-    assert!(!GatewayEvent::DeviceSeen {
-        device_id: "d".into()
+fn revoked_access_survives_replay_without_a_name_or_pairing() {
+    let directory = Directory::replay(&[
+        LoggedEvent::now(GatewayEvent::DeviceRevoked {
+            device_id: "phone".into(),
+        }),
+        LoggedEvent::now(GatewayEvent::RelayedDeviceRevoked {
+            device_id: "p:phone".into(),
+        }),
+    ]);
+    assert!(directory.device_identities().is_empty());
+    for id in ["phone", "p:phone"] {
+        assert!(directory.tombstones.iter().any(|t| t.covers(id)));
     }
-    .changes_identity());
-    assert!(GatewayEvent::DeviceRevoked {
-        device_id: "d".into()
-    }
-    .changes_identity());
+    assert!(!directory.tombstones.iter().any(|t| t.covers("q:phone")));
+}
+
+#[test]
+fn stale_threshold_includes_two_stamp_intervals() {
+    let now = chrono::Utc::now();
+    let boundary = now - chrono::Duration::days(30) - auth::LAST_SEEN_INTERVAL * 2;
+    assert!(!auth::is_stale(&boundary.to_rfc3339(), now));
+    assert!(auth::is_stale(
+        &(boundary - chrono::Duration::seconds(1)).to_rfc3339(),
+        now
+    ));
+    assert!(!auth::is_stale("invalid", now));
 }
 
 const PRE_RENAME_LOG: &str = r#"
@@ -441,8 +457,22 @@ fn a_pre_rename_log_is_rewritten_once_and_replays_to_the_same_state() {
                 user_id: "p:o9".into(),
                 name: "Kim".into(),
                 via: "A".into(),
+                facts: RelayFacts::default(),
                 emails: Vec::new(),
                 label: String::new(),
+            },
+        },
+        LoggedEvent {
+            at: "2026-08-17T00:00:08Z".into(),
+            event: GatewayEvent::UserAdded {
+                user_id: "o3".into(),
+                name: "Gone".into(),
+            },
+        },
+        LoggedEvent {
+            at: "2026-08-17T00:00:09Z".into(),
+            event: GatewayEvent::UserRemoved {
+                user_id: "o3".into(),
             },
         },
     ]);

@@ -51,22 +51,32 @@
          port 5252 serves /<slug>/manifest.json itself and widens scope to "/",
          so switching workspaces stays in the standalone PWA. In the picker
          context (base "/~/") this resolves to /~/manifest.json, which the
-         gateway also re-stamps with scope "/" + start_url "/~/". -->
-    <link id="lucidos-install-manifest" rel="manifest" href="manifest.json">
+         gateway also re-stamps with scope "/" + start_url "/~/".
+         No initial `href`: WebKit latches the first manifest link URL at parse
+         time and ignores later `href` mutations, which caused iOS Safari
+         installs from a scanned QR to latch `/~/manifest.json` instead of the
+         pairing manifest. Using a self-contained `data:` URL also avoids
+         process-local `blob:` URLs across iOS WebClip / Safari handoffs. -->
+    <link id="lucidos-install-manifest" rel="manifest">
     <script>
       (function () {
-        var template = document.getElementById('lucidos-pairing-manifest');
-        if (!window.lucidosPairingLaunch || !template) return;
-        var token = (window.lucidosPairingSeed || '').trim();
-        if (!/^(?:[0-9]{8}|ldp_[a-z2-7]{26})$/.test(token)) return;
-        var manifest = JSON.parse(template.textContent);
-        var base = new URL('/~/manifest.json', location.origin);
-        manifest.start_url = new URL('/~/#pair=' + encodeURIComponent(token), base).href;
-        manifest.id = new URL('/~/', base).href;
-        manifest.scope = new URL('/', base).href;
-        (manifest.icons || []).forEach(function (icon) { icon.src = new URL(icon.src, base).href; });
         var link = document.getElementById('lucidos-install-manifest');
-        link.href = URL.createObjectURL(new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' }));
+        if (!link) return;
+        try {
+          var template = document.getElementById('lucidos-pairing-manifest');
+          var token = (window.lucidosPairingSeed || '').trim();
+          if (window.lucidosPairingLaunch && template && /^(?:[0-9]{8}|ldp_[a-z2-7]{26})$/.test(token)) {
+            var manifest = JSON.parse(template.textContent);
+            var base = new URL('/~/manifest.json', location.origin);
+            manifest.start_url = new URL('/~/#pair=' + encodeURIComponent(token), base).href;
+            manifest.id = new URL('/~/', base).href;
+            manifest.scope = new URL('/', base).href;
+            (manifest.icons || []).forEach(function (icon) { icon.src = new URL(icon.src, base).href; });
+            link.href = 'data:application/manifest+json;charset=utf-8,' + encodeURIComponent(JSON.stringify(manifest));
+            return;
+          }
+        } catch (e) { /* malformed template falls back to the static manifest */ }
+        link.href = 'manifest.json';
       })();
     </script>
     <!--
@@ -265,9 +275,10 @@
           return (seg === '' || seg === '~') ? null : seg;
         })();
         var bootPeer = document.querySelector('meta[name="lucidos-peer-client"]');
-        function wsKey(name) {
+        function wsKey(name, peer) {
           var key = bootSlug ? 'ws:' + bootSlug + ':' + name : name;
-          return previewStoragePrefix + (bootPeer ? 'peer:' + bootPeer.getAttribute('content') + ':' + key : key);
+          var p = peer === undefined ? (bootPeer ? bootPeer.getAttribute('content') : null) : peer;
+          return previewStoragePrefix + (p ? 'peer:' + p + ':' + key : key);
         }
         // Preload deep-linked thread data while the JS bundle parses.
         // Matches utils/deepLinkPreload.ts and basePath.ts.
@@ -320,6 +331,18 @@
         try {
           quiet = sessionStorage.getItem(wsKey('lucidos-splash-quiet')) === '1';
           sessionStorage.removeItem(wsKey('lucidos-splash-quiet'));
+          if (bootSlug && bootSlug.indexOf('@') !== -1) {
+            var remoteGw = bootSlug.slice(bootSlug.indexOf('@') + 1);
+            var remoteTsRaw = sessionStorage.getItem(wsKey('lucidos-splash-quiet-at', null));
+            if (!quiet && sessionStorage.getItem(wsKey('lucidos-splash-quiet', null)) === '1') quiet = true;
+            sessionStorage.removeItem(wsKey('lucidos-splash-quiet', null));
+            sessionStorage.removeItem(wsKey('lucidos-splash-quiet', remoteGw));
+            sessionStorage.removeItem(wsKey('lucidos-splash-quiet-at', null));
+            if (remoteTsRaw !== null) {
+              var remoteTs = Number(remoteTsRaw);
+              if (!isFinite(remoteTs) || Date.now() - remoteTs > 15000) quiet = false;
+            }
+          }
         } catch (e) { quiet = false; }
         // The deep-link gate mirrors `handleHashLocation`
         // (store/actions/hash-deeplink-router.ts) branch for branch, and that
@@ -373,6 +396,42 @@
         // out of it), so the canvas never keeps the gradient under a flat cover.
         d.style.background = d.style.getPropertyValue('--bg-primary') ||
           (d.getAttribute('data-theme-mode') === 'light' ? '#ffffff' : '#07172e');
+      })();
+    </script>
+    <script>
+      // Preload restore-exempt boot endpoints while the JS/CSS bundle parses.
+      // Never preload restore-gated endpoints (/bootstrap, /threads) before SSE StreamHello (ADR 0704).
+      // Mirrors basePath.ts API derivation and consumed once by utils/workspacePreload.ts.
+      (function () {
+        try {
+          if (typeof fetch !== 'function') return;
+          if (window.lucidosWorkspaceResume || window.lucidosPairingLaunch || window.lucidosHistoryBounce) return;
+          if (document.querySelector('meta[name="lucidos-pairing"]')) return;
+          var base = document.querySelector('base');
+          var baseHref = base && base.getAttribute('href');
+          if (baseHref && baseHref.indexOf('://') !== -1) {
+            try { baseHref = new URL(baseHref).pathname; } catch (e) { /* keep raw */ }
+          }
+          var seg = baseHref ? baseHref.replace(/^\/+|\/+$/g, '') : '';
+          if (seg === '~') return;
+          var api = (seg ? '/' + seg : '') + '/api/v1';
+          var isRemote = seg.indexOf('@') !== -1;
+          var start = function (url) {
+            var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+            var opts = ctrl ? { credentials: 'same-origin', signal: ctrl.signal } : { credentials: 'same-origin' };
+            return {
+              promise: fetch(url, opts).catch(function () { return null; }),
+              abort: function () { if (ctrl) { try { ctrl.abort(); } catch (e) {} } },
+            };
+          };
+          window.__lucidosWorkspacePreload = {
+            api: api,
+            health: start(api + '/health'),
+            pairingSession: start('/~/api/v1/auth/session'),
+            callerDevice: isRemote ? start(api + '/devices/caller') : null,
+            startedAt: typeof performance !== 'undefined' ? performance.now() : 0,
+          };
+        } catch (e) { /* preload is best-effort; callers fall back cleanly */ }
       })();
     </script>
     <!--

@@ -2,25 +2,35 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
-import { MAX_PAGES_PER_FILL, ThreadDrawer, setSectionCollapsed } from '../ThreadDrawer';
-import { loadOlderThreads } from '../../../store/actions/thread-loading';
+import { ThreadDrawer, setSectionCollapsed } from '../ThreadDrawer';
+import { _resetArchivePagingForTest, archiveGeneration, filterChangedSinceLoad, loadOlderThreads, recordArchivePage, reloadAfterFilterChange } from '../../../store/archivePaging';
+import { appliedThreadFilter } from '../../../store/appliedThreadFilter';
 import { makeThreadState } from '../../../store/actions/threads-test-helpers';
-import { ALL_CHANNELS, setDrawerGrouping, setThreadChannelFilter, threadHasMore, threadMap, threadsLoaded } from '../../../store/store';
+import { ALL_CHANNELS, archiveThreadCount, preferences, setDrawerGrouping, setThreadChannelFilter, threadMap, threadsLoaded } from '../../../store/store';
 
 vi.mock('../../../store/actions/thread-loading', () => ({
   loadThreadEvents: vi.fn(),
+  ensureThreadInMap: vi.fn(),
+}));
+vi.mock('../../../store/archivePaging', async (original) => ({
+  ...await original<typeof import('../../../store/archivePaging')>(),
   loadOlderThreads: vi.fn(),
   reloadAfterFilterChange: vi.fn(),
-  filterChangedSinceLoad: () => false,
-  ensureThreadInMap: vi.fn(),
+  filterChangedSinceLoad: vi.fn(),
 }));
 
 let host: HTMLElement;
 const loadOlder = vi.mocked(loadOlderThreads);
 const sentinel = () => host.querySelector('.thread-drawer-load-more');
 let notifyIntersection: () => void;
+let sentinelTop: number;
 
 beforeEach(() => {
+  _resetArchivePagingForTest();
+  vi.mocked(filterChangedSinceLoad).mockReturnValue(false);
+  sentinelTop = 20;
+  archiveThreadCount.value = 0;
+  preferences.value = { status: 'not-loaded' };
   vi.useFakeTimers();
   vi.stubGlobal('IntersectionObserver', class {
     constructor(callback: IntersectionObserverCallback) {
@@ -32,7 +42,7 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     if (this.classList.contains('thread-drawer-list')) return new DOMRect(0, 0, 100, 200);
-    if (this.classList.contains('thread-drawer-load-more')) return new DOMRect(0, 20, 1, 1);
+    if (this.classList.contains('thread-drawer-load-more')) return new DOMRect(0, sentinelTop, 1, 1);
     return new DOMRect();
   });
   host = document.createElement('div');
@@ -41,7 +51,6 @@ beforeEach(() => {
   setThreadChannelFilter(new Set(ALL_CHANNELS));
   setSectionCollapsed('archive', false);
   threadsLoaded.value = true;
-  threadHasMore.value = true;
   threadMap.value = new Map([['old', makeThreadState('old', { meta: { section: 'archived' } })]]);
 });
 
@@ -51,7 +60,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
-  loadOlder.mockReset();
+  vi.resetAllMocks();
   setThreadChannelFilter(new Set(ALL_CHANNELS));
   setSectionCollapsed('archive', false);
   localStorage.clear();
@@ -61,34 +70,91 @@ async function advance(ms: number) {
   await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 }
 
-it('keeps filling with no further observer notification or new rows, up to the first failed page', async () => {
-  loadOlder.mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValue(false);
+it('fills deep coverage one frame at a time without more intersections or new rows', async () => {
+  const depth = 42;
+  let page = 0;
+  loadOlder.mockImplementation(async () => {
+    page++;
+    if (page > depth) return false;
+    const boundary = { id: String(page), createdAt: new Date(Date.UTC(2026, 0, -page)).toISOString() };
+    recordArchivePage(appliedThreadFilter.peek(), { top: boundary, floor: boundary }, false);
+    return true;
+  });
   act(() => render(<ThreadDrawer forceVisible />, host));
-  expect(loadOlder).toHaveBeenCalledOnce();
   notifyIntersection();
   expect(loadOlder).toHaveBeenCalledOnce();
-  await advance(200);
-  expect(sentinel()).not.toBeNull();
-  expect(loadOlder).toHaveBeenCalledTimes(3);
+  await advance((depth + 10) * 32);
+  expect(loadOlder).toHaveBeenCalledTimes(depth + 1);
   expect(threadMap.value.size).toBe(1);
 });
 
-it('caps an underfilled viewport even when every page lands', async () => {
+it('stops filling an underfilled viewport if the cursor does not move', async () => {
   loadOlder.mockResolvedValue(true);
   act(() => render(<ThreadDrawer forceVisible />, host));
-  await advance((MAX_PAGES_PER_FILL + 10) * 32);
-  expect(loadOlder).toHaveBeenCalledTimes(MAX_PAGES_PER_FILL);
+  await advance(200);
+  expect(loadOlder).toHaveBeenCalledOnce();
 });
 
-it('does not fill a collapsed Archive with an active filter, then kicks on expand', async () => {
+it('reruns the filter load on resync without changing the applied selection', async () => {
+  sentinelTop = 400;
+  vi.mocked(reloadAfterFilterChange).mockResolvedValue();
+  act(() => render(<ThreadDrawer forceVisible />, host));
+  expect(reloadAfterFilterChange).not.toHaveBeenCalled();
+  vi.mocked(filterChangedSinceLoad).mockReturnValue(true);
+  act(() => { archiveGeneration.value++; });
+  expect(reloadAfterFilterChange).toHaveBeenCalledOnce();
+});
+
+it('keeps filling when a resync discards the in-flight page without another intersection', async () => {
+  let land!: (value: boolean) => void;
+  loadOlder.mockReturnValueOnce(new Promise(resolve => { land = resolve; })).mockResolvedValue(false);
+  act(() => render(<ThreadDrawer forceVisible />, host));
+  expect(loadOlder).toHaveBeenCalledOnce();
+  act(() => { archiveGeneration.value++; });
+  land(false);
+  await advance(200);
+  expect(loadOlder).toHaveBeenCalledTimes(2);
+});
+
+it('pages in the saved offset on unpause while the drawer stays mounted', async () => {
+  sentinelTop = 400;
+  preferences.value = { status: 'loaded', data: {} };
+  act(() => render(<ThreadDrawer forceVisible />, host));
+  await advance(100);
+  const list = host.querySelector<HTMLElement>('.thread-drawer-list')!;
+  const rows = list.querySelector('.thread-drawer-rows');
+  act(() => { preferences.value = { status: 'loading' }; });
+  localStorage.setItem('lucidos-scroll-thread-drawer', '800');
+  let height = 250;
+  Object.defineProperties(list, {
+    clientHeight: { get: () => 200 },
+    scrollHeight: { get: () => height },
+  });
+  loadOlder.mockImplementationOnce(async () => {
+    height = 1200;
+    recordArchivePage(appliedThreadFilter.peek(), { top: null, floor: null }, true);
+    return true;
+  });
+  act(() => { preferences.value = { status: 'loaded', data: {} }; });
+  await advance(3100);
+  expect(list.querySelector('.thread-drawer-rows')).toBe(rows);
+  expect(loadOlder).toHaveBeenCalledOnce();
+  expect(list.scrollTop).toBe(800);
+});
+
+it('lets the reader expand a collapsed Archive before matching rows reach the drawer', async () => {
   setThreadChannelFilter(new Set(['chat']));
   setSectionCollapsed('archive', true);
+  archiveThreadCount.value = 2;
   loadOlder.mockResolvedValue(false);
   act(() => render(<ThreadDrawer forceVisible />, host));
   await advance(200);
   expect(sentinel()).toBeNull();
   expect(loadOlder).not.toHaveBeenCalled();
-  act(() => setSectionCollapsed('archive', false));
+  const archive = [...host.querySelectorAll<HTMLElement>('[aria-expanded="false"]')]
+    .find(element => element.textContent?.includes('Archive'));
+  expect(archive).toBeDefined();
+  act(() => archive!.click());
   await advance(200);
   expect(sentinel()).not.toBeNull();
   expect(loadOlder).toHaveBeenCalledOnce();

@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 ASTRA = "gpt-6.3-astra"
-PREFERRED_MODELS = {"anthropic": ("claude-opus-5-5",),
+PREFERRED_MODELS = {"anthropic": ("claude-opus-5-6", "claude-opus-5-5"),
                     "openai": (ASTRA, "gpt-6.2-sol"),
                     "google": ("gemini-4-neon",)}
 HARNESSES = ("pi", "claude-code", "copilot")
@@ -85,7 +85,7 @@ def roster(capabilities, opts):
         picked = min(candidates, key=rank)
         if family == "anthropic" and picked[0] == "pi" and picked[1]["route_is_plan"] is False:
             plan_claude = [candidate for candidate in candidates
-                           if candidate[0] == "claude-code" and candidate[3] is not False]
+                           if candidate[0] == "claude-code" and candidate[3] is True]
             if plan_claude:
                 picked = min(plan_claude, key=rank)
         agent, model, effort, _ = picked

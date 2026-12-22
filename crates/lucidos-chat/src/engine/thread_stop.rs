@@ -147,6 +147,8 @@ pub async fn engine_reentries_never_start_a_turn_on_either_stopped_lane_case(
         bus,
         tid,
         ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: Some("Build".into()),
             status: crate::engine::thread_events::ChildCompletionStatus::Success,

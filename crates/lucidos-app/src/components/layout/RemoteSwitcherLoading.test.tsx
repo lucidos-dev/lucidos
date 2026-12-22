@@ -12,11 +12,15 @@ vi.mock('../../api/client/control', async () => ({
 }));
 vi.mock('../shared/Disclosure', () => import('../shared/__tests__/disclosureStub'));
 import { WorkspacesMenuRow } from './WorkspaceSwitcher';
+import { useWorkspaceOpening } from '../../hooks/useWorkspaceOpening';
 import { rememberWorkspaceSwitcherExpanded } from '../../utils/lastWorkspace';
+function Workspaces() {
+  return <WorkspacesMenuRow onClose={() => {}} opening={useWorkspaceOpening()} />;
+}
 it('renders local rows and management while remote discovery never resolves', async () => {
   rememberWorkspaceSwitcherExpanded(true);
   const container = document.createElement('div');
-  await act(async () => { render(<WorkspacesMenuRow onClose={() => {}} />, container); });
+  await act(async () => { render(<Workspaces />, container); });
   await vi.waitFor(() => {
     expect(container.querySelector('.brand-menu-ws-row')?.textContent).toContain('Local workspace');
     expect(container.textContent).toContain('Manage workspaces');

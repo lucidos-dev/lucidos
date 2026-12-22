@@ -75,6 +75,7 @@ const CLIENT_SAMPLES: ClientControl[] = [
   { type: 'barge_in', reply: 1 },
   { type: 'playback_stopped', reply: 1, played_ms: 100 },
   { type: 'cut_quiet', reply: 1 },
+  { type: 'capture_window', active: true },
   { type: 'caller_started_speaking', over_reply: 1 },
   { type: 'hang_up' },
 ];

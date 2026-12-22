@@ -7,13 +7,16 @@ import { openAppById } from './apps';
 import {
   parseDeepLinkFromUrl,
   hasDeepLinkParams,
+  isAppDeepLink,
   stripDeepLinkFromUrl,
 } from './notification-deeplink';
 import { dispatchDeepLink } from './in-app-notification-toast';
 import { postClientLog } from '../../utils/liveness';
 import { markBoot } from '../../utils/bootTiming';
+import { preloadThreadIdForTap } from '../../utils/deepLinkPreload';
 import { appPseudoFullscreen, showToast } from '../store';
 import { errorDetail } from '../../utils/errorDetail';
+import { suppressPersistedPanelRestore } from '../persistedPanelRestore';
 
 const THREAD_HASH_RETRY_DELAYS_MS = [250, 500, 1000, 2000, 3000, 5000];
 
@@ -82,8 +85,13 @@ async function landApp({ appId, fragment, previewThreadId, params }: AppLanding)
 }
 
 export function handleHashLocation(): void {
+  routeHashLocation(false);
+}
+
+function routeHashLocation(coldStart: boolean): void {
   const appLanding = parseAppLandingHash(window.location.hash);
   if (appLanding) {
+    if (coldStart) suppressPersistedPanelRestore('app');
     postClientLog('deeplink', 'route_app_hash', { app: appLanding.appId });
     stripConsumedHash();
     void landApp(appLanding).catch(err => {
@@ -92,6 +100,7 @@ export function handleHashLocation(): void {
     return;
   }
   if (NOTIFICATIONS_HASH_RE.test(window.location.hash)) {
+    if (coldStart) suppressPersistedPanelRestore('other');
     postClientLog('deeplink', 'route_notifications_hash', {});
     switchMenuItem('notifications');
     stripConsumedHash();
@@ -99,6 +108,7 @@ export function handleHashLocation(): void {
   }
   const hashMatch = THREAD_HASH_RE.exec(window.location.hash);
   if (hashMatch) {
+    if (coldStart) suppressPersistedPanelRestore('other');
     if (landingThreadId === hashMatch[1]) return;
     postClientLog('deeplink', 'route_thread_hash', { thread: hashMatch[1] });
     void landThreadHash(hashMatch[1]).catch(err => {
@@ -115,10 +125,15 @@ export function handleHashLocation(): void {
     search: (() => { try { return window.location.search.slice(0, 200); } catch { return ''; } })(),
   });
   if (!hasDeepLinkParams(target)) return;
+  if (coldStart) suppressPersistedPanelRestore(isAppDeepLink(target) ? 'app' : 'other');
+  const threadId = preloadThreadIdForTap(target.tap);
+  if (threadId && target.tap?.kind === 'navigate' && target.tap.to.target === 'thread') {
+    target.tap = { ...target.tap, to: { ...target.tap.to, id: threadId } };
+  }
   const cleaned = stripDeepLinkFromUrl(new URL(window.location.href));
   window.history.replaceState({}, '', cleaned.toString());
   markBoot('deeplinkDispatched');
-  dispatchDeepLink(target, 'os-notification');
+  dispatchDeepLink(target, coldStart ? 'cold-start-notification' : 'os-notification');
 }
 
 export function setupHashDeeplinkRouting(): () => void {
@@ -129,10 +144,12 @@ export function setupHashDeeplinkRouting(): () => void {
   let coldStartTimer: ReturnType<typeof setTimeout> | null = null;
   if (
     THREAD_HASH_RE.test(window.location.hash) ||
+    NOTIFICATIONS_HASH_RE.test(window.location.hash) ||
+    parseAppLandingHash(window.location.hash) ||
     hasDeepLinkParams(parseDeepLinkFromUrl(window.location))
   ) {
     try {
-      handleHashLocation();
+      routeHashLocation(true);
     } catch (error) {
       postClientLog('deeplink', 'cold_start_dispatch_failed', { error: errorDetail(error) });
     }

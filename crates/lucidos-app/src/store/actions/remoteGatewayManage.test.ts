@@ -82,6 +82,15 @@ describe('remote gateway lists', () => {
     expect(remoteGatewayDevices.value).toEqual({ status: 'loaded', data: [] });
   });
 
+  it('does not expose the previous gateway’s devices while the next pill is mounting', async () => {
+    listPairedDevices.mockResolvedValue([{ id: 'opaque', label: 'Cloud phone', paired_at: '2026-01-01T00:00:00Z' }]);
+    const { loadRemoteGatewayDevices, remoteGatewayDevicesFor } = await import('./remoteGatewayManage');
+    await loadRemoteGatewayDevices('cloud');
+    expect(remoteGatewayDevicesFor('cloud').status).toBe('loaded');
+    await pick('office');
+    expect(remoteGatewayDevicesFor('office').status).toBe('not-loaded');
+  });
+
   it('a reload for a gateway no longer picked leaves the shown list alone', async () => {
     listPairedDevices.mockResolvedValue([]);
     const { loadRemoteGatewayDevices, remoteGatewayDevices } = await import('./remoteGatewayManage');

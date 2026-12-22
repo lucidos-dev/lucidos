@@ -52,6 +52,7 @@ import {
   ENGINE_RESTART_INTERRUPT_REASON,
   HANDOFF_REQUESTED_REASON,
   HARDEN_REQUESTED_REASON,
+  PERMISSION_CARD_ANSWERED_REASON,
   PLAN_REQUESTED_REASON,
   REPORTS_REQUESTED_REASON,
   USER_CLICKED_CONTINUE_REASON,
@@ -282,6 +283,8 @@ export const CONTINUATION_EFFORT_RESTART_REASON = EFFORT_RESTART_REASON;
 
 export const CONTINUATION_AUTO_RESUME_AFTER_API_ERROR_REASON = AUTO_RESUME_AFTER_API_ERROR_REASON;
 
+export const CONTINUATION_PERMISSION_CARD_ANSWERED_REASON = PERMISSION_CARD_ANSWERED_REASON;
+
 export const IDLE_ENGINE_RESTART_INTERRUPT_REASON = ENGINE_RESTART_INTERRUPT_REASON;
 
 export function continuationStartedSummary(
@@ -300,6 +303,7 @@ export function continuationStartedSummary(
   if (reason === CONTINUATION_HANDOFF_REQUESTED_REASON) return 'Handing off the session';
   if (reason === CONTINUATION_REPORTS_REQUESTED_REASON) return 'Reading the waiting reports';
   if (reason === CONTINUATION_EFFORT_RESTART_REASON) return 'Restarted at the new reasoning effort';
+  if (reason === CONTINUATION_PERMISSION_CARD_ANSWERED_REASON) return 'Continued after permission answer';
   return originMode(actor) === 'human' ? 'Continued the response' : 'Resumed after engine restart';
 }
 
@@ -315,6 +319,7 @@ export function continuationCause(
   if (reason === CONTINUATION_HANDOFF_REQUESTED_REASON) return 'You allowed the handoff';
   if (reason === CONTINUATION_REPORTS_REQUESTED_REASON) return 'You woke it for reports';
   if (reason === CONTINUATION_EFFORT_RESTART_REASON) return 'You changed effort';
+  if (reason === CONTINUATION_PERMISSION_CARD_ANSWERED_REASON) return 'You answered the permission card';
   return originMode(actor) === 'human' ? 'You continued' : 'After restart';
 }
 

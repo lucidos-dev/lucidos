@@ -5,13 +5,14 @@ import { navigateToApp, openThreadDrawer, assertHealthy } from './helpers';
 import { psql, clearAllThreads, seedThreadRow } from './db-helpers';
 
 
-function seedParentChild(): { parentId: string; childId: string } {
+function seedParentChild(integrated = false): { parentId: string; childId: string } {
   const parentId = randomUUID();
   const childId = randomUUID();
   const now = new Date().toISOString();
   psql([
     seedThreadRow({ id: parentId, title: `parent-${Date.now()}`, totalChildren: 1, now }),
     seedThreadRow({ id: childId, title: `child-${Date.now()}`, parentId, now }),
+    ...(integrated ? [`UPDATE thread_summaries SET is_coding_agent = TRUE, coding_agent_integrated = TRUE, source = 'claude_code' WHERE thread_id = '${childId}'`] : []),
   ].join(';\n'));
   return { parentId, childId };
 }
@@ -95,6 +96,17 @@ test.describe('Move to top level', () => {
 
     await expect(page.locator('.confirm-dialog')).toHaveCount(0);
     await expect(rowWrap(page, childId)).toHaveClass(/is-nested/);
+  });
+
+  test('an integrated sub-thread is not offered the move', async ({ page }) => {
+    const { childId } = seedParentChild(true);
+    await navigateToApp(page);
+    await openThreadDrawer(page);
+    await expect(rowWrap(page, childId)).toHaveClass(/is-nested/);
+
+    await openRowMenu(page, childId);
+    await expect(page.locator('.thread-overflow-menu .thread-overflow-item').first()).toBeVisible();
+    await expect(moveItem(page)).toHaveCount(0);
   });
 
   test('a top-level row is not offered the move', async ({ page }) => {

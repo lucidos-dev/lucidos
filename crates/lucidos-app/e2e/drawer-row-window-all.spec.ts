@@ -1,7 +1,7 @@
 import { test, expect } from './fixtures';
 import { randomUUID } from 'crypto';
 import type { Page } from '@playwright/test';
-import { openThreadDrawer, assertHealthy, apiRequest, ensureMobileView, isMobileViewport, waitForPaneAtRest } from './helpers';
+import { openThreadDrawer, assertHealthy, apiRequest, ensureMobileView, isMobileViewport, patchBootstrap, waitForPaneAtRest } from './helpers';
 import { psql, clearAllThreads, seedThreadRow } from './db-helpers';
 import {
     CURRENT_ROWS, MOUNTED_ROW_BOUND, seedCurrent, startProbe, stopProbe, mountedRows,
@@ -112,13 +112,9 @@ test.describe('Drawer row window', () => {
 
         test('a reload lands back on the same row deep in Current, without a blank frame', async ({ page }) => {
             let preferencesHeld: Promise<void> = Promise.resolve();
-            await page.route('**/api/v1/preferences**', async (route) => {
-                if (route.request().method() !== 'GET') return route.fallback();
+            await patchBootstrap(page, async snapshot => {
                 await preferencesHeld;
-                const response = await route.fetch();
-                const body = await response.json();
-                delete body.preferences.backup_reminder_dismissed;
-                await route.fulfill({ response, json: body });
+                if ('data' in snapshot.preferences) delete snapshot.preferences.data.preferences.backup_reminder_dismissed;
             });
             try {
                 await openSeededList(page, seeded);

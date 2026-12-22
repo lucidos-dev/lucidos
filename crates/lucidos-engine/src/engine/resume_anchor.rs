@@ -18,6 +18,7 @@ pub enum ChatResumeAnchor {
     NewBoundary {
         interrupted_turn: Option<Uuid>,
         resumed_abort: Option<Uuid>,
+        reason: Option<&'static str>,
     },
     ExistingTurn(Uuid),
 }
@@ -75,11 +76,15 @@ pub async fn emit_resume_anchor(
     channel: EventChannel,
     actor: Option<MessageOrigin>,
 ) -> Result<ResumeAnchorClaim, Box<dyn std::error::Error + Send + Sync>> {
-    let resumed_abort = match anchor {
+    let (resumed_abort, reason) = match anchor {
         ChatResumeAnchor::ExistingTurn(request_event_id) => {
             return Ok(ResumeAnchorClaim::Anchored(request_event_id))
         }
-        ChatResumeAnchor::NewBoundary { resumed_abort, .. } => resumed_abort,
+        ChatResumeAnchor::NewBoundary {
+            resumed_abort,
+            reason,
+            ..
+        } => (resumed_abort, reason),
     };
 
     let emitted = bus
@@ -88,7 +93,7 @@ pub async fn emit_resume_anchor(
             event: ThreadEvent::ContinuationStarted {
                 branch: String::new(),
                 origin: None,
-                reason: None,
+                reason: reason.map(str::to_owned),
                 resumed_abort_id: resumed_abort,
             },
             meta: EventMeta {

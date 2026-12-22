@@ -1,10 +1,21 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { Change } from '../../api/client';
+import type { ChangesState } from '../../api/client/changes';
+import { beginSliceRead, settleSliceRead } from '../bootstrapSliceLoads';
+import type { BootstrapSliceTable } from '../bootstrapRequester';
+import type { BootstrapRead, BootstrapSnapshot } from '../../api/client/bootstrap';
+import { setApplyPhase } from './applyProgress';
 import { ApiError } from '../../api/client';
 import {
   changes,
   appliedChanges,
+  setAsideChanges,
+  applyPhases,
+  changesHasMore,
+  activeMenuItem,
   lazyChanges,
+  findChangeById,
+  applyAllBatch,
   applyAllInProgress,
   standingApplyThreadIds,
   toasts,
@@ -35,13 +46,13 @@ const {
   applySingleChange,
   ensureChangeLoaded,
   applyChangeSummarized,
-  applyAllChanges,
   armStandingApply,
   disarmStandingApply,
-  armStandingApplies,
-  disarmStandingApplies,
   refreshChangesState,
+  ensureChangesHistoryLoaded,
+  changesStateSlice,
 } = await import('./chat-changes');
+const { applyAllChanges, armStandingApplies, disarmStandingApplies } = await import('./changesViewBulkActions');
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -79,6 +90,7 @@ function makeChange(id: string, overrides: Partial<Change> = {}): Change {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockFetchChanges.mockReset();
   changes.value = { status: 'loaded', data: [] };
   appliedChanges.value = { status: 'loaded', data: [] };
   lazyChanges.value = new Map();
@@ -287,6 +299,175 @@ describe('ensureChangeLoaded', () => {
 
     await ensureChangeLoaded('c-missing');
     expect(mockGetChangeById).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('lean Changes snapshots', () => {
+  const key = 'changes_state';
+  const lean = {
+    history_included: false, pending: [], total_pending: 0, applied: [],
+    set_aside: [], has_more_applied: true, restart_required: false, restart_groups: [],
+    client_update_available: false, apply_all_in_progress: false,
+  } satisfies ChangesState & { history_included: boolean };
+  function landLean() {
+    settleSliceRead(key, beginSliceRead(key), changesStateSlice, undefined, { body: lean });
+  }
+
+  beforeEach(() => {
+    appliedChanges.value = { status: 'not-loaded' };
+    setAsideChanges.value = { status: 'not-loaded' };
+    applyPhases.value = new Map();
+    activeMenuItem.value = 'apps';
+  });
+
+  it('keeps history unloaded but records its existence on cold boot', async () => {
+    landLean();
+    await Promise.resolve();
+    expect(appliedChanges.value.status).toBe('not-loaded');
+    expect(setAsideChanges.value.status).toBe('not-loaded');
+    expect(changesHasMore.value).toBe(true);
+    expect(mockFetchChanges).not.toHaveBeenCalled();
+  });
+
+  it('retries failed history when Changes is reopened after a lean repair elsewhere', async () => {
+    activeMenuItem.value = 'changes';
+    mockFetchChanges.mockRejectedValue(new TypeError('Failed to fetch'));
+    await refreshChangesState();
+    expect(appliedChanges.value.status).toBe('failed');
+
+    activeMenuItem.value = 'apps';
+    landLean();
+    await Promise.resolve();
+    expect(mockFetchChanges).toHaveBeenCalledTimes(2);
+
+    const applied = makeChange('back-online');
+    mockFetchChanges.mockResolvedValueOnce({ ...lean, history_included: true, applied: [applied] });
+    activeMenuItem.value = 'changes';
+    ensureChangesHistoryLoaded();
+    await vi.waitFor(() => expect(findChangeById(applied.id)?.status).toBe('applied'));
+  });
+
+  it('rechecks a requested change after a lean repair without fetching the history list', async () => {
+    const applied = makeChange('offline-revert');
+    mockGetChangeById.mockResolvedValueOnce(applied).mockResolvedValueOnce({ ...applied, status: 'reverted' });
+    await ensureChangeLoaded(applied.id);
+    expect(findChangeById(applied.id)?.status).toBe('applied');
+
+    landLean();
+    await vi.waitFor(() => expect(findChangeById(applied.id)?.status).toBe('reverted'));
+    expect(mockFetchChanges).not.toHaveBeenCalled();
+  });
+
+  it('keeps change details visible during a repair read', async () => {
+    const applied = makeChange('visible-during-repair');
+    const repair = deferred<Change>();
+    mockGetChangeById.mockResolvedValueOnce(applied).mockReturnValueOnce(repair.promise);
+    await ensureChangeLoaded(applied.id);
+
+    landLean();
+    expect(findChangeById(applied.id)).toEqual(applied);
+    repair.resolve({ ...applied, status: 'reverted' });
+    await vi.waitFor(() => expect(findChangeById(applied.id)?.status).toBe('reverted'));
+  });
+
+  it('keeps cached change details after a failed repair and rechecks on the next repair', async () => {
+    const applied = makeChange('failed-repair');
+    mockGetChangeById.mockResolvedValueOnce(applied).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce({ ...applied, status: 'reverted' });
+    await ensureChangeLoaded(applied.id);
+
+    landLean();
+    await Promise.resolve();
+    expect(findChangeById(applied.id)).toEqual(applied);
+    landLean();
+    await vi.waitFor(() => expect(findChangeById(applied.id)?.status).toBe('reverted'));
+  });
+
+  it('drops cached change details when repair confirms the change no longer exists', async () => {
+    const applied = makeChange('deleted-during-gap');
+    mockGetChangeById.mockResolvedValueOnce(applied).mockRejectedValueOnce(new ApiError(404, 'Change not found'));
+    await ensureChangeLoaded(applied.id);
+    expect(findChangeById(applied.id)).toEqual(applied);
+
+    landLean();
+    await vi.waitFor(() => expect(lazyChanges.value.get(applied.id)?.status).toBe('failed'));
+    expect(findChangeById(applied.id)).toBeUndefined();
+  });
+
+  it('does not let an older change detail overwrite its repair read', async () => {
+    const applied = makeChange('in-flight-revert');
+    const stale = deferred<Change>();
+    mockGetChangeById.mockReturnValueOnce(stale.promise).mockResolvedValueOnce({ ...applied, status: 'reverted' });
+    const firstRead = ensureChangeLoaded(applied.id);
+    landLean();
+    await vi.waitFor(() => expect(findChangeById(applied.id)?.status).toBe('reverted'));
+
+    stale.resolve(applied);
+    await firstRead;
+    expect(findChangeById(applied.id)?.status).toBe('reverted');
+  });
+
+  it('does not restore a batch that completed while history was in flight', async () => {
+    const { handleGlobalEvent } = await import('./thread-sync');
+    const stale = deferred<ChangesState>();
+    const full = { ...lean, history_included: true };
+    mockFetchChanges.mockReturnValueOnce(stale.promise).mockResolvedValueOnce(full);
+    activeMenuItem.value = 'changes';
+    landLean();
+    await vi.waitFor(() => expect(mockFetchChanges).toHaveBeenCalledOnce());
+    const firstRead = refreshChangesState();
+
+    handleGlobalEvent('ApplyAllBatchCompleted', { applied: [], failed: [] });
+    stale.resolve({ ...full, apply_all_in_progress: true, apply_all_batch: {
+      change_ids: ['batch-change'], resolved_change_ids: [],
+    } });
+    await firstRead;
+    expect(applyAllInProgress.value).toBe(false);
+    expect(applyAllBatch.value).toBeNull();
+    await vi.waitFor(() => expect(appliedChanges.value.status).toBe('loaded'));
+    expect(mockFetchChanges).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes open Changes on a 304 that replays a lean snapshot', async () => {
+    const { createBootstrapRequester, sliceEntry } = await import('../bootstrapRequester');
+    const changesOnlySnapshot = { changes_state: { data: lean } } satisfies Partial<BootstrapSnapshot>;
+    const read = vi.fn<(etag: string | null) => Promise<BootstrapRead>>()
+      .mockResolvedValueOnce({ kind: 'snapshot', etag: 'W/"lean"', snapshot: changesOnlySnapshot as unknown as BootstrapSnapshot })
+      .mockResolvedValueOnce({ kind: 'not-modified' });
+    const bootstrap = createBootstrapRequester({
+      changes_state: sliceEntry(changesStateSlice, refreshChangesState),
+    } as BootstrapSliceTable, read);
+    await bootstrap.requestBootstrap();
+    expect(mockFetchChanges).not.toHaveBeenCalled();
+
+    const applied = makeChange('offline');
+    mockFetchChanges.mockResolvedValueOnce({ ...lean, history_included: true, applied: [applied] });
+    activeMenuItem.value = 'changes';
+    await bootstrap.requestBootstrap();
+
+    expect(read).toHaveBeenLastCalledWith('W/"lean"');
+    await vi.waitFor(() => expect(appliedChanges.value).toEqual({ status: 'loaded', data: [applied] }));
+    expect(mockFetchChanges).toHaveBeenCalledOnce();
+  });
+
+  it('repairs history after an older narrow read and reconciles an apply across repeated lean snapshots', async () => {
+    const pending = makeChange('applied-offline', { thread_id: 'thread-1', thread_settling: true, status: 'pending' });
+    const applied = { ...pending, status: 'applied', thread_settling: false } as const;
+    const old = deferred<ChangesState>();
+    const full = { ...lean, history_included: true, has_more_applied: false, applied: [applied] };
+    mockFetchChanges.mockReturnValueOnce(old.promise).mockResolvedValueOnce(full);
+    changes.value = { status: 'loaded', data: [pending] };
+    setApplyPhase('thread-1', { phase: 'merging', eventId: null, startedAt: null });
+    const olderRead = refreshChangesState();
+    landLean();
+    landLean();
+    expect(applyPhases.value.has('thread-1')).toBe(true);
+    old.resolve({ ...full, applied: [] });
+    await olderRead;
+    await vi.waitFor(() => expect(appliedChanges.value).toEqual({ status: 'loaded', data: [applied] }));
+    expect(mockFetchChanges).toHaveBeenCalledTimes(2);
+    expect(applyPhases.value.has('thread-1')).toBe(false);
+    expect(toasts.value.some(toast => toast.type === 'success' && toast.message.includes('Applied'))).toBe(true);
   });
 });
 

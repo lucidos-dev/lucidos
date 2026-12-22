@@ -23,8 +23,8 @@ describe('the focus ring width', () => {
       for (const m of read(path).matchAll(/^\s*--focus-ring:\s*([^;]+);/gm)) {
         found++;
         const where = `${relative(stylesDir, path)}: --focus-ring: ${m[1]}`;
-        const band = /^0 0 0 ([\d.]+)rem\b/.exec(m[1].trim());
-        expect(band, `${where} is not a 0 0 0 <rem> band`).not.toBeNull();
+        const band = /^0 0 0 round\(nearest,\s*([\d.]+)rem,\s*1px\)(?=\s|$)/.exec(m[1].trim());
+        expect(band, `${where} is not a 0 0 0 round(nearest, <rem>, 1px) band`).not.toBeNull();
         expect(parseFloat(band![1]), where).toBe(width);
       }
     }

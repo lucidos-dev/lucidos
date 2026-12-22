@@ -1048,7 +1048,7 @@ impl ThreadQueue {
         reason: &str,
         actor: Option<MessageOrigin>,
     ) -> Result<(), String> {
-        let mut entry = {
+        let (mut entry, settlement) = {
             let mut state = self.state.lock().await;
             let idx = state
                 .queued
@@ -1056,25 +1056,22 @@ impl ThreadQueue {
                 .position(|e| e.id == entry_id)
                 .ok_or_else(|| "entry is not queued (already running or gone)".to_string())?;
             let entry = &state.queued[idx];
-            self.at_chain_depth(
-                entry.request.depth(),
-                self.bus.emit_as_trigger(
-                    BusEvent::System(SystemEvent::ThreadQueueDropped {
-                        entry_id,
-                        reason: reason.into(),
-                        actor,
-                    }),
-                    entry.trigger_id.clone(),
-                ),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+            let settlement = self
+                .at_chain_depth(
+                    entry.request.depth(),
+                    self.bus
+                        .record_queue_drop(entry_id, reason, actor, entry.trigger_id.clone()),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
             state.accepted_user_inputs.remove(&entry_id);
-            state
+            let entry = state
                 .queued
                 .remove(idx)
-                .expect("index verified by position()")
+                .expect("index verified by position()");
+            (entry, settlement)
         };
+        self.bus.dispatch_queue_drop(settlement).await;
         if let Some(tx) = entry.completion_tx.take() {
             let _ = tx.send(());
         }
@@ -1866,7 +1863,16 @@ impl ThreadQueue {
             // Announce the cancellation so its projection disappears durably;
             // an unsuccessful emit never puts the entry in this boot's queue.
             if row.archived {
-                self.emit_dropped(row.id, "snapshot-restored", None).await;
+                self.bus
+                    .emit_or_log(
+                        BusEvent::System(SystemEvent::ThreadQueueDropped {
+                            entry_id: row.id,
+                            reason: "snapshot-restored".into(),
+                            actor: None,
+                        }),
+                        "[ThreadQueue] Drop restored queue history",
+                    )
+                    .await;
                 continue;
             }
             if let (Some(event_id), Some(thread_id)) = (row.saved_event_id, row.saved_thread_id) {
@@ -2241,17 +2247,14 @@ impl ThreadQueue {
     }
 
     async fn emit_dropped(&self, entry_id: Uuid, reason: &str, actor: Option<MessageOrigin>) {
-        self.bus
-            .emit_or_log_as_trigger(
-                BusEvent::System(SystemEvent::ThreadQueueDropped {
-                    entry_id,
-                    reason: reason.to_string(),
-                    actor,
-                }),
-                "[ThreadQueue] ThreadQueueDropped",
-                None,
-            )
-            .await;
+        match self
+            .bus
+            .record_queue_drop(entry_id, reason, actor, None)
+            .await
+        {
+            Ok(settlement) => self.bus.dispatch_queue_drop(settlement).await,
+            Err(error) => log_legacy!("[ThreadQueue] Cannot record drop {entry_id}: {error}"),
+        }
     }
 
     /// INVARIANT: Persist the notice before removing the entry. A deterministic notice

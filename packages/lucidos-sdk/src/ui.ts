@@ -28,6 +28,7 @@ import { inIOSStandalone } from './platform';
 import { applyAutocorrectPreference } from './autocorrectStamp';
 import { sse } from './sse';
 import { Select, enhanceSelects } from './select';
+import { Disclosure, enhanceDisclosures } from './disclosure';
 import { ModelPicker } from './modelPicker';
 import { disableTooltips } from './tooltip';
 import { focusedThread, onFocusedThreadChange } from './focusedThread';
@@ -622,10 +623,11 @@ export const ui = {
 
   onFocusedThreadChange,
 
-  Select,
   ModelPicker,
-
+  Select,
   enhanceSelects,
+  Disclosure,
+  enhanceDisclosures,
 
   disableTooltips,
 };

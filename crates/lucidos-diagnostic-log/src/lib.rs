@@ -6,6 +6,7 @@ pub mod fault;
 pub mod query;
 pub mod redaction;
 pub mod sanitize;
+pub mod segment_scan;
 pub mod sent;
 pub mod snapshot;
 pub mod stderr;

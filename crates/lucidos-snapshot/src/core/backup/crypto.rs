@@ -1,10 +1,11 @@
+use std::fmt;
 use std::io::{Read, Write};
 use std::str::FromStr;
 
 use aes_gcm::aead::generic_array::typenum::U12;
 use aes_gcm::aead::{Aead, OsRng};
 use aes_gcm::{AeadCore, Aes256Gcm, Key, KeyInit};
-use age::secrecy::ExposeSecret;
+use age::secrecy::{ExposeSecret, SecretString};
 use lucidos_gateway_constants::backup_archive::{AGE_SUFFIX, LEGACY_SUFFIX};
 
 use lucidos_store::core::secret_store::SecretKey;
@@ -23,8 +24,62 @@ const CHUNK_SIZE: usize = 1_048_576;
 
 const AGE_KEY_PREFIX: &str = "AGE-SECRET-KEY-";
 
+pub enum BackupRecipient {
+    Pq(age::pq::Recipient),
+    #[allow(deprecated)]
+    X25519(age::x25519::Recipient),
+}
+
+impl BackupRecipient {
+    fn as_recipient(&self) -> &dyn age::Recipient {
+        match self {
+            Self::Pq(recipient) => recipient,
+            Self::X25519(recipient) => recipient,
+        }
+    }
+}
+
+impl FromStr for BackupRecipient {
+    type Err = BoxError;
+
+    fn from_str(text: &str) -> Result<Self, BoxError> {
+        parse_pasted_recipient(text)
+    }
+}
+
+impl fmt::Display for BackupRecipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pq(recipient) => write!(f, "{recipient}"),
+            Self::X25519(recipient) => write!(f, "{recipient}"),
+        }
+    }
+}
+
+pub enum BackupIdentity {
+    Pq(age::pq::Identity),
+    X25519(age::x25519::Identity),
+}
+
+impl BackupIdentity {
+    pub fn to_public(&self) -> BackupRecipient {
+        match self {
+            Self::Pq(identity) => BackupRecipient::Pq(identity.to_public()),
+            #[allow(deprecated)]
+            Self::X25519(identity) => BackupRecipient::X25519(identity.to_public()),
+        }
+    }
+
+    fn as_identity(&self) -> &dyn age::Identity {
+        match self {
+            Self::Pq(identity) => identity,
+            Self::X25519(identity) => identity,
+        }
+    }
+}
+
 pub enum SealingKey {
-    Recipient(age::x25519::Recipient),
+    Recipient(BackupRecipient),
     Legacy(SecretKey),
 }
 
@@ -38,7 +93,7 @@ impl SealingKey {
 }
 
 pub enum OpeningKey {
-    Age(age::x25519::Identity),
+    Age(BackupIdentity),
     Legacy(SecretKey),
 }
 
@@ -51,37 +106,54 @@ impl FromStr for OpeningKey {
             return Ok(Self::Age(parse_backup_key(text)?));
         }
         SecretKey::from_base64(text).map(Self::Legacy).map_err(|_| {
-            "not a backup key: paste the key that starts with AGE-SECRET-KEY-1, \
+            "not a backup key: paste the key that starts with AGE-SECRET-KEY-, \
              or the base64 key of an older .enc backup"
                 .into()
         })
     }
 }
 
-pub fn parse_backup_key(text: &str) -> Result<age::x25519::Identity, BoxError> {
-    age::x25519::Identity::from_str(text.trim())
-        .map_err(|_| "not a valid backup key: it should start with AGE-SECRET-KEY-1".into())
+/// Bech32 ignores case, but age's parsers take only its canonical case: uppercase for a
+/// backup key, lowercase for a recipient. A key pasted in the other case still parses.
+pub fn parse_backup_key(text: &str) -> Result<BackupIdentity, BoxError> {
+    let text = SecretString::from(text.trim().to_ascii_uppercase());
+    let text = text.expose_secret();
+    if let Ok(identity) = age::pq::Identity::from_str(text) {
+        return Ok(BackupIdentity::Pq(identity));
+    }
+    if let Ok(identity) = age::x25519::Identity::from_str(text) {
+        return Ok(BackupIdentity::X25519(identity));
+    }
+    Err("not a valid backup key: it should start with AGE-SECRET-KEY-".into())
 }
 
-pub fn parse_pasted_recipient(text: &str) -> Result<age::x25519::Recipient, BoxError> {
-    let text = text.trim();
-    age::x25519::Recipient::from_str(text).map_err(|_| {
-        if text.to_ascii_uppercase().contains(AGE_KEY_PREFIX) {
-            "that is a secret backup key: paste its public key, which starts with age1".into()
-        } else {
-            "not a valid age public key: paste the whole key that starts with age1".into()
-        }
-    })
+pub fn parse_pasted_recipient(text: &str) -> Result<BackupRecipient, BoxError> {
+    let text = text.trim().to_ascii_lowercase();
+    if let Ok(recipient) = age::pq::Recipient::from_str(&text) {
+        return Ok(BackupRecipient::Pq(recipient));
+    }
+    #[allow(deprecated)]
+    if let Ok(recipient) = age::x25519::Recipient::from_str(&text) {
+        return Ok(BackupRecipient::X25519(recipient));
+    }
+    if text.to_ascii_uppercase().contains(AGE_KEY_PREFIX) {
+        Err("that is a secret backup key: paste its public key, which starts with age1".into())
+    } else {
+        Err("not a valid age public key: paste the whole key that starts with age1".into())
+    }
 }
 
-pub fn generate_key_pair() -> (age::x25519::Identity, age::x25519::Recipient) {
-    let identity = age::x25519::Identity::generate();
+pub fn generate_key_pair() -> (BackupIdentity, BackupRecipient) {
+    let identity = age::pq::Identity::generate();
     let recipient = identity.to_public();
-    (identity, recipient)
+    (BackupIdentity::Pq(identity), BackupRecipient::Pq(recipient))
 }
 
-pub fn backup_key_text(identity: &age::x25519::Identity) -> String {
-    identity.to_string().expose_secret().to_string()
+pub fn backup_key_text(identity: &BackupIdentity) -> String {
+    match identity {
+        BackupIdentity::Pq(identity) => identity.to_string().expose_secret().to_string(),
+        BackupIdentity::X25519(identity) => identity.to_string().expose_secret().to_string(),
+    }
 }
 
 pub fn seal(key: &SealingKey, input: impl Read, output: &mut impl Write) -> Result<(), BoxError> {
@@ -106,7 +178,7 @@ pub fn open(
             open_age(identity, rejoined, output)
         }
         (AGE_MAGIC, OpeningKey::Legacy(_)) => Err(
-            "this is an age backup: open it with the backup key that starts with AGE-SECRET-KEY-1"
+            "this is an age backup: open it with the backup key that starts with AGE-SECRET-KEY-"
                 .into(),
         ),
         (MAGIC | LEGACY_MAGIC, OpeningKey::Legacy(key)) => {
@@ -124,12 +196,11 @@ pub fn open(
 }
 
 fn seal_to_recipient(
-    recipient: &age::x25519::Recipient,
+    recipient: &BackupRecipient,
     mut input: impl Read,
     output: &mut impl Write,
 ) -> Result<(), BoxError> {
-    let encryptor =
-        age::Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient))?;
+    let encryptor = age::Encryptor::with_recipients(std::iter::once(recipient.as_recipient()))?;
     let mut writer = encryptor.wrap_output(output)?;
     std::io::copy(&mut input, &mut writer)?;
     writer.finish()?;
@@ -137,14 +208,14 @@ fn seal_to_recipient(
 }
 
 fn open_age(
-    identity: &age::x25519::Identity,
+    identity: &BackupIdentity,
     input: impl Read,
     output: &mut impl Write,
 ) -> Result<(), BoxError> {
     let decryptor =
         age::Decryptor::new(input).map_err(|e| format!("not a valid age backup: {e}"))?;
     let mut reader = decryptor
-        .decrypt(std::iter::once(identity as &dyn age::Identity))
+        .decrypt(std::iter::once(identity.as_identity()))
         .map_err(|e| match e {
             age::DecryptError::NoMatchingKeys => {
                 "this backup key does not open this archive".to_string()

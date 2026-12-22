@@ -1,12 +1,8 @@
-use super::{
-    review_switch_resume_candidates_sql, unengaged_switch_resume_candidates_sql,
-    unresumed_switch_threads_sql,
-};
+use super::{coding_agent_switch_resume_candidates_sql, unresumed_switch_threads_sql};
 use crate::engine::chat::recovery::switch_resume_candidates_sql;
 use crate::engine::switch_recovery_sql::{
     switch_abort_unsuperseded_sql, SWITCH_TEARDOWN_ABORT_SQL,
 };
-use crate::engine::undelivered_input::agent_never_engaged_sql;
 use crate::test_support::{setup_test_db, teardown_test_db};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -84,13 +80,15 @@ async fn boot_switch_candidates_filter_first_and_match_legacy_recovery() {
     .unwrap();
 
     let unengaged = paused_thread(&pool, "coding_agent", false, false).await;
+    let engaged = paused_thread(&pool, "coding_agent", false, false).await;
+    history_event(&pool, engaged, "CodingAgentInputRead", json!({})).await;
     let review = paused_thread(&pool, "claude_code", false, true).await;
     history_event(&pool, review, "CodingAgentInputRead", json!({})).await;
     let chat = paused_thread(&pool, "chat", false, false).await;
     let archived = paused_thread(&pool, "trigger", true, false).await;
     let superseded = paused_thread(&pool, "chat", false, false).await;
     let continued = paused_thread(&pool, "coding_agent", false, false).await;
-    for id in [unengaged, review, chat, archived, superseded, continued] {
+    for id in [unengaged, engaged, review, chat, archived, superseded, continued] {
         history_event(&pool, id, "ResponseAborted", switch.clone()).await;
     }
     history_event(
@@ -114,12 +112,11 @@ async fn boot_switch_candidates_filter_first_and_match_legacy_recovery() {
     .await
     .unwrap();
 
-    let active_agent = "t.source IN ('coding_agent', 'claude_code') AND t.state = 'active' AND t.archive_state != 'archived'";
+    let active_agent = "t.source IN ('coding_agent', 'claude_code') AND t.state = 'active' AND t.status = 'paused' AND t.archive_state != 'archived' AND (NOT COALESCE(t.coding_agent_review, FALSE) OR (t.review_base_sha IS NOT NULL AND t.review_head_sha IS NOT NULL))";
     let legacy_cases = [
-        (unengaged_switch_resume_candidates_sql(), legacy_switch_candidates_sql("", &format!("{active_agent} AND {}", agent_never_engaged_sql("e.aggregate_id"))), vec![unengaged]),
-        (review_switch_resume_candidates_sql(), legacy_switch_candidates_sql("", &format!("{active_agent} AND t.coding_agent_review = TRUE AND t.review_base_sha IS NOT NULL AND t.review_head_sha IS NOT NULL AND t.status = 'paused'")), vec![review]),
+        (coding_agent_switch_resume_candidates_sql(), legacy_switch_candidates_sql("", active_agent), vec![unengaged, engaged, review]),
         (switch_resume_candidates_sql(), legacy_switch_candidates_sql(", e.sequence AS abort_sequence", "t.source IN ('chat', 'trigger') AND t.state = 'active' AND t.archive_state != 'archived'"), vec![chat]),
-        (unresumed_switch_threads_sql(), legacy_switch_candidates_sql(", e.payload->>'request_event_id' AS request_event_id, e.payload->'actor' AS actor", "t.state = 'active' AND t.status = 'paused'"), vec![unengaged, review, chat, archived]),
+        (unresumed_switch_threads_sql(), legacy_switch_candidates_sql(", e.payload->>'request_event_id' AS request_event_id, e.payload->'actor' AS actor", "t.state = 'active' AND t.status = 'paused'"), vec![unengaged, engaged, review, chat, archived]),
     ];
     for (sql, legacy, expected) in legacy_cases {
         let started = Instant::now();

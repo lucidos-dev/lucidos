@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-12-09
 - **Amends**: [0882](0882-app-popouts-use-isolated-workspace-frames.md)
+- **Amended by**: [0911](0911-pairing-grants-first-passkey.md): a secret redemption of a signed pairing QR replaces the first passkey's out-of-band code.
 
 ## Context
 

@@ -24,7 +24,7 @@ pub(super) fn app_tools() -> Vec<ToolDefinition> {
                     },
                     "html_content": {
                         "type": "string",
-                        "description": "Initial HTML for index.html. Make it native to Lucidos: inherit the theme, theme CSS vars NOT hardcoded colors, shared component classes NOT bare elements, rem NOT px, and a fluid layout holding at PHONE WIDTH (one column first, no fixed px width, nothing top-right, where the host draws its fullscreen exit). load_knowhow('system-knowhow/building-an-app') for the scaffold, tokens, components and responsive rules. Opt out only for an app with its own complete visual identity."
+                        "description": "Initial HTML for index.html. Use native Lucidos SDK/CSS controls as shipped, not bare or restyled controls. Inherit the theme: CSS vars NOT hardcoded colors, rem NOT px, fluid layout holding at PHONE WIDTH (one column first, no fixed px width, nothing top-right where the host draws its fullscreen exit). load_knowhow('system-knowhow/building-an-app') for the scaffold, tokens, components and responsive rules. Opt out only for an app with its own complete visual identity."
                     },
                     "kind": {
                         "type": "string",

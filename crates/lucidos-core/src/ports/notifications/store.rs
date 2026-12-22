@@ -79,7 +79,8 @@ pub fn resolve_thread_tap_id(tap: &mut Tap, caller: Option<Uuid>) -> Result<(), 
 
 /// INVARIANT: Refuse a tap kind that only the engine may write. A caller-written
 /// `RestoreSnapshot` would put any snapshot behind the "Undo restore"
-/// confirmation, and an `UndoConfigChange` any event behind "Undo". The engine
+/// confirmation, and an `UndoConfigChange` any event behind "Undo". A
+/// `JudgeGate` would claim a judge failure that never happened. The engine
 /// emits its own straight to the bus.
 pub fn refuse_engine_only_tap(tap: &Tap) -> Result<(), String> {
     match tap {
@@ -88,6 +89,10 @@ pub fn refuse_engine_only_tap(tap: &Tap) -> Result<(), String> {
         ),
         Tap::UndoConfigChange { .. } => Err(
             "an `undo-config-change` tap is written only by the engine after a config change."
+                .to_string(),
+        ),
+        Tap::JudgeGate => Err(
+            "a `judge-gate` tap is written only by the engine when the command judge fails."
                 .to_string(),
         ),
         Tap::Modal | Tap::Navigate { .. } => Ok(()),
@@ -865,7 +870,10 @@ mod tests {
     fn tap_id(tap: &Tap) -> Option<&str> {
         match tap {
             Tap::Navigate { to } => to.id.as_deref(),
-            Tap::Modal | Tap::RestoreSnapshot { .. } | Tap::UndoConfigChange { .. } => None,
+            Tap::Modal
+            | Tap::RestoreSnapshot { .. }
+            | Tap::UndoConfigChange { .. }
+            | Tap::JudgeGate => None,
         }
     }
 
@@ -966,6 +974,18 @@ mod tests {
         refuse_engine_only_tap(&default_tap(Some(Uuid::new_v4()), None)).unwrap();
     }
 
+    #[test]
+    fn only_the_engine_writes_a_judge_gate_tap() {
+        let tap: Tap = serde_json::from_value(serde_json::json!({ "kind": "judge-gate" })).unwrap();
+        assert_eq!(tap, Tap::JudgeGate);
+        assert_eq!(
+            serde_json::to_value(&tap).unwrap(),
+            serde_json::json!({ "kind": "judge-gate" })
+        );
+        let err = refuse_engine_only_tap(&tap).expect_err("refused");
+        assert!(err.contains("judge-gate"), "got: {err}");
+    }
+
     fn sam(device_id: &str) -> Reader {
         Reader::User {
             device_id: device_id.into(),
@@ -1048,6 +1068,46 @@ mod tests {
             0
         );
 
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn every_engine_written_tap_is_stored() {
+        use crate::engine::event_bus::{BusEvent, SystemEvent};
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let taps = [
+            Tap::JudgeGate,
+            Tap::UndoConfigChange {
+                event_id: Uuid::new_v4(),
+            },
+        ];
+        for tap in taps {
+            let id = Uuid::new_v4();
+            bus.emit(BusEvent::System(SystemEvent::NotificationCreated {
+                id: id.to_string(),
+                title: "Engine notice".into(),
+                message: "Tap it.".into(),
+                task_id: None,
+                app_id: None,
+                thread_id: None,
+                event_id: None,
+                tap: tap.clone(),
+                actor: None,
+                audience: None,
+                push_group: None,
+            }))
+            .await
+            .unwrap_or_else(|e| panic!("{tap:?} is refused: {e}"));
+            let stored: serde_json::Value =
+                sqlx::query_scalar("SELECT tap FROM notifications WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(stored, serde_json::to_value(&tap).unwrap());
+        }
         pool.close().await;
         teardown_test_db(&db).await;
     }

@@ -588,3 +588,15 @@
     box-shadow: var(--focus-ring);
     border-radius: calc(var(--radius-control) * 0.5);
 }
+
+.model-restore,
+.model-restore .list-row-info,
+.model-restore .list-row-details {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.model-restore > .settings-row {
+    padding-inline: var(--tap-reach-inline);
+}

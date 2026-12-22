@@ -45,8 +45,7 @@ pub struct SessionOpening {
     /// its transcriber differently, or hold none at all.
     pub transcriber: String,
     pub audio: AudioFormat,
-    /// `None` leaves the transcriber to guess, which is what it did before
-    /// anything here named a language.
+    pub transcription_prompt: Option<String>,
     pub language: Option<SpokenLanguage>,
 }
 
@@ -138,6 +137,8 @@ pub enum VoiceEvent {
         tool_call_id: String,
         /// The talker's own few words on what the caller wants.
         reason: String,
+        /// None when the transport cannot distinguish a retry from a replacement.
+        retry_cut_request: Option<bool>,
         /// Live finalized a new caller turn using this delegation's offset.
         finalized_timed_caller_turn: bool,
     },

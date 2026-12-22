@@ -101,9 +101,9 @@ $ lucidos spawn-thread --to dev --coding-agent claude-code \
 
 Never brief an independent child to skip `/harden`. Unhardened work stays unproposed and surfaces in Blocked until the child runs `/harden`.
 
-- The child runs the *fast tier* of `/harden` and proposes nothing. It has no change and no Apply.
-- Its report names its branch and the head its `/harden` certified. Merge it into your branch with `git merge <branch>` when it arrives. The engine never writes your branch.
-- Your own `/harden` then reviews only what no child's run reviewed, and runs every suite once over the merged work.
+- The child runs the planned targeted checks via the integration entry of `/harden` and proposes nothing. It has no change and no Apply.
+- Its report names its branch and exact checked commit. Merge it with `git merge <head_sha>`. The engine never writes your branch.
+- After integrating all intended slices, the thread landing the work reviews and hardens the combined diff.
 - If you are archived with a child's branch unmerged, its work is set aside like any archived thread's.
 
 ```bash

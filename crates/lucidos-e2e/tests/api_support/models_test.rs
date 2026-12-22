@@ -123,6 +123,14 @@ async fn seeded_model_routes_declare_their_supported_reasoning_tiers() {
         ("claude-opus-5", "vertex", all_tiers),
         ("claude-haiku-5-5", "vertex", all_tiers),
         ("claude-fable-5-1", "anthropic", low_to_max),
+        ("claude-opus-5-6", "vertex", low_to_max),
+        ("claude-sonnet-5-6", "anthropic", low_to_max),
+        ("claude-opus-5-6", "claude-gateway", low_to_max),
+        (
+            "claude-sonnet-5-6",
+            "openrouter",
+            &["low", "medium", "high"],
+        ),
         ("claude-opus-5-5", "vertex", low_to_max),
         ("claude-opus-5-5", "github-copilot", low_to_max),
         ("claude-sonnet-5-5", "vertex", low_to_max),
@@ -447,7 +455,7 @@ async fn builtin_accepts_context_window_but_keeps_its_identity() {
         .query(&[("id", id)])
         .json(&json!({
             "context_window": 1_048_576,
-            "label": "Hijacked",
+            "label": "Workspace label",
         }))
         .send()
         .await
@@ -463,7 +471,9 @@ async fn builtin_accepts_context_window_but_keeps_its_identity() {
         listed["routes"][0]["context_window"], 1_048_576,
         "a builtin's context window must be correctable"
     );
-    assert_eq!(listed["label"], label, "identity must not change");
+    assert_eq!(listed["label"], "Workspace label");
+    assert_eq!(listed["restore"]["defaults"]["label"], label);
+    assert_eq!(listed["id"], id);
     assert_eq!(
         listed["routes"][0]["provider"], provider,
         "a window edit must not move the route"
@@ -491,7 +501,7 @@ async fn builtin_accepts_context_window_but_keeps_its_identity() {
     let resp = client
         .put(format!("{}/api/v1/models", api))
         .query(&[("id", id)])
-        .json(&json!({ "context_window": seeded_window }))
+        .json(&json!({ "context_window": seeded_window, "label": label }))
         .send()
         .await
         .expect("restore failed");

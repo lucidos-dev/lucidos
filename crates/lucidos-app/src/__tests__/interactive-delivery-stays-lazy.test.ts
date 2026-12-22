@@ -20,7 +20,7 @@ it('installs UI effects with the shell instead of blocking startup reads', () =>
 });
 
 
-for (const module of ['store/actions/chat.ts', 'store/actions/repositories.ts', 'store/actions/navigation-request.ts', 'store/actions/app-bridge.ts', 'store/backgroundChecks.ts', 'store/actions/app-update.ts', 'store/actions/engine-update.ts', 'store/actions/slowness.ts', 'store/actions/cross-workspace.ts']) {
+for (const module of ['store/actions/chat.ts', 'store/actions/repositories.ts', 'store/actions/navigation-request.ts', 'store/actions/app-bridge.ts', 'store/backgroundChecks.ts', 'store/actions/app-update.ts', 'store/actions/slowness.ts', 'store/actions/cross-workspace.ts']) {
   it(`starts initial reads without ${module}`, () => {
     const graph = staticGraph(srcPath('main.tsx'));
     const file = srcPath(module);

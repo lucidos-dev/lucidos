@@ -9,18 +9,18 @@ const response: CodingAgentCommandsResponse = {
     label: 'Model',
     params: [{ key: 'model', options: [
       { value: 'default', label: 'Default', description: '' },
-      { value: 'claude-opus-5-6', label: 'Opus 5.6', description: '', reasoning_efforts: ['medium', 'high'] },
+      { value: 'claude-opus-5-5', label: 'Opus 5.5', description: '', reasoning_efforts: ['medium', 'high'] },
     ] }],
   }],
   builtin_commands: [],
   skill_commands: [],
-  current_model: 'claude-opus-5-6',
+  current_model: 'claude-opus-5-5',
   current_reasoning_effort: 'medium',
   has_active_session: true,
-  default_implementer: { model: 'claude-opus-5-6', effort: 'medium' },
+  default_implementer: { model: 'claude-opus-5-5', effort: 'medium' },
   ladder_rungs: [
-    { model: 'claude-opus-5-6', effort: 'medium', label: 'Opus 5.6', estimated: true },
-    { model: 'claude-opus-5-6', effort: 'high', label: 'Opus 5.6', estimated: true },
+    { model: 'claude-opus-5-5', effort: 'medium', label: 'Opus 5.5', estimated: true },
+    { model: 'claude-opus-5-5', effort: 'high', label: 'Opus 5.5', estimated: true },
   ],
 } as unknown as CodingAgentCommandsResponse;
 
@@ -64,15 +64,15 @@ describe('a coding-agent rung control that remounts', () => {
   it('draws its face on the first render and refreshes the read once', async () => {
     mountControl();
     await settle();
-    expect(pillName()).toContain('Opus 5.6');
+    expect(pillName()).toContain('Opus 5.5');
 
     render(null, host);
     fetchCodingAgentCommands.mockClear();
     mountControl();
-    expect(pillName(), 'the first render of the remount').toContain('Opus 5.6');
+    expect(pillName(), 'the first render of the remount').toContain('Opus 5.5');
 
     await settle();
     expect(fetchCodingAgentCommands).toHaveBeenCalledTimes(1);
-    expect(pillName()).toContain('Opus 5.6');
+    expect(pillName()).toContain('Opus 5.5');
   });
 });

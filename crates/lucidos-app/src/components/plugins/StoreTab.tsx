@@ -18,6 +18,7 @@ import { LoadingFade } from '../shared/LoadingFade';
 import { refreshPluginCatalog, rescanPluginCatalogAndSettle } from '../../store/actions/plugin-marketplaces';
 import { installMarketplacePlugin } from '../../store/actions/plugin-install';
 import { loadInstalledPlugins, openPluginDetail } from '../../store/actions/plugins';
+import { requireSliceRefresh } from '../../store/bootstrapSliceLoads';
 import { categoryLabel, PluginIcon, PluginRowAction, PluginRowNote } from './pluginCard';
 import { openSettingsSubview } from '../../store/actions/menu';
 import { AddOfficialMarketplaceButton } from './AddOfficialMarketplaceButton';
@@ -195,8 +196,8 @@ export function emptyCatalogMessage(scanning: boolean): string {
 
 export function refreshPluginsPanel(): Promise<unknown> {
   return Promise.all([
-    rescanPluginCatalogAndSettle(),
-    loadInstalledPlugins(),
+    requireSliceRefresh('plugin_catalog', rescanPluginCatalogAndSettle),
+    requireSliceRefresh('installed_plugins', loadInstalledPlugins),
   ]);
 }
 

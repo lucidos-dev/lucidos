@@ -9,7 +9,7 @@ const response: CodingAgentCommandsResponse = {
     label: 'Model',
     params: [{ key: 'model', options: [
       { value: 'default', label: 'Default', description: '' },
-      { value: 'claude-opus-5-6', label: 'Opus 5.6', description: '', reasoning_efforts: ['medium', 'high'] },
+      { value: 'claude-opus-5-5', label: 'Opus 5.5', description: '', reasoning_efforts: ['medium', 'high'] },
     ] }],
   }, {
     subtype: 'set_reasoning_effort',
@@ -21,13 +21,13 @@ const response: CodingAgentCommandsResponse = {
   }],
   builtin_commands: [],
   skill_commands: [],
-  current_model: 'claude-opus-5-6',
+  current_model: 'claude-opus-5-5',
   current_reasoning_effort: 'medium',
   has_active_session: true,
-  default_implementer: { model: 'claude-opus-5-6', effort: 'medium' },
+  default_implementer: { model: 'claude-opus-5-5', effort: 'medium' },
   ladder_rungs: [
-    { model: 'claude-opus-5-6', effort: 'medium', label: 'Opus 5.6', estimated: true },
-    { model: 'claude-opus-5-6', effort: 'high', label: 'Opus 5.6', estimated: true },
+    { model: 'claude-opus-5-5', effort: 'medium', label: 'Opus 5.5', estimated: true },
+    { model: 'claude-opus-5-5', effort: 'high', label: 'Opus 5.5', estimated: true },
   ],
 } as unknown as CodingAgentCommandsResponse;
 
@@ -98,7 +98,7 @@ function seedThread() {
 async function pickHigh(): Promise<void> {
   click('.rung-trigger');
   await settle();
-  click('.control-option', 'Opus 5.6 · high');
+  click('.control-option', 'Opus 5.5 · high');
   await settle();
 }
 
@@ -135,9 +135,9 @@ async function startedPick(estimate: SwitchEstimate): Promise<void> {
 describe('a rung pick on a started idle thread', () => {
   it('asks the engine what the pick costs, and switches silently when the cache is kept', async () => {
     await startedPick(KEEPS_CACHE);
-    expect(fetchSwitchEstimate).toHaveBeenCalledWith('t1', 'claude-opus-5-6', 'high');
+    expect(fetchSwitchEstimate).toHaveBeenCalledWith('t1', 'claude-opus-5-5', 'high');
     expect(confirmState.value.visible).toBe(false);
-    expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', { subtype: 'set_model', model: 'claude-opus-5-6', effort: 'high' });
+    expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', { subtype: 'set_model', model: 'claude-opus-5-5', effort: 'high' });
   });
 
   it('asks first when the pick rebuilds the cache, and sends nothing before an answer', async () => {
@@ -155,11 +155,11 @@ describe('a rung pick on a started idle thread', () => {
     await startedPick(REBUILD);
     const cards = Array.from(document.querySelectorAll('.confirm-choice'));
     expect(cards.map(c => c.getAttribute('data-role'))).toEqual(['confirm-ok', 'confirm-extra']);
-    expect(cards[0].textContent).toBe('Hand off to a fresh sessionStarts fresh on Opus 5.6 · high and carries on from where this one stands.');
+    expect(cards[0].textContent).toBe('Hand off to a fresh sessionStarts fresh on Opus 5.5 · high and carries on from where this one stands.');
     expect(cards[1].textContent).toContain('Switch this thread');
     expect(cards[1].textContent).toContain('about $0.42');
     expect(document.activeElement).toBe(cards[0]);
-    expect(document.querySelector('.surface-foot')!.textContent).toBe('Keep Opus 5.6 · medium');
+    expect(document.querySelector('.surface-foot')!.textContent).toBe('Keep Opus 5.5 · medium');
   });
 
   it('sends nothing on Keep', async () => {
@@ -194,7 +194,7 @@ describe('a rung pick on a started idle thread', () => {
     click('[data-role="confirm-extra"]');
     await settle();
     expect(sendCodingAgentControl).toHaveBeenCalledTimes(1);
-    expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', { subtype: 'set_model', model: 'claude-opus-5-6', effort: 'high' });
+    expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', { subtype: 'set_model', model: 'claude-opus-5-5', effort: 'high' });
     expect(continueInSuccessor).not.toHaveBeenCalled();
   });
 
@@ -203,7 +203,7 @@ describe('a rung pick on a started idle thread', () => {
     click('[data-role="confirm-ok"]');
     await settle();
     expect(continueInSuccessor).toHaveBeenCalledWith('t1', undefined, {
-      coding_agent_model: 'claude-opus-5-6',
+      coding_agent_model: 'claude-opus-5-5',
       reasoning_effort: 'high',
     });
     expect(focusThreadOrBootstrap).not.toHaveBeenCalled();
@@ -227,7 +227,7 @@ describe('a rung pick on a started idle thread', () => {
     expect(confirmState.value.visible).toBe(false);
     expect(sendCodingAgentControl).not.toHaveBeenCalled();
     expect(successorCardPick.value).toEqual({
-      threadId: 't1', agent: 'claude-code', model: 'claude-opus-5-6', effort: 'high', ladderVersion: ladderVersion.peek(),
+      threadId: 't1', agent: 'claude-code', model: 'claude-opus-5-5', effort: 'high', ladderVersion: ladderVersion.peek(),
     });
     expect(document.querySelector('.rung-trigger')!.textContent).toContain('high');
   });
@@ -243,7 +243,7 @@ describe('a rung pick on a started idle thread', () => {
       await underCardPick();
       const sent = passSendGate('t1');
       await settle();
-      expect(fetchSwitchEstimate).toHaveBeenCalledWith('t1', 'claude-opus-5-6', 'high');
+      expect(fetchSwitchEstimate).toHaveBeenCalledWith('t1', 'claude-opus-5-5', 'high');
       expect(confirmState.value.visible).toBe(true);
       click('[data-role="confirm-cancel"]');
       expect(await sent).toBe(false);
@@ -269,7 +269,7 @@ describe('a rung pick on a started idle thread', () => {
       await settle();
       const labels = [...document.querySelectorAll('.control-option-label')].map(row => row.textContent);
       expect(labels.some(label => label?.includes('Edit the intelligence ladder'))).toBe(true);
-      expect(document.querySelector('[data-value="claude-opus-5-6|high"]')).toBeNull();
+      expect(document.querySelector('[data-value="claude-opus-5-5|high"]')).toBeNull();
       expect(host.querySelector('.rung-trigger')?.textContent).not.toContain('high');
     });
 
@@ -279,7 +279,7 @@ describe('a rung pick on a started idle thread', () => {
       await settle();
       click('[data-role="confirm-extra"]');
       expect(await sent).toBe(true);
-      expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', { subtype: 'set_model', model: 'claude-opus-5-6', effort: 'high' });
+      expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', { subtype: 'set_model', model: 'claude-opus-5-5', effort: 'high' });
       expect(successorCardPick.value).toBeNull();
     });
 
@@ -348,13 +348,14 @@ describe('a rung pick on a started idle thread', () => {
     });
   });
 
-  it('says so, and switches nothing, when the engine cannot price the switch', async () => {
-    fetchSwitchEstimate.mockRejectedValue(new Error('engine down'));
+  it('gives up on the cost check and switches anyway when the engine cannot price the switch', async () => {
+    fetchSwitchEstimate.mockRejectedValue(new Error('request timed out'));
     await settle();
     await pickHigh();
     expect(confirmState.value.visible).toBe(false);
-    expect(sendCodingAgentControl).not.toHaveBeenCalled();
-    expect(toasts.value.map(t => t.message).join(' ')).toContain('Could not check what switching to Opus 5.6 · high costs');
+    expect(sendCodingAgentControl).toHaveBeenCalledTimes(1);
+    expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', { subtype: 'set_model', model: 'claude-opus-5-5', effort: 'high' });
+    expect(toasts.value.some(t => t.type === 'error')).toBe(false);
   });
 });
 
@@ -371,7 +372,7 @@ describe('a rung pick on an idle thread whose session has exited', () => {
     click('[data-role="confirm-extra"]');
     await settle();
     expect(sendCodingAgentControl).toHaveBeenCalledTimes(1);
-    expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', { subtype: 'set_model', model: 'claude-opus-5-6', effort: 'high' });
+    expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', { subtype: 'set_model', model: 'claude-opus-5-5', effort: 'high' });
   });
 
   it('records the pick silently when the cache is cold, with no confirm', async () => {

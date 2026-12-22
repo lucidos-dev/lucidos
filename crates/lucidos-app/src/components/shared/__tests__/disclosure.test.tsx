@@ -5,7 +5,7 @@ import { useLayoutEffect } from 'preact/hooks';
 import { act } from 'preact/test-utils';
 
 import { Disclosure } from '../Disclosure';
-import { motionPreference } from '../../../utils/motion';
+import { animationSpeed, durationScale, motionPreference } from '../../../utils/motion';
 import { EASING_DISCLOSURE, FADE_REACH, disclosureDurationMs } from '../../../utils/disclosureMotion';
 
 interface FakeAnimation {
@@ -93,6 +93,22 @@ afterEach(() => {
 });
 
 describe('Disclosure', () => {
+  it('uses the current host animation-speed preference for both halves of the roll', async () => {
+    const originalSpeed = animationSpeed.value;
+    try {
+      animationSpeed.value = -5;
+      expect(durationScale.value).not.toBe(1);
+      await show(false);
+      await show(true);
+      expect(anims.map(a => a.timing.duration)).toEqual([
+        disclosureDurationMs(bodyHeight) * durationScale.value,
+        disclosureDurationMs(bodyHeight) * durationScale.value,
+      ]);
+    } finally {
+      animationSpeed.value = originalSpeed;
+    }
+  });
+
   it('starts every roll of one commit only after all of them have read the layout', async () => {
     const log: string[] = [];
     const animate = HTMLElement.prototype.animate;

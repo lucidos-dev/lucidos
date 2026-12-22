@@ -34,14 +34,21 @@ fi
 
 endpoint="repos/$E2E_GITHUB_REPO/actions/runs/$run_id"
 # GitHub CLI diagnostics can contain signed artifact URLs.
-main_check_github_api() {
-    local failure="$1"
+main_check_github_api() (
+    local failure="$1" diagnostics response hint='' http_status='\(HTTP ([45][0-9][0-9])\)'
     shift
-    e2e_github_gh api "$@" 2>/dev/null || {
-        printf 'Main check reader could not %s.\n' "$failure" >&2
-        return 1
-    }
-}
+    diagnostics="$(mktemp)" || return 1
+    trap 'rm -f -- "$diagnostics"' EXIT
+    if response="$(e2e_github_gh api "$@" 2>"$diagnostics")"; then
+        printf '%s\n' "$response"
+        return
+    fi
+    if [[ $(<"$diagnostics") =~ $http_status ]]; then
+        hint=" (HTTP ${BASH_REMATCH[1]})"
+    fi
+    printf 'Main check reader could not %s%s.\n' "$failure" "$hint" >&2
+    return 1
+)
 
 run="$(main_check_github_api 'read workflow run metadata' "$endpoint")"
 if ! jq -e --arg branch "$branch" --arg repo "$E2E_GITHUB_REPO" --arg path "$workflow_path" '

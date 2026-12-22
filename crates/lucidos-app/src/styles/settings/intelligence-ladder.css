@@ -173,7 +173,7 @@
     cursor: grabbing;
 }
 
-.ladder-move:not(:focus-visible) {
+.icon-btn.ladder-move:not(:focus-visible) {
     position: absolute;
     width: 1px;
     height: 1px;

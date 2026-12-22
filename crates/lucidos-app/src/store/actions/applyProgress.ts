@@ -202,20 +202,26 @@ export function clearApplyPhase(threadId: string): ApplyPhaseReading | undefined
   return reading;
 }
 
-export function reconcileApplyProgress(
-  previousPending: readonly Change[],
-  pending: readonly Change[],
-  applied: readonly Change[],
-): void {
+export function settledApplyPhases(pending: readonly Change[]) {
   const running = new Set(
     pending
       .filter((c) => c.thread_settling || c.resolving_conflict)
       .map((c) => c.thread_id)
       .filter((id): id is string => !!id),
   );
-  const settled = [...applyPhases.value].filter(([threadId]) => !running.has(threadId));
+  return [...applyPhases.peek()].filter(([threadId]) => !running.has(threadId));
+}
+
+export function reconcileApplyProgress(
+  previousPending: readonly Change[],
+  pending: readonly Change[],
+  applied: readonly Change[],
+): void {
+  const settled = settledApplyPhases(pending);
   if (settled.length === 0) return;
-  applyPhases.value = new Map([...applyPhases.value].filter(([threadId]) => running.has(threadId)));
+  const stillRunning = new Map(applyPhases.peek());
+  for (const [threadId] of settled) stillRunning.delete(threadId);
+  applyPhases.value = stillRunning;
 
   for (const [threadId, reading] of settled) {
     if (applyingNowThreadIds.value.has(threadId)) continue;

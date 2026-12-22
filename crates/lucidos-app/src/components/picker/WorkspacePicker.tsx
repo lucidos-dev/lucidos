@@ -7,6 +7,7 @@ import { ConfirmDialog } from '../shared/ConfirmDialog';
 import { showWorkspaceClientMismatch } from '../shared/WorkspaceClientMismatchDialog';
 import { mismatchFromPickerQuery, type WorkspaceClientMismatch } from '../../utils/workspaceClientMismatch';
 import { abortWarmRemoteWorkspaces, openRemoteInPlace, warmRemoteWorkspaces } from '../../utils/remoteWorkspaceOpen';
+import { clearSplashQuiet } from '../../utils/workspaceStorage';
 import { useWorkspaceOpening, type WorkspaceOpening } from '../../hooks/useWorkspaceOpening';
 import { Disclosure } from '../shared/Disclosure';
 import { Toast } from '../shared/Toast';
@@ -565,6 +566,7 @@ export function WorkspacePicker() {
   useEffect(() => {
     const mismatch = mismatchFromPickerQuery(window.location.search);
     if (!mismatch) return;
+    clearSplashQuiet(workspaceRouteSegment(mismatch.route));
     let mounted = true;
     void showWorkspaceClientMismatch(mismatch, () => mounted).catch((e: unknown) => {
       if (mounted) error.value = errorDetail(e);
@@ -693,7 +695,14 @@ export function WorkspacePicker() {
         const ws = await createRemoteWorkspace(gateway, name);
         done();
         await refreshRemoteWorkspaces();
-        openWorkspace(workspaceRouteSegment({ slug: ws.id, gateway }));
+        const route = workspaceRouteSegment({ slug: ws.id, gateway });
+        if (ws.health === 'healthy') {
+          navigateInPlace(route, (attempt) => {
+            return openRemoteInPlace(route, attempt);
+          }, (e) => remoteControlReason(e, gateway));
+        } else {
+          openWorkspace(route);
+        }
       });
       return;
     }

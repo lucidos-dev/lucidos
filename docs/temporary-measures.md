@@ -166,7 +166,7 @@ entry's removal condition should name them).
 - **Removal / resolution condition:** The wire-types crate is on `main` and
   holds `BootstrapSnapshot`. Then replace the interface with the generated
   type. Verify with `npm run typecheck` and `wire-types-have-one-spelling.test.ts`.
-- **Status:** `active`. Nothing calls the client module yet.
+- **Status:** `active`. The client uses the type on startup, resume and stream repair.
 - **Investigation:** n/a; `docs/plans/2026-11-19-bootstrap-snapshot.md` owns it.
 
 ### Bootstrap 404 fallback
@@ -182,8 +182,8 @@ entry's removal condition should name them).
   reach serves `/api/v1/bootstrap`. Check it against the release counter, then
   delete the answer and its branch in `pass`. Keep `loadNarrowly` and each
   table row's `load` and `after`: they also read a slice the snapshot lacks.
-- **Status:** `active`. No released engine serves the route yet, so every
-  released engine is "older".
+- **Status:** `active`. The wired client uses narrow reads when an older
+  engine returns 404.
 - **Investigation:** n/a; `docs/plans/2026-11-19-bootstrap-snapshot.md` owns it.
 
 ### Flat release notices for older desktop apps
@@ -308,6 +308,24 @@ Diagnostics, scaffolding, and "workaround until upstream fixes X" code.
   bytes held 10 of 10 first beats, sorted keys 3 of 10 (ADR 0581).
 - **Investigation:** none.
 
+### Claude 5.6 throughput proxies
+
+- **Added:** 2026-12-21
+- **Lives in:** `docs/plans/rung-estimate-inputs/openrouter_speed.csv` and its README.
+- **Impermanent because:** Neither AA nor OpenRouter reports speed yet. Time bands borrow throughput from each 5.5 predecessor.
+- **Removal / resolution condition:** When either source publishes throughput for a model, replace its proxy and regenerate the bands.
+- **Status:** `open`
+- **Investigation:** none.
+
+### Sonnet 5.6 compactor seeds
+
+- **Added:** 2026-12-21
+- **Lives in:** `crates/lucidos-memory/src/engine/summary_tree/compactor_models.rs`.
+- **Impermanent because:** Sonnet 5.6 borrows Sonnet 5.5 token and latency estimates until measured.
+- **Removal / resolution condition:** Replace the shared seeds when a compaction eval reports Sonnet 5.6 tokens and latency at low and medium.
+- **Status:** `open`
+- **Investigation:** none.
+
 ### Opus 5.5 ignores its single coding index row
 
 - **Added:** 2026-10-20
@@ -320,7 +338,7 @@ Diagnostics, scaffolding, and "workaround until upstream fixes X" code.
 - **Removal / resolution condition:** AA's coding index measures Opus 5.5 at
   two or more efforts. Then empty `CODING_UNMEASURED`, regenerate the rung
   estimates and update the pinned ladder tests.
-- **Status:** `active`
+- **Status:** `resolved` 2026-12-21. AA measures Opus 5.5 at Medium and Max.
 - **Investigation:** none.
 
 ### The lane batch borrows the Tier-3 merge session
@@ -1654,6 +1672,31 @@ outside the retired probe.
   - Delete `stop_pre_lock_build_watch`, its call and its test in
     `workspace_test.sh`.
   - Drop the upgrade bullet from ADR 0438 § Consequences.
+- **Status:** active
+
+### Legacy build-watch without a start token
+
+- **Added:** 2026-12-17
+- **Lives in:** the `legacy` arm of `build_watch_leader_state` in
+  `scripts/lib/build_watch_identity.sh`, the `legacy` target in
+  `scripts/build-watch-stop.sh`, the `"legacy"` arm of `build_watch_state_of`
+  in `crates/lucidos-engine-boot/src/engine/frontend_refresh.rs`, and
+  `test_a_legacy_watcher_reads_legacy_and_stops_on_sigusr2` in
+  `scripts/lib/build_watch_signal_test.sh`. Plan:
+  `docs/plans/2026-12-17-stray-sigterm-attribution.md`.
+- **Impermanent because:** the stop and the tracker trust only processes
+  recorded with a start token (`.build-watch/pid.start`). A watcher launched
+  before that change wrote no token and records no children. Without this arm
+  the tracker would read it as stopped, and a launch could start a second
+  watcher beside it. The arm counts it as running, and the stop ends it with
+  SIGUSR2 to its pid alone. Every launch since the change writes `pid.start`.
+- **Removal / resolution condition:** a release tag exists past the commit
+  that added `scripts/build-watch-stop.sh`
+  (`git tag --contains <that commit> 'v*'` prints one). Then:
+  - Delete the `legacy` arm and `_bw_runs_watcher`, so a held lock with no
+    token reads `held_outside`.
+  - Delete the `legacy` target in the stop and the `"legacy"` mapping arm.
+  - Delete the legacy test.
 - **Status:** active
 
 ### Legacy attached-event-wait boot sweep

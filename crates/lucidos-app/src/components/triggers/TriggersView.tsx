@@ -10,6 +10,7 @@ import {
 } from '../../store/store';
 import { loadTriggers, openAddTrigger } from '../../store/actions/triggers';
 import { createTriggerGroup, loadTriggerGroups } from '../../store/actions/triggerGroups';
+import { requireSliceRefresh } from '../../store/bootstrapSliceLoads';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import { useDelayedLoading } from '../../hooks/useDelayedLoading';
 import { hasNoMoreRuns, loadedOr } from '../../store/types';
@@ -37,8 +38,8 @@ function sortByCompletion(a: TriggerInfo, b: TriggerInfo): number {
 
 function refreshTriggersPanel(): Promise<unknown> {
   return Promise.all([
-    loadTriggers(),
-    loadTriggerGroups(),
+    requireSliceRefresh('triggers', loadTriggers),
+    requireSliceRefresh('trigger_groups', loadTriggerGroups),
   ]);
 }
 

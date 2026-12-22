@@ -111,6 +111,12 @@ fn queue_ahead_of_startup_input(
 /// INVARIANT: Queue one stranded follow-up as its own input. It is marked unforwarded
 /// first, so a withdraw waits for its forward rather than overtaking it.
 fn queue_follow_up(session: &mut AgentSession, follow_up: StrandedFollowUp) {
+    if session
+        .unforwarded_withdraws
+        .is_withdrawn_or_pending(follow_up.event_id)
+    {
+        return;
+    }
     session.unforwarded_inputs.insert(follow_up.event_id);
     // INVARIANT: The caller holds the open receiver, so the send cannot fail.
     let _ = session.msg_tx.send(AgentUserInput {

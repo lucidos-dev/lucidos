@@ -410,6 +410,7 @@ async fn a_card_runs_from_ask_to_answer() {
             summary: "Run a command".to_string(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
     )
     .await;
@@ -422,6 +423,7 @@ async fn a_card_runs_from_ask_to_answer() {
             reason: None,
             persist_scope: None,
             standing_deny: None,
+            covered_by: None,
         },
     )
     .await;
@@ -547,6 +549,7 @@ async fn a_cards_wait_ends_at_the_next_real_request() {
             summary: "Run a command".to_string(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
     )
     .await;
@@ -559,6 +562,7 @@ async fn a_cards_wait_ends_at_the_next_real_request() {
             reason: Some(crate::engine::agent_permission::SESSION_ENDED_REASON.to_string()),
             persist_scope: None,
             standing_deny: None,
+            covered_by: None,
         },
     )
     .await;
@@ -578,6 +582,7 @@ async fn a_cards_wait_ends_at_the_next_real_request() {
             summary: "Run the tests".to_string(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
     )
     .await;
@@ -590,6 +595,7 @@ async fn a_cards_wait_ends_at_the_next_real_request() {
             reason: None,
             persist_scope: None,
             standing_deny: None,
+            covered_by: None,
         },
     )
     .await;

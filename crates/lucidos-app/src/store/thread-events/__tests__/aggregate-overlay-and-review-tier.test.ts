@@ -25,6 +25,13 @@ function freshThread() {
 }
 
 describe('the aggregate overlay reports only shape changes', () => {
+  it('publishes the first reply for Archive eligibility and rejects an older aggregate', () => {
+    const { meta } = freshThread();
+    applyAggregateToMeta(meta, aggregate(1, { hasResponse: false }));
+    expect(applyAggregateToMeta(meta, aggregate(2))).toBe(true);
+    expect(applyAggregateToMeta(meta, aggregate(1, { hasResponse: false }))).toBe(false);
+    expect(meta).toMatchObject({ hasResponse: true });
+  });
   it('a message-count and activity tick overlays the meta but reports no change', () => {
     const thread = freshThread();
     expect(thread.meta.summaryVersion).toBe(UNVERSIONED);

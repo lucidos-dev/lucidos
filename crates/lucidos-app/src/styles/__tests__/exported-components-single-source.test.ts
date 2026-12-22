@@ -1,116 +1,87 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import postcss, { type Root } from 'postcss';
-// @ts-expect-error: Node APIs available at runtime via Vitest, no @types/node in project
-import { readFileSync } from 'node:fs';
-// @ts-expect-error: same
-import { fileURLToPath } from 'node:url';
-// @ts-expect-error: same
-import { dirname, resolve } from 'node:path';
+import { cssRules, ENGINE_SERVED_CSS, REPO_ROOT, selectorList, styleSheetPaths } from './css-rule-helpers';
 
-import { cssRules, rulesTargeting, styleSheetPaths } from './css-rule-helpers';
-
-const here: string = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT: string = resolve(here, '../../../../..');
-const STYLES_DIR: string = resolve(here, '..');
-const SHARED_CSS: string = resolve(STYLES_DIR, 'global/shared-components.css');
-const HOST_TOKENS_CSS: string = resolve(STYLES_DIR, 'global/base.css');
-const IFRAME_CSS: string = resolve(REPO_ROOT, 'crates/lucidos-api/src/api/sdk_iframe.css');
-
-const EXPORTED: string[] = [
-  'toggle-switch',
-  'toggle-slider',
-  'mini-spinner',
-  'pill-bar',
-  'pill-bar-btn',
-  'label-success',
-  'label-warning',
-  'label-error',
-  'label-neutral',
-  'dropdown-trigger',
-  'dropdown-chevron',
-  'dropdown-placeholder',
-  'dropdown-option',
+const { readFileSync } = await vi.importActual<{ readFileSync(path: string, encoding: 'utf8'): string }>('node:fs');
+const app = 'crates/lucidos-app/src';
+const frame = ENGINE_SERVED_CSS[0];
+const exported = [
+  `${app}/styles/global/shared-components.css`,
+  `${app}/styles/global/surface.css`,
+  `${app}/styles/global/text-input.css`,
 ];
-
-const read = (path: string): string => readFileSync(path, 'utf-8');
+const read = (path: string): string => readFileSync(`${REPO_ROOT}/${path}`, 'utf8');
 const parse = (path: string): Root => postcss.parse(read(path), { from: path });
+const shared = exported.map(parse);
 
-function baseRules(css: string, className: string): string[] {
-  return cssRules(css)
-    .filter(rule => rule.atRules === ''
-      && postcss.list.comma(rule.selector).some(one => one.trim() === `.${className}`))
-    .map(rule => rule.selector);
+function baseClasses(selector: string): string[] {
+  return selectorList(selector).flatMap(one => {
+    const match = /^(?:\.(?<bare>[\w-]+)|:where\(\.(?<wrapped>[\w-]+)\))$/.exec(one);
+    return match ? [match.groups!.bare ?? match.groups!.wrapped] : [];
+  });
 }
 
 function keyframes(root: Root, name: string): number {
   let count = 0;
-  root.walkAtRules('keyframes', at => {
-    if (at.params === name) count++;
-  });
+  root.walkAtRules('keyframes', at => { if (at.params === name) count++; });
   return count;
 }
 
-function declaredTokens(root: Root): Set<string> {
+function declaredTokens(roots: Root[]): Set<string> {
   const names = new Set<string>();
-  root.walkDecls(decl => {
-    if (decl.prop.startsWith('--')) names.add(decl.prop);
-  });
+  for (const root of roots) {
+    root.walkDecls(decl => { if (decl.prop.startsWith('--')) names.add(decl.prop); });
+    root.walkAtRules('property', at => { names.add(at.params); });
+  }
   return names;
 }
 
-const otherSheets = (): string[] =>
-  [...styleSheetPaths(resolve(STYLES_DIR, '..')), IFRAME_CSS].filter(p => p !== SHARED_CSS);
+const otherSheets = () => [...new Set([
+  ...styleSheetPaths(`${REPO_ROOT}/${app}`).map(path => path.slice(REPO_ROOT.length + 1)),
+  ...ENGINE_SERVED_CSS,
+])].filter(path => !exported.includes(path));
 
-describe('the host components apps get come from one stylesheet', () => {
-  it.each(EXPORTED)('defines .%s in shared-components.css', className => {
-    expect(baseRules(read(SHARED_CSS), className)).not.toEqual([]);
-  });
-
-  it('defines none of them a second time anywhere else', () => {
+describe('the components apps get are authored in the shared sheets', () => {
+  it('never gives a shared class a second base rule in a host or frame-only sheet', () => {
+    const owners = new Map(exported.slice(0, 2).flatMap(path => cssRules(read(path))
+      .filter(rule => !rule.atRules)
+      .flatMap(rule => baseClasses(rule.selector).map(name => [name, path] as const))));
+    owners.set('text-input', exported[2]);
+    expect(owners.has('surface')).toBe(true);
+    expect(owners.has('disclosure-body')).toBe(true);
     const copies: string[] = [];
-    for (const path of otherSheets()) {
-      const css = read(path);
-      for (const className of EXPORTED) {
-        for (const selector of baseRules(css, className)) {
-          copies.push(`${path.split('/crates/')[1]}: ${selector}`);
-        }
+    for (const path of [...exported, ...otherSheets()]) {
+      for (const rule of cssRules(read(path))) {
+        if (rule.atRules || !baseClasses(rule.selector).some(name => owners.has(name) && owners.get(name) !== path)) continue;
+        if (path === frame && rule.selector === '.list-row-info' && rule.props.size === 1
+          && rule.props.get('font-size') === 'var(--font-size-md)') continue;
+        if (path === ENGINE_SERVED_CSS[2] && [...rule.props.values()].every(value =>
+          value.startsWith('var(--part-app-control-'))) continue;
+        copies.push(`${path}: ${rule.selector}`);
       }
     }
-    expect(
-      copies,
-      'A base rule outside shared-components.css reaches the host alone, so apps '
-      + 'draw a different component. Edit the shared rule instead.',
-    ).toEqual([]);
+    expect(copies).toEqual([]);
   });
 
   it('declares the spinner keyframes once, beside the spinner', () => {
-    expect(keyframes(parse(SHARED_CSS), 'spin')).toBe(1);
-    for (const path of otherSheets()) {
+    expect(keyframes(shared[0], 'spin')).toBe(1);
+    for (const path of [...exported.slice(1), ...otherSheets()]) {
       expect(keyframes(parse(path), 'spin'), `${path} declares @keyframes spin again`).toBe(0);
     }
   });
 
   it('reads only tokens that resolve in the host AND in an app frame', () => {
-    const host = declaredTokens(parse(HOST_TOKENS_CSS));
-    const iframe = declaredTokens(parse(IFRAME_CSS));
-    const shared = read(SHARED_CSS);
-    const ownTokens = declaredTokens(parse(SHARED_CSS));
-    const unresolved: string[] = [];
-    for (const className of EXPORTED) {
-      for (const rule of rulesTargeting(shared, className)) {
-        for (const value of rule.props.values()) {
-          for (const [, name, comma] of value.matchAll(/var\(\s*(--[\w-]+)\s*(,)?/g)) {
-            if (comma || ownTokens.has(name)) continue;
-            if (!host.has(name)) unresolved.push(`${name} (base.css) in ${rule.selector}`);
-            if (!iframe.has(name)) unresolved.push(`${name} (sdk_iframe.css) in ${rule.selector}`);
-          }
-        }
+    const host = declaredTokens([parse(`${app}/styles/global/base.css`)]);
+    const iframe = declaredTokens([parse(frame)]);
+    const ownTokens = declaredTokens(shared);
+    const unresolved = new Set<string>();
+    for (const root of shared) root.walkDecls(decl => {
+      for (const [, name, comma] of decl.value.matchAll(/var\(\s*(--[\w-]+)\s*(,)?/g)) {
+        if (comma || ownTokens.has(name)) continue;
+        if (!host.has(name)) unresolved.add(`${name} (base.css) in ${decl.parent?.toString().split('{')[0].trim()}`);
+        if (!iframe.has(name)) unresolved.add(`${name} (sdk_iframe.css) in ${decl.parent?.toString().split('{')[0].trim()}`);
       }
-    }
-    expect(
-      unresolved,
-      "An app frame never loads base.css. Mirror the token into the engine's "
-      + 'sdk_iframe.css, or give the read a var() fallback.',
-    ).toEqual([]);
+    });
+    expect([...unresolved], 'Define the token on both surfaces or provide an explicit fallback.').toEqual([]);
   });
 });

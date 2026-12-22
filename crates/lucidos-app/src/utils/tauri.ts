@@ -170,6 +170,10 @@ export function previousDeviceId(workspace: string): Promise<string | null> {
   return invoke<string | null>('previous_device_id', { workspace });
 }
 
+export function rememberDesktopPairing(deviceId: string, renewalToken: string): Promise<void> {
+  return invoke<void>('remember_desktop_pairing', { deviceId, renewalToken });
+}
+
 export function rememberDeviceId(workspace: string, id: string): Promise<void> {
   return invoke<void>('remember_device_id', { workspace, id });
 }

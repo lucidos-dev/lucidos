@@ -40,6 +40,133 @@ fn rows_with_title_prefix<'a>(
         .collect()
 }
 
+async fn drawer_response(focused: uuid::Uuid, encoding: &str) -> serde_json::Value {
+    use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder};
+    use tokio::io::AsyncReadExt;
+
+    let response = http_client()
+        .get(format!("{}/api/v1/threads?focused={focused}", base_url()))
+        .header("accept-encoding", encoding)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-encoding")
+            .map(|h| h.to_str().unwrap()),
+        (encoding != "identity").then_some(encoding)
+    );
+    let bytes = response.bytes().await.unwrap();
+    let mut decoded = Vec::new();
+    match encoding {
+        "gzip" => GzipDecoder::new(&bytes[..])
+            .read_to_end(&mut decoded)
+            .await
+            .unwrap(),
+        "br" => BrotliDecoder::new(&bytes[..])
+            .read_to_end(&mut decoded)
+            .await
+            .unwrap(),
+        "identity" => return serde_json::from_slice(&bytes).unwrap(),
+        _ => unreachable!(),
+    };
+    serde_json::from_slice(&decoded).unwrap()
+}
+
+#[tokio::test]
+async fn drawer_keeps_unarchived_threads_and_pages_archive_across_encodings() {
+    let pool = sqlx::PgPool::connect(&db_url()).await.unwrap();
+    let marker = unique_marker("drawer");
+    let mut ids: Vec<_> = (0..1604).map(|_| uuid::Uuid::new_v4()).collect();
+    // The rows on either side of the Archive boundary share a creation time.
+    ids[1599..1601].sort_unstable_by(|a, b| b.cmp(a));
+    // Separate the Archive key from activity so this fixture cannot crowd out the shared flat list.
+    sqlx::query(
+        "INSERT INTO thread_summaries (thread_id, title, source, state, status, archive_state,
+            has_response, is_saved, created_at, last_activity, last_user_action, message_count,
+            total_children_count, parent_thread_id, hold, compose_text)
+         SELECT id, $2 || i::text, 'chat', CASE WHEN i = 1604 THEN 'composing' ELSE 'active' END,
+            'idle', CASE WHEN i BETWEEN 1101 AND 1603 THEN 'archived' ELSE 'inbox' END,
+            i <> 1604, i = 1, stamp + CASE WHEN i = 1601 THEN interval '2 days 1 minute' ELSE interval '2 days' END,
+            stamp, stamp, 1, CASE WHEN i = 1 THEN 2 ELSE 0 END,
+            CASE WHEN i IN (1601, 1602) THEN ($1::uuid[])[1] END,
+            CASE WHEN i = 2 THEN jsonb_build_object('reason', 'fixture', 'root_thread_id', id,
+                'placed_at', '2026-01-01T00:00:00Z') END,
+            CASE WHEN i = 1604 THEN 'Draft' ELSE '' END
+         FROM (SELECT id, i, now() - i * interval '1 minute' AS stamp
+               FROM unnest($1::uuid[]) WITH ORDINALITY AS rows(id, i)) seeded",
+    )
+    .bind(&ids)
+    .bind(&marker)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let plain = drawer_response(ids[1602], "identity").await;
+    let included = drawer_response(ids[1603], "identity").await;
+    let gzip = drawer_response(ids[1602], "gzip").await;
+    let br = drawer_response(ids[1602], "br").await;
+    let base_rows = rows_with_title_prefix(&plain["archive"], &marker);
+    let floor = base_rows.last().unwrap();
+    let older: serde_json::Value = http_client()
+        .get(format!("{}/api/v1/threads/older", base_url()))
+        .query(&[
+            ("before", floor["created_at"].as_str().unwrap()),
+            ("before_id", floor["thread_id"].as_str().unwrap()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM thread_summaries WHERE thread_id = ANY($1)")
+        .bind(&ids)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert!(included.get("focused_thread").is_none());
+    assert_eq!(plain["focused_thread"]["thread_id"], ids[1602].to_string());
+    assert!(plain["archive_count"].as_i64().unwrap() >= 503);
+    assert_eq!(base_rows.len(), 1600);
+    assert!(base_rows[1]["hold"].is_object());
+    for (row, id) in base_rows.iter().zip(&ids[..1600]) {
+        assert_eq!(row["thread_id"], id.to_string());
+        assert_eq!(row["has_response"], true);
+    }
+    let continuation = rows_with_title_prefix(&older["threads"], &marker);
+    assert_eq!(continuation.len(), 3);
+    assert_eq!(continuation[0]["created_at"], floor["created_at"]);
+    for (row, id) in continuation.iter().zip(&ids[1600..1603]) {
+        assert_eq!(row["thread_id"], id.to_string());
+    }
+    for (key, expected) in [
+        ("saved", &ids[..1]),
+        ("family_threads", &ids[1600..1602]),
+        ("composing", &ids[1603..]),
+    ] {
+        let rows = rows_with_title_prefix(&plain[key], &marker);
+        assert_eq!(rows.len(), expected.len());
+        for (row, id) in rows.iter().zip(expected) {
+            assert_eq!(row["thread_id"], id.to_string());
+        }
+    }
+    for compressed in [&gzip, &br] {
+        assert_eq!(compressed["focused_thread"], plain["focused_thread"]);
+        for key in ["archive", "saved", "composing", "family_threads"] {
+            assert_eq!(
+                rows_with_title_prefix(&compressed[key], &marker),
+                rows_with_title_prefix(&plain[key], &marker)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn list_returns_seeded_threads_with_full_shape() {
     let client = http_client();

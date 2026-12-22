@@ -1193,7 +1193,7 @@ html[data-theme-mode="light"] .pane-header {
 
 .app-header .icon-btn:focus-visible,
 .app-header .panel-url-input {
-    --focus-ring: 0 0 0 0.1875rem color-mix(in srgb, var(--header-fg) 55%, transparent);
+    --focus-ring: 0 0 0 round(nearest, 0.1875rem, 1px) color-mix(in srgb, var(--header-fg) 55%, transparent);
 }
 
 .app-header .icon-btn[aria-disabled="true"] {
@@ -1224,7 +1224,7 @@ html[data-theme-mode="light"] .pane-header {
 }
 
 :root:not([data-dashboard-rail]) .dashboard-rail-toggle-slot .icon-btn:focus-visible {
-    --focus-ring: 0 0 0 0.1875rem color-mix(in srgb, var(--header-fg) 55%, transparent);
+    --focus-ring: 0 0 0 round(nearest, 0.1875rem, 1px) color-mix(in srgb, var(--header-fg) 55%, transparent);
 }
 
 @media (hover: hover) {

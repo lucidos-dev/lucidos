@@ -231,15 +231,11 @@ The CLI reads `$LUCIDOS_WORKSPACE`, `$LUCIDOS_THREAD_ID`, `$LUCIDOS_EVENT_ID`, a
 
 #### `--integrated`: fold a follow-up of your own work into your branch
 
-When you spawn a child whose Lucidos-source branch you will merge instead of landing as its own change, make it an *integrated sub-thread*: `--relation child --integrated` plus a coding-agent flag. The child runs the fast tier of `/harden` and proposes nothing. So the follow-ups land with your work as one change, not one Apply each. When its report arrives it names the child's branch: merge it with `git merge <branch>`, then run `/harden` once over the merged work. Your run reviews only what no child's run reviewed, and runs every suite.
+When you will merge a Lucidos-source child's work into your branch, use `--relation child --integrated` with a coding-agent flag. Name the targeted checks in its brief. The child uses the integration entry in `/harden` and proposes nothing. Its report names the exact checked commit: merge it with `git merge <head_sha>`. The thread landing the change reviews and hardens the combined diff after it integrates every intended slice.
 
 Leave a child independent when its work should land on its own, or when it is not Lucidos source. Never brief an independent child to skip `/harden`. Unhardened work stays unproposed and surfaces in Blocked until it runs `/harden`.
 
-An integrated sub-thread reports ordinary decisions and options to its parent.
-It runs `lucidos wake-parent yes` before ending the turn. If you receive one
-of these reports, reply by messaging the child. Ask the owner from your own
-thread if the decision needs their input. Prepared permission requests still go
-to the owner.
+An integrated sub-thread in a waking mode runs `lucidos wake-parent yes --decision` before ending the turn with the choice and options. It hands up no commit. Reply by messaging the child, or ask the owner from your own thread if the choice needs their input. Prepared permission requests still go to the owner.
 
 For a new plan, bring the child's committed plan revision into your branch
 and obtain implementation approval there. Tell the child to rerun

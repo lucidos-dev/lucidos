@@ -1140,7 +1140,7 @@
     width: 100%;
     padding: 0.625rem 0.75rem;
     background: var(--bg-secondary);
-    border-radius: calc(var(--radius-control) * 0.5);
+    border-radius: calc(var(--radius-control) * 0.75);
     font-size: var(--font-size-md);
     color: var(--text-primary);
 }

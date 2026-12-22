@@ -23,53 +23,35 @@ describe('ApprovalOobModal', () => {
     resetApprovalKeyForTest();
   });
 
-  it('renders passkey recovery options with primary action last and wires callbacks', () => {
-    const retryWebAuthn = vi.fn();
-    const useOobCode = vi.fn();
+  it('renders passkey recovery options with Close primary and wires callbacks', () => {
+    const useCode = vi.fn();
+    const useSessionCode = vi.fn();
     const cancel = vi.fn();
     approvalPrompt.value = {
-      kind: 'webauthn',
-      mode: 'enroll',
+      kind: 'pair-again',
       errorMessage: 'Passkey setup did not complete.',
       busy: false,
-      retryWebAuthn,
-      useOobCode,
+      useCode,
+      useSessionCode,
       cancel,
     };
 
     render(<ApprovalOobModal />, host);
 
-    expect(host.textContent).toContain('Set up passkey (step 1 of 2)');
-    expect(host.textContent).toContain('Create a passkey on this device.');
-    expect(host.textContent).toContain(
-      'Then confirm a one-time code on the host or another confirmed device.',
-    );
-    const errorEl = host.querySelector('[data-role="approval-webauthn-error"]');
-    expect(errorEl?.textContent).toBe('Passkey setup did not complete.');
-
-    const buttons = Array.from(host.querySelectorAll('.surface-foot button'));
-    expect(buttons.map((b) => b.textContent?.trim())).toEqual([
-      'Cancel',
-      'Use confirmation code',
-      'Set up passkey',
-    ]);
-
-    expect(host.querySelector('[data-role="approval-webauthn-reenroll"]')).toBeNull();
-
-    (host.querySelector('[data-role="approval-webauthn-continue"]') as HTMLButtonElement).click();
-    (host.querySelector('[data-role="approval-webauthn-oob"]') as HTMLButtonElement).click();
-    (host.querySelector('[data-role="approval-webauthn-cancel"]') as HTMLButtonElement).click();
-
-    expect(retryWebAuthn).toHaveBeenCalledTimes(1);
-    expect(useOobCode).toHaveBeenCalledTimes(1);
-    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("This device can't approve yet");
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe('Passkey setup did not complete.');
+    const buttons = [...host.querySelectorAll<HTMLButtonElement>('.surface-foot button')];
+    expect(buttons.map(button => button.textContent)).toEqual(['Use a code', 'Use a session code', 'Close']);
+    buttons.forEach(button => button.click());
+    expect(useCode).toHaveBeenCalledOnce();
+    expect(useSessionCode).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it('renders the passkey re-enrollment link in assert mode inside the dialog body', () => {
     const reEnrollPasskey = vi.fn();
     approvalPrompt.value = {
       kind: 'webauthn',
-      mode: 'assert',
       errorMessage: 'Passkey verification did not complete.',
       busy: false,
       retryWebAuthn: vi.fn(),
@@ -101,7 +83,6 @@ describe('ApprovalOobModal', () => {
     const cancel = vi.fn();
     approvalPrompt.value = {
       kind: 'webauthn',
-      mode: 'assert',
       errorMessage: null,
       busy: true,
       retryWebAuthn: vi.fn(),

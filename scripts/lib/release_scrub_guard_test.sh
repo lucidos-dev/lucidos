@@ -238,13 +238,41 @@ else
   fail "an unprovable hit line was dropped (got: '${out:-}')"
 fi
 
-# Splitting a line into occurrences means feeding them to a second grep, and a
-# grep that stops early (`-q`) closes that pipe while printf is still writing.
-# Past the pipe buffer printf then dies of SIGPIPE, which `pipefail` — the
-# release scripts' shell — reports as 141, and a status-checking filter reads
-# that as a failed scan and refuses a releasable tree. The trigger is a REAL
-# home path early on a very long line, since that is what makes the grep exit
-# before EOF.
+echo "test: regex escapes and the start-of-line anchor survive occurrence filtering"
+homedir_cases='/Users/me/Users/x2
+ … /Users/... /home/me.x@example.com
+  /Users/xyz
+ /home/me-x@example-com
+ /Users/me@/Users/x2
+ /Users/me /Users/x2'
+homedir_hits='  /Users/xyz
+ /home/me-x@example-com
+ /Users/me@/Users/x2
+ /Users/me /Users/x2'
+if out="$(_private_data_homepath_allow_filter "$homedir_cases")" && [ "$out" = "$homedir_hits" ]; then
+  pass "only unapproved occurrences survive, with their original spacing"
+else
+  fail "the home-path occurrence rules changed: $out"
+fi
+
+echo "test: a home-path evaluator failure aborts the scan without a partial hit list"
+if out="$(
+  awk() {
+    if [ -n "${PRIVATE_DATA_HOMEPATH_ALLOW_RE:-}" ] && [ "$#" -eq 1 ]; then
+      printf '%s\n' 'partial result'
+      return 2
+    fi
+    command awk "$@"
+  }
+  private_data_grep_tree "$TREE" "$REPO" 2>/dev/null
+)"; then
+  fail "the scan succeeded after the home-path evaluator failed"
+elif [ -n "$out" ]; then
+  fail "the scan emitted a partial hit list: $out"
+else
+  pass "a failed home-path evaluator aborts the scan"
+fi
+
 echo "test: a hit line longer than the pipe buffer does not abort the filter"
 # shellcheck disable=SC2183 # no args on purpose: %.0s repeats a constant
 LONG_LINE="sometree:some/file.json:1: /Users/bergstrom/x$(printf ' /Users/me/x%.0s' $(seq 1 8000))"

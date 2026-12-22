@@ -40,7 +40,9 @@ class Freshness(unittest.TestCase):
     cp "$1/fragments.json" "$2/.codegen/knowhow-blocks.json"
 }
 codegen_fingerprint() { echo fp; }
+codegen_step_fingerprint() { echo fp; }
 codegen_cached() { [ -d "$1/cache/$2" ] && echo "$1/cache/$2"; }
+codegen_step_cached() { [ -d "$1/cache/$3" ] && echo "$1/cache/$3"; }
 CODEGEN_BLOCKS=.codegen/knowhow-blocks.json
 """)
         subprocess.run(['git', 'add', '.'], cwd=self.root, check=True)

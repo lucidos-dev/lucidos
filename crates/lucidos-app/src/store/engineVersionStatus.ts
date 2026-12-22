@@ -15,8 +15,11 @@ export function subscribeEngineVersionStatus(
     const version = engineVersionStatusVersion.value;
     const dismissed = dismissal();
     if (!ready()) return;
-    if (observedReady && version === observedVersion && dismissed === observedDismissal) return;
-    observedReady = true;
+    if (!observedReady) {
+      observedReady = true;
+      observedDismissal = dismissed;
+    }
+    if (version === observedVersion && dismissed === observedDismissal) return;
     observedVersion = version;
     observedDismissal = dismissed;
     untracked(refresh);

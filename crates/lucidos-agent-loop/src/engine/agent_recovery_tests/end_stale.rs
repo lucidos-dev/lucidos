@@ -461,6 +461,7 @@ mod a_stale_recovery_keeps_withheld_work_visible {
                     summary: "git status".into(),
                     auto_resolved: false,
                     grant_offer: None,
+                    judge_failure: None,
                 },
                 meta: EventMeta::NONE,
             })
@@ -534,6 +535,7 @@ mod a_stale_recovery_keeps_withheld_work_visible {
                     summary: "git status".into(),
                     auto_resolved: false,
                     grant_offer: None,
+                    judge_failure: None,
                 },
                 meta: EventMeta::NONE,
             })
@@ -609,6 +611,7 @@ mod a_stale_recovery_keeps_withheld_work_visible {
                     summary: "git status".into(),
                     auto_resolved: false,
                     grant_offer: None,
+                    judge_failure: None,
                 },
                 meta: EventMeta::NONE,
             })
@@ -680,6 +683,7 @@ mod a_stale_recovery_keeps_withheld_work_visible {
         };
         for event in [
             ThreadEvent::ProposalWithheld {
+                head_sha: None,
                 hook_refusal: None,
                 agent_returns: false,
                 branch_name: branch.into(),
@@ -936,29 +940,41 @@ mod recovery_pass_shape {
     }
 
     #[test]
-    fn review_threads_interrupted_by_user_switch_are_enqueued_for_auto_resume() {
+    fn coding_agent_threads_interrupted_by_user_switch_are_enqueued_for_auto_resume() {
         let body = squash(&recover_body());
         assert!(
             body.contains(&squash(
-                "for thread_id in review_switch_resume_candidates(self.pool()).await {"
+                "for thread_id in coding_agent_switch_resume_candidates(self.pool()).await {"
             )),
-            "recover_orphaned_worktrees must scan review_switch_resume_candidates"
+            "recover_orphaned_worktrees must scan coding_agent_switch_resume_candidates"
         );
-        let review_loop = body
+        let switch_loop = body
             .find(&squash(
-                "for thread_id in review_switch_resume_candidates(self.pool()).await {",
+                "for thread_id in coding_agent_switch_resume_candidates(self.pool()).await {",
             ))
-            .expect("review loop");
-        let slice = &body[review_loop..];
+            .expect("coding-agent switch loop");
+        let slice = &body[switch_loop..];
+        assert!(
+            slice.contains(&squash(
+                "thread_has_unanswered_question(self.pool(), thread_id).await"
+            )),
+            "coding-agent switch auto-resume must preserve parked questions"
+        );
+        assert!(
+            slice.contains(&squash(
+                "thread_has_unactuated_start_approval(self.pool(), thread_id).await"
+            )),
+            "coding-agent switch auto-resume must preserve parked start approvals"
+        );
         assert!(
             slice.contains(&squash(
                 "crate::core::store::thread_hold::may_start_turn(self.pool(), thread_id).await"
             )),
-            "review auto-resume must respect thread holds"
+            "coding-agent switch auto-resume must respect thread holds"
         );
         assert!(
             slice.contains("self.enqueue_switch_resume(thread_id);"),
-            "review auto-resume must enqueue the switch resume"
+            "coding-agent switch auto-resume must enqueue the switch resume"
         );
     }
 }

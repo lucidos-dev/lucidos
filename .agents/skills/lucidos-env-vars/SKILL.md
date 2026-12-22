@@ -85,7 +85,7 @@ tool unreachable.
   launch mode boots without a provider. Health reports `llm_configured: false`,
   and chat points to Settings → Providers. Provider configuration
   takes effect live. Older launchers may still set this variable.
-- `LUCIDOS_MODEL` — LLM model (default `claude-opus-5-5@default`). `[1m]` = 1M context. `gpt-*` = OpenAI.
+- `LUCIDOS_MODEL` — LLM model (default `claude-opus-5-6@default`). `[1m]` = 1M context. `gpt-*` = OpenAI.
 - `VERTEX_PROJECT_ID` / `VERTEX_REGION` configure Vertex AI.
   Project resolution tries the environment, then ADC and gcloud config files,
   then the `gcloud config` subprocess. The engine checks

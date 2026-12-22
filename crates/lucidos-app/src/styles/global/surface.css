@@ -23,11 +23,11 @@
 
 .surface-pane-centred {
     --pane-centre-edge: calc((100vw - 100%) / 2 - min(1rem, (100vw - 100%) / 2));
-    translate: clamp(
+    translate: round(nearest, clamp(
         calc(-1 * var(--pane-centre-edge)),
         calc(var(--pane-centre-x, 50vw) - 50vw),
         var(--pane-centre-edge)
-    ) 0;
+    ), 1px) 0;
 }
 
 .surface-raised {
@@ -154,10 +154,4 @@
 .surface-head + .surface-body {
     padding-top: var(--focus-ring-width);
     margin-top: calc(-1 * var(--focus-ring-width));
-}
-
-.surface .action-btn {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
 }

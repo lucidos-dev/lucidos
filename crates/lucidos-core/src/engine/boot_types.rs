@@ -166,10 +166,60 @@ impl PendingCommits {
     }
 }
 
+/// The shared build-watch's state, read alike by every device and every engine
+/// on the checkout. Absent from the version status while the watcher runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct FrontendBuildWatchStopped {
-    pub since_ms: i64,
-    pub cause: Option<String>,
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum FrontendBuildWatch {
+    Stopped {
+        notice_id: String,
+        since_ms: i64,
+        cause: Option<String>,
+        acknowledged: bool,
+    },
+    Restarting {
+        restart_id: String,
+        deadline_ms: i64,
+    },
+    FirstBuildFailed {
+        notice_id: String,
+        restart_id: String,
+        acknowledged: bool,
+    },
+    RestartFailed {
+        notice_id: String,
+        restart_id: String,
+        reason: String,
+        acknowledged: bool,
+    },
+}
+
+impl FrontendBuildWatch {
+    /// The notice OK dismisses, for every state that shows one.
+    pub fn notice_id(&self) -> Option<&str> {
+        match self {
+            Self::Stopped { notice_id, .. }
+            | Self::FirstBuildFailed { notice_id, .. }
+            | Self::RestartFailed { notice_id, .. } => Some(notice_id),
+            Self::Restarting { .. } => None,
+        }
+    }
+
+    pub fn acknowledge(&mut self) {
+        match self {
+            Self::Stopped { acknowledged, .. }
+            | Self::FirstBuildFailed { acknowledged, .. }
+            | Self::RestartFailed { acknowledged, .. } => *acknowledged = true,
+            Self::Restarting { .. } => {}
+        }
+    }
+}
+
+/// A build-watch restart that a request created or joined.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BuildWatchRestart {
+    pub restart_id: String,
+    pub deadline_ms: i64,
 }
 
 /// Wire shape of `GET /api/v1/engine/version-status`.
@@ -198,7 +248,7 @@ pub struct VersionStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frontend_refresh_elapsed_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub frontend_build_watch_stopped: Option<FrontendBuildWatchStopped>,
+    pub frontend_build_watch: Option<FrontendBuildWatch>,
 }
 
 #[derive(Clone, Debug, Serialize)]

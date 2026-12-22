@@ -14,10 +14,12 @@ beforeAll(() => ThreadOverflowItemsChunk.preload());
 
 vi.mock('../../../store/actions/thread-loading', () => ({
   loadThreadEvents: vi.fn(),
-  loadOlderThreads: vi.fn(),
-  reloadAfterFilterChange: vi.fn(),
-  filterChangedSinceLoad: () => false,
   ensureThreadInMap: vi.fn(),
+}));
+vi.mock('../../../store/archivePaging', async (original) => ({
+  ...await original<typeof import('../../../store/archivePaging')>(),
+  loadOlderThreads: vi.fn(),
+  filterChangedSinceLoad: () => false,
 }));
 
 let host: HTMLDivElement;

@@ -129,10 +129,10 @@ Work on a *coding-agent thread*'s branch that no pending *change* carries. Its r
 | `plan_changed` | The plan changed after approval. Restoring the approved text reuses the approval. |
 | `plan_awaiting_approval` | The plan is not approved yet. |
 | `outside_bound` | A security fix reaches past the files it named. |
-| `hardening_missing` | The latest commit has not been hardened. A branch that carries only implementation plans is never held for this. |
+| `hardening_missing` | The latest commit has not been hardened, or an *integrated sub-thread* has not recorded a usable checked commit. A branch that carries only implementation plans is never held for this. |
 | `turn_incomplete` | The turn did not finish: a Stop, a failure or an engine restart. |
 | `awaiting_landing` | The thread's change waits in the *landing lane*. The newer work is proposed once that change lands or its batch fails. |
-| `integrated_into_parent` | An *integrated sub-thread*'s hardened work. It is never proposed: its parent's agent merges the branch. If the parent's change lands without it, the work is set aside. |
+| `integrated_into_parent` | An *integrated sub-thread*'s checked work. It is not proposed here: its parent's agent merges the reported commit. If the parent's change lands without it, the work is set aside. |
 | `carried_by_successor` | The thread continued in a legacy *successor thread*, whose branch starts at this thread's last commit. It is never proposed here: the successor's change carries it. A *successor session* never sets it, since it stays in the same thread. |
 | `hook_refused` | An *event hook* refused the proposal. `EventHookRefused` records its reason. An open change the branch moved past is withdrawn, so Apply cannot merge the refused commits. The next turn end asks the hook again. |
 
@@ -141,7 +141,7 @@ No reason means no turn end withheld it. The thread is still running, waits on a
 ### Not ready
 The amber strip above the prompt box on a resting *coding-agent thread* that holds *unproposed work* with a reason. It shows where *Apply* would be, and says why there is none: "Not ready: needs a plan", "Not ready: plan awaits approval", "Not ready: outside its fix bound", "Not ready: not hardened" or "Not ready: the turn did not finish". A short hint follows, and a tap shows the full reason. It carries **Continue** for an unfinished turn, and **Harden** for work that is not hardened. Harden starts the hardening run, and when that run finishes, Lucidos proposes the change, or an *integrated sub-thread* hands it to its parent. It stays hidden while the agent still holds a queued message it has not read, since that message starts the next turn by itself.
 
-On an *integrated sub-thread* whose work is hardened, the strip reads "Integrated into" and the parent's title, with nothing to press: the parent's agent merges the branch, and the parent's change carries it to *Apply*.
+An *integrated sub-thread* hands up a checked commit instead of a hardened branch. Its strip names the parent, with nothing to press. The thread landing the combined work reviews and hardens it before *Apply*.
 
 A thread that continued in a *legacy successor thread* shows no strip,
 since that legacy successor's change carries the work. Its closing notice links

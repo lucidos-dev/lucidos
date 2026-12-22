@@ -3,6 +3,11 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 use crate::core::grants::GrantFile;
+use crate::engine::blocking_guard::run_blocking_guard;
+#[cfg(test)]
+use crate::engine::blocking_guard::{
+    BlockingTestHook, BlockingTestState, RuntimeTimerHandshake, BLOCKING_TEST_STATE,
+};
 use crate::engine::command_guard::{
     self, unwrap_shell_command, Catastrophe, CommandSite, JudgeInput, RiskLane, StaticVerdict,
     TrustedHeads,
@@ -13,6 +18,7 @@ use crate::engine::event_bus::BusEvent;
 use crate::engine::event_bus::EventBus;
 use crate::engine::permission::standing_deny;
 use crate::engine::permission::tool_grants::{self, AnsweredBy};
+use crate::engine::thread_events::permission::JudgeFailureInfo;
 use crate::engine::thread_events::{EventMeta, MessageOrigin, ThreadEvent};
 use crate::engine::thread_events::{GrantOffer, OfferWithheld};
 use crate::engine::trusted_repo_scripts::trusted_repo_scripts;
@@ -532,13 +538,87 @@ async fn judge_escalation_lane(
     ji: &JudgeInput,
     thread_id: Uuid,
     auto_answer: bool,
-) -> Result<JudgeVerdict, String> {
+) -> Result<JudgeVerdict, (String, Option<JudgeFailureInfo>)> {
     if !auto_answer {
-        return Err("auto-answer is off".to_string());
+        return Err(("auto-answer is off".to_string(), None));
     }
-    crate::engine::command_judge::judge_command(host, ji, thread_id)
-        .await
-        .map_err(|e| format!("the judge failed ({e})"))
+    let verdict = crate::engine::command_judge::judge_command(host, ji, thread_id).await;
+    match verdict.judge_failure {
+        Some(failure) => Err((
+            format!("the judge failed ({})", failure.reason),
+            Some(failure),
+        )),
+        None => Ok(verdict),
+    }
+}
+
+#[derive(Clone)]
+struct ToolPolicySnapshot {
+    canonical: CanonicalTool,
+    broad: bool,
+    markers: Vec<&'static str>,
+}
+
+impl ToolPolicySnapshot {
+    fn for_tool(registry: Option<&dyn GuardToolRegistry>, tool_name: &str) -> Self {
+        Self {
+            canonical: canonicalize_tool(registry, tool_name),
+            broad: allows_broad_grant(registry, tool_name),
+            markers: protected_path_markers(registry),
+        }
+    }
+}
+
+impl GuardToolRegistry for ToolPolicySnapshot {
+    fn canonicalize_tool_name(&self, _raw_tool: &str) -> CanonicalTool {
+        self.canonical
+    }
+
+    fn allows_broad_grant(&self, _tool_name: &str) -> bool {
+        self.broad
+    }
+
+    fn protected_path_markers(&self) -> Vec<&'static str> {
+        self.markers.clone()
+    }
+}
+
+fn blocking_guard_failure_reason(step: &str) -> String {
+    format!("Refused by the command guard: permission safety check failed ({step}).")
+}
+
+fn blocking_guard_failure_outcome(
+    thread_id: Uuid,
+    step: &str,
+    err: &tokio::task::JoinError,
+) -> PermissionPromptOutcome {
+    crate::log_legacy!(
+        "[AgentPermission] blocking guard step '{step}' failed for thread {thread_id}: {err}"
+    );
+    PermissionPromptOutcome {
+        allowed: false,
+        reason: Some(blocking_guard_failure_reason(step)),
+    }
+}
+
+/// What the escalation gate decided about one coding-agent command.
+#[derive(Debug)]
+enum AgentGate {
+    /// `judged_by` names the judge when a verdict, not a static rule, allowed it.
+    Allowed { judged_by: Option<String> },
+    /// The owner decides. `judge_failure` says why auto-answer could not.
+    Card {
+        judge_failure: Option<JudgeFailureInfo>,
+    },
+    /// A blocking guard task failed; fail closed with no allow or grant.
+    Refused { reason: String },
+}
+
+#[cfg(test)]
+impl AgentGate {
+    fn allowed(&self) -> bool {
+        matches!(self, Self::Allowed { .. })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,7 +633,7 @@ async fn guard_allows_command_with_paths(
     auto_answer: bool,
     trusted: &TrustedHeads,
     paths: &command_guard::SecretPaths,
-) -> bool {
+) -> AgentGate {
     let in_scope = match canonical {
         CanonicalTool::Command {
             auto_allow_safe_without_opt_in,
@@ -562,45 +642,101 @@ async fn guard_allows_command_with_paths(
         _ => false,
     };
     if !in_scope {
-        return false;
-    }
-    let (lane, why) =
-        match static_command_verdict_at_with_paths(canonical, input, trusted, root, paths) {
-            CommandStatic::Verdict(StaticVerdict::Settled(lane)) => {
-                (Some(lane), format!("static verdict {lane:?}"))
-            }
-            CommandStatic::Verdict(StaticVerdict::SettledIrreversible(category)) => (
-                Some(RiskLane::IrreversibleDanger),
-                format!("static verdict IrreversibleDanger ({category:?})"),
-            ),
-            CommandStatic::Verdict(StaticVerdict::NeedsJudge(ji)) if ji.fast_path_refused => (
-                None,
-                "a refused shape, so the judge was skipped".to_string(),
-            ),
-            CommandStatic::Verdict(StaticVerdict::NeedsJudge(ji)) => match host {
-                Some(host) => {
-                    match judge_escalation_lane(host, &ji, thread_id, auto_answer).await {
-                        Ok(v) => (
-                            Some(v.lane),
-                            format!("judge verdict {:?}: {}", v.lane, v.summary),
-                        ),
-                        Err(why) => (None, why),
-                    }
-                }
-                None => (None, "no judge handle".to_string()),
-            },
-            CommandStatic::NotACommand | CommandStatic::Unreadable => {
-                (None, "an unreadable command".to_string())
-            }
+        return AgentGate::Card {
+            judge_failure: None,
         };
+    }
+    let mut judge_failure = None;
+    let mut judged_by = None;
+    let static_verdict = {
+        let input = input.clone();
+        let trusted = trusted.clone();
+        let root = root.map(Path::to_path_buf);
+        let paths = paths.clone();
+        match run_blocking_guard(move || {
+            static_command_verdict_at_with_paths(
+                canonical,
+                &input,
+                &trusted,
+                root.as_deref(),
+                &paths,
+            )
+        })
+        .await
+        {
+            Ok(verdict) => verdict,
+            Err(err) => {
+                crate::log_legacy!(
+                    "[AgentPermission] blocking guard step 'static verdict' failed for thread {thread_id}: {err}"
+                );
+                return AgentGate::Refused {
+                    reason: blocking_guard_failure_reason("static verdict"),
+                };
+            }
+        }
+    };
+    let (lane, why) = match static_verdict {
+        CommandStatic::Verdict(StaticVerdict::Settled(lane)) => {
+            (Some(lane), format!("static verdict {lane:?}"))
+        }
+        CommandStatic::Verdict(StaticVerdict::SettledIrreversible(category)) => (
+            Some(RiskLane::IrreversibleDanger),
+            format!("static verdict IrreversibleDanger ({category:?})"),
+        ),
+        CommandStatic::Verdict(StaticVerdict::NeedsJudge(ji)) if ji.fast_path_refused => (
+            None,
+            "a refused shape, so the judge was skipped".to_string(),
+        ),
+        CommandStatic::Verdict(StaticVerdict::NeedsJudge(ji)) => match host {
+            Some(host) => match judge_escalation_lane(host, &ji, thread_id, auto_answer).await {
+                Ok(v) => {
+                    judged_by = v.judged_by.clone();
+                    (
+                        Some(v.lane),
+                        format!("judge verdict {:?}: {}", v.lane, v.summary),
+                    )
+                }
+                Err((why, failure)) => {
+                    judge_failure = failure;
+                    (None, why)
+                }
+            },
+            None => (None, "no judge handle".to_string()),
+        },
+        CommandStatic::NotACommand | CommandStatic::Unreadable => {
+            (None, "an unreadable command".to_string())
+        }
+    };
     let why = if !lane_allows_escalation(lane, auto_answer) {
         why
-    } else if command_privilege_escalation(canonical, input) {
-        "it runs as another user".to_string()
-    } else if destroys_from_request_cwd(canonical, input, workspace_path) {
-        "it destroys from a cwd outside the workspace".to_string()
     } else {
-        return true;
+        let input = input.clone();
+        let workspace_path = workspace_path.to_path_buf();
+        let post_check = match run_blocking_guard(move || {
+            if command_privilege_escalation(canonical, &input) {
+                Some("it runs as another user")
+            } else if destroys_from_request_cwd(canonical, &input, &workspace_path) {
+                Some("it destroys from a cwd outside the workspace")
+            } else {
+                None
+            }
+        })
+        .await
+        {
+            Ok(post_check) => post_check,
+            Err(err) => {
+                crate::log_legacy!(
+                    "[AgentPermission] blocking guard step 'post-lane check' failed for thread {thread_id}: {err}"
+                );
+                return AgentGate::Refused {
+                    reason: blocking_guard_failure_reason("post-lane check"),
+                };
+            }
+        };
+        match post_check {
+            Some(reason) => reason.to_string(),
+            None => return AgentGate::Allowed { judged_by },
+        }
     };
     crate::log_legacy!(
         "[AgentPermission] {} cards for thread {}: {}",
@@ -608,7 +744,56 @@ async fn guard_allows_command_with_paths(
         thread_id,
         why
     );
-    false
+    AgentGate::Card { judge_failure }
+}
+
+/// INVARIANT: The coding-agent card's own gate, kept for a judge change. It re-reads
+/// the auto-answer consent, so a consent turned off since leaves the card open.
+#[allow(clippy::too_many_arguments)]
+fn agent_judge_recheck(
+    tool_name: &str,
+    canonical: CanonicalTool,
+    input: &serde_json::Value,
+    workspace_path: &Path,
+    root: &Path,
+    thread_id: Uuid,
+    trusted: &TrustedHeads,
+    paths: &command_guard::SecretPaths,
+) -> crate::ports::guard::JudgeRecheck {
+    let tool_name = tool_name.to_string();
+    let input = input.clone();
+    let workspace_path = workspace_path.to_path_buf();
+    let root = root.to_path_buf();
+    let trusted = trusted.clone();
+    let paths = paths.clone();
+    std::sync::Arc::new(move |host| {
+        let tool_name = tool_name.clone();
+        let input = input.clone();
+        let workspace_path = workspace_path.clone();
+        let root = root.clone();
+        let trusted = trusted.clone();
+        let paths = paths.clone();
+        Box::pin(async move {
+            let auto_answer = coding_agent_auto_answer(host.pool()).await;
+            let gate = guard_allows_command_with_paths(
+                Some(host),
+                &tool_name,
+                canonical,
+                &input,
+                &workspace_path,
+                Some(&root),
+                thread_id,
+                auto_answer,
+                &trusted,
+                &paths,
+            )
+            .await;
+            match gate {
+                AgentGate::Allowed { judged_by } => judged_by,
+                AgentGate::Card { .. } | AgentGate::Refused { .. } => None,
+            }
+        })
+    })
 }
 
 /// INVARIANT: Whether this command request reaches for another user's rights.
@@ -734,6 +919,41 @@ fn persisted_allow_covers_at_with_paths(
         paths,
         bare_label_only_for_protected_write(canonical, persisted_name, &markers, input, allowed),
     )
+}
+
+/// The coding-agent card's own grant check, kept for a standing grant on
+/// another card. It runs both of the card's grant checks again.
+fn agent_recheck(
+    tool_name: &str,
+    input: &serde_json::Value,
+    trusted: TrustedHeads,
+    root: Option<&Path>,
+    paths: &command_guard::SecretPaths,
+) -> crate::ports::guard::GrantRecheck {
+    let tool_name = tool_name.to_string();
+    let input = input.clone();
+    let root = root.map(Path::to_path_buf);
+    let paths = paths.clone();
+    std::sync::Arc::new(move |granted, registry| {
+        let root = root.as_deref();
+        session_allow_covers_at_with_paths(
+            Some(registry),
+            &tool_name,
+            &input,
+            &trusted,
+            root,
+            |p| granted.thread.iter().any(|g| g == p),
+            &paths,
+        ) || persisted_allow_covers_at_with_paths(
+            Some(registry),
+            &tool_name,
+            &input,
+            &trusted,
+            root,
+            |p| granted.standing.iter().any(|g| g == p),
+            &paths,
+        )
+    })
 }
 
 fn bare_label_only_for_protected_write<'a>(
@@ -935,12 +1155,24 @@ pub async fn prompt_coding_agent_permission(
         Some(host) => host.session_execution_sandbox(thread_id).await,
         None => None,
     };
-    let paths = captured
-        .as_ref()
-        .map(|sandbox| command_guard::SecretPaths::for_sandbox(sandbox, workspace_path))
-        .unwrap_or_else(command_guard::SecretPaths::conservative);
+    let (paths, secret_read) = {
+        let workspace_path = workspace_path.to_path_buf();
+        let input = input.clone();
+        match run_blocking_guard(move || {
+            let paths = captured
+                .as_ref()
+                .map(|sandbox| command_guard::SecretPaths::for_sandbox(sandbox, &workspace_path))
+                .unwrap_or_else(command_guard::SecretPaths::conservative);
+            let secret_read = request_reads_secret_with_paths(canonical, &input, &paths);
+            (paths, secret_read)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => return blocking_guard_failure_outcome(thread_id, "secret paths", &err),
+        }
+    };
     let paths = &paths;
-    let secret_read = request_reads_secret_with_paths(canonical, &input, paths);
 
     // INVARIANT: Use the session's trusted worktree for the floor's exemption, while
     // retaining the request's cwd.
@@ -955,10 +1187,20 @@ pub async fn prompt_coding_agent_permission(
         } else {
             command.to_string()
         };
-        match command_guard::catastrophic_reason_for_command_at(
-            &command,
-            worktree_path.or(Some(workspace_path)),
-        ) {
+        let root = worktree_path
+            .or(Some(workspace_path))
+            .map(Path::to_path_buf);
+        let catastrophe = match run_blocking_guard(move || {
+            command_guard::catastrophic_reason_for_command_at(&command, root.as_deref())
+        })
+        .await
+        {
+            Ok(catastrophe) => catastrophe,
+            Err(err) => {
+                return blocking_guard_failure_outcome(thread_id, "catastrophic floor", &err);
+            }
+        };
+        match catastrophe {
             Some(Catastrophe::Proven(reason)) => {
                 let reason = format!("Refused by the command guard: {reason}");
                 record_permission_denial(
@@ -1023,10 +1265,25 @@ pub async fn prompt_coding_agent_permission(
             };
         }
     };
-    let offer = if review {
+    let mut judge = None;
+    let (offer, recheck) = if review {
         let side_effect_refusal = match coding_agent_command(canonical, &input) {
             CommandPayload::Known(cmd) => {
-                crate::engine::command_guard::review_side_effect_refusal(cmd)
+                let cmd = cmd.to_string();
+                match run_blocking_guard(move || {
+                    crate::engine::command_guard::review_side_effect_refusal(&cmd)
+                })
+                .await
+                {
+                    Ok(refusal) => refusal,
+                    Err(err) => {
+                        return blocking_guard_failure_outcome(
+                            thread_id,
+                            "review side-effect check",
+                            &err,
+                        );
+                    }
+                }
             }
             _ => None,
         };
@@ -1076,15 +1333,43 @@ pub async fn prompt_coding_agent_permission(
             reason: Some(reason.to_string()),
         };
     } else if unproven_floor {
-        GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
+        (
+            GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction),
+            None,
+        )
     } else if rules_unavailable {
-        GrantOffer::withheld(if secret_read {
-            OfferWithheld::StandingDenyUnavailableSecretRead
-        } else {
-            OfferWithheld::StandingDenyUnavailable
-        })
+        (
+            GrantOffer::withheld(if secret_read {
+                OfferWithheld::StandingDenyUnavailableSecretRead
+            } else {
+                OfferWithheld::StandingDenyUnavailable
+            }),
+            None,
+        )
     } else {
-        if worktree_write_auto_allowed_with_registry(registry, &tool_name, &input, worktree_path) {
+        let policy = ToolPolicySnapshot::for_tool(registry, &tool_name);
+        let worktree_auto_allowed = {
+            let policy = policy.clone();
+            let tool_name = tool_name.clone();
+            let input = input.clone();
+            let worktree_root = worktree_path.map(Path::to_path_buf);
+            match run_blocking_guard(move || {
+                worktree_write_auto_allowed_with_registry(
+                    Some(&policy),
+                    &tool_name,
+                    &input,
+                    worktree_root.as_deref(),
+                )
+            })
+            .await
+            {
+                Ok(allowed) => allowed,
+                Err(err) => {
+                    return blocking_guard_failure_outcome(thread_id, "worktree write check", &err);
+                }
+            }
+        };
+        if worktree_auto_allowed {
             return PermissionPromptOutcome {
                 allowed: true,
                 reason: Some(WORKTREE_WRITE_ALLOW_REASON.to_string()),
@@ -1096,37 +1381,57 @@ pub async fn prompt_coding_agent_permission(
         let granted =
             tool_grants::granted_lines(event_bus, GrantFile::CodingAgentTools, Some(thread_id))
                 .await;
-        if session_allow_covers_at_with_paths(
-            registry,
-            &tool_name,
-            &input,
-            &trusted,
-            worktree_path.or(Some(workspace_path)),
-            |p| granted.thread.iter().any(|g| g == p),
-            paths,
-        ) {
+        let granted_reason = {
+            let policy = policy.clone();
+            let tool_name = tool_name.clone();
+            let input = input.clone();
+            let trusted = trusted.clone();
+            let root = worktree_path
+                .or(Some(workspace_path))
+                .map(Path::to_path_buf);
+            let paths = paths.clone();
+            match run_blocking_guard(move || {
+                if session_allow_covers_at_with_paths(
+                    Some(&policy),
+                    &tool_name,
+                    &input,
+                    &trusted,
+                    root.as_deref(),
+                    |p| granted.thread.iter().any(|g| g == p),
+                    &paths,
+                ) {
+                    Some(SESSION_ALLOW_REASON)
+                } else if persisted_allow_covers_at_with_paths(
+                    Some(&policy),
+                    &tool_name,
+                    &input,
+                    &trusted,
+                    root.as_deref(),
+                    |p| granted.standing.iter().any(|g| g == p),
+                    &paths,
+                ) {
+                    Some(PERSISTED_ALLOW_REASON)
+                } else {
+                    None
+                }
+            })
+            .await
+            {
+                Ok(reason) => reason,
+                Err(err) => {
+                    return blocking_guard_failure_outcome(thread_id, "grant pre-check", &err);
+                }
+            }
+        };
+        if let Some(reason) = granted_reason {
             return PermissionPromptOutcome {
                 allowed: true,
-                reason: Some(SESSION_ALLOW_REASON.to_string()),
-            };
-        }
-        if persisted_allow_covers_at_with_paths(
-            registry,
-            &tool_name,
-            &input,
-            &trusted,
-            worktree_path.or(Some(workspace_path)),
-            |p| granted.standing.iter().any(|g| g == p),
-            paths,
-        ) {
-            return PermissionPromptOutcome {
-                allowed: true,
-                reason: Some(PERSISTED_ALLOW_REASON.to_string()),
+                reason: Some(reason.to_string()),
             };
         }
 
         let auto_answer = canonical.is_command() && coding_agent_auto_answer(pool).await;
-        if guard_allows_command_with_paths(
+        let gate = guard_allows_command_with_paths(
             host,
             &tool_name,
             canonical,
@@ -1138,33 +1443,86 @@ pub async fn prompt_coding_agent_permission(
             &trusted,
             paths,
         )
-        .await
-        {
-            crate::log_legacy!(
-                "[AgentPermission] command auto-allowed for thread {}",
-                thread_id
-            );
-            return PermissionPromptOutcome {
-                allowed: true,
-                reason: Some(if secret_read {
-                    format!(
-                        "{COMMAND_GUARD_ALLOW_REASON}. {}",
-                        command_guard::SECRET_READ_STEER
-                    )
-                } else {
-                    COMMAND_GUARD_ALLOW_REASON.to_string()
-                }),
-            };
+        .await;
+        match gate {
+            AgentGate::Refused { reason } => {
+                return PermissionPromptOutcome {
+                    allowed: false,
+                    reason: Some(reason),
+                };
+            }
+            AgentGate::Card {
+                judge_failure: Some(failure),
+            } => {
+                let recheck = agent_judge_recheck(
+                    &tool_name,
+                    canonical,
+                    &input,
+                    workspace_path,
+                    worktree_path.unwrap_or(workspace_path),
+                    thread_id,
+                    &trusted,
+                    paths,
+                );
+                judge = Some((failure, recheck));
+            }
+            AgentGate::Allowed { .. } => {
+                crate::log_legacy!(
+                    "[AgentPermission] command auto-allowed for thread {}",
+                    thread_id
+                );
+                return PermissionPromptOutcome {
+                    allowed: true,
+                    reason: Some(if secret_read {
+                        format!(
+                            "{COMMAND_GUARD_ALLOW_REASON}. {}",
+                            command_guard::SECRET_READ_STEER
+                        )
+                    } else {
+                        COMMAND_GUARD_ALLOW_REASON.to_string()
+                    }),
+                };
+            }
+            AgentGate::Card {
+                judge_failure: None,
+            } => {}
         }
 
-        without_secret_patterns(grant_offer_at_with_paths(
-            registry,
+        let offer = {
+            let policy = policy.clone();
+            let tool_name = tool_name.clone();
+            let input = input.clone();
+            let trusted = trusted.clone();
+            let root = worktree_path
+                .or(Some(workspace_path))
+                .map(Path::to_path_buf);
+            let paths = paths.clone();
+            match run_blocking_guard(move || {
+                without_secret_patterns(grant_offer_at_with_paths(
+                    Some(&policy),
+                    &tool_name,
+                    &input,
+                    &trusted,
+                    root.as_deref(),
+                    &paths,
+                ))
+            })
+            .await
+            {
+                Ok(offer) => offer,
+                Err(err) => {
+                    return blocking_guard_failure_outcome(thread_id, "grant offer", &err);
+                }
+            }
+        };
+        let recheck = agent_recheck(
             &tool_name,
             &input,
-            &trusted,
+            trusted,
             worktree_path.or(Some(workspace_path)),
             paths,
-        ))
+        );
+        (offer, Some(recheck))
     };
     let mut answer = park_card_with_registry(
         pool,
@@ -1176,6 +1534,8 @@ pub async fn prompt_coding_agent_permission(
         tool_name,
         &input,
         offer,
+        recheck,
+        judge,
     )
     .await;
     let mut outcome = outcome_from_permission_recv(answer.recv().await);
@@ -1217,6 +1577,8 @@ async fn park_card(
         tool_name,
         input,
         offer,
+        None,
+        None,
     )
     .await
 }
@@ -1232,6 +1594,8 @@ async fn park_card_with_registry(
     tool_name: String,
     input: &serde_json::Value,
     offer: GrantOffer,
+    recheck: Option<crate::ports::guard::GrantRecheck>,
+    judge: Option<(JudgeFailureInfo, crate::ports::guard::JudgeRecheck)>,
 ) -> tokio::sync::broadcast::Receiver<PermissionAnswer> {
     // INVARIANT: A request with a fallback notice cannot share a verdict with an
     // ordinary request for the same command.
@@ -1252,8 +1616,16 @@ async fn park_card_with_registry(
             tool_name.clone(),
             input.clone(),
             offer.clone(),
+            recheck,
         )
     };
+    let (judge_failure, judge_recheck) = judge.unzip();
+    if let (true, Some(judge_recheck)) = (is_canonical, judge_recheck) {
+        pending
+            .lock()
+            .unwrap()
+            .set_judge_recheck(&request_id, judge_recheck);
+    }
 
     if is_canonical {
         let request = ThreadEvent::CodingAgentPermissionRequest {
@@ -1264,6 +1636,7 @@ async fn park_card_with_registry(
             summary,
             auto_resolved: false,
             grant_offer: Some(offer),
+            judge_failure,
         };
         let mut unposted = UnpostedCard {
             pending,
@@ -1335,6 +1708,7 @@ async fn record_permission_denial(
         summary,
         auto_resolved: true,
         grant_offer: None,
+        judge_failure: None,
     };
     let resolved =
         coding_agent_permission_resolved(request_id, false, Some(reason.to_string()), None, None);
@@ -1478,6 +1852,11 @@ pub async fn resolve_coding_agent_permission(
     if let Some(scope) = persist_scope {
         record_coding_agent_allow_grant(host.event_bus(), &entry, scope, answered_by.clone()).await;
     }
+    let covering = crate::engine::thread_events::CoveringGrant {
+        thread_id: entry.thread_id,
+        card_id: request_id.clone(),
+    };
+    let actor = answered_by.actor.clone();
     let _ = entry.tx.send(answer);
     emit_coding_agent_permission_resolved(
         host.event_bus(),
@@ -1500,7 +1879,90 @@ pub async fn resolve_coding_agent_permission(
             "The command was denied. Could not save the standing deny: {error}"
         ));
     }
+    if persist_scope.is_some_and(crate::engine::thread_events::AllowScope::is_standing) {
+        crate::engine::covered_gates::resolve_covered_gates(host, covering, actor).await;
+    }
     Ok(true)
+}
+
+/// INVARIANT: Allow one waiting coding-agent card that another card's standing
+/// grant covers. A standing deny that matches, or cannot be read, leaves the
+/// card open for the owner.
+pub(crate) async fn allow_covered_agent_card(
+    host: &dyn GuardHost,
+    request_id: &str,
+    by: &crate::engine::thread_events::CoveringGrant,
+    actor: Option<MessageOrigin>,
+) {
+    let reason = crate::ports::guard::COVERED_ALLOW_REASON.to_string();
+    allow_waiting_agent_card(host, request_id, reason, Some(by.clone()), actor).await;
+}
+
+/// INVARIANT: Resolve a coding-agent card the new judge cleared. A judge clearance,
+/// never an owner grant: no actor, no scope.
+pub(crate) async fn clear_judged_agent_card(host: &dyn GuardHost, request_id: &str, judge: &str) {
+    let reason = crate::ports::guard::judge_cleared_reason(judge);
+    allow_waiting_agent_card(host, request_id, reason, None, None).await;
+}
+
+async fn allow_waiting_agent_card(
+    host: &dyn GuardHost,
+    request_id: &str,
+    reason: String,
+    covered_by: Option<crate::engine::thread_events::CoveringGrant>,
+    actor: Option<MessageOrigin>,
+) {
+    let call = host
+        .pending_agent_permission()
+        .lock()
+        .unwrap()
+        .tool_call(request_id);
+    let Some((tool_name, input)) = call else {
+        return;
+    };
+    let canonical = host.tool_registry().canonicalize_tool_name(&tool_name);
+    match coding_agent_command(canonical, &input) {
+        CommandPayload::NotACommand => {}
+        CommandPayload::Unresolved => return,
+        CommandPayload::Known(command) => {
+            let check = standing_deny::check_refusal(
+                host.pool(),
+                standing_deny::CommandKind::Shell,
+                command,
+            )
+            .await;
+            if !matches!(check, Ok(None)) {
+                return;
+            }
+        }
+    }
+    let entry = host
+        .pending_agent_permission()
+        .lock()
+        .unwrap()
+        .take(request_id);
+    let Some(entry) = entry else {
+        return;
+    };
+    let _ = entry.tx.send(PermissionAnswer::Allowed);
+    host.event_bus()
+        .emit_or_log(
+            crate::engine::event_bus::BusEvent::Thread {
+                thread_id: entry.thread_id,
+                event: ThreadEvent::CodingAgentPermissionResolved {
+                    request_id: entry.request_id,
+                    allowed: true,
+                    reason: Some(reason),
+                    persist_scope: None,
+                    standing_deny: None,
+                    covered_by,
+                },
+                meta: EventMeta::with_actor(actor),
+            },
+            "[CCPermission] CodingAgentPermissionResolved (allowed by the engine)",
+        )
+        .await;
+    host.spawn_held_message_release(entry.thread_id);
 }
 
 #[cfg(test)]
@@ -1614,6 +2076,7 @@ async fn guard_allows_command(
         &command_guard::SecretPaths::conservative(),
     )
     .await
+    .allowed()
 }
 
 #[cfg(test)]
@@ -1999,6 +2462,7 @@ mod tests {
             tool_name,
             serde_json::json!({}),
             GrantOffer::default(),
+            None,
         )
     }
 
@@ -2036,6 +2500,7 @@ mod tests {
             "Skill".into(),
             serde_json::json!({"skill": "x:y"}),
             GrantOffer::default(),
+            None,
         );
         let entry = state.take(&request_id).unwrap();
         assert_eq!(entry.tool_name, "Skill");
@@ -2060,6 +2525,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::broadcast::channel(1);
         PermissionEntry {
             grant_offer: Default::default(),
+            recheck: None,
             thread_id: Uuid::nil(),
             request_id: req_id.to_string(),
             tool_name: "Edit".to_string(),
@@ -3139,7 +3605,8 @@ mod tests {
                             &TrustedHeads::NONE,
                             &paths
                         )
-                        .await,
+                        .await
+                        .allowed(),
                         mode == SandboxMode::Enforced && truncation,
                         "{tool}: {mode:?}, truncation={truncation}"
                     );
@@ -3157,7 +3624,8 @@ mod tests {
                         &TrustedHeads::NONE,
                         &paths
                     )
-                    .await,
+                    .await
+                    .allowed(),
                     "auto-answer off: {mode:?}, truncation={truncation}"
                 );
             }
@@ -4216,6 +4684,110 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
+    async fn agent_requests(pool: &sqlx::PgPool, thread_id: Uuid) -> Vec<serde_json::Value> {
+        sqlx::query_scalar(
+            "SELECT payload FROM events \
+             WHERE thread_id = $1 AND event_type = 'CodingAgentPermissionRequest' \
+             ORDER BY sequence",
+        )
+        .bind(thread_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn wait_for_agent_request(pool: &sqlx::PgPool, thread_id: Uuid) -> serde_json::Value {
+        for _ in 0..200 {
+            if let Some(request) = agent_requests(pool, thread_id).await.pop() {
+                return request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("the coding agent never got a card");
+    }
+
+    #[tokio::test]
+    async fn a_judge_change_clears_a_coding_agent_card_only_under_auto_answer() {
+        use crate::core::preferences::PreferenceStore;
+        use crate::core::prefs::CODING_AGENT_AUTO_ANSWER;
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        let (pool, db_name) = setup_test_db().await;
+        PreferenceStore::set_row_for_test(&pool, CODING_AGENT_AUTO_ANSWER.key(), "true")
+            .await
+            .unwrap();
+        let judge = crate::test_host::SwitchableJudge::answering(serde_json::json!({
+            "lane": { "safe": 1.0 },
+        }));
+        let workspace = tempfile::tempdir().unwrap();
+        let host =
+            TestGuardHost::routing_to(pool.clone(), workspace.path().to_path_buf(), judge.clone());
+        let ask = |thread_id: Uuid| {
+            let host = host.clone();
+            tokio::spawn(async move {
+                let pending = host.pending_agent_permission().clone();
+                prompt_coding_agent_permission(
+                    host.pool(),
+                    &host.event_bus,
+                    &pending,
+                    host.workspace_path(),
+                    None,
+                    Some(host.as_ref()),
+                    CodingAgentPermissionInput {
+                        thread_id,
+                        tool_use_id: "deploy".into(),
+                        tool_name: CLAUDE_CODE_COMMAND_TOOL.into(),
+                        input: serde_json::json!({ "command": "make deploy" }),
+                    },
+                )
+                .await
+            })
+        };
+        let cleared = Uuid::new_v4();
+        let withdrawn = Uuid::new_v4();
+        seed_cc_thread(&host.event_bus, cleared).await;
+        seed_cc_thread(&host.event_bus, withdrawn).await;
+        let cleared_waiter = ask(cleared);
+        let request = wait_for_agent_request(&pool, cleared).await;
+        assert!(
+            request["judge_failure"]["reason"].is_string(),
+            "the card says the judge failed: {request}"
+        );
+
+        judge.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::engine::judge_recheck::recheck_after_judge_change(host.as_ref()).await;
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), cleared_waiter)
+            .await
+            .expect("the cleared card answers the agent")
+            .unwrap();
+        assert!(outcome.allowed);
+        let reason: String = sqlx::query_scalar(
+            "SELECT payload->>'reason' FROM events \
+             WHERE thread_id = $1 AND event_type = 'CodingAgentPermissionResolved'",
+        )
+        .bind(cleared)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(reason.starts_with("Checked by "), "{reason}");
+
+        judge.up.store(false, std::sync::atomic::Ordering::SeqCst);
+        let withdrawn_waiter = ask(withdrawn);
+        wait_for_agent_request(&pool, withdrawn).await;
+        PreferenceStore::set_row_for_test(&pool, CODING_AGENT_AUTO_ANSWER.key(), "false")
+            .await
+            .unwrap();
+        judge.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::engine::judge_recheck::recheck_after_judge_change(host.as_ref()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !withdrawn_waiter.is_finished(),
+            "auto-answer turned off since: the owner decides"
+        );
+        withdrawn_waiter.abort();
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
     #[tokio::test]
     async fn a_trigger_session_reaches_the_command_gate() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -5091,6 +5663,7 @@ mod tests {
                 summary: build_permission_summary(tool_name, &input),
                 auto_resolved: false,
                 grant_offer: Some(grant_offer(tool_name, &input, &TrustedHeads::NONE)),
+                judge_failure: None,
             },
             ThreadEvent::CodingAgentPermissionResolved {
                 request_id: request_id.to_string(),
@@ -5098,6 +5671,7 @@ mod tests {
                 reason: None,
                 persist_scope,
                 standing_deny: None,
+                covered_by: None,
             },
         ] {
             bus.emit(BusEvent::Thread {
@@ -5187,6 +5761,7 @@ mod tests {
                     session: Some(stamped.to_string()),
                     ..GrantOffer::default()
                 }),
+                judge_failure: None,
             },
             ThreadEvent::CodingAgentPermissionResolved {
                 request_id: "req-path".to_string(),
@@ -5194,6 +5769,7 @@ mod tests {
                 reason: None,
                 persist_scope: Some(AllowScope::Session),
                 standing_deny: None,
+                covered_by: None,
             },
         ] {
             bus.emit(BusEvent::Thread {
@@ -5656,6 +6232,208 @@ mod tests {
                 "{label} must be refused on a review thread"
             );
         }
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prompt_coding_agent_permission_offloads_guard_work_without_starving_tokio_timer() {
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let pending = Mutex::new(PermissionState::default());
+        let workspace = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let thread_id = Uuid::new_v4();
+        seed_cc_thread(&bus, thread_id).await;
+
+        let timer = Arc::new(RuntimeTimerHandshake::default());
+        let state = Arc::new(BlockingTestState {
+            hook: BlockingTestHook::WaitForRuntimeTimer(timer.clone()),
+            calls: AtomicUsize::new(0),
+        });
+        let prompt_fut = BLOCKING_TEST_STATE.scope(state.clone(), async {
+            prompt_coding_agent_permission(
+                &pool,
+                &bus,
+                &pending,
+                workspace.path(),
+                Some(worktree.path()),
+                None,
+                CodingAgentPermissionInput {
+                    thread_id,
+                    tool_use_id: "timer-safe-cmd".into(),
+                    tool_name: CODEX_COMMAND_TOOL.into(),
+                    input: serde_json::json!({ "command": "git status" }),
+                },
+            )
+            .await
+        });
+        let outcome = tokio::select! {
+            outcome = prompt_fut => outcome,
+            never = timer.release_steps_after_runtime_timer() => match never {},
+        };
+
+        assert!(
+            outcome.allowed,
+            "safe command should still auto-allow: {:?}",
+            outcome.reason
+        );
+        assert_eq!(outcome.reason.as_deref(), Some(COMMAND_GUARD_ALLOW_REASON));
+        assert!(
+            state.calls.load(Ordering::SeqCst) >= 6,
+            "expected all 6 blocking guard steps to run off-worker, got {}",
+            state.calls.load(Ordering::SeqCst)
+        );
+        assert!(
+            !timer.starved(),
+            "concurrent Tokio timer was starved by blocking guard work"
+        );
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn prompt_coding_agent_permission_fails_closed_with_no_allow_or_grant_on_join_error() {
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let pending = Mutex::new(PermissionState::default());
+        let workspace = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let thread_id = Uuid::new_v4();
+        seed_cc_thread(&bus, thread_id).await;
+
+        // Every blocking step along an auto-allowable command path must fail closed:
+        // 0: SecretPaths + secret_read, 1: catastrophic_reason_for_command_at,
+        // 2: worktree_write_auto_allowed_with_registry, 3: session/persisted allow covers,
+        // 4: static_command_verdict_at_with_paths, 5: privilege escalation + destroys_from_request_cwd.
+        for step in 0..6 {
+            let state = Arc::new(BlockingTestState {
+                hook: BlockingTestHook::FailAt(step),
+                calls: AtomicUsize::new(0),
+            });
+            let outcome = BLOCKING_TEST_STATE
+                .scope(state.clone(), async {
+                    prompt_coding_agent_permission(
+                        &pool,
+                        &bus,
+                        &pending,
+                        workspace.path(),
+                        Some(worktree.path()),
+                        None,
+                        CodingAgentPermissionInput {
+                            thread_id,
+                            tool_use_id: format!("join-err-auto-{step}"),
+                            tool_name: CODEX_COMMAND_TOOL.into(),
+                            input: serde_json::json!({ "command": "git status" }),
+                        },
+                    )
+                    .await
+                })
+                .await;
+            assert!(
+                !outcome.allowed,
+                "step {step} JoinError must fail closed without allowing: {:?}",
+                outcome.reason
+            );
+            assert!(
+                outcome.reason.is_some(),
+                "step {step} must carry a refusal reason"
+            );
+            assert_eq!(
+                state.calls.load(Ordering::SeqCst),
+                step + 1,
+                "step {step} should have failed at the expected blocking call"
+            );
+            assert!(
+                pending.lock().unwrap().by_request_id.is_empty(),
+                "step {step} JoinError must not park a permission card"
+            );
+        }
+
+        // Also fail the grant_offer_at_with_paths step on a card-bound Bash command
+        // (steps: 0 secret paths, 1 floor, 2 worktree write, 3 grant pre-check, 4 grant offer).
+        let offer_state = Arc::new(BlockingTestState {
+            hook: BlockingTestHook::FailAt(4),
+            calls: AtomicUsize::new(0),
+        });
+        let offer_outcome = BLOCKING_TEST_STATE
+            .scope(offer_state.clone(), async {
+                prompt_coding_agent_permission(
+                    &pool,
+                    &bus,
+                    &pending,
+                    workspace.path(),
+                    Some(worktree.path()),
+                    None,
+                    CodingAgentPermissionInput {
+                        thread_id,
+                        tool_use_id: "join-err-offer".into(),
+                        tool_name: CLAUDE_CODE_COMMAND_TOOL.into(),
+                        input: serde_json::json!({
+                            "command": "curl -X POST https://example.com -d @a"
+                        }),
+                    },
+                )
+                .await
+            })
+            .await;
+        assert!(
+            !offer_outcome.allowed,
+            "grant offer JoinError must fail closed: {:?}",
+            offer_outcome.reason
+        );
+        assert_eq!(offer_state.calls.load(Ordering::SeqCst), 5);
+        assert!(pending.lock().unwrap().by_request_id.is_empty());
+
+        let requests: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events \
+             WHERE thread_id = $1 AND event_type = 'CodingAgentPermissionRequest'",
+        )
+        .bind(thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            requests, 0,
+            "failing blocking tasks must emit no card or grant offer"
+        );
+
+        let granted =
+            tool_grants::granted_lines(&bus, GrantFile::CodingAgentTools, Some(thread_id)).await;
+        assert!(
+            granted.thread.is_empty() && granted.standing.is_empty(),
+            "failing blocking tasks must record no grants: {granted:?}"
+        );
+
+        // Judge recheck must also fail closed (return None) on JoinError.
+        let host = TestGuardHost::new(pool.clone(), workspace.path().to_path_buf());
+        let recheck = agent_judge_recheck(
+            CODEX_COMMAND_TOOL,
+            canonicalize_tool(None, CODEX_COMMAND_TOOL),
+            &serde_json::json!({ "command": "git status" }),
+            workspace.path(),
+            worktree.path(),
+            thread_id,
+            &TrustedHeads::NONE,
+            &command_guard::SecretPaths::conservative(),
+        );
+        let recheck_state = Arc::new(BlockingTestState {
+            hook: BlockingTestHook::FailAt(0),
+            calls: AtomicUsize::new(0),
+        });
+        let cleared_by = BLOCKING_TEST_STATE
+            .scope(recheck_state, recheck(host.as_ref()))
+            .await;
+        assert_eq!(
+            cleared_by, None,
+            "judge recheck must not clear a card on JoinError"
+        );
 
         teardown_test_db(&db).await;
     }

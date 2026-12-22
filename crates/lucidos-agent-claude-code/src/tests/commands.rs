@@ -413,6 +413,11 @@ fn an_alias_or_no_request_is_never_a_substitution() {
 fn the_offered_list_is_the_discovered_rows_then_the_curated_rest() {
     let registry = migrated_test_registry();
     let curated = crate::models::cc_curated_model_options(&registry);
+    for base in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+        for id in [base.to_string(), format!("{base}[1m]")] {
+            assert!(curated.iter().any(|row| row.value == id), "{id}");
+        }
+    }
     let offered_curated: Vec<_> = curated.iter().collect();
     assert_eq!(
         offered_cc_model_options(&registry, None)

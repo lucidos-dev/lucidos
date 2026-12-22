@@ -9,6 +9,7 @@ import { DEVICE_ID_KEY } from '../src/utils/deviceIdKey';
 import { ANCHOR_GAP } from '../src/hooks/anchorGap';
 import { rungSwitchCopy } from '../src/components/chat/rungSwitchCopy';
 import { homeThreadIdInDb, psql } from './db-helpers';
+import type { BootstrapSnapshot } from '../src/api/client/bootstrap';
 
 async function pageDeviceId(page: Page): Promise<string | null> {
   try {
@@ -282,6 +283,23 @@ export async function tapEventStream(page: Page, dropFrameTypes: string[]): Prom
   }, dropFrameTypes);
 }
 
+export async function patchBootstrap(
+  page: Page,
+  patch: (snapshot: BootstrapSnapshot) => void | Partial<Record<keyof BootstrapSnapshot, unknown>> | Promise<void>,
+): Promise<void> {
+  await page.route(url => url.pathname.endsWith('/api/v1/bootstrap'), async route => {
+    const requestHeaders = route.request().headers();
+    delete requestHeaders['if-none-match'];
+    const response = await route.fetch({ headers: requestHeaders });
+    expect(response.ok()).toBe(true);
+    const snapshot: BootstrapSnapshot = await response.json();
+    const overrides = await patch(snapshot);
+    const headers = response.headers();
+    delete headers.etag;
+    await route.fulfill({ response, headers, json: { ...snapshot, ...overrides } });
+  });
+}
+
 export async function mockChangesState(
   page: Page,
   state: unknown,
@@ -294,13 +312,9 @@ export async function mockChangesState(
     if (opts.changesDelayMs) await new Promise((r) => setTimeout(r, opts.changesDelayMs));
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(state) });
   });
-  await page.route('**/api/v1/bootstrap', async (route) => {
-    const response = await route.fetch();
-    const snapshot = await response.json();
-    snapshot.changes_state = { data: state };
-    const headers = { ...response.headers() };
-    delete headers.etag;
-    await route.fulfill({ response, headers, json: snapshot });
+  await patchBootstrap(page, () => {
+    reads++;
+    return { changes_state: { data: state } };
   });
   return { reads: () => reads };
 }
@@ -341,22 +355,26 @@ export async function waitForEventStream(page: Page, timeout = 10_000): Promise<
 export function watchPreferenceReads(page: Page): () => Promise<void> {
   let documentSeq = 0;
   let answered = 0;
+  let snapshotAnswered = false;
   const pending = new Map<Request, number>();
   const inMainFrame = (r: Request) => !r.serviceWorker() && r.frame() === page.mainFrame();
   const isShellRead = (r: Request) => r.method() === 'GET'
     && inMainFrame(r)
-    && new URL(r.url()).pathname.endsWith('/api/v1/preferences');
+    && /\/api\/v1\/(?:preferences|bootstrap)$/.test(new URL(r.url()).pathname);
   page.on('requestfinished', async (r) => {
     const seq = pending.get(r);
     if (seq === undefined) return;
     pending.delete(r);
-    if (seq === documentSeq && (await r.response())?.ok()) answered++;
+    if (!(await r.response())?.ok() || seq !== documentSeq) return;
+    if (new URL(r.url()).pathname.endsWith('/api/v1/bootstrap')) snapshotAnswered = true;
+    else answered++;
   });
   page.on('requestfailed', (r) => { pending.delete(r); });
   page.on('request', (r) => {
     if (r.isNavigationRequest() && inMainFrame(r)) {
       documentSeq++;
       answered = 0;
+      snapshotAnswered = false;
     } else if (isShellRead(r)) {
       pending.set(r, documentSeq);
     }
@@ -364,7 +382,8 @@ export function watchPreferenceReads(page: Page): () => Promise<void> {
   return async () => {
     await waitForEventStream(page);
     await expect
-      .poll(() => answered >= 2 && [...pending.values()].every(seq => seq !== documentSeq), {
+      .poll(() => (snapshotAnswered || answered >= 2)
+        && [...pending.values()].every(seq => seq !== documentSeq), {
         timeout: 10_000,
         message: 'the shell\'s startup preference reads never all landed',
       })
@@ -1137,6 +1156,14 @@ export async function openFilesPanel(page: Page): Promise<void> {
       return rect.width > 0 && rect.height > 0;
     });
   }, undefined, { timeout: 5_000 });
+}
+
+export async function openFilesSourceMenu(page: Page): Promise<void> {
+  const trigger = '.files-source-switcher .dropdown-trigger';
+  await expect(page.locator(`${trigger}:visible`), 'the source switcher appears once repositories load')
+    .toHaveCount(1, { timeout: 10_000 });
+  await clickVisibleElement(page, trigger);
+  await page.waitForSelector('.dropdown-option:visible', { timeout: 5_000 });
 }
 
 export function addTriggerCard(page: Page): Locator {

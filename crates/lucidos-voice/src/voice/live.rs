@@ -392,11 +392,7 @@ impl VoiceSession for LiveSession {
 /// rent a second brain that holds tools and acts, and ADR 0149 puts every
 /// action behind our own doer.
 ///
-/// **No transcription key, because the protocol has none.** Its startup fields
-/// are the five here plus `input` and `store`, so `opening.transcriber` and
-/// `opening.language` have nowhere to go. The Realtime provider configures both
-/// under `audio.input.transcription`; this one takes the provider's default and
-/// cannot be told otherwise.
+/// Live has no transcription key. It ignores the transcriber, language code and transcription prompt.
 pub fn session_start(model: &str, opening: &SessionOpening) -> Value {
     json!({
         "type": "session.start",
@@ -838,6 +834,7 @@ fn delegation(value: &Value, turn: &mut TurnState) -> Vec<VoiceEvent> {
     events.push(VoiceEvent::DelegationRequested {
         tool_call_id: id.to_string(),
         reason: String::new(),
+        retry_cut_request: None,
         finalized_timed_caller_turn,
     });
     events.extend(still_held);

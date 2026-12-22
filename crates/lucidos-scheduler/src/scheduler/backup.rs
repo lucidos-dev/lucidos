@@ -666,7 +666,10 @@ mod tests {
                 assert_eq!(to.target, NavigateTarget::Settings);
                 to.settings_view
             }
-            Tap::Modal | Tap::RestoreSnapshot { .. } | Tap::UndoConfigChange { .. } => None,
+            Tap::Modal
+            | Tap::RestoreSnapshot { .. }
+            | Tap::UndoConfigChange { .. }
+            | Tap::JudgeGate => None,
         }
     }
 

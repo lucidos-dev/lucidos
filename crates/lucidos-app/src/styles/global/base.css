@@ -135,8 +135,8 @@ html {
     --pi-brand-blue: #4896bb;
     --pi-brand-gold: #efb750;
 
-    --focus-ring-width: 0.1875rem;
-    --focus-ring: 0 0 0 0.1875rem color-mix(in srgb, var(--accent) 55%, transparent);
+    --focus-ring-width: round(nearest, 0.1875rem, 1px);
+    --focus-ring: 0 0 0 round(nearest, 0.1875rem, 1px) color-mix(in srgb, var(--accent) 55%, transparent);
     --tap-reach-inline: 0.25rem;
 }
 
@@ -328,6 +328,10 @@ label {
     -webkit-touch-callout: none;
     -webkit-user-select: none;
     user-select: none;
+}
+
+button {
+    overflow-wrap: break-word;
 }
 
 html,

@@ -353,7 +353,7 @@ export const SHADOW_OVERRIDE_TOKENS: readonly string[] = [
 
 const SHADOW_COLOUR_FUNCTION_SET = new Set(SHADOW_COLOUR_FUNCTIONS);
 
-function splitTopLevel(value: string, isSep: (c: string) => boolean): string[] {
+function splitTopLevel(value: string, isSep: (c: string) => boolean, keepEmpty = false): string[] {
   const parts: string[] = [];
   let depth = 0;
   let start = 0;
@@ -367,10 +367,11 @@ function splitTopLevel(value: string, isSep: (c: string) => boolean): string[] {
     }
   }
   parts.push(value.slice(start));
-  return parts.map(p => p.trim()).filter(p => p !== '');
+  const trimmed = parts.map(p => p.trim());
+  return keepEmpty ? trimmed : trimmed.filter(p => p !== '');
 }
 
-function wholeCallName(word: string): string | null {
+function wholeCall(word: string): { name: string; args: string } | null {
   const m = /^([a-z-]+)\(([\s\S]*)\)$/.exec(word);
   if (!m) return null;
   let depth = 0;
@@ -378,19 +379,52 @@ function wholeCallName(word: string): string | null {
     if (c === '(') depth++;
     else if (c === ')' && --depth < 0) return null;
   }
-  return depth === 0 ? m[1] : null;
+  return depth === 0 ? { name: m[1], args: m[2] } : null;
 }
 
-function shadowLengthPx(word: string): number | null | undefined {
+type ShadowLengthUnit = 'zero' | 'px' | 'rem';
+
+function shadowLength(word: string): { px: number; unit: ShadowLengthUnit } | null | undefined {
   if (!/^[0-9.+-]/.test(word)) return word.includes('+') ? undefined : null;
   const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(.*)$/.exec(word);
   if (!m) return undefined;
   const length = Number(m[1]);
   if (!Number.isFinite(length)) return undefined;
   const unit = m[2];
-  if (unit === '' && length === 0) return 0;
-  if (unit === 'px') return length;
-  if (unit === 'rem' || unit === 'em') return length * PX_PER_REM;
+  if (unit === '' && length === 0) return { px: 0, unit: 'zero' };
+  if (unit === 'px') return { px: length, unit: 'px' };
+  if (unit === 'rem' || unit === 'em') return { px: length * PX_PER_REM, unit: 'rem' };
+  return undefined;
+}
+
+function shadowRoundPx(args: string): number | undefined {
+  const parts = splitTopLevel(args, c => c === ',', true);
+  let strategy: string;
+  let rawVal: string;
+  let rawStep: string;
+  if (parts.length === 2) {
+    strategy = 'nearest';
+    [rawVal, rawStep] = parts;
+  } else if (parts.length === 3) {
+    [strategy, rawVal, rawStep] = parts;
+  } else {
+    return undefined;
+  }
+  const val = shadowLength(rawVal);
+  const step = shadowLength(rawStep);
+  if (!val || !step || step.px <= 0) return undefined;
+  if (val.px === 0 || val.unit === step.unit) {
+    const ratio = val.px / step.px;
+    if (strategy === 'nearest') return Math.floor(ratio + 0.5) * step.px;
+    if (strategy === 'up') return Math.ceil(ratio) * step.px;
+    if (strategy === 'down') return Math.floor(ratio) * step.px;
+    if (strategy === 'to-zero') return Math.trunc(ratio) * step.px;
+    return undefined;
+  }
+  if (strategy === 'nearest') return val.px + Math.sign(val.px) * (step.px / 2);
+  if (strategy === 'up') return val.px > 0 ? val.px + step.px : val.px;
+  if (strategy === 'down') return val.px < 0 ? val.px - step.px : val.px;
+  if (strategy === 'to-zero') return val.px;
   return undefined;
 }
 
@@ -400,13 +434,20 @@ export function shadowWithinReach(value: string): boolean {
     for (const raw of splitTopLevel(layer, c => /\s/.test(c))) {
       const word = raw.toLowerCase();
       if (word.includes('(')) {
-        const name = wholeCallName(word);
-        if (name === null || !SHADOW_COLOUR_FUNCTION_SET.has(name)) return false;
-        continue;
+        const call = wholeCall(word);
+        if (call === null) return false;
+        if (SHADOW_COLOUR_FUNCTION_SET.has(call.name)) continue;
+        if (call.name === 'round') {
+          const px = shadowRoundPx(call.args);
+          if (px === undefined) return false;
+          lengths.push(px);
+          continue;
+        }
+        return false;
       }
-      const px = shadowLengthPx(word);
-      if (px === undefined) return false;
-      if (px !== null) lengths.push(px);
+      const len = shadowLength(word);
+      if (len === undefined) return false;
+      if (len !== null) lengths.push(len.px);
     }
     if (lengths.length === 0) continue;
     if (lengths.length === 1 || lengths.length > 4) return false;

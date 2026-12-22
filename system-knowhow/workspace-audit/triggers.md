@@ -53,6 +53,8 @@ Codex `persistent` reasoning applies only to `run_coding_agent` with `gpt-6.3-as
 
 Optional `fork_sha` on `SessionStarted` records a parent-forked integrated sub-thread's base commit and does not change trigger event names or subscriptions.
 
+Check triggers that look up a child from a completion report. Flag unconditional lookups as **broken** when they ignore `never_started`. See [cross-thread events](../thread-events/changes-per-thread-coding-agent-change-p.md#cross-thread--context).
+
 Keep carried main repair subscriptions. See
 [`thread-events.md`](../thread-events.md) for compatible Factory verdicts.
 For Factory check authority, inspect the effective `standing_instruction`

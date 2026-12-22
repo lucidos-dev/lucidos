@@ -3,19 +3,27 @@ import { randomUUID } from 'crypto';
 import type { Page } from '@playwright/test';
 import { navigateToApp, assertHealthy } from './helpers';
 import { psql, clearAllThreads, seedThreadRow } from './db-helpers';
+import { INITIAL_ARCHIVE_SIZE } from '../src/store/archiveSignals';
 
-const ARCHIVED_ROWS = 150;
+const ARCHIVED_ROWS = INITIAL_ARCHIVE_SIZE + 150;
 
-const LOADED_BEFORE_PARKING = 100;
+function archivedTitle(i: number, stamp: number): string {
+    return `archived-${i}-${stamp}`;
+}
 
-function seedArchive(): void {
+function seedArchive(): number {
     const stamp = Date.now();
     const inserts: string[] = [];
     for (let i = 0; i < ARCHIVED_ROWS; i++) {
         const at = new Date(stamp - i * 60_000).toISOString();
-        inserts.push(seedThreadRow({ id: randomUUID(), title: `archived-${i}-${stamp}`, now: at }));
+        inserts.push(seedThreadRow({ id: randomUUID(), title: archivedTitle(i, stamp), now: at }));
     }
     psql(inserts.join(';\n'));
+    return stamp;
+}
+
+function archivedIndex(title: string | null): number {
+    return Number(title?.split('-')[1] ?? NaN);
 }
 
 function topRowTitle(page: Page): Promise<string | null> {
@@ -30,6 +38,8 @@ function topRowTitle(page: Page): Promise<string | null> {
 }
 
 test.describe('Drawer scroll position across a reload', () => {
+    let stamp = 0;
+
     test.beforeEach(async ({ page, context }) => {
         await assertHealthy(page);
         await context.addInitScript(() => {
@@ -38,7 +48,7 @@ test.describe('Drawer scroll position across a reload', () => {
             localStorage.removeItem('lucidos-drawer-grouping');
         });
         clearAllThreads();
-        seedArchive();
+        stamp = seedArchive();
     });
 
     test('lands back deep in Archive, past the rows a reload first loads', async ({ page }) => {
@@ -47,13 +57,11 @@ test.describe('Drawer scroll position across a reload', () => {
         const rows = page.locator('.thread-drawer-list .thread-row');
         await expect(rows.first()).toBeVisible();
 
-        await expect.poll(() => list.evaluate((el) => {
+        const oldest = archivedTitle(ARCHIVED_ROWS - 1, stamp);
+        await expect.poll(() => list.evaluate((el, title) => {
             el.scrollTop = el.scrollHeight;
-            const w = window as unknown as { __rowsSeen?: Set<string> };
-            w.__rowsSeen ??= new Set();
-            for (const row of el.querySelectorAll<HTMLElement>('.thread-row[data-thread-nav]')) w.__rowsSeen.add(row.dataset.threadNav!);
-            return w.__rowsSeen.size;
-        }), { timeout: 30_000 }).toBeGreaterThanOrEqual(LOADED_BEFORE_PARKING);
+            return [...el.querySelectorAll('.thread-row-title')].some(row => row.textContent === title);
+        }, oldest), { timeout: 30_000 }).toBe(true);
 
         await list.hover();
         await list.evaluate(el => { el.scrollTop = el.scrollHeight - el.clientHeight - 1200; });
@@ -63,7 +71,7 @@ test.describe('Drawer scroll position across a reload', () => {
         await page.waitForTimeout(400);
         const saved = Number(await page.evaluate(() => localStorage.getItem('lucidos-scroll-thread-drawer')));
         const before = await topRowTitle(page);
-        expect(before).not.toBeNull();
+        expect(archivedIndex(before), 'the parked row lies past the first Archive load').toBeGreaterThanOrEqual(INITIAL_ARCHIVE_SIZE);
 
         await page.reload({ waitUntil: 'load' });
         await expect(rows.first()).toBeVisible();

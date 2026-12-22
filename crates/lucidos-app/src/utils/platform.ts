@@ -8,21 +8,6 @@ export function registrationUserAgent(rawUa: string, isDesktopApp: boolean): str
   return isDesktopApp ? `${rawUa} ${DESKTOP_APP_UA_TOKEN}` : rawUa;
 }
 
-export function describeDeviceUserAgent(ua: string | null | undefined): string {
-  if (!ua) return 'Unknown device';
-  const browser = ua.match(/(?:Chrome|Firefox|Safari|Edge|Opera)\/[\d.]+/)?.[0]
-    || ua.match(/(?:Chrome|Firefox|Safari|Edge|Opera)/)?.[0]
-    || 'Unknown browser';
-  const os = ua.includes('iPhone') ? 'iOS'
-    : ua.includes('iPad') ? 'iPadOS'
-    : ua.includes('Mac') ? 'macOS'
-    : ua.includes('Android') ? 'Android'
-    : ua.includes('Windows') ? 'Windows'
-    : ua.includes('Linux') ? 'Linux'
-    : 'Unknown OS';
-  return `${browser} on ${os}`;
-}
-
 export function isMobileDeviceUserAgent(ua: string | null | undefined): boolean {
   if (!ua) return false;
   if (ua.includes(DESKTOP_APP_UA_TOKEN)) return false;

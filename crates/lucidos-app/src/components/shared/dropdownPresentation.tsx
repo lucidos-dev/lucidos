@@ -15,7 +15,10 @@ export function dropdownPanelStyle(
   };
 }
 
-export function DropdownChevron({ open, onClick }: { open: boolean; onClick?: () => void }) {
-  return <span class={`dropdown-chevron${open ? ' open' : ''}`} onClick={onClick}>▾</span>;
+export function DropdownChevron({ open, onClick, className, decorative }: {
+  open: boolean; onClick?: () => void; className?: string; decorative?: boolean;
+}) {
+  return <span class={`dropdown-chevron${open ? ' open' : ''}${className ? ` ${className}` : ''}`}
+    aria-hidden={decorative} onClick={onClick}>▾</span>;
 }
 

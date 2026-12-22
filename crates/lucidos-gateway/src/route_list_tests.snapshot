@@ -1,7 +1,9 @@
+/~/api/gateway/v1/admin/auth/device-directory GET,HEAD
 /~/api/gateway/v1/admin/auth/device-names GET,HEAD
 /~/api/gateway/v1/admin/auth/devices GET,HEAD
 /~/api/gateway/v1/admin/auth/devices/:id DELETE
 /~/api/gateway/v1/admin/auth/devices/:id/name PUT
+/~/api/gateway/v1/admin/auth/devices/:id/revoke-if-stale POST
 /~/api/gateway/v1/admin/auth/devices/:id/user PUT
 /~/api/gateway/v1/admin/auth/gateway-pairing-code POST
 /~/api/gateway/v1/admin/auth/gateways GET,HEAD
@@ -35,10 +37,12 @@
 /~/api/gateway/v1/control/workspaces/:id/start POST
 /~/api/gateway/v1/control/workspaces/:id/stop POST
 /~/api/gateway/v1/control/workspaces/restore POST
+/~/api/gateway/v1/manage/device-directory GET,HEAD
 /~/api/gateway/v1/manage/device-names GET,HEAD
 /~/api/gateway/v1/manage/devices GET,HEAD
 /~/api/gateway/v1/manage/devices/:id DELETE
 /~/api/gateway/v1/manage/devices/:id/name PUT
+/~/api/gateway/v1/manage/devices/:id/revoke-if-stale POST
 /~/api/gateway/v1/manage/devices/:id/user PUT
 /~/api/gateway/v1/manage/users GET,HEAD,POST
 /~/api/gateway/v1/manage/users/:id PUT,DELETE
@@ -55,6 +59,7 @@
 /~/api/gateway/v1/return-operation POST
 /~/api/gateway/v1/return-receipts/:receipt POST
 /~/api/gateway/v1/return-route PUT
+/~/api/gateway/v1/revocations POST
 /~/api/gateway/v1/rotate POST
 /~/api/gateway/v1/workspace-calls/:target GET,HEAD
 /~/api/gateway/v1/workspace-calls/:target/chat/stream POST
@@ -72,12 +77,14 @@
 /~/api/v1/auth/approval-keys/webauthn/assert/options POST
 /~/api/v1/auth/approval-keys/webauthn/enroll/finish POST
 /~/api/v1/auth/approval-keys/webauthn/enroll/options POST
+/~/api/v1/auth/device-directory GET,HEAD
 /~/api/v1/auth/device-names GET,HEAD
 /~/api/v1/auth/device-names/import POST
 /~/api/v1/auth/devices GET,HEAD
 /~/api/v1/auth/devices/:id DELETE
 /~/api/v1/auth/devices/:id/name PUT
 /~/api/v1/auth/devices/:id/operator PUT
+/~/api/v1/auth/devices/:id/revoke-if-stale POST
 /~/api/v1/auth/devices/:id/user PUT
 /~/api/v1/auth/gateway-pairing-code POST
 /~/api/v1/auth/gateways GET,HEAD

@@ -8,7 +8,9 @@ import type { BackupKeys } from '../../../api/client';
 
 const NONE: BackupKeys = { recipient: null, pending: false, legacy_key: false, secs_since_verified: null };
 const PUBLIC_KEY = 'age1examplepublickeyforthistestonlyqqqqqqqqqqqqqqqqqqqqqqqqqq';
+const PQ_PUBLIC_KEY = 'age1pq1examplepostquantumpublickeyforthistestonlyqqqqqqqqqqqqqqq';
 const SECRET_KEY = 'AGE-SECRET-KEY-1EXAMPLESECRETKEYFORTHISTESTONLYQQQQQQQQQQQQQQQQQQQQQQQQQQ';
+const PQ_SECRET_KEY = 'AGE-SECRET-KEY-PQ-1EXAMPLESECRETKEYFORTHISTESTONLYQQQQQQQQQQQQQQQQQQQQQQQQ';
 
 let host: HTMLDivElement;
 
@@ -89,19 +91,46 @@ describe('the own-key step', () => {
     await pasteIntoOwnStep(` ${PUBLIC_KEY} `);
     expect(send).toHaveBeenCalledWith(PUBLIC_KEY);
   });
+
+  it('sends a post-quantum public key', async () => {
+    const send = vi.spyOn(apiClient, 'setOwnBackupRecipient').mockResolvedValue({ ...NONE, recipient: PQ_PUBLIC_KEY });
+    mount(NONE);
+    await pasteIntoOwnStep(` ${PQ_PUBLIC_KEY} `);
+    expect(send).toHaveBeenCalledWith(PQ_PUBLIC_KEY);
+  });
+
+  it('uses the key-neutral prefix placeholder when verifying or confirming', () => {
+    mount({ ...NONE, recipient: PQ_PUBLIC_KEY });
+    act(() => button('Verify backup key').click());
+    expect(field().placeholder).toBe('AGE-SECRET-KEY-…');
+    act(() => button('Cancel').click());
+    mount({ ...NONE, pending: true });
+    act(() => button('Paste backup key').click());
+    expect(field().placeholder).toBe('AGE-SECRET-KEY-…');
+  });
 });
 
 describe('publicKeyPasteProblem', () => {
   it('names the public key for a backup key of any case, and never repeats it', () => {
     const keyFile = `# created: 2026-01-01T00:00:00Z# public key: ${PUBLIC_KEY}${SECRET_KEY}`;
-    for (const pasted of [SECRET_KEY, SECRET_KEY.toLowerCase(), `\n${SECRET_KEY} `, keyFile]) {
+    const pqKeyFile = `# created: 2026-01-01T00:00:00Z# public key: ${PQ_PUBLIC_KEY}${PQ_SECRET_KEY}`;
+    for (const pasted of [
+      SECRET_KEY,
+      SECRET_KEY.toLowerCase(),
+      `\n${SECRET_KEY} `,
+      keyFile,
+      PQ_SECRET_KEY,
+      PQ_SECRET_KEY.toLowerCase(),
+      pqKeyFile,
+    ]) {
       const problem = publicKeyPasteProblem(pasted);
       expect(problem).toContain('age1');
-      expect(problem).not.toContain(SECRET_KEY.slice(16));
+      expect(problem).not.toContain('EXAMPLESECRETKEY');
     }
   });
 
   it('leaves a public key to the engine', () => {
     expect(publicKeyPasteProblem(PUBLIC_KEY)).toBeNull();
+    expect(publicKeyPasteProblem(PQ_PUBLIC_KEY)).toBeNull();
   });
 });

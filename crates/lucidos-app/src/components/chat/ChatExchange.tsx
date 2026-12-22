@@ -1010,6 +1010,7 @@ export function describeInitiator(
             summary={ev.summary}
             pendingChangeIds={ev.pending_change_ids}
             subThreadPendingChanges={ev.sub_thread_pending_changes}
+            neverStarted={ev.never_started}
             heldNote={heldNote}
           />
         ),
@@ -1101,6 +1102,7 @@ export function describeInitiator(
               input: ev.input,
               summary: ev.summary,
               grant_offer: ev.grant_offer,
+              judge_failure: ev.judge_failure,
             }}
             resolved={resolved}
             terminated={responseTerminated}

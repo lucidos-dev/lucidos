@@ -342,7 +342,12 @@ pub(crate) impl LucidosEngine {
                 continue;
             }
             match self
-                .continue_chat(thread_id, None, Default::default())
+                .continue_chat_with_reason(
+                    thread_id,
+                    None,
+                    Default::default(),
+                    Some(crate::engine::continuation_reason::AUTO_RESUME_AFTER_SWITCH_REASON),
+                )
                 .await
             {
                 Ok(outcome) => {

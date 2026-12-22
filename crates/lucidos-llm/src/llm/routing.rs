@@ -475,6 +475,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn workspace_override_preserves_provider_effort_until_restore() {
+        use crate::llm::model_registry_db::reload;
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        let (pool, db) = setup_test_db().await;
+        let router = router(&[]);
+        let id = "gemini-4-hydrogen";
+        sqlx::query("UPDATE models SET default_effort=NULL WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        reload(&router.registry, &pool).await;
+        assert_eq!(router.effort_for_model(id, None), None);
+        sqlx::query(
+            "UPDATE models SET default_effort=builtin_defaults->>'default_effort' WHERE id=$1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        reload(&router.registry, &pool).await;
+        assert_eq!(router.effort_for_model(id, None), Some("high"));
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
     #[test]
     fn effort_is_clamped_against_the_registry_provider() {
         let router = router(&[
@@ -602,54 +629,7 @@ pub mod lineage_stub {
     use super::*;
     use crate::llm::model_registry::ModelRouting;
     use std::collections::HashMap;
-    use std::sync::{Mutex, RwLock};
-
-    struct LineageBackend {
-        refused: &'static [&'static str],
-        seen: Arc<Mutex<Vec<String>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl LlmProvider for LineageBackend {
-        async fn chat(
-            &self,
-            _: Vec<Message>,
-            _: Vec<ToolDefinition>,
-            selection: ModelSelection<'_>,
-            _: Option<&str>,
-            _: Option<TokenCallback>,
-            _: crate::llm::metered::CallToken,
-        ) -> Result<LlmResponse, BoxError> {
-            let model = selection.model.unwrap();
-            self.seen.lock().unwrap().push(model.to_string());
-            if self.refused.contains(&model) {
-                return Err(ModelNotServed::new("fixture model not found").into());
-            }
-            Ok(LlmResponse {
-                content: Some("hi".to_string()),
-                ..Default::default()
-            })
-        }
-    }
-
-    pub async fn lineage_router(
-        refused: &'static [&'static str],
-    ) -> (RoutingProvider, Arc<std::sync::Mutex<Vec<String>>>) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let local = LineageBackend {
-            refused,
-            seen: Arc::clone(&seen),
-        };
-        let router = RoutingProvider::new(
-            RoutingBackends {
-                local: Some(Arc::new(local)),
-                ..RoutingBackends::default()
-            },
-            lineage_registry(),
-            "old".to_string(),
-        );
-        (router, seen)
-    }
+    use std::sync::RwLock;
 
     pub fn lineage_registry() -> ModelRegistry {
         Arc::new(RwLock::new(HashMap::from([

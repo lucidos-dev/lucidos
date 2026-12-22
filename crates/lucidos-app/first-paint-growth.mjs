@@ -192,11 +192,13 @@ function measureInto(appDir, build) {
 export function prepareGenerated({ repoRoot, sha, tree }) {
   const codegen = join(repoRoot, 'scripts/codegen.sh');
   if (existsSync(codegen)) {
-    const cacheDir = (...rev) => spawnSync('bash', [codegen, '--cache-dir', ...rev], { cwd: repoRoot, encoding: 'utf8' });
-    let found = cacheDir(sha);
-    if (found.status !== 0) found = cacheDir();
-    if (found.status !== 0) throw new Error(`no rendering of ${sha.slice(0, 7)} or of this tree in the codegen cache. Run: ./scripts/codegen.sh`);
-    cpSync(found.stdout.trim(), tree, { recursive: true, force: false });
+    for (const step of ['wire', 'engine']) {
+      const cacheDir = (...rev) => spawnSync('bash', [codegen, '--cache-dir', '--step', step, ...rev], { cwd: repoRoot, encoding: 'utf8' });
+      let found = cacheDir(sha);
+      if (found.status !== 0) found = cacheDir();
+      if (found.status !== 0) throw new Error(`no ${step} rendering of ${sha.slice(0, 7)} or of this tree in the codegen cache. Run: ./scripts/codegen.sh`);
+      cpSync(found.stdout.trim(), tree, { recursive: true, force: false });
+    }
   }
   const sdk = join(tree, 'packages/lucidos-sdk');
   if (!existsSync(join(sdk, 'build.mjs'))) return;

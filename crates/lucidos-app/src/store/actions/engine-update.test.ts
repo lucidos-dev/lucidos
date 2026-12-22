@@ -1,10 +1,15 @@
 import { engineVersionStatusVersion, subscribeEngineVersionStatus } from '../engineVersionStatus';
-import { cancelEngineVersionReads, startEngineUpdateChecks, engineVersionStatusSlice } from './engine-update';
+import { cancelEngineVersionReads, engineVersionStatusSlice } from './engine-update';
 import { beginSliceRead, settleSliceRead, type SliceLanding } from '../bootstrapSliceLoads';
 import type { EngineVersionStatus } from '../../api/client';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
-vi.mock('../../api/client', () => ({ engineVersionStatus: vi.fn(), rebuildEngine: vi.fn() }));
+vi.mock('../../api/client', () => ({
+  engineVersionStatus: vi.fn(),
+  rebuildEngine: vi.fn(),
+  restartBuildWatch: vi.fn(),
+  acknowledgeBuildWatchNotice: vi.fn(),
+}));
 vi.mock('./chat-changes', () => ({
   initiateEngineRestart: vi.fn(),
   confirmAndRestartEngine: vi.fn(() => Promise.resolve()),
@@ -20,9 +25,9 @@ vi.mock('../../hooks/sw-update', () => ({
   wasBuildFailureDismissed: (id: string) => buildFailure.dismissed === id,
 }));
 
-import { engineBuildLogOpen } from '../engineBuildLog';
-import { showEngineBuildLog, checkEngineVersion, strandedMessage, openEngineVersionToast, resetEngineVersionToastForTest, handleFrontendUpdateDeferred, handleFrontendUpdateStranded, handleEngineBuildStateChanged, handleFrontendRefreshStateChanged, handleEngineVersionStatusChanged, DEFERRED_HINT_STALE_AFTER_MS } from './engine-update';
-import { engineVersionStatus, rebuildEngine } from '../../api/client';
+import { openBuildLog } from '../engineBuildLog';
+import { BUILD_WATCH_TOAST_KEY, showEngineBuildLog, checkEngineVersion, strandedMessage, openEngineVersionToast, resetEngineVersionToastForTest, handleFrontendUpdateDeferred, handleFrontendUpdateStranded, handleEngineBuildStateChanged, handleFrontendRefreshStateChanged, handleEngineVersionStatusChanged, DEFERRED_HINT_STALE_AFTER_MS } from './engine-update';
+import { acknowledgeBuildWatchNotice, engineVersionStatus, rebuildEngine, restartBuildWatch } from '../../api/client';
 import { confirmAndRestartEngine, initiateEngineRestart } from './chat-changes';
 import type { BuildFailure, PendingCommits, QueuedBuild, DeferredBuild } from '../../api/client';
 import { noteAnnouncedEngineVersion, wasEngineVersionDismissed, markEngineVersionDismissed } from '../../hooks/sw-update';
@@ -31,7 +36,7 @@ import { toasts, engineUnbuiltHead, engineVersionReady, engineVersionPending, en
 
 const mockStatus = vi.mocked(engineVersionStatus);
 
-function beginBootstrapRead(): (landed: SliceLanding<EngineVersionStatus>) => Promise<void> {
+function beginBootstrapRead(): (landed: SliceLanding<EngineVersionStatus>) => void {
   const start = beginSliceRead('engine_version_status');
   return landed => settleSliceRead('engine_version_status', start, engineVersionStatusSlice, undefined, landed);
 }
@@ -61,7 +66,7 @@ function status(over: Partial<{
   build_failure: BuildFailure;
   build_queued: QueuedBuild;
   frontend_refresh_elapsed_ms: number;
-  frontend_build_watch_stopped: EngineVersionStatus['frontend_build_watch_stopped'];
+  frontend_build_watch: EngineVersionStatus['frontend_build_watch'];
 }> = {}) {
   return {
     build_id: 'eng123',
@@ -101,11 +106,11 @@ describe('checkEngineVersion — new-version surface (arrival coupled, INV-C; di
     preferences.value = { status: 'loaded', data: {} };
   });
 
-  it('reads once at startup without scheduling successful status reads', async () => {
+  it('does not schedule another status read after a successful one', async () => {
     vi.useFakeTimers();
     try {
       mockStatus.mockResolvedValue(status({}));
-      startEngineUpdateChecks();
+      await checkEngineVersion();
       await vi.advanceTimersByTimeAsync(60_000);
       expect(mockStatus).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
@@ -1037,50 +1042,123 @@ describe('frontend refresh after a frontend-only Apply', () => {
   });
 });
 
-describe('stopped frontend build-watch', () => {
-  const stopped = { since_ms: 1_000, cause: 'SIGTERM' };
+describe('frontend build-watch toast', () => {
+  const stopped = { state: 'stopped', notice_id: 'stop:41@5000', since_ms: 1_000, cause: 'SIGTERM', acknowledged: false } as const;
+  const restarting = { state: 'restarting', restart_id: 'r1', deadline_ms: 9_000 } as const;
+  const firstBuildFailed = { state: 'first_build_failed', notice_id: 'restart:r1', restart_id: 'r1', acknowledged: false } as const;
+  const restartFailed = { state: 'restart_failed', notice_id: 'restart:r1', restart_id: 'r1', reason: 'lock_still_held', acknowledged: false } as const;
 
-  function warning() {
-    return toasts.value.find((toast) => toast.key === 'engine-frontend-build-watch-stopped');
+  function toast() {
+    return toasts.value.find((t) => t.key === BUILD_WATCH_TOAST_KEY);
+  }
+
+  async function show(buildWatch: EngineVersionStatus['frontend_build_watch']) {
+    mockStatus.mockResolvedValue(status({ frontend_build_watch: buildWatch }));
+    await checkEngineVersion();
   }
 
   beforeEach(() => {
     mockStatus.mockReset();
+    vi.mocked(restartBuildWatch).mockReset();
+    vi.mocked(acknowledgeBuildWatchNotice).mockReset().mockResolvedValue(undefined);
     resetEngineVersionToastForTest();
     toasts.value = [];
+    openBuildLog.value = null;
     engineRestarting.value = false;
     preferences.value = { status: 'loaded', data: {} };
   });
 
-  it('shows the warning from the initial version status alone', async () => {
-    await bootstrapSnapshot(status({ frontend_build_watch_stopped: stopped }));
-    expect(warning()?.type).toBe('warning');
-    expect(warning()?.message).toContain('SIGTERM');
-    expect(warning()?.message).toContain('./scripts/web-dev.sh -w <workspace>');
+  it('warns from the initial version status alone, with a restart and an OK', async () => {
+    await bootstrapSnapshot(status({ frontend_build_watch: stopped }));
+    expect(toast()?.type).toBe('warning');
+    expect(toast()?.title).toBe('Frontend build-watch stopped');
+    expect(toast()?.message).toBe('New frontend changes are not being published. Exit: SIGTERM.');
+    expect(toast()?.action?.label).toBe('Restart build-watch');
+    expect(toast()?.secondaryAction?.label).toBe('OK');
+    expect(toast()?.message).not.toContain('web-dev.sh');
   });
 
-  it('clears the warning when a refreshed status omits the outage', async () => {
-    await bootstrapSnapshot(status({ frontend_build_watch_stopped: { ...stopped, cause: null } }));
-    expect(warning()?.message).toContain('cause unknown');
-    mockStatus.mockResolvedValue(status());
-    await checkEngineVersion();
-    expect(warning()).toBeUndefined();
+  it('names an unknown exit and clears when the watcher runs again', async () => {
+    await show({ ...stopped, cause: null });
+    expect(toast()?.message).toContain('Exit: cause unknown.');
+    await show(undefined);
+    expect(toast()).toBeUndefined();
   });
 
-  it('keeps an acknowledged outage dismissed until its start time changes', async () => {
-    mockStatus.mockResolvedValue(status({ frontend_build_watch_stopped: stopped }));
-    await checkEngineVersion();
-    expect(warning()?.action?.label).toBe('OK');
-    warning()?.action?.onClick();
-    expect(warning()).toBeUndefined();
-    await checkEngineVersion();
-    expect(warning()).toBeUndefined();
+  it('Restart build-watch requests the restart and shows it at once', async () => {
+    vi.mocked(restartBuildWatch).mockResolvedValue({ restart_id: 'r1', deadline_ms: 9_000 });
+    await show(stopped);
+    toast()?.action?.onClick();
+    await vi.waitFor(() => expect(toast()?.type).toBe('info'));
+    expect(restartBuildWatch).toHaveBeenCalledOnce();
+    expect(toast()?.message).toBe('Restarting the build-watch…');
+    expect(toast()?.spinning).toBe(true);
+  });
 
-    mockStatus.mockResolvedValue(status({
-      frontend_build_watch_stopped: { ...stopped, since_ms: 2_000 },
-    }));
+  it('a refused restart says so and keeps the warning', async () => {
+    vi.mocked(restartBuildWatch).mockRejectedValue(new Error('This engine serves no build-watch checkout.'));
+    await show(stopped);
+    toast()?.action?.onClick();
+    await vi.waitFor(() => expect(toasts.value.some((t) => t.message.startsWith('Could not restart the build-watch'))).toBe(true));
+    expect(toast()?.type).toBe('warning');
+  });
+
+  it('every device shows a restart in progress from the status', async () => {
+    await show(restarting);
+    expect(toast()?.type).toBe('info');
+    expect(toast()?.message).toBe('Restarting the build-watch…');
+    expect(toast()?.action).toBeUndefined();
+  });
+
+  it('a failed first build offers the build-watch log', async () => {
+    await show(firstBuildFailed);
+    expect(toast()?.type).toBe('error');
+    expect(toast()?.message).toBe('The build-watch restarted, but its first build failed. Fix the error and save: it rebuilds on the next change.');
+    expect(toast()?.action?.label).toBe('Show log');
+    toast()?.action?.onClick();
+    expect(openBuildLog.value).toBe('build-watch');
+  });
+
+  it('a failed restart names its reason and offers Retry', async () => {
+    vi.mocked(restartBuildWatch).mockResolvedValue({ restart_id: 'r2', deadline_ms: 9_000 });
+    await show(restartFailed);
+    expect(toast()?.type).toBe('error');
+    expect(toast()?.message).toBe('Could not restart the build-watch: the stuck watcher still holds its lock, so no fresh watcher could start');
+    expect(toast()?.action?.label).toBe('Retry');
+    toast()?.action?.onClick();
+    await vi.waitFor(() => expect(restartBuildWatch).toHaveBeenCalledOnce());
+  });
+
+  it('an unknown reason is shown as the engine sent it', async () => {
+    await show({ ...restartFailed, reason: 'something_new' });
+    expect(toast()?.message).toBe('Could not restart the build-watch: something_new');
+  });
+
+  it.each([stopped, firstBuildFailed, restartFailed])('OK on $state acknowledges its notice for every device', async (notice) => {
+    await show(notice);
+    toast()?.secondaryAction?.onClick();
+    expect(toast()).toBeUndefined();
+    expect(acknowledgeBuildWatchNotice).toHaveBeenCalledWith(notice.notice_id);
+  });
+
+  it('an acknowledged notice stays hidden until a new one arrives', async () => {
+    await show({ ...stopped, acknowledged: true });
+    expect(toast()).toBeUndefined();
+    await show({ ...stopped, notice_id: 'stop:52@9000' });
+    expect(toast()).toBeDefined();
+  });
+
+  it('a failed acknowledgement is reported', async () => {
+    vi.mocked(acknowledgeBuildWatchNotice).mockRejectedValue(new Error('offline'));
+    await show(stopped);
+    toast()?.secondaryAction?.onClick();
+    await vi.waitFor(() => expect(toasts.value.some((t) => t.message.startsWith('Could not dismiss the build-watch notice'))).toBe(true));
+  });
+
+  it('a packaged engine shows no build-watch toast', async () => {
+    mockStatus.mockResolvedValue(status({ packaged: true, frontend_build_watch: stopped }));
     await checkEngineVersion();
-    expect(warning()).toBeDefined();
+    expect(toast()).toBeUndefined();
   });
 });
 
@@ -1265,10 +1343,10 @@ describe('strandedMessage: a stopped build-watch is not recoverable', () => {
 });
 
 it('opens build output inside the authenticated app', () => {
-  engineBuildLogOpen.value = false;
+  openBuildLog.value = null;
   showEngineBuildLog();
-  expect(engineBuildLogOpen.value).toBe(true);
-  engineBuildLogOpen.value = false;
+  expect(openBuildLog.value).toBe('engine');
+  openBuildLog.value = null;
 });
 
 

@@ -5,6 +5,10 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use lucidos_diagnostic_log::bundle::{Bundle, Missing, Source};
 use lucidos_gateway_base::engine_hop::test_engine;
+use lucidos_gateway_stamp::owner_approval::{
+    HEADER_APPROVAL_KEY_ID, HEADER_APPROVAL_NONCE, HEADER_APPROVAL_SIGNATURE,
+    HEADER_APPROVAL_TIMESTAMP, REASON_APPROVAL_SIGNATURE_INVALID,
+};
 use lucidos_gateway_stamp::{StampKey, HEADER_GATEWAY_STAMP};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -240,8 +244,8 @@ async fn gateway_router_allows_options_and_requires_owner_approval_on_exports() 
         .mint_pairing(crate::pairing::PairingIntent::default())
         .unwrap()
         .secret;
-    let PairingOutcome::Paired(credential) = state
-        .redeem_pairing(&code, crate::pairing::PairingChannel::Public, None)
+    let PairingOutcome::Paired(crate::server::PairedDevice { credential, .. }) = state
+        .redeem_pairing(&code, crate::pairing::PairingChannel::Public, None, None)
         .unwrap()
     else {
         panic!("test owner did not pair");
@@ -361,8 +365,8 @@ async fn an_owner_can_send_from_a_down_engine_and_transport_failure_records_noth
         .mint_pairing(crate::pairing::PairingIntent::default())
         .unwrap()
         .secret;
-    let PairingOutcome::Paired(credential) = state
-        .redeem_pairing(&code, crate::pairing::PairingChannel::Public, None)
+    let PairingOutcome::Paired(crate::server::PairedDevice { credential, .. }) = state
+        .redeem_pairing(&code, crate::pairing::PairingChannel::Public, None, None)
         .unwrap()
     else {
         panic!("test owner did not pair")
@@ -424,6 +428,43 @@ async fn an_owner_can_send_from_a_down_engine_and_transport_failure_records_noth
     )
     .unwrap();
     assert_eq!(stopped["changed"], false);
+    let response = gateway
+        .clone()
+        .oneshot(
+            signed_owner_request()
+                .header(header::ACCEPT, "application/x-ndjson")
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/x-ndjson"
+    );
+    let stream = axum::body::to_bytes(response.into_body(), 2048)
+        .await
+        .unwrap();
+    let frames: Vec<serde_json::Value> = std::str::from_utf8(&stream)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        frames[0],
+        serde_json::json!({"type":"stage","stage":"collecting"})
+    );
+    assert_eq!(
+        frames[1],
+        serde_json::json!({"type":"stage","stage":"uploading"})
+    );
+    assert_eq!(frames[2]["type"], "error");
+    assert_eq!(frames[2]["status"], StatusCode::BAD_GATEWAY.as_u16());
+    assert_eq!(frames[2]["error"], stopped["error"]);
+    assert_eq!(frames[2]["changed"], false);
+
     let quarantine = |id| panic!("Unexpected quarantine: {id}");
     let receipts = SentReports::new(&workspace_path);
     assert!(receipts.pending(quarantine).unwrap().is_empty());
@@ -434,12 +475,16 @@ async fn an_owner_can_send_from_a_down_engine_and_transport_failure_records_noth
         StampKey::read_handover(key.handover_line().as_bytes()).unwrap(),
     );
     let key = Arc::new(key);
+    let allow_delivery = Arc::new(tokio::sync::Semaphore::new(1));
+    let gated_delivery = allow_delivery.clone();
     let engine = test_engine::scratch();
     let app = Router::new().route(
         "/api/v1/diagnostic-bundles",
         post(move |headers: HeaderMap, bytes: Bytes| {
             let key = key.clone();
+            let gated_delivery = gated_delivery.clone();
             async move {
+                gated_delivery.acquire().await.unwrap().forget();
                 let delivery = diagnostic_transport::delivery(
                     "workspace:broken",
                     headers[lucidos_gateway_stamp::HEADER_DIAGNOSTIC_DELIVERY]
@@ -469,6 +514,7 @@ async fn an_owner_can_send_from_a_down_engine_and_transport_failure_records_noth
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
     let result: SentResult = serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), 1024)
             .await
@@ -478,6 +524,32 @@ async fn an_owner_can_send_from_a_down_engine_and_transport_failure_records_noth
     assert!(matches!(result.recording, Recording::Pending));
     assert_eq!(receipts.pending(quarantine).unwrap().len(), 1);
 
+    let streaming_request = signed_owner_request()
+        .header(header::ACCEPT, "application/x-ndjson")
+        .body(body())
+        .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        gateway.clone().oneshot(streaming_request),
+    )
+    .await
+    .expect("stream returns before the target accepts the upload")
+    .unwrap();
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/x-ndjson"
+    );
+    drop(response);
+    allow_delivery.add_permits(1);
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), OPERATIONS.acquire())
+            .await
+            .expect("delivery finishes after the HTTP body is dropped")
+            .unwrap(),
+    );
+    assert_eq!(receipts.pending(quarantine).unwrap().len(), 2);
+
+    allow_delivery.add_permits(1);
     use lucidos_gateway_stamp::diagnostic_send::{claim, digest, AGENT_SEND_PATH, HEADER_APPROVAL};
     let signing_key = StampKey::generate().unwrap();
     state.set_stamp_key_for_test(
@@ -511,7 +583,7 @@ async fn an_owner_can_send_from_a_down_engine_and_transport_failure_records_noth
             .unwrap();
         assert_eq!(response.status(), expected);
     }
-    assert_eq!(receipts.pending(quarantine).unwrap().len(), 2);
+    assert_eq!(receipts.pending(quarantine).unwrap().len(), 3);
 }
 
 #[tokio::test]

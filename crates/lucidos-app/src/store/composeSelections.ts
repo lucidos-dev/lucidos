@@ -8,7 +8,7 @@ import {
   preferences,
   currentModel,
 } from './store';
-import { accountChatEffort } from './actions/preferences';
+import { accountChatEffort, automaticChatRung } from './actions/preferences';
 import type { CodingAgent } from '../api/types';
 import type { CodingAgentModelValue, CodingAgentReasoningEffort } from '../api/client';
 
@@ -129,11 +129,12 @@ export function resolveCodingAgent(threadId: string | null | undefined): CodingA
 }
 
 export function resolveModel(threadId: string | null | undefined): string {
-  return getComposeSelectionOverride(threadId).model ?? currentModel.value;
+  return getComposeSelectionOverride(threadId).model ?? automaticChatRung()?.model ?? currentModel.value;
 }
 
 export function resolveReasoningEffort(threadId: string | null | undefined): string | null {
-  return getComposeSelectionOverride(threadId).reasoningEffort ?? accountChatEffort(resolveModel(threadId));
+  const pick = getComposeSelectionOverride(threadId);
+  return pick.reasoningEffort ?? (pick.model ? null : automaticChatRung()?.effort) ?? accountChatEffort(resolveModel(threadId));
 }
 
 export function resolveProvider(threadId: string | null | undefined): string | null {

@@ -6,6 +6,8 @@ import { shellStorageKeys } from './workspaceStorage';
 
 
 export const WINDOW_LAST_SEEN_KEY = 'lucidos-window-last-seen';
+export const OPEN_APP_KEY = 'app-window-open';
+export const OPEN_FILE_PREVIEW_KEY = 'file-preview-open';
 
 export const WINDOW_STATE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 

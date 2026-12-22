@@ -12,7 +12,7 @@ import {
 } from '../../api/client';
 import { focusThreadOrBootstrap } from '../../store/actions/threads';
 import { handleNavigationRequest } from '../../store/actions/navigation-request';
-import { openFilePreview } from '../../store/actions/artifacts';
+import { loadArtifacts, openFilePreview } from '../../store/actions/artifacts';
 import { openAppById } from '../../store/actions/apps';
 import { openSettingsSubview, switchMenuItem } from '../../store/actions/menu';
 import { viewChangeDiffById } from '../../store/actions/repositories';
@@ -358,8 +358,17 @@ export function SearchEverywhere() {
   }, []);
 
   useEffect(() => {
-    if (isOpen) setRecents(validateRecents(loadRecents()));
+    if (!isOpen) return;
+    const status = artifacts.peek().status;
+    if ((status === 'not-loaded' || status === 'failed') && loadRecents().some(item => item.category === 'files')) {
+      void loadArtifacts();
+    }
   }, [isOpen]);
+
+  const fileListing = isOpen ? artifacts.value : null;
+  useEffect(() => {
+    if (isOpen) setRecents(validateRecents(loadRecents()));
+  }, [isOpen, fileListing]);
 
   useEffect(() => {
     if (isOpen && inputRef.current) {

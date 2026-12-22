@@ -37,7 +37,7 @@ import { LoadableError } from '../shared/LoadableError';
 import { LoadingFade } from '../shared/LoadingFade';
 import { ListSkeletonOf, SkBlock, SkText } from '../shared/Skeleton';
 import { CopyButton, PairCard, expiryLabel, type PairTarget } from './PairDeviceSection';
-import { timeAgo } from './pairedDevices';
+import { timeAgo } from './deviceSections';
 import {
   AWAITING_OWNER_NOTE,
   EMPTY_REMOTE_GATEWAY_DRAFT,

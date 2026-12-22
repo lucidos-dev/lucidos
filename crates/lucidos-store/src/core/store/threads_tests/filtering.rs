@@ -1,3 +1,4 @@
+use super::summaries::app_facets_sql;
 use super::test_helpers::*;
 use super::*;
 
@@ -59,7 +60,14 @@ async fn get_older_threads_filters_by_trigger_ids() {
 
     let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
     let only_a = store
-        .get_older_threads(cutoff, 10, None, Some(&["trig-a".to_string()]), None, None)
+        .get_older_threads(
+            (cutoff, None),
+            10,
+            None,
+            Some(&["trig-a".to_string()]),
+            None,
+            None,
+        )
         .await
         .expect("get_older_threads filtered");
 
@@ -91,7 +99,7 @@ async fn get_older_threads_returns_trigger_threads_with_no_response() {
     let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
     let hits = store
         .get_older_threads(
-            cutoff,
+            (cutoff, None),
             10,
             None,
             Some(&["trig-orphan".to_string()]),
@@ -127,7 +135,14 @@ async fn get_older_threads_filters_by_repo_ids() {
 
     let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
     let only_a = store
-        .get_older_threads(cutoff, 10, None, None, Some(&[repo_a.to_string()]), None)
+        .get_older_threads(
+            (cutoff, None),
+            10,
+            None,
+            None,
+            Some(&[repo_a.to_string()]),
+            None,
+        )
         .await
         .expect("get_older_threads filtered");
 
@@ -154,7 +169,7 @@ async fn get_older_threads_returns_null_repo_name_for_unknown_repo() {
     let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
     let hits = store
         .get_older_threads(
-            cutoff,
+            (cutoff, None),
             10,
             None,
             None,
@@ -190,7 +205,14 @@ async fn get_older_threads_resolves_deleted_repo_name_from_projection() {
 
     let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
     let hits = store
-        .get_older_threads(cutoff, 10, None, None, Some(&[repo.to_string()]), None)
+        .get_older_threads(
+            (cutoff, None),
+            10,
+            None,
+            None,
+            Some(&[repo.to_string()]),
+            None,
+        )
         .await
         .expect("get_older_threads filtered");
 
@@ -219,7 +241,7 @@ async fn get_older_threads_combines_trigger_and_repo_ids_with_or() {
     let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
     let hits = store
         .get_older_threads(
-            cutoff,
+            (cutoff, None),
             10,
             None,
             Some(&["trig-a".to_string()]),
@@ -255,7 +277,7 @@ async fn get_older_threads_channels_plus_facet_returns_union() {
     let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
     let hits = store
         .get_older_threads(
-            cutoff,
+            (cutoff, None),
             10,
             None,
             Some(&["trig-keep".to_string()]),
@@ -299,7 +321,14 @@ async fn get_older_threads_filters_by_app_ids() {
 
     let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
     let hits = store
-        .get_older_threads(cutoff, 10, None, None, None, Some(&["habit".to_string()]))
+        .get_older_threads(
+            (cutoff, None),
+            10,
+            None,
+            None,
+            None,
+            Some(&["habit".to_string()]),
+        )
         .await
         .expect("get_older_threads app filtered");
 
@@ -328,7 +357,14 @@ async fn get_older_threads_app_ids_exact_segment_match() {
 
     let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
     let hits = store
-        .get_older_threads(cutoff, 10, None, None, None, Some(&["habit".to_string()]))
+        .get_older_threads(
+            (cutoff, None),
+            10,
+            None,
+            None,
+            None,
+            Some(&["habit".to_string()]),
+        )
         .await
         .expect("get_older_threads app filtered");
 
@@ -379,6 +415,58 @@ async fn get_filter_facets_returns_distinct_sessions() {
     assert!(app_ids.contains("habit-tracker"));
 
     teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn get_filter_facets_uses_the_partial_app_index() {
+    let (pool, db) = setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+    sqlx::query(
+        "INSERT INTO thread_summaries
+            (thread_id, source, coding_agent_kind, coding_agent_folder, last_activity)
+         SELECT gen_random_uuid(),
+                CASE WHEN n % 5 = 0 THEN 'coding_agent' ELSE 'chat' END,
+                CASE WHEN n % 100 = 0 THEN 'app' END,
+                CASE WHEN n % 200 = 0 THEN '/workspace/data/apps/habit-tracker'
+                     WHEN n % 100 = 0 THEN '/workspace/artifacts/not-an-app' END,
+                now() - n * interval '1 minute'
+         FROM generate_series(1, 15000) n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE thread_summaries")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let facets = store.get_filter_facets(&EmptyApps).await.unwrap();
+    assert_eq!(facets.apps.len(), 1);
+    assert_eq!(facets.apps[0].id, "habit-tracker");
+    let latest = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+        "SELECT MAX(last_activity) FROM thread_summaries
+         WHERE coding_agent_folder = '/workspace/data/apps/habit-tracker'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(facets.apps[0].last_activity, Some(latest));
+
+    let plan = sqlx::query_scalar::<_, String>(&format!(
+        "EXPLAIN (ANALYZE, BUFFERS) {}",
+        app_facets_sql(),
+    ))
+    .fetch_all(&pool)
+    .await
+    .unwrap()
+    .join("\n");
+    teardown_test_db(&db).await;
+
+    assert!(
+        plan.contains("idx_thread_summaries_app_facets")
+            && !plan.contains("Seq Scan on thread_summaries"),
+        "only app facet candidates should be scanned:\n{plan}"
+    );
 }
 
 #[tokio::test]
@@ -739,7 +827,7 @@ async fn coding_agent_source_migration_preserves_thread_history() {
         assert_eq!(source, expected_source);
         let rows = store
             .get_older_threads(
-                chrono::Utc::now(),
+                (chrono::Utc::now(), None),
                 10,
                 Some(&sources),
                 None,

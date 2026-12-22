@@ -238,7 +238,7 @@ describe('exchangeReasoningEffort', () => {
     const capture = (effort: string, extra: Record<string, unknown> = {}) => ({
       type: 'ContextCaptured',
       channel: 'claude_code',
-      model: 'claude-opus-5-6',
+      model: 'claude-opus-5-5',
       reasoning_effort: effort,
       usage: { input_tokens: 1000, output_tokens: 10 },
       ...extra,
@@ -247,7 +247,7 @@ describe('exchangeReasoningEffort', () => {
     it('reads the newest main-session capture over a later pick', () => {
       const events = eventsMap([
         [1, { type: 'MessageReceived', text: 'fix', channel: 'claude_code', created: '2026-01-01T00:00:01Z' }],
-        [2, { type: 'CodingAgentSettingsChanged', model: 'claude-opus-5-6', reasoning_effort: 'medium', created: '2026-01-01T00:00:02Z' }],
+        [2, { type: 'CodingAgentSettingsChanged', model: 'claude-opus-5-5', reasoning_effort: 'medium', created: '2026-01-01T00:00:02Z' }],
         [3, capture('medium')],
         [4, { type: 'CodingAgentSettingsChanged', reasoning_effort: 'xhigh', actor: pick, created: '2026-01-01T00:00:04Z' } as unknown as StoredEvent],
         [5, capture('medium')],
@@ -279,15 +279,15 @@ describe('a rung pick between coding-agent turns', () => {
   const pick = { kind: 'device', device_id: 'test-device' };
   const events = eventsMap([
     [1, { type: 'MessageReceived', text: 'fix', channel: 'claude_code', created: '2026-01-01T00:00:01Z' }],
-    [2, { type: 'CodingAgentSettingsChanged', model: 'claude-opus-5-6', reasoning_effort: 'medium', created: '2026-01-01T00:00:02Z' }],
+    [2, { type: 'CodingAgentSettingsChanged', model: 'claude-opus-5-5', reasoning_effort: 'medium', created: '2026-01-01T00:00:02Z' }],
     [3, { type: 'CodingAgentIdled', has_changes: false, created: '2026-01-01T00:00:03Z' }],
-    [4, { type: 'CodingAgentSettingsChanged', model: 'claude-sonnet-5-6', actor: pick, created: '2026-01-01T00:00:04Z' } as unknown as StoredEvent],
+    [4, { type: 'CodingAgentSettingsChanged', model: 'claude-sonnet-5-5', actor: pick, created: '2026-01-01T00:00:04Z' } as unknown as StoredEvent],
     [5, { type: 'CodingAgentSettingsChanged', reasoning_effort: 'high', actor: pick, created: '2026-01-01T00:00:05Z' } as unknown as StoredEvent],
     [6, {
       type: 'MessageReceived',
       text: 'go on',
       channel: 'claude_code',
-      model: 'claude-sonnet-5-6',
+      model: 'claude-sonnet-5-5',
       reasoning_effort: 'high',
       created: '2026-01-01T00:00:06Z',
     }],
@@ -295,13 +295,13 @@ describe('a rung pick between coding-agent turns', () => {
 
   it('leaves the earlier turn answered by the pair it ran on', () => {
     const [earlier] = groupIntoExchanges(events);
-    expect(exchangeResponseModel(earlier)).toBe('claude-opus-5-6');
+    expect(exchangeResponseModel(earlier)).toBe('claude-opus-5-5');
     expect(exchangeReasoningEffort(earlier)).toBe('medium');
   });
 
   it('answers the next turn by its starter pair, before any spawn settings land', () => {
     const [, next] = groupIntoExchanges(events);
-    expect(exchangeResponseModel(next)).toBe('claude-sonnet-5-6');
+    expect(exchangeResponseModel(next)).toBe('claude-sonnet-5-5');
     expect(exchangeReasoningEffort(next)).toBe('high');
   });
 });

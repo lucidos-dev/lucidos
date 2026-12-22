@@ -236,29 +236,9 @@ impl LucidosEngine {
 
         crate::core::migrate_prompts_to_intents(&workspace_path);
 
-        let pool = crate::core::pool_release::discard_leaked_transactions(
-            sqlx::postgres::PgPoolOptions::new(),
-        )
-        .max_connections(50)
-        .acquire_timeout(std::time::Duration::from_secs(60))
-        // INVARIANT: Every workspace's engine shares one Postgres, and each backend
-        // costs it ~20 MB, so a burst must not keep its backends open.
-        // sqlx hands out the oldest idle connection first, so steady light
-        // traffic keeps every one warm and idle_timeout alone never fires.
-        // The short max_lifetime retires them, and the pool reopens only
-        // what concurrent demand needs.
-        .idle_timeout(std::time::Duration::from_secs(60))
-        .max_lifetime(std::time::Duration::from_secs(300))
-        .after_connect(|conn, _meta| {
-            Box::pin(async move {
-                sqlx::query("SET hnsw.ef_search = 100")
-                    .execute(&mut *conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(database_url)
-        .await?;
+        let pool = configure_engine_pool(sqlx::postgres::PgPoolOptions::new())
+            .connect(database_url)
+            .await?;
 
         if let Some(message) = crate::core::migration_marker::refuse_wiped_database(
             &workspace_path,
@@ -945,6 +925,13 @@ impl LucidosEngine {
             event_wait_service,
         };
         sublap("construction: providers & assembly");
+        crate::engine::aux_purpose::notify_judge_retirements(
+            &engine.pool,
+            &engine.model_registry,
+            &crate::engine::aux_purpose::Reach::configured_on(engine.current_provider().as_ref()),
+            &engine.event_bus,
+        )
+        .await?;
         Ok(engine)
     }
 
@@ -976,6 +963,34 @@ impl LucidosEngine {
         }
     }
 }
+pub(crate) fn configure_engine_pool(
+    opts: sqlx::postgres::PgPoolOptions,
+) -> sqlx::postgres::PgPoolOptions {
+    crate::core::pool_release::discard_leaked_transactions(opts)
+        .max_connections(50)
+        .acquire_timeout(std::time::Duration::from_secs(60))
+        // INVARIANT: Every workspace's engine shares one Postgres, and each backend
+        // costs it ~20 MB, so a burst must not keep its backends open.
+        // sqlx hands out the oldest idle connection first, so steady light
+        // traffic keeps every one warm and idle_timeout alone never fires.
+        // The short max_lifetime retires them, and the pool reopens only
+        // what concurrent demand needs.
+        .idle_timeout(std::time::Duration::from_secs(60))
+        .max_lifetime(std::time::Duration::from_secs(300))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("SET hnsw.ef_search = 100")
+                    .execute(&mut *conn)
+                    .await?;
+                // INVARIANT: Lucidos is an OLTP workload; disable Postgres LLVM JIT
+                // so misestimated recursive CTE plans do not spend 200-500ms per
+                // request compiling expressions.
+                sqlx::query("SET jit = off").execute(&mut *conn).await?;
+                Ok(())
+            })
+        })
+}
+
 #[doc(hidden)]
 pub enum TempMergeCleanup {
     Retained,
@@ -1004,4 +1019,40 @@ pub async fn clear_unretained_temp_merge_state(
         )
         .await,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::configure_engine_pool;
+    use crate::test_support::{setup_test_db, teardown_test_db};
+    use lucidos_core::test_support::test_db_url;
+
+    #[tokio::test]
+    async fn engine_pool_sets_hnsw_ef_search_and_disables_jit() {
+        let (_seed_pool, db) = setup_test_db().await;
+        let url = test_db_url(&db);
+
+        let pool = configure_engine_pool(sqlx::postgres::PgPoolOptions::new())
+            .connect(&url)
+            .await
+            .expect("connect with production engine pool config");
+
+        let (jit,): (String,) = sqlx::query_as("SHOW jit")
+            .fetch_one(&pool)
+            .await
+            .expect("SHOW jit");
+        let (ef_search,): (String,) = sqlx::query_as("SHOW hnsw.ef_search")
+            .fetch_one(&pool)
+            .await
+            .expect("SHOW hnsw.ef_search");
+
+        assert_eq!(jit, "off", "engine pool must disable Postgres JIT");
+        assert_eq!(
+            ef_search, "100",
+            "engine pool must preserve hnsw.ef_search = 100"
+        );
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
 }

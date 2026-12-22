@@ -106,10 +106,12 @@ describe('fetchOlderThreads goes through the json() helper', () => {
     await expect(fetchOlderThreads('2026-05-23T00:00:00Z')).rejects.toThrow(/cursor expired/);
   });
 
-  it('builds the URL with before/limit and optional filters', async () => {
-    await fetchOlderThreads('2026-05-23T00:00:00Z', 25, ['chat'], ['trig-1'], ['repo-2'], ['app-3']);
+  it('builds the URL with the complete cursor, limit and optional filters', async () => {
+    const beforeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    await fetchOlderThreads('2026-05-23T00:00:00Z', 25, ['chat'], ['trig-1'], ['repo-2'], ['app-3'], beforeId);
     const [url] = mockFetch.mock.calls[0];
     expect(url).toContain('before=2026-05-23');
+    expect(url).toContain(`before_id=${beforeId}`);
     expect(url).toContain('limit=25');
     expect(url).toContain('sources=chat');
     expect(url).toContain('trigger_ids=trig-1');
@@ -117,9 +119,10 @@ describe('fetchOlderThreads goes through the json() helper', () => {
     expect(url).toContain('app_ids=app-3');
   });
 
-  it('omits app_ids when no apps are selected', async () => {
+  it('omits app_ids with no apps and before_id with a timestamp-only cursor', async () => {
     await fetchOlderThreads('2026-05-23T00:00:00Z', 15, ['claude_code']);
     const [url] = mockFetch.mock.calls[0];
     expect(url).not.toContain('app_ids');
+    expect(url).not.toContain('before_id');
   });
 });

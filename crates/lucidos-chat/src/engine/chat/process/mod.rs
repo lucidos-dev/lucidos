@@ -145,11 +145,13 @@ pub(crate) impl LucidosEngine {
         // resolver in `process_message_with_steps_internal` takes an explicit
         // value as the override, which is what makes a pinned trigger a pin.
         // The effort stays `None` unless pinned, and resolves for that model.
-        let configured = self.current_provider().configured_providers();
+        let router = self.current_provider();
+        let configured = router.configured_providers();
         let model = run::trigger_model_override(
             &self.pool,
             &self.model_registry,
             |kind| configured.as_ref().is_none_or(|set| set.contains(&kind)),
+            Some(router.as_ref()),
             model,
         )
         .await;
@@ -215,13 +217,16 @@ pub(crate) impl LucidosEngine {
         thread_id: Uuid,
         note: &str,
         anchor: Uuid,
+        retry_model: Option<&str>,
     ) -> Result<ProcessResult, Box<dyn std::error::Error + Send + Sync>> {
-        let configured = self.current_provider().configured_providers();
+        let provider = self.current_provider();
+        let configured = provider.configured_providers();
         let model = run::trigger_model_override(
             &self.pool,
             &self.model_registry,
             |kind| configured.as_ref().is_none_or(|set| set.contains(&kind)),
-            config.model.as_deref(),
+            Some(provider.as_ref()),
+            retry_model.or(config.model.as_deref()),
         )
         .await;
         self.process_message_with_steps_internal(

@@ -144,6 +144,8 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
     let distanceToBottomPx = Infinity;
     let cachedHeight = 0;
     let cachedControlsTop = 0;
+    let headerVarPublished = false;
+    let clampedHold: { scroller: Element; owedPx: number; release: () => void } | null = null;
     let titleBarHeight = 0;
     let titleBarEl: HTMLElement | null = null;
     let threadScroller: Element | null = null;
@@ -206,6 +208,7 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
       });
       const heightRem = heightPx / cachedRemSize;
       document.documentElement.style.setProperty('--mobile-header-height', `${heightRem}rem`);
+      headerVarPublished = true;
     }
 
     function updateTitleBarHeightVar() {
@@ -399,7 +402,42 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
       applyTransform();
     }
 
+    function threadReserveHeight(): number {
+      return spacerHeightPx({ cachedHeight, controlsTop: cachedControlsTop, keyboardOpen, disabled }) + titleBarHeight;
+    }
+
+    function holdThreadAcross(relayout: () => void) {
+      const scroller = threadScroller;
+      const top = scroller?.scrollTop ?? 0;
+      const hold = clampedHold?.scroller === scroller && top <= 0 ? clampedHold : null;
+      const measured = headerVarPublished;
+      const before = threadReserveHeight();
+      relayout();
+      const after = threadReserveHeight();
+      if (!scroller || !measured || after === before || (top <= 0 && !hold)) return;
+      const target = top - (hold?.owedPx ?? 0) + after - before;
+      dropClampedHold();
+      if (target <= 0) keepClampedHold(scroller, -target);
+      holdAcrossRelayout(scroller as HTMLElement, Math.max(0, target));
+    }
+
+    function keepClampedHold(scroller: Element, owedPx: number) {
+      const readerMoved = () => {
+        if (scroller.scrollTop > 0) dropClampedHold();
+      };
+      clampedHold = { scroller, owedPx, release: onClassifiedScroll(scroller as HTMLElement, readerMoved) };
+    }
+
+    function dropClampedHold() {
+      clampedHold?.release();
+      clampedHold = null;
+    }
+
     function refreshHeight() {
+      holdThreadAcross(measureHeader);
+    }
+
+    function measureHeader() {
       syncRemSize();
       const el = headerRef.current;
       if (!el) {
@@ -619,16 +657,11 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
     function onResume() {
       if (document.visibilityState !== 'visible') return;
       recoverKeyboardState();
-      const scroller = threadScroller;
-      const top = scroller?.scrollTop ?? 0;
-      const before = spacerHeightPx({ cachedHeight, controlsTop: cachedControlsTop, keyboardOpen, disabled }) + titleBarHeight;
-      refreshHeight();
-      updateTitleBarHeightVar();
-      refreshPromptHeight();
-      const after = spacerHeightPx({ cachedHeight, controlsTop: cachedControlsTop, keyboardOpen, disabled }) + titleBarHeight;
-      if (scroller && top > 0 && after !== before) {
-        holdAcrossRelayout(scroller as HTMLElement, Math.max(0, top + after - before));
-      }
+      holdThreadAcross(() => {
+        measureHeader();
+        updateTitleBarHeightVar();
+        refreshPromptHeight();
+      });
     }
     window.addEventListener('pageshow', onResume);
     document.addEventListener('visibilitychange', onResume);
@@ -707,6 +740,7 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
 
     return () => {
       disposed = true;
+      dropClampedHold();
       stopContainerScroll?.();
       stopContainerScroll = null;
       document.removeEventListener('focusin', onFocusIn);

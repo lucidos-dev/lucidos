@@ -261,7 +261,7 @@ async fn remove_owned_widgets(
     ids: &[Uuid],
     actor: &crate::engine::thread_events::MessageOrigin,
 ) -> usize {
-    let owned = match state.app_manager.widgets_owned_by(ids) {
+    let owned = match state.app_manager.widgets_owned_by_async(ids).await {
         Ok(owned) => owned,
         Err(e) => {
             log_legacy!(

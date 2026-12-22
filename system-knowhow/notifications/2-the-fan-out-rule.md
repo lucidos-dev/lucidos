@@ -14,6 +14,8 @@ One part of `system-knowhow/notifications`, which lists every part.
 - The Notifications panel lists every notification. One outside your audience appears as read, so it never adds to either badge.
 - A lookup that fails reaches the whole team.
 
+**Revoked devices do not get web push once the serving gateway has the revocation.** Before notification and wake push, the engine revalidates that gateway's device directory (ADR 0916). If the directory cannot answer, the engine skips web push and leaves the notification in the panel. An older gateway that still answers with the legacy names list keeps its existing push behavior. An offline serving gateway learns of relayed revocations when it reconnects to the home gateway.
+
 **Read state is per user on a team gateway.** With two or more users, a read from a device a user holds is that user's: it clears the notification on their other devices and leaves everyone else's unread. Mark all read works the same way, and so does clearing the in-app toast and the desktop banner: `NativePushDismissRequested` carries the reader's devices as `audience`. A caller no user holds reads and writes the team's shared flag, and so does the agent's `notifications` tool. With one user, everything reads the shared flag, as before. Each device's push badge counts what its own user has not read.
 
 **User-only messages (team workspaces only, ADR 0649).** A *user-only message* raises one notification for its mentioned users plus the root thread's driver and watchers, never the sender's own user. A message that wakes the agent and mentions users tells only the mentioned. Either way a mentioned user with no role becomes a watcher first.
@@ -38,6 +40,12 @@ Where the event recorded enough to invert it, the tap is `{"kind": "undo-config-
 - an MCP server re-registration or removal, since its old env is sealed and its owned credentials are deleted.
 
 Undo restores a deleted credential's metadata with an empty value, for someone to enter again. It never overwrites a credential saved under the name since. A restored trigger keeps its slug unless another trigger took it, and then gets a fresh one. Only the engine writes this tap: a producer that sends one is refused.
+
+**Command judge failing notice.** When the command judge stops answering, the engine posts one "Command judge <model> is not answering" notification (`notify_judge_failing`, `crates/lucidos-guard/src/engine/command_judge.rs`). Its tap is `{"kind": "judge-gate"}`, with no id. Only the engine writes this tap: a producer that sends one is refused.
+
+A tap, or **Review** in the detail, asks `GET /api/v1/command-judge/waiting-gate` for the oldest card still waiting on a judge failure. It opens that card, so a card answered meanwhile is never the target. With no card left waiting, it opens the command judge settings instead.
+
+**Trigger waiting notice.** A trigger run can pause because a model failed, the judge or its own. Each trigger then keeps one unread "<trigger> is waiting for you" notice (`notify_trigger_waiting`, `crates/lucidos-scheduler/src/scheduler/user_tasks.rs`). It counts the paused runs and opens the oldest. Each new pause posts it again with a push. When a paused run's card closes, the notice moves to the runs still waiting, with no new push.
 
 **Step A: global push check (once per notification).** Did a page already put this notification in front of the reader?
 

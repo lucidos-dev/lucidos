@@ -297,6 +297,10 @@ type Tap =
   // Engine config change notifications on a team workspace: asks to confirm,
   // then undoes that change. Only the engine writes it, like restore-snapshot.
   | { kind: 'undo-config-change'; event_id: string }
+  // The engine's "Command judge <model> is not answering" notification: opens the
+  // oldest card still waiting on a failed judge, else the Command judge setting.
+  // Only the engine writes it.
+  | { kind: 'judge-gate' }
   | { kind: 'navigate'; to: NavigateUi };
 
 interface Notification {

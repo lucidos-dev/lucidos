@@ -2,7 +2,7 @@ import { API, isTransientFetchError } from '../../api/client';
 import { beginRestoreConnection, acceptRestoreHello, hasRestoreRuntime } from '../restoreRuntime';
 import { noteRestoreAdmitted, stopWatchingRestoreAdmission, watchRestoreAdmission } from '../restoreAdmissionWatchdog';
 import { DeviceDatabaseReleasedError, DeviceDatabaseStalledError } from '../deviceDatabase';
-import { consumeProvisionalReads, restoreAdmissionPhase } from '../../utils/restoreAdmission';
+import { consumeProvisionalReads, restoreAdmissionEpoch, restoreAdmissionPhase } from '../../utils/restoreAdmission';
 import { EVENT_STREAM_RETRY_MS, eventStreamTargets, openEventStream, openDirectEventStream, type EventStreamTargets, type StreamDrop } from '@lucidos/event-stream';
 import { REMOTE_GATEWAY } from '../../utils/basePath';
 import { postClientLog } from '../../utils/clientLog';
@@ -17,8 +17,9 @@ import { prefetchWhenIdle } from '../../utils/idlePrefetch';
 import { pruneClosedWindows } from '../../utils/windowStorage';
 import { knownWindows } from '../windowPeers';
 import { isStorageQuotaError } from '../../utils/workspaceStorage';
+import { loadThreadSync } from './thread-sync-module';
 
-const eventSink = lazyModule(() => import('./thread-sync'));
+const eventSink = lazyModule(loadThreadSync);
 
 const STORAGE_STALL_TOAST_KEY = 'restore-admission-storage-stall';
 
@@ -127,13 +128,14 @@ export function connectThreadEvents(): void {
   let frames: Promise<void> = Promise.resolve();
   markEventStreamStatus('connecting');
 
-  const admittedOpen = () => {
+  const admittedOpen = (hadProvisionalReads = false) => {
     if (gen !== sseGeneration) return;
+    const admissionEpoch = restoreAdmissionEpoch();
     markEventStreamStatus('connected');
     fanOutEventStreamStatus('open');
     const reopenedAfterError = needsResyncOnOpen;
     needsResyncOnOpen = false;
-    enqueue((sink) => sink.onStreamOpen(reopenedAfterError));
+    enqueue((sink) => sink.onStreamOpen(reopenedAfterError, { hadProvisionalReads, admissionEpoch }));
   };
   const dispatchFrame = (data: string) => {
     fanOutEventFrame(data);
@@ -163,8 +165,8 @@ export function connectThreadEvents(): void {
           storageStalls = 0;
           removeToast(STORAGE_STALL_TOAST_KEY);
           enqueue((sink) => sink.flushAdmittedComposeDrafts());
-          if (consumeProvisionalReads()) needsResyncOnOpen = true;
-          admittedOpen();
+          const hadProvisionalReads = consumeProvisionalReads();
+          admittedOpen(hadProvisionalReads);
         } else if (admitted) dispatchFrame(data);
       }).catch((err: unknown) => {
         if (gen !== sseGeneration || frameEpoch !== restoreEpoch) return;

@@ -153,6 +153,10 @@ pub enum ClientControl {
     CutQuiet {
         reply: u64,
     },
+    /// Bounds card eligibility while the device distinguishes echo from speech.
+    CaptureWindow {
+        active: bool,
+    },
     /// `over_reply` names the reply whose audio the device was playing.
     CallerStartedSpeaking {
         #[serde(default)]

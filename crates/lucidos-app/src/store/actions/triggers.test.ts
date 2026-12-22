@@ -190,7 +190,7 @@ describe('submitTrigger: the trigger model and reasoning effort', () => {
   it('sends the backend pin only beside a model pin', async () => {
     await submitTrigger({
       ...base, run: intentRun, triggerId: 't1',
-      model: 'claude-opus-5-6', reasoningEffort: 'high', provider: 'anthropic',
+      model: 'claude-opus-5-5', reasoningEffort: 'high', provider: 'anthropic',
     });
     expect(mockUpdateTrigger.mock.calls[0][1].provider).toBe('anthropic');
 
@@ -338,6 +338,41 @@ describe('navigateToTrigger stale-cache reconfirm', () => {
     expect(toasts.value[0].type).toBe('error');
     expect(toasts.value[0].message).toContain('gone-id');
     expect(toasts.value[0].message).toContain('thread "X"');
+  });
+
+  it('toasts a load failure instead of "no longer exists" when the confirmation re-read fails', async () => {
+    triggers.value = { status: 'loaded', data: [makeTrigger({ id: 't-other', name: 'Other' })] };
+    mockListTriggers.mockRejectedValue(new Error('500'));
+
+    await navigateToTrigger('new-id', 'thread "X"');
+
+    expect(mockListTriggers).toHaveBeenCalledTimes(1);
+    expect(mockRevealContentPane).not.toHaveBeenCalled();
+    expect(toasts.value).toHaveLength(1);
+    expect(toasts.value[0].message).toContain('triggers failed to load');
+    expect(toasts.value[0].message).not.toContain('no longer exists');
+  });
+
+  it('keeps a trigger selected when live triggers apply before historical triggers in one snapshot', async () => {
+    const { beginSliceRead, settleSliceRead } = await import('../bootstrapSliceLoads');
+    const { triggersSlice, historicalTriggersSlice } = await import('./triggers');
+    selectedTriggerIds.value = new Set(['moved-to-history']);
+    triggers.value = { status: 'loaded', data: [makeTrigger({ id: 'moved-to-history', name: 'Moved' })] };
+    historicalTriggers.value = { status: 'loaded', data: [] };
+
+    const tStart = beginSliceRead('triggers');
+    const hStart = beginSliceRead('historical_triggers');
+    settleSliceRead('triggers', tStart, triggersSlice, triggersSlice.begin(), { body: { triggers: [] } });
+    expect([...selectedTriggerIds.value]).toEqual(['moved-to-history']);
+
+    settleSliceRead(
+      'historical_triggers',
+      hStart,
+      historicalTriggersSlice,
+      historicalTriggersSlice.begin(),
+      { body: { triggers: [{ id: 'moved-to-history', name: 'Moved', last_activity: '2026-12-19T00:00:00Z' }] } },
+    );
+    expect([...selectedTriggerIds.value]).toEqual(['moved-to-history']);
   });
 });
 

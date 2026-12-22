@@ -53,7 +53,7 @@ fn every_section_has_a_unique_id() {
 async fn each_system_prompt_section_is_the_text_the_turn_sends() {
     let bus = crate::test_support::offline_event_bus();
     let tmp = tempfile::tempdir().unwrap();
-    let manager = AppManager::new(tmp.path()).unwrap();
+    let manager = std::sync::Arc::new(AppManager::new(tmp.path()).unwrap());
     crate::core::apps::tests::app_and_widget(&manager, &bus).await;
     manager
         .set_widget_reusable(&bus, "fare-grid", true, None)
@@ -70,12 +70,12 @@ async fn each_system_prompt_section_is_the_text_the_turn_sends() {
 
     let turn = format!(
         "{}{}{}",
-        footprint::apps_section(&manager, true).unwrap(),
+        footprint::apps_section(&manager, true).await.unwrap(),
         footprint::build_intents_section(&intents),
         footprint::build_knowhow_section(&knowhow, &app_knowhow),
     );
 
-    let (apps, reusable_widgets) = manager.apps_and_reusable_widgets().unwrap();
+    let (apps, reusable_widgets) = manager.apps_and_reusable_widgets_async().await.unwrap();
     let inputs = FootprintInputs {
         apps,
         reusable_widgets,

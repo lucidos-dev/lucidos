@@ -10,6 +10,7 @@ export type ClientControl =
   | { type: 'barge_in'; reply?: number }
   | { type: 'playback_stopped'; reply: number; played_ms: number }
   | { type: 'cut_quiet'; reply: number }
+  | { type: 'capture_window'; active: boolean }
   | { type: 'caller_started_speaking'; over_reply?: number }
   | { type: 'hang_up' };
 
@@ -40,6 +41,7 @@ const CLIENT_CONTROL_FLAGS = {
   barge_in: true,
   playback_stopped: true,
   cut_quiet: true,
+  capture_window: true,
   caller_started_speaking: true,
   hang_up: true,
 } satisfies Record<ClientControl['type'], true>;

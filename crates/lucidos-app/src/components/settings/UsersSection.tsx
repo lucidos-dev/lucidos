@@ -19,7 +19,7 @@ import {
 import { NO_GATEWAY } from '../../store/actions/pairedDevices';
 import {
   isManageRefusal,
-  remoteGatewayUsers,
+  remoteGatewayUsersFor,
   type ManageRefusal,
 } from '../../store/actions/remoteGatewayManage';
 import type { Loadable } from '../../store/types';
@@ -27,7 +27,7 @@ import { ManageRefused, remoteSectionTitle } from './remoteGatewaySections';
 
 function pickableUsers(gateway: string | null): GatewayUser[] | null {
   if (gateway === null) return isTeamGateway.value ? gatewayUserRows(gatewayUsers.value) : null;
-  const list = remoteGatewayUsers.value;
+  const list = remoteGatewayUsersFor(gateway);
   if (list.status !== 'loaded' || isManageRefusal(list.data) || list.data.users.length < 2) return null;
   return list.data.users;
 }
@@ -104,7 +104,7 @@ function UserRow({ gateway, user }: { gateway: string | null; user?: GatewayUser
 
 export function UsersSection({ gateway }: { gateway: string | null }) {
   const list: Loadable<GatewayUsersResponse | typeof NO_GATEWAY | ManageRefusal> =
-    gateway === null ? gatewayUsers.value : remoteGatewayUsers.value;
+    gateway === null ? gatewayUsers.value : remoteGatewayUsersFor(gateway);
   const showLoading = useDelayedLoading(list);
   const data = list.status === 'loaded' ? list.data : null;
   if (data === NO_GATEWAY) {

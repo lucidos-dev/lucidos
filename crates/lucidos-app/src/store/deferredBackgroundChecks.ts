@@ -2,6 +2,7 @@ import { lazyModule } from '../utils/lazyComponent';
 import { prefetchWhenIdle } from '../utils/idlePrefetch';
 import { showToast, removeToast } from './store';
 import { errorDetail } from '../utils/errorDetail';
+import { isJoiningSliceLoads } from './bootstrapSliceLoads';
 
 const background = lazyModule(() => import('./backgroundChecks'));
 type Checks = ReturnType<typeof import('./backgroundChecks')['startBackgroundChecks']>;
@@ -9,6 +10,7 @@ type Checks = ReturnType<typeof import('./backgroundChecks')['startBackgroundChe
 export function startDeferredBackgroundChecks() {
   let checks: Checks | undefined;
   let stopped = false;
+  let engineRefreshPending = false;
   let loading: Promise<void> | null = null;
   const start = (onDemand: boolean) => {
     if (stopped || checks) return Promise.resolve();
@@ -25,10 +27,18 @@ export function startDeferredBackgroundChecks() {
     if (stopped) return;
     checks = background.get().startBackgroundChecks();
     removeToast('background-checks-startup');
+    if (engineRefreshPending) {
+      engineRefreshPending = false;
+      checks.refreshEngine();
+    }
   }
   prefetchWhenIdle({ preload: () => start(false) });
   return {
-    refreshEngine: () => checks?.refreshEngine(),
+    refreshEngine: () => {
+      if (stopped || isJoiningSliceLoads()) return;
+      if (checks) checks.refreshEngine();
+      else engineRefreshPending = true;
+    },
     refreshRelease: () => checks?.refreshRelease(),
     refreshSlowness: () => checks?.refreshSlowness(),
     stop: () => { stopped = true; checks?.stop(); },

@@ -221,6 +221,34 @@ pub async fn open_cards<'e>(
         .map_or_else(Vec::new, |Json(cards)| cards))
 }
 
+/// An open card that shows a judge-failure notice, for the judge-failing notification's tap.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, sqlx::FromRow)]
+pub struct WaitingJudgeGate {
+    pub thread_id: Uuid,
+    pub event_id: Uuid,
+}
+
+/// INVARIANT: The oldest card still waiting with a judge-failure notice. It is read at
+/// tap time from the open-cards projection, so a tap never lands on a resolved card.
+pub async fn oldest_waiting_judge_gate(
+    pool: &sqlx::PgPool,
+) -> Result<Option<WaitingJudgeGate>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ts.thread_id, e.id AS event_id \
+         FROM thread_summaries ts \
+         CROSS JOIN LATERAL jsonb_array_elements(ts.open_cards) card \
+         JOIN events e ON e.sequence = (card->>'sequence')::bigint \
+              AND e.aggregate_id = ts.thread_id::text \
+         WHERE ts.open_cards <> '[]'::jsonb \
+           AND (jsonb_typeof(e.payload->'judge_failure') = 'object' \
+                OR jsonb_typeof(e.payload->'permission_request'->'judge_failure') = 'object') \
+         ORDER BY e.sequence ASC \
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn open_card(
     conn: &mut sqlx::PgConnection,
     thread_id: Uuid,

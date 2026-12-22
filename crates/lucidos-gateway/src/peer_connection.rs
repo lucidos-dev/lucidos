@@ -6,6 +6,7 @@ use crate::remote_gateways::{ExtraHeaders, RemoteGateway};
 use lucidos_gateway_base::auth;
 use std::time::Duration;
 pub(crate) const PEER_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_STREAM_WINDOW: u32 = 256 * 1024;
 
 #[derive(Debug)]
 pub enum PairReply {
@@ -19,6 +20,17 @@ pub struct PeerConnection {
     loopback: reqwest::Client,
     upgrade_http: reqwest::Client,
     upgrade_loopback: reqwest::Client,
+}
+
+fn relay_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, reqwest::Error> {
+    // Leave connection credit for other streams even when one body stops being read.
+    builder
+        .http2_initial_stream_window_size(Some(RELAY_STREAM_WINDOW))
+        .http2_initial_connection_window_size(Some(4 * 1024 * 1024))
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .build()
 }
 
 fn upgrade_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, reqwest::Error> {
@@ -39,8 +51,8 @@ impl PeerConnection {
         let loopback =
             || lucidos_local_token::client::client_builder().connect_timeout(PEER_TIMEOUT);
         Ok(Self {
-            http: http().build().map_err(unavailable)?,
-            loopback: loopback().build().map_err(unavailable)?,
+            http: relay_client(http()).map_err(unavailable)?,
+            loopback: relay_client(loopback()).map_err(unavailable)?,
             upgrade_http: upgrade_client(http()).map_err(unavailable)?,
             upgrade_loopback: upgrade_client(loopback()).map_err(unavailable)?,
         })
@@ -60,7 +72,7 @@ impl PeerConnection {
                 .connect_timeout(PEER_TIMEOUT)
                 .add_root_certificate(root.clone())
         };
-        connection.loopback = loopback().build().map_err(|e| e.to_string())?;
+        connection.loopback = relay_client(loopback()).map_err(|e| e.to_string())?;
         connection.upgrade_loopback = upgrade_client(loopback()).map_err(|e| e.to_string())?;
         Ok(connection)
     }
@@ -402,6 +414,104 @@ fn rotation_protocol(identity: &serde_json::Value) -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{PeerConnection, PEER_TIMEOUT, RELAY_STREAM_WINDOW};
+    use axum::{
+        body::{Body, Bytes},
+        extract::ConnectInfo,
+        routing::get,
+        Router,
+    };
+    use reqwest::Version;
+    use std::{convert::Infallible, net::SocketAddr, sync::Arc};
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn normal_requests_negotiate_h2_but_upgrade_requests_use_http1() {
+        let peer = lucidos_local_token::test_support::serve_https(
+            Router::new().route("/", get(|| async { "ready" })),
+        );
+        let connection = PeerConnection::new().unwrap();
+        let origin = format!("https://{}", peer.addr);
+        for (upgrade, expected) in [(false, Version::HTTP_2), (true, Version::HTTP_11)] {
+            let (client, origin) = connection.endpoint(&origin, upgrade);
+            let response = client
+                .get(origin)
+                .timeout(PEER_TIMEOUT)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.version(), expected);
+            assert_eq!(response.text().await.unwrap(), "ready");
+        }
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_h2_body_does_not_block_another_stream_on_the_same_connection() {
+        let filled = Arc::new(Notify::new());
+        let app = Router::new()
+            .route(
+                "/stalled",
+                get({
+                    let filled = filled.clone();
+                    move |ConnectInfo(addr): ConnectInfo<SocketAddr>| async move {
+                        let chunk = Bytes::from(vec![0; 16 * 1024]);
+                        let body = futures::stream::iter((1..).map(move |i| {
+                            // The server has produced a full advertised stream window.
+                            if i * chunk.len() == RELAY_STREAM_WINDOW as usize {
+                                filled.notify_one();
+                            }
+                            Ok::<_, Infallible>(chunk.clone())
+                        }));
+                        ([("x-test-peer", addr.to_string())], Body::from_stream(body))
+                    }
+                }),
+            )
+            .route(
+                "/ready",
+                get(|ConnectInfo(addr): ConnectInfo<SocketAddr>| async move {
+                    ([("x-test-peer", addr.to_string())], "ready")
+                }),
+            );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let config = axum_server::tls_rustls::RustlsConfig::from_config(
+            lucidos_local_token::test_support::server_config(),
+        );
+        let server = tokio::spawn(
+            axum_server::from_tcp_rustls(listener, config)
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>()),
+        );
+        let (client, origin) = PeerConnection::new().unwrap().endpoint(&origin, false);
+        let stalled = client
+            .get(format!("{origin}/stalled"))
+            .timeout(PEER_TIMEOUT)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stalled.version(), Version::HTTP_2);
+        tokio::time::timeout(PEER_TIMEOUT, filled.notified())
+            .await
+            .unwrap();
+
+        // Leave the first body entirely unread until the second one completes.
+        let ready = client
+            .get(format!("{origin}/ready"))
+            .timeout(PEER_TIMEOUT)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ready.version(), Version::HTTP_2);
+        assert_eq!(
+            ready.headers()["x-test-peer"],
+            stalled.headers()["x-test-peer"]
+        );
+        assert_eq!(ready.text().await.unwrap(), "ready");
+        drop(stalled);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn gateway_health_refuses_oversized_chunked_json() {
         use axum::response::IntoResponse;

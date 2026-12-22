@@ -223,6 +223,7 @@
 .action-slot-label {
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .split-button:has(> .action-slot) {
@@ -391,27 +392,6 @@ html[data-theme-mode="dark"] .split-button.open::before {
     pointer-events: none;
     cursor: default;
 }
-
-.dropdown-sizer {
-    display: grid;
-    text-align: left;
-}
-
-.dropdown-sizer > * {
-    grid-area: 1 / 1;
-    visibility: hidden;
-    white-space: nowrap;
-}
-
-.dropdown-sizer > :first-child {
-    visibility: visible;
-}
-
-.dropdown-sizer > *:not(:first-child) {
-    height: 0;
-    overflow: hidden;
-}
-
 
 .dropdown-menu-field .dropdown-option {
     padding: var(--space-sm) var(--space-md);
@@ -601,125 +581,6 @@ html[data-theme-mode="dark"] .split-button.open::before {
     height: 1rem;
 }
 
-.dropdown-filter-bar {
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    padding: 0.25rem;
-    background: var(--surface-bg);
-}
-
-:root {
-    --search-field-pad-x: 0.75rem;
-}
-
-.search-field {
-    --search-field-bg: var(--bg-tertiary);
-    --search-field-fg: var(--text-primary);
-    --search-field-muted: var(--text-muted);
-    display: flex;
-    align-items: center;
-    gap: var(--space-sm);
-    min-width: 0;
-    padding: 0 var(--search-field-pad-x);
-    border: 1px solid transparent;
-    border-radius: var(--radius-round);
-    background: var(--search-field-bg);
-    color: var(--search-field-fg);
-}
-
-.search-field:has(> button) {
-    padding-right: 0.125rem;
-}
-
-.search-field-icon {
-    display: flex;
-    flex-shrink: 0;
-    color: var(--search-field-muted);
-}
-
-.search-field-icon svg {
-    width: var(--icon-size-sm);
-    height: var(--icon-size-sm);
-}
-
-.search-field-input {
-    flex: 1;
-    min-width: 0;
-    padding: 0.3125rem 0;
-    border: none;
-    outline: none;
-    background: transparent;
-    color: inherit;
-    font-size: var(--font-size-sm);
-}
-
-.search-field-input::placeholder {
-    color: var(--search-field-muted);
-}
-
-.search-field-clear {
-    flex-shrink: 0;
-    color: var(--search-field-muted);
-}
-
-.dropdown-no-results {
-    color: var(--text-muted);
-    cursor: default;
-}
-
-
-.dropdown-option.dropdown-option-header {
-    color: var(--text-secondary);
-    font-size: var(--font-size-2xs);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    cursor: default;
-    padding-top: 0.375rem;
-    padding-bottom: 0.125rem;
-}
-
-@media (hover: hover) {
-    .dropdown-option.dropdown-option-header:hover {
-        background: transparent;
-        color: var(--text-secondary);
-    }
-}
-
-.dropdown-option.dropdown-option-header.focused {
-    background: transparent;
-    color: var(--text-secondary);
-}
-
-.dropdown-option-label {
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.dropdown-option-description {
-    font-size: var(--font-size-2xs);
-    color: var(--text-secondary);
-    white-space: normal;
-    max-width: 16rem;
-}
-
-.dropdown-option.dropdown-option-danger {
-    color: var(--accent-red);
-    cursor: default;
-}
-
-@media (hover: hover) {
-    .dropdown-option.dropdown-option-danger:hover {
-        background: transparent;
-        color: var(--accent-red);
-    }
-}
-
-.dropdown-option.dropdown-option-danger.focused {
-    background: transparent;
-    color: var(--accent-red);
-}
-
 .dropdown-input-wrap {
     display: flex;
     align-items: center;
@@ -759,32 +620,6 @@ html[data-theme-mode="dark"] .split-button.open::before {
 
 .list-row.flip-animating {
     transition: none;
-}
-
-.disclosure {
-    flex-shrink: 0;
-}
-
-:where(.disclosure-body) {
-    display: flow-root;
-}
-
-.disclosure.is-rolling {
-    overflow: hidden;
-}
-
-@property --disclosure-fade-reach {
-    syntax: '<length>';
-    inherits: false;
-    initial-value: 0px;
-}
-
-.disclosure.is-rolling,
-.flip-disclosure-mask {
-    -webkit-mask-image: linear-gradient(
-        to bottom, transparent 0, #000 min(var(--disclosure-fade-reach), var(--disclosure-fade)));
-    mask-image: linear-gradient(
-        to bottom, transparent 0, #000 min(var(--disclosure-fade-reach), var(--disclosure-fade)));
 }
 
 .explainer-slot {

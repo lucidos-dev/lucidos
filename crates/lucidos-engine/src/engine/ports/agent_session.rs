@@ -50,7 +50,9 @@ use crate::engine::thread_events::{
     ThreadDirection, CACHE_KEEP_ALIVE_REASON_KIND,
 };
 use crate::engine::thread_lifecycle::ThreadStatus;
-use crate::engine::thread_stop::{CHILD_REPORT_OFFERED_SQL, NOT_TAKEN_SQL, UNSETTLED_INPUT_SQL};
+use crate::engine::thread_stop::{
+    canonical_event_id_sql, NOT_TAKEN_SQL, OWED_ROW_COLUMNS, UNSETTLED_INPUT_SQL,
+};
 use crate::engine::types::{
     AgentSession, AgentUserInput, ChatImage, InputAnswered, ProcessResult, RedeliveredInput,
 };
@@ -907,68 +909,64 @@ async fn has_cc_event_after(pool: &PgPool, trigger_event_id: Uuid) -> Result<boo
     Ok(row.map(|(b,)| b).unwrap_or(false))
 }
 
-static OWED_HUMAN_MESSAGE: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "m.event_type = 'MessageReceived' \
-         AND COALESCE(m.payload->>'mode', 'human') = 'human' \
-         AND {UNSETTLED_INPUT_SQL}"
-    )
-});
-
-static OWED_KIND: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "(m.event_type IN ('MessageReceived', 'ChildThreadCompleted', 'ChildReportFiled', \
-                           'CodingAgentPromptSent') \
-          OR (m.event_type = 'PromptInjected' \
-              AND COALESCE(m.payload->'origin'->'reason'->>'kind', '') \
-                  <> '{CACHE_KEEP_ALIVE_REASON_KIND}'))"
-    )
-});
-
-const STRANDED_DISCARDED: &str = "\
-EXISTS ( \
-         SELECT 1 FROM events d \
-          WHERE d.thread_id = $1 \
-            AND d.event_type = 'CodingAgentInputDiscarded' \
-            AND d.payload->>'input_event_id' = m.id::text)";
-
-static DISCARDED_AND_OWED: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "{} AND {UNSETTLED_INPUT_SQL} AND {NOT_TAKEN_SQL} \
-         AND ({STRANDED_DISCARDED} OR (m.event_type = 'ChildThreadCompleted' AND {CHILD_REPORT_OFFERED_SQL}))",
-        *OWED_KIND
-    )
-});
-
-pub const OWED_ROW_COLUMNS: &str =
-    "m.id, m.event_type, m.payload, m.created, m.thread_id, m.sequence";
-
 pub static STRANDED_FOLLOW_UPS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "\
-SELECT {OWED_ROW_COLUMNS} \
-  FROM events m \
- WHERE m.thread_id = $1 \
-   AND m.id <> ALL($2) \
-   AND (({owed_human_message} \
-         AND EXISTS ( \
-         SELECT 1 FROM events p \
-          WHERE p.thread_id = $1 \
-            AND p.event_type = 'CodingAgentPromptSent' \
-            AND p.payload->>'input_event_id' = m.id::text \
-            AND p.sequence > ( \
-                  SELECT COALESCE(MAX(s.sequence), 0) FROM events s \
-                   WHERE s.thread_id = $1 AND s.event_type = 'SessionStarted' \
-                     AND NOT EXISTS ( \
-                           SELECT 1 FROM events k \
-                            WHERE k.thread_id = $1 \
-                              AND k.event_type = 'PromptInjected' \
-                              AND k.id::text = s.payload->>'request_event_id' \
-                              AND k.payload->'origin'->'reason'->>'kind' = $3)))) \
-        OR {discarded_and_owed}) \
- ORDER BY m.sequence ASC",
-        owed_human_message = *OWED_HUMAN_MESSAGE,
-        discarded_and_owed = *DISCARDED_AND_OWED,
+        r#"
+WITH last_session AS (
+    SELECT COALESCE((
+        SELECT s.sequence FROM events s
+         WHERE s.thread_id = $1 AND s.event_type = 'SessionStarted'
+           AND NOT EXISTS (
+               SELECT 1 FROM events k
+                WHERE k.id = {request_id}
+                  AND k.thread_id = $1 AND k.event_type = 'PromptInjected'
+                  AND k.payload->'origin'->'reason'->>'kind' = $3
+           )
+         ORDER BY s.sequence DESC LIMIT 1
+    ), 0) AS sequence
+), candidates AS (
+    SELECT p.payload->>'input_event_id' AS reference, 'forwarded' AS source
+      FROM events p
+     WHERE p.thread_id = $1 AND p.event_type = 'CodingAgentPromptSent'
+       AND (p.payload->>'input_event_id') IS NOT NULL
+       AND p.sequence > (SELECT sequence FROM last_session)
+     UNION ALL
+    SELECT d.payload->>'input_event_id', 'discarded'
+      FROM events d
+     WHERE d.thread_id = $1 AND d.event_type = 'CodingAgentInputDiscarded'
+       AND (d.payload->>'input_event_id') IS NOT NULL
+     UNION ALL
+    SELECT o.payload->>'input_event_id', 'offered'
+      FROM events o
+     WHERE o.thread_id = $1 AND o.event_type = 'ChildReportTakeOffered'
+       AND (o.payload->>'input_event_id') IS NOT NULL
+), by_input AS (
+    SELECT {input_id} AS input_id,
+           bool_or(source = 'forwarded') AS is_forwarded,
+           bool_or(source = 'discarded') AS is_discarded,
+           bool_or(source = 'offered') AS is_offered
+      FROM candidates GROUP BY input_id
+)
+SELECT {OWED_ROW_COLUMNS}
+  FROM by_input c JOIN events m ON m.id = c.input_id
+ WHERE m.thread_id = $1
+   AND m.id <> ALL($2)
+   AND {UNSETTLED_INPUT_SQL}
+   AND (
+       (c.is_forwarded AND m.event_type = 'MessageReceived'
+        AND COALESCE(m.payload->>'mode', 'human') = 'human')
+       OR (
+           (c.is_discarded OR (c.is_offered AND m.event_type = 'ChildThreadCompleted'))
+           AND (m.event_type IN ('MessageReceived', 'ChildThreadCompleted', 'ChildReportFiled',
+                                 'CodingAgentPromptSent')
+                OR (m.event_type = 'PromptInjected'
+                    AND COALESCE(m.payload->'origin'->'reason'->>'kind', '') <> $3))
+           AND {NOT_TAKEN_SQL}
+       )
+   )
+ ORDER BY m.sequence ASC"#,
+        request_id = canonical_event_id_sql("s.payload->>'request_event_id'"),
+        input_id = canonical_event_id_sql("reference"),
     )
 });
 

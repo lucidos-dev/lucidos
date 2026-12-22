@@ -832,13 +832,17 @@ async fn an_option_widget_is_checked_and_lifted_on_the_hook_path() {
 async fn integrated_sub_thread_questions_never_open_an_owner_card() {
     let client = user_client().await;
     let pool = PgPool::connect(&db_url()).await.expect("db connect");
+    let parent = Uuid::new_v4();
+    seed_cc_thread_summary(&pool, parent, "idle").await;
     for (session_id, tool_prefix) in [("sid-integrated", "toolu_"), ("", "codex-q-")] {
         let thread_id = Uuid::new_v4();
         seed_cc_thread_summary(&pool, thread_id, "running").await;
         sqlx::query(
-            "UPDATE thread_summaries SET coding_agent_integrated = true WHERE thread_id = $1",
+            "UPDATE thread_summaries SET coding_agent_integrated = TRUE, parent_thread_id = $2 \
+             WHERE thread_id = $1",
         )
         .bind(thread_id)
+        .bind(parent)
         .execute(&pool)
         .await
         .unwrap();

@@ -113,6 +113,7 @@ export function applyAggregateToMeta(meta: ThreadMeta, agg: ThreadAggregate): bo
   if (!applySummaryVersion(meta, agg.summaryVersion, agg.status)) return false;
   let changed = meta.status !== prevStatus;
   if (meta.section !== agg.section) { meta.section = agg.section; changed = true; }
+  if (meta.hasResponse !== agg.hasResponse) { meta.hasResponse = agg.hasResponse; changed = true; }
   if (meta.activeChildrenCount !== agg.activeChildrenCount) { meta.activeChildrenCount = agg.activeChildrenCount; changed = true; }
   if ((meta.awaitedChildrenCount ?? 0) !== (agg.awaitedChildrenCount ?? 0)) { meta.awaitedChildrenCount = agg.awaitedChildrenCount ?? 0; changed = true; }
   if (!!meta.awaitedByParent !== !!agg.awaitedByParent) { meta.awaitedByParent = !!agg.awaitedByParent; changed = true; }
@@ -206,6 +207,7 @@ export type ThreadMeta = {
   readonly status: ThreadStatus;
   readonly summaryVersion: number;
   messageCount: number;
+  hasResponse?: boolean;
   section: ThreadSection;
   activeChildrenCount: number;
   awaitedChildrenCount?: number;
@@ -343,6 +345,7 @@ export function makeOptimisticThreadState(opts: {
       status: opts.status ?? 'running',
       summaryVersion: UNVERSIONED,
       messageCount: 0,
+      hasResponse: false,
       section: 'inbox',
       activeChildrenCount: 0,
       totalChildrenCount: 0,
@@ -388,6 +391,26 @@ export const createdKey = (t: ThreadState): string =>
 
 export const byCreated = (a: ThreadState, b: ThreadState): number =>
   createdKey(b).localeCompare(createdKey(a));
+
+export type ArchiveKey = Pick<ThreadMeta, 'id' | 'createdAt'>;
+
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function fractionalSecond(at: string): number {
+  return at[19] === '.' ? Number.parseFloat(at.slice(19)) : 0;
+}
+
+export function compareArchiveKeys(a: ArchiveKey, b: ArchiveKey): number {
+  if (a.createdAt !== b.createdAt) {
+    // INVARIANT: The wire uses UTC. Compare fractional seconds without truncating PostgreSQL's microseconds.
+    const byTime = compareStrings(a.createdAt.slice(0, 19), b.createdAt.slice(0, 19))
+      || fractionalSecond(a.createdAt) - fractionalSecond(b.createdAt);
+    if (byTime) return byTime;
+  }
+  return compareStrings(a.id, b.id);
+}
 
 export const isExcludedFromSections = (t: ThreadState): boolean =>
   t.meta.state === 'composing' || t.meta.state === 'discarded';

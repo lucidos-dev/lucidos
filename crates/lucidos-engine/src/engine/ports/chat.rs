@@ -121,6 +121,7 @@ pub enum ChildDetachError {
     NotAChild(Uuid),
     NotYourChild(Uuid),
     Discarded(Uuid),
+    Integrated(crate::engine::event_bus::IntegratedChildMoveRefused),
     SelfTarget(Uuid),
     NoCaller,
     Internal(String),
@@ -130,7 +131,7 @@ impl ChildDetachError {
     pub fn status_code(&self) -> u16 {
         match self {
             Self::UnknownThread(_) => 404,
-            Self::NotAChild(_) | Self::Discarded(_) => 409,
+            Self::NotAChild(_) | Self::Discarded(_) | Self::Integrated(_) => 409,
             Self::NotYourChild(_) | Self::NoCaller => 403,
             Self::SelfTarget(_) => 400,
             Self::Internal(_) => 500,
@@ -149,6 +150,7 @@ impl std::fmt::Display for ChildDetachError {
                  its own direct children to top level."
             ),
             Self::Discarded(id) => write!(f, "Thread {id} was discarded, so it cannot be moved."),
+            Self::Integrated(refusal) => refusal.fmt(f),
             Self::SelfTarget(_) => write!(
                 f,
                 "A thread cannot move itself to top level. Address one of its child threads."
@@ -483,7 +485,7 @@ impl WakeDecision {
 
     pub fn event(self) -> ThreadEvent {
         match self {
-            Self::Requested => ThreadEvent::ParentWakeRequested,
+            Self::Requested => ThreadEvent::ParentWakeRequested { decision: false },
             Self::NotRequested => ThreadEvent::ParentWakeNotRequested,
         }
     }

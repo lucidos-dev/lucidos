@@ -165,6 +165,19 @@ describe('resyncLoadedThreads', () => {
     expect(refreshThreadEvents).toHaveBeenCalledTimes(2);
   });
 
+  it.each([true, false])('preserves facet ownership in a trailing pass (gap-only: %s)', async (gapOnly) => {
+    let finish!: () => void;
+    refreshThreadList.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const gap = { skipFilterFacets: true };
+    const pending = resyncLoadedThreads(gap);
+    void resyncLoadedThreads(gapOnly ? gap : {});
+    void resyncLoadedThreads(gap);
+    finish();
+    await pending;
+
+    expect(refreshThreadList.mock.calls).toEqual([[gap], [{ skipFilterFacets: gapOnly }]]);
+  });
+
   it('starts a fresh resync, with no rerun, for a call after the last one ended', async () => {
     await resyncLoadedThreads();
     await resyncLoadedThreads();

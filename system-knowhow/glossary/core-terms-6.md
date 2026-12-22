@@ -140,18 +140,26 @@ The rule recurses: a child that spawns children is their orchestrator. Beyond th
 See also: `system-knowhow/orchestrating-sub-threads.md`.
 
 ### Device
-One browser storage container that has met Lucidos. Listed in **Settings → Devices**, one row each, however it arrived. A device is what a push goes to, what a device-scoped *preference* applies to, and who an actor chip credits.
+A browser storage container, home-screen app or Lucidos desktop app that has met Lucidos. Listed in **Settings → Devices**, one row each. A device is what a push goes to, what a device-scoped *preference* applies to, and who an actor chip credits.
 
 A device has one name everywhere: the name typed on its row, else its *pairing label*, else its browser and machine, as in "Chrome on Mac (109371a3)". Failing all three, it is `device-` and the start of its id. See `system-knowhow/remote-access/settings-access-2.md` § What a device is called.
 
 **Per browser means per browser, and on iOS that includes the home-screen app.** iOS gives it its own storage container, so it is a separate device from Safari on the same phone.
 
-One row carries two facts with different reach. Its *pairing* (may it reach the machine at all) is machine-wide: **Revoke** cuts it off every *workspace* at once. Everything else is per workspace: where push goes, which preferences apply, the typed name. **Remove** forgets only that, here, and leaves the device paired.
-
-Either half can be missing, and neither is an error. A device paired from another workspace holds nothing here yet. Its row says **Not set up in this workspace**, with push off and disabled until it opens this one. The row never claims the device was never here, since a missing half does not prove that. A browser reaching an engine directly never went through the gateway, so it has no pairing to revoke.
-
-**One device is one row.** The id comes from the *workspace gateway* when there is one, and both halves key on it. A browser reaching an engine port directly mints and keeps its own, which is safe: no pairing list exists there to disagree.
+The serving gateway's pill joins *device access* and workspace state in one row. Pairing controls access across workspaces. Push and device-scoped preferences belong to this workspace. A pairing without a workspace record shows **Not opened in this workspace yet** and cannot receive push from it. A browser reaching an engine directly keeps its own id and has no pairing to revoke.
 See also: *paired device*, *pairing code*, *preference*, *active device*, *one-off device*.
+
+### Device access
+A device's ability to reach the workspace through a pairing, whether with the serving gateway or relayed from another gateway. **Settings → Devices** shows the pairing and when it was last used. **Revoke access** ends the pairing at its home gateway. A disconnected serving gateway stops push when it receives the revocation. Approval is a separate fact from the home gateway: a device may have access without being able to approve.
+See also: *paired device*, *stale pairing*.
+
+### Old record
+A device record the workspace can forget because its pairing was revoked or its directory entry is gone. Without a revocation, the device must also be unseen for 30 days and have neither push enabled nor a subscription. **Old records → Forget all** deletes only the displayed records that are still old and unchanged, including their workspace push and preferences. It does not revoke access. An unknown directory is not evidence that a record is old.
+See also: *device*, *one-off device*, *stale pairing*.
+
+### Stale pairing
+A pairing the serving gateway has not seen for 30 days. It still grants access and appears under **Not seen for 30 days**. **Revoke all** counts only pairings this page can revoke. Each target gateway rechecks staleness before revocation, so a device that became active again keeps access.
+See also: *device access*, *old record*.
 
 ### One-off device
 A *device* used on one day and never again. Lucidos removes it once a week old, unless someone named it, paired it, or turned push on for it. Most come from automated browser runs, since a fresh browser profile mints a fresh device id. One that does come back registers again under the same id, without its old device-scoped *preferences* and pinned apps.
@@ -164,7 +172,7 @@ See also: *device*, *paired device*, `system-knowhow/remote-access/settings-acce
 ### Paired device
 A *device* you have allowed to reach Lucidos over the network. The *workspace gateway* answers no unpaired network caller, so joining the tailnet is not enough. Pairing is per device and per browser, and survives restarts until revoked. A paired device reaches every *workspace* that gateway serves. Workspaces are no boundary against each other, since a *coding agent* in one can already read another through the shell.
 
-**Pairing is per gateway, which shows only when a machine runs two** (see *cross-gateway link*). Each keeps its own device list, *pairing code* and cookie. So one refuses the other's code, **Devices** lists the gateway serving that page, and revoking there revokes there (ADR 0132). One browser can hold a pairing to both at once.
+**Pairing is per gateway, which shows only when a machine runs two** (see *cross-gateway link*). Each keeps its own device list, *pairing code* and cookie. So one refuses the other's code, and revoking sends the request to the gateway that owns the pairing (ADR 0132). One browser can hold a pairing to both at once.
 
 On iOS the home-screen app is its own *device*, so it pairs separately from Safari. That is why the pairing screen shows a phone browser the install steps first, and why a phone can appear twice in **Devices**.
 

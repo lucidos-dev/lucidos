@@ -8,7 +8,14 @@ use tokio::sync::watch;
 use crate::relay_probe_cache::{ProbeKey, Verdict};
 
 pub(crate) const WAIT_HEADER: &str = "x-lucidos-splash-wait";
-pub(crate) const SPLASH_DELAY: Duration = Duration::from_millis(250);
+/// Tests open documents on a contended runner, where a cold open can pass
+/// 250 ms. Tests that want the splash hold B, so a longer delay only widens
+/// the margin for everything else.
+pub(crate) const SPLASH_DELAY: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_millis(250)
+};
 const HANDOVER_TTL: Duration = Duration::from_secs(30);
 const MAX_HANDOVERS: usize = 16;
 

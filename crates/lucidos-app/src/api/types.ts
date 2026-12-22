@@ -55,20 +55,18 @@ export interface ArtifactsResponse {
   artifacts: string[];
 }
 
-export interface NotificationsResponse {
-  notifications: Array<{
-    id: string;
-    task_id?: string;
-    app_id?: string;
-    thread_id?: string;
-    title: string;
-    message: string;
-    created_at: string;
-    read: boolean;
-  }>;
-  unread_count: number;
-  has_more: boolean;
-}
+export type {
+  CreateNotificationResponse,
+  MarkReadResponse,
+  NativeReceiptResponse,
+  NotificationNavigateTarget,
+  NotificationNavigateUi,
+  NotificationTap,
+  NotificationWire,
+  NotificationsResponse,
+  PushLogEntry,
+  VapidKeyResponse,
+} from '../generated/rest/notifications';
 
 export interface CredentialsListResponse {
   credentials: CredentialInfo[];
@@ -135,6 +133,7 @@ export interface IntelligenceLadder {
   climbs: boolean;
   shipped_rungs: IntelligenceRung[];
   default_rung: IntelligenceRung | null;
+  automatic_trigger_model?: string;
   reference: IntelligenceRung | null;
   long_prompt_share: LongPromptShare | null;
   rungs: ServedIntelligenceRung[];
@@ -153,6 +152,13 @@ export interface RouteInfo {
 }
 
 export interface ModelInfo {
+  restore?: {
+    revision: string;
+    defaults: Pick<ModelInfo, 'label' | 'preferred_provider' | 'vision' | 'sort_order' | 'default_effort' | 'successor'> & {
+      routes: { provider: string; id?: string; context_window?: number }[];
+    };
+    metered: string[];
+  };
   id: string;
   label: string;
   routes: RouteInfo[];
@@ -214,6 +220,25 @@ export interface TriggerRunResult {
   message: string;
 }
 
+export type DeviceAccess = {
+  kind: 'paired-here';
+  paired_at: string;
+  last_seen_at: string;
+  stale: boolean;
+} | {
+  kind: 'relayed';
+  pairing_id: string;
+  pairing_label: string;
+  native_id: string;
+  paired_at?: string;
+  last_seen_at: string;
+  stale: boolean;
+};
+
+export type DeviceRevokeVia = { device_id: string } & (
+  { route: 'this-gateway' | 'caller-home' } | { route: 'remote'; home_gateway_id: string }
+);
+
 export interface DeviceInfo {
   id: string;
   name: string | null;
@@ -223,6 +248,12 @@ export interface DeviceInfo {
   last_seen_at: string;
   created_at: string;
   replaced_ids?: string[];
+  description?: string;
+  opened_in_workspace?: boolean;
+  access?: DeviceAccess;
+  approval?: 'passkey' | 'desktop-key' | 'none';
+  standing?: 'current' | 'active' | 'stale' | 'old' | 'unknown';
+  revoke_via?: DeviceRevokeVia;
 }
 
 

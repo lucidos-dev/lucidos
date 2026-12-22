@@ -9,7 +9,7 @@ from uuid import UUID
 import checkpoint
 import controller
 from ancestry import Ancestry
-from test_controller import A, B, C, D, FOREIGN, FIX, SOURCE, event, failure, landing, link, start
+from test_controller import A, B, C, CHECK, D, FOREIGN, FIX, SOURCE, event, failure, landing, link, start
 
 
 def history(*commits):
@@ -205,6 +205,25 @@ class CheckpointTest(unittest.TestCase):
 
         with patch.object(controller, "command", side_effect=land_during_replay):
             self.assertEqual(self.snapshot().queued["to_sha"], C)
+
+    def test_version_one_checkpoint_replays_historical_unlinked_abandonment(self):
+        self.engine.graph = history(B, A)
+        self.engine.append(landing(A, B), start(),
+                           event("FactoryMainCheckAbandoned", check_id=CHECK))
+        with patch.object(checkpoint, "VERSION", 1):
+            self.snapshot()
+        # Model the old reducer's sealed state, which discarded the unchecked range.
+        for key, text in self.engine.sealed.items():
+            encoded = json.loads(text)
+            encoded["state"].update(checked_targets=[B], queued=None)
+            self.engine.sealed[key] = json.dumps(encoded)
+        self.engine.pages.clear()
+        actual = self.snapshot()
+        self.assertEqual(self.engine.pages[0], 0)
+        self.assertEqual(actual, controller.snapshot(SOURCE))
+        self.assertEqual(actual.queued, {"from_sha": A, "to_sha": B})
+        self.assertNotIn(B, actual.checked_targets)
+        self.assertEqual(self.snapshot(), actual)
 
     def test_missing_corrupt_and_incompatible_files_replay(self):
         self.engine.append(landing(A, B))

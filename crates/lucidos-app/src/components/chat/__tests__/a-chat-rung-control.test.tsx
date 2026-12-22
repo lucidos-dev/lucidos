@@ -30,8 +30,8 @@ const servedChatLadder = (): IntelligenceLadder => ({
   rungs: [
     served(HAIKU, 'Haiku 5.5', 'low'),
     served(SONNET, 'Sonnet 5.5', 'medium', false),
-    served(OPUS, 'Opus 5.5', 'medium'),
-    served(OPUS, 'Opus 5.5', 'high'),
+    served(OPUS, 'Opus 5.6', 'medium'),
+    served(OPUS, 'Opus 5.6', 'high'),
   ],
 });
 
@@ -156,14 +156,14 @@ describe('the Lucidos Agent rung control', () => {
   it('names the model on the compose pill, between its steps', async () => {
     renderControl({ threadId: 'd1', composeContext: true });
     await settle();
-    expect(host.querySelector('.rung-pill .rung-name')!.textContent).toContain('Opus 5.5');
+    expect(host.querySelector('.rung-pill .rung-name')!.textContent).toContain('Opus 5.6');
     expect(host.querySelectorAll('.rung-pill .rung-step')).toHaveLength(2);
   });
 
   it('draws the same pill, steps and all, once the thread has started', async () => {
     renderControl({ threadId: 't1', composeContext: false });
     await settle();
-    expect(host.querySelector('.rung-pill .rung-name')!.textContent).toContain('Opus 5.5');
+    expect(host.querySelector('.rung-pill .rung-name')!.textContent).toContain('Opus 5.6');
     expect(host.querySelectorAll('.rung-pill .rung-step')).toHaveLength(2);
   });
 });
@@ -174,7 +174,7 @@ describe('the shared chat ladder', () => {
     renderControl({ threadId: 'd1', composeContext: true });
     await settle();
     expect(getChatLadder).not.toHaveBeenCalled();
-    expect(host.querySelector('.rung-pill .rung-name')!.textContent).toContain('Opus 5.5');
+    expect(host.querySelector('.rung-pill .rung-name')!.textContent).toContain('Opus 5.6');
   });
 
   const pill = () => host.querySelector<HTMLElement>('.rung-pill')!;
@@ -202,7 +202,7 @@ describe('the shared chat ladder', () => {
     chatLadder.value = { status: 'loaded', data: servedChatLadder() };
     await settle();
     expect(pill().hasAttribute('data-pending')).toBe(false);
-    expect(host.querySelector('.rung-name')!.textContent).toContain('Opus 5.5');
+    expect(host.querySelector('.rung-name')!.textContent).toContain('Opus 5.6');
   });
 
   it('still draws the pill when the ladder read failed, and retries once on mount', async () => {
@@ -211,7 +211,7 @@ describe('the shared chat ladder', () => {
     renderControl({ threadId: 'd1', composeContext: true });
     await settle();
     expect(getChatLadder).toHaveBeenCalledTimes(1);
-    expect(host.querySelector('.rung-pill .rung-name')!.textContent).toContain('Opus 5.5');
+    expect(host.querySelector('.rung-pill .rung-name')!.textContent).toContain('Opus 5.6');
   });
 
   it('recovers the ladder on a mount after a failed read', async () => {
@@ -285,11 +285,42 @@ describe('a pick on a started thread', () => {
     expect(recordedModel()).toBe(HAIKU);
   });
 
-  it('applies nothing and says so when the estimate cannot be read', async () => {
-    fetchSwitchEstimate.mockRejectedValue(new Error('engine down'));
+  it('gives up on the cost check and applies the pick when the estimate cannot be read', async () => {
+    fetchSwitchEstimate.mockRejectedValue(new Error('request timed out'));
     await pickHaiku();
-    expect(recordedModel()).toBeUndefined();
-    expect(toasts.value.some(t => t.type === 'error' && t.message.includes('engine down'))).toBe(true);
+    expect(confirmState.value.visible).toBe(false);
+    expect(recordedModel()).toBe(HAIKU);
+    expect(toasts.value.some(t => t.type === 'error')).toBe(false);
+    expect(toasts.value.some(t => t.type === 'success' && t.message.includes('Haiku 5.5'))).toBe(true);
+  });
+
+  it('disables only the thread whose pick is in flight, leaving other threads and drafts enabled', async () => {
+    let finishEstimate!: (value: SwitchEstimate) => void;
+    fetchSwitchEstimate.mockImplementation(() => new Promise<SwitchEstimate>((resolve) => {
+      finishEstimate = resolve;
+    }));
+    const trigger = host.querySelector<HTMLElement>('.rung-trigger')!;
+    expect(trigger.getAttribute('aria-disabled')).toBe('false');
+    await pickHaiku();
+    expect(trigger.getAttribute('aria-disabled')).toBe('true');
+    expect(trigger.getAttribute('data-tooltip')).toBe('Changing the model and effort');
+
+    renderControl({ threadId: 't2', composeContext: false });
+    await settle();
+    expect(host.querySelector<HTMLElement>('.rung-trigger')!.getAttribute('aria-disabled')).toBe('false');
+
+    renderControl({ threadId: 't1', composeContext: true });
+    await settle();
+    expect(host.querySelector<HTMLElement>('.rung-trigger')!.getAttribute('aria-disabled')).toBe('false');
+
+    renderControl({ threadId: 't1', composeContext: false });
+    await settle();
+    expect(host.querySelector<HTMLElement>('.rung-trigger')!.getAttribute('aria-disabled')).toBe('true');
+
+    finishEstimate(KEEPS_CACHE);
+    await settle();
+    expect(host.querySelector<HTMLElement>('.rung-trigger')!.getAttribute('aria-disabled')).toBe('false');
+    expect(recordedModel()).toBe(HAIKU);
   });
 
   it('records the pick when a turn starts while the estimate is read', async () => {
@@ -330,7 +361,7 @@ describe('a started thread while a turn runs', () => {
       await settle();
       await pickHaiku();
       expect(recordedModel()).toBe(HAIKU);
-      expect(host.querySelector('.rung-name')!.textContent).toContain('Opus 5.5');
+      expect(host.querySelector('.rung-name')!.textContent).toContain('Opus 5.6');
     });
   }
 
@@ -343,18 +374,18 @@ describe('a started thread while a turn runs', () => {
     threadMap.value = new Map([['t1', { ...thread, events }]]);
     renderControl({ threadId: 't1', composeContext: false });
     await settle();
-    expect(host.querySelector('.rung-name')!.textContent).toContain('Opus 5.5');
+    expect(host.querySelector('.rung-name')!.textContent).toContain('Opus 5.6');
     expect(host.querySelector('.rung-next-turn')!.textContent).toBe('*');
     expect(host.querySelector('.rung-trigger')!.getAttribute('aria-label')).toContain('Next turn: Haiku 5.5 · low');
     await openList();
-    expect(document.querySelector('.rung-turn-summary')!.textContent).toContain('Running: Opus 5.5 · medium');
+    expect(document.querySelector('.rung-turn-summary')!.textContent).toContain('Running: Opus 5.6 · medium');
     expect(document.querySelector('.rung-turn-summary')!.textContent).toContain('* Next turn: Haiku 5.5 · low');
     events.set(3, { type: 'ChatSettingsChanged', model: OPUS, reasoning_effort: 'high' });
     threadMap.value.get('t1')!.events = new Map(events);
     bumpThreadEvents('t1');
     flushThreadEventsBumpsNow();
     await settle();
-    expect(document.querySelector('.rung-turn-summary')!.textContent).toContain('Next turn: Opus 5.5 · high');
+    expect(document.querySelector('.rung-turn-summary')!.textContent).toContain('Next turn: Opus 5.6 · high');
     expect(host.querySelector('.rung-effort')!.textContent).toContain('medium');
     threadMap.value = new Map([['t1', { ...thread, events: new Map(events), meta: { ...thread.meta, status: 'idle' } }]]);
     await settle();
@@ -421,8 +452,8 @@ describe('the chat rows', () => {
       data: [
         registryRow(HAIKU, 'Haiku 5.5', ['vertex', 'anthropic']),
         registryRow(SONNET, 'Sonnet 5.5'),
-        registryRow(OPUS, 'Opus 5.5'),
-        registryRow('claude-opus-5-5[1m]', 'Opus 5.5 (1M)'),
+        registryRow(OPUS, 'Opus 5.6'),
+        registryRow('claude-opus-5-6[1m]', 'Opus 5.6 (1M)'),
       ],
     };
   });
@@ -444,7 +475,7 @@ describe('the chat rows', () => {
     await settle();
     await openList();
     expect(rowLabels()).toEqual([
-      'Haiku 5.5 · low', 'Opus 5.5 · medium', 'Opus 5.5 · high', 'Edit the intelligence ladder',
+      'Haiku 5.5 · low', 'Opus 5.6 · medium', 'Opus 5.6 · high', 'Edit the intelligence ladder',
     ]);
     expect(rowNote('Edit the intelligence ladder')).toContain('Settings › Intelligence');
   });
@@ -467,7 +498,7 @@ describe('the chat rows', () => {
       await settle();
       expect(host.querySelector('.rung-intelligence')?.textContent).toBe('1.0×');
       await openList();
-      expect(checkedRow()).toBe('Opus 5.5 · medium');
+      expect(checkedRow()).toBe('Opus 5.6 · medium');
       expect(rowNote(checkedRow()!)).not.toBe(OFF_LADDER_NOTE);
     });
   }
@@ -479,7 +510,7 @@ describe('the chat rows', () => {
     renderControl({ composeContext: true });
     await settle();
     expect(host.querySelector('.rung-intelligence')).toBeNull();
-    expect(host.querySelector('.rung-name')?.textContent).toContain('Opus 5.5');
+    expect(host.querySelector('.rung-name')?.textContent).toContain('Opus 5.6');
     await openList();
     expect(rowNote(checkedRow()!)).toBe(OFF_LADDER_NOTE);
   });
@@ -488,14 +519,14 @@ describe('the chat rows', () => {
     renderControl({ threadId: 'd1', composeContext: true });
     await settle();
     await openList();
-    expect(checkedRow()).toBe('Opus 5.5 · medium');
+    expect(checkedRow()).toBe('Opus 5.6 · medium');
   });
 
   it('check the rung in force on a started thread', async () => {
     renderControl({ threadId: 't1', composeContext: false });
     await settle();
     await openList();
-    expect(checkedRow()).toBe('Opus 5.5 · medium');
+    expect(checkedRow()).toBe('Opus 5.6 · medium');
   });
 
   it('add the pair in force when the ladder does not hold it', async () => {
@@ -523,19 +554,20 @@ describe('the chat rows', () => {
     renderControl({ threadId: 'd1', composeContext: true });
     await settle();
     await openList();
-    click('.control-option', 'Opus 5.5 · high');
+    click('.control-option', 'Opus 5.6 · high');
     await settle();
     expect(getComposeSelectionOverride('d1')).toMatchObject({ model: OPUS, reasoningEffort: 'high' });
   });
 
   it('keep the 1M window when the rung picked runs the model in force', async () => {
-    currentModel.value = 'claude-opus-5-5[1m]';
+    currentModel.value = 'claude-opus-5-6[1m]';
+    preferences.value = { status: 'loaded', data: { chat_model: currentModel.value } };
     renderControl({ threadId: 'd1', composeContext: true });
     await settle();
     await openList();
-    click('.control-option', 'Opus 5.5 · high');
+    click('.control-option', 'Opus 5.6 · high');
     await settle();
-    expect(getComposeSelectionOverride('d1')).toMatchObject({ model: 'claude-opus-5-5[1m]', reasoningEffort: 'high' });
+    expect(getComposeSelectionOverride('d1')).toMatchObject({ model: 'claude-opus-5-6[1m]', reasoningEffort: 'high' });
   });
 
   it('commits directly when the model already has a remembered provider', async () => {
@@ -553,7 +585,7 @@ describe('the chat rows', () => {
   });
 
   it.each(['picker', 'step'])('preserves a draft pin on an effort change from the %s', async (via) => {
-    setRememberedRoute(OPUS, 'Opus 5.5');
+    setRememberedRoute(OPUS, 'Opus 5.6');
     patchComposeSelection('d1', { model: OPUS, reasoningEffort: 'medium', provider: 'vertex' });
     renderControl({ threadId: 'd1', composeContext: true });
     await settle();
@@ -572,26 +604,26 @@ describe('the chat rows', () => {
   });
 
   it('keeps a started thread on its pin instead of the remembered provider', async () => {
-    setRememberedRoute(OPUS, 'Opus 5.5');
+    setRememberedRoute(OPUS, 'Opus 5.6');
     const thread = threadMap.value.get('t1')!;
     thread.events.set(1, { type: 'ChatSettingsChanged', model: OPUS, reasoning_effort: 'medium', provider: 'vertex' });
     fetchSwitchEstimate.mockResolvedValue(KEEPS_CACHE);
     renderControl({ threadId: 't1', composeContext: false });
     await settle();
     await openList();
-    click('.control-option', 'Opus 5.5 · high');
+    click('.control-option', 'Opus 5.6 · high');
     await settle();
     expect(recordChatSettings).toHaveBeenCalledWith('t1', { model: OPUS, reasoningEffort: 'high', provider: 'vertex' });
     expect(rememberProvider).not.toHaveBeenCalled();
   });
 
   it('does not re-save a draft pin after its route was removed from the model', async () => {
-    setRememberedRoute(OPUS, 'Opus 5.5');
+    setRememberedRoute(OPUS, 'Opus 5.6');
     patchComposeSelection('d1', { model: OPUS, reasoningEffort: 'medium', provider: 'openrouter' });
     renderControl({ threadId: 'd1', composeContext: true });
     await settle();
     await openList();
-    click('.control-option', 'Opus 5.5 · high');
+    click('.control-option', 'Opus 5.6 · high');
     await settle();
     expect(getComposeSelectionOverride('d1')).toMatchObject({ model: OPUS, reasoningEffort: 'high' });
     expect(getComposeSelectionOverride('d1').provider).toBeUndefined();
@@ -642,7 +674,7 @@ describe('the chat rows', () => {
     renderControl({ threadId: 'd1', composeContext: true });
     await settle();
     await openList();
-    click('.control-option', 'Opus 5.5 · medium');
+    click('.control-option', 'Opus 5.6 · medium');
     await settle();
     toasts.value = [];
     click('.rung-step[aria-label="Next model and effort"]');

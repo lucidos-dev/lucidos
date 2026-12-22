@@ -1490,6 +1490,55 @@ async fn a_checkpoint_run_is_recorded_under_any_name() {
 }
 
 #[tokio::test]
+async fn the_cli_checkpoint_request_is_accepted_and_recorded() {
+    let pool = connect().await;
+    let thread_id = Uuid::new_v4();
+    seed_cc_thread_summary(&pool, thread_id, "idle").await;
+    insert_capture(
+        &pool,
+        thread_id,
+        json!({"model": "claude-opus-5-5", "usage": {"input_tokens": 900_000}}),
+    )
+    .await;
+    let offer = |extra: &'static [&'static str]| {
+        let thread = thread_id.to_string();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                crate::lucidos_cli_test::lucidos_cmd()
+                    .env("LUCIDOS_THREAD_ID", thread)
+                    .args(["successor", "offer", "--at", "plan-approval"])
+                    .args(["--progress", "0/3"])
+                    .args(extra)
+                    .output()
+                    .expect("lucidos successor offer should run")
+            })
+            .await
+            .expect("the CLI task panicked")
+        }
+    };
+    let automatic = offer(&[]).await;
+    let offered = offer(&["--ask"]).await;
+    let recorded = count_events_of_type(&pool, thread_id, "HandoffCheckpointReached").await;
+    delete_thread_rows(&pool, thread_id).await;
+
+    let text = |out: &std::process::Output| {
+        format!(
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    assert!(automatic.status.success(), "{}", text(&automatic));
+    assert!(
+        String::from_utf8_lossy(&automatic.stdout).contains("Hand off now"),
+        "a 900k context pays, so the automatic run hands off: {}",
+        text(&automatic)
+    );
+    assert!(offered.status.success(), "{}", text(&offered));
+    assert_eq!(recorded, 2, "both CLI runs reach the route and record");
+}
+
+#[tokio::test]
 async fn switch_estimate_prices_a_chat_threads_model_change() {
     let client = user_client().await;
     let pool = connect().await;

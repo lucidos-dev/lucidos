@@ -54,9 +54,13 @@ pub(crate) impl LucidosEngine {
                     .map_err(|e| format!("creating app: {}", e))?;
                 let commit = &commit[..commit.floor_char_boundary(8)];
                 let path = crate::core::home_path::abbreviate(&path);
-                let lint =
-                    super::app_lint::app_lint_note(&format!("apps/{id}/index.html"), html_content)
-                        .unwrap_or_default();
+                let data_dir = self.workspace_path().join(crate::core::DATA_DIR);
+                let lint = super::app_lint::app_lint_note(
+                    &format!("apps/{id}/index.html"),
+                    html_content,
+                    Some(&data_dir),
+                )
+                .unwrap_or_default();
                 if kind == crate::core::NewAppKind::App {
                     return Ok(format!(
                         "Created app '{}' at {} (commit: {}){}",
@@ -72,7 +76,7 @@ pub(crate) impl LucidosEngine {
                      reply to show it: ![{name}](app:{id}){lint}{fit}"
                 ))
             }
-            "list_apps" => list_apps_text(&self.app_manager),
+            "list_apps" => list_apps_text(&self.app_manager).await,
             "load_knowhow" => load_knowhow_impl(
                 &self.knowhow_dirs(),
                 self.system_knowhow_dir(),
@@ -88,11 +92,12 @@ pub(crate) impl LucidosEngine {
     }
 }
 
-fn list_apps_text(
-    app_manager: &crate::core::AppManager,
+async fn list_apps_text(
+    app_manager: &std::sync::Arc<crate::core::AppManager>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let apps = app_manager
-        .list_apps()
+        .list_apps_async()
+        .await
         .map_err(|e| format!("listing apps: {}", e))?;
     if apps.is_empty() {
         return Ok("No apps found.".to_string());
@@ -183,12 +188,58 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn create_app_returns_native_control_lint_only_for_themed_html() {
+        use crate::test_support::{
+            boot_mock_engine, in_engine_child, setup_test_db, teardown_test_db,
+        };
+        if !in_engine_child(
+            "engine::tools::apps::tests::create_app_returns_native_control_lint_only_for_themed_html",
+        )
+        .await
+        {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        for (id, head, lint) in [
+            (
+                "themed",
+                r#"<link rel="stylesheet" href="/api/v1/sdk-iframe.css">"#,
+                true,
+            ),
+            (
+                "script-only",
+                r#"<script src="/api/v1/sdk.js"></script>"#,
+                false,
+            ),
+            ("standalone", "", false),
+        ] {
+            let html =
+                format!("{head}\n<button>Save</button>\n<select><option>One</option></select>");
+            let reply = engine.execute_app_tool(
+                "create_app",
+                &json!({"id": id, "name": "Example app", "description": "Test controls", "html_content": html}),
+                uuid::Uuid::new_v4(),
+                None,
+            ).await.unwrap();
+            assert_eq!(reply.contains("[APP LINT]"), lint, "{reply}");
+            if lint {
+                assert!(reply.contains("line 2: give this `<button>`"), "{reply}");
+                assert!(reply.contains("line 3: use `lucidos.ui.Select`"), "{reply}");
+            }
+        }
+        engine.pool().close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
     async fn the_list_apps_tool_shows_no_widget() {
         let bus = crate::test_support::offline_event_bus();
         let tmp = tempfile::tempdir().unwrap();
-        let manager = crate::core::AppManager::new(tmp.path()).unwrap();
+        let manager = std::sync::Arc::new(crate::core::AppManager::new(tmp.path()).unwrap());
         crate::core::apps::tests::app_and_widget(&manager, &bus).await;
-        let text = list_apps_text(&manager).unwrap();
+        let text = list_apps_text(&manager).await.unwrap();
         assert!(text.contains("habit-tracker"), "got: {text}");
         assert!(!text.contains("fare-grid"), "a widget leaked: {text}");
     }

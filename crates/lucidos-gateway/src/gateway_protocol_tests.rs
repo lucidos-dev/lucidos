@@ -387,8 +387,12 @@ async fn gateway_calls_refuse_anything_but_a_current_gateway_credential() {
             .secret,
         crate::pairing::PairingChannel::Public,
         None,
+        None,
     ) {
-        Ok(crate::server::PairingOutcome::Paired(credential)) => credential,
+        Ok(crate::server::PairingOutcome::Paired(crate::server::PairedDevice {
+            credential,
+            ..
+        })) => credential,
         _ => panic!("the device did not pair"),
     };
     let device_cookie = format!("{}={device}", state.device_cookie_name());
@@ -1080,4 +1084,218 @@ async fn gateway_state_reloads_the_same_durable_identity() {
     );
     let (other, _other_dir) = gateway();
     assert_ne!(other.gateway_id(), identity);
+}
+
+fn revocations_path() -> String {
+    format!("{GATEWAY_API_PREFIX}{REVOCATIONS_PATH}")
+}
+
+fn relayed_tombstones(state: &GatewayState) -> Vec<String> {
+    state
+        .directory()
+        .tombstones
+        .into_iter()
+        .filter_map(|t| match t {
+            lucidos_gateway_base::gateway_event_log::Tombstone::Relayed { id } => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn signal_counter(
+    state: &GatewayState,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tempfile::TempDir,
+) {
+    use lucidos_gateway_base::engine_hop::test_engine;
+    let dir = test_engine::scratch();
+    let signals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = signals.clone();
+    let engine = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        if req.uri().path() == "/api/v1/operators/changed" {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        async { StatusCode::NO_CONTENT }
+    });
+    state.set_route_for_test("dev", test_engine::serve(&dir, engine));
+    (signals, dir)
+}
+
+async fn signals_reach(signals: &std::sync::atomic::AtomicUsize, expected: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while signals.load(std::sync::atomic::Ordering::SeqCst) < expected {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the engine got the signal");
+}
+
+#[tokio::test]
+async fn a_paired_gateway_revokes_its_own_relayed_device_and_engines_hear_of_it() {
+    let (state, _dir) = gateway();
+    let (signals, _engine) = signal_counter(&state);
+    let answer = pair_a_gateway(&state).await;
+    let relayed = crate::relay::namespaced_device_id(&answer.pairing_id, "phone");
+    state
+        .record(|d| {
+            Ok(
+                d.relayed_seen(lucidos_gateway_base::gateway_event_log::RelayedDevice {
+                    device_id: relayed.clone(),
+                    user_id: crate::relay::namespaced_device_id(&answer.pairing_id, "op"),
+                    name: "Sam".into(),
+                    via: "laptop".into(),
+                    emails: vec![],
+                    label: "Phone".into(),
+                })
+                .into_iter()
+                .collect(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    signals_reach(&signals, 1).await;
+
+    let (status, _) = call(
+        &state,
+        "POST",
+        &revocations_path(),
+        &[(HEADER_GATEWAY_CREDENTIAL, &answer.credential)],
+        Some(json!({ "device_ids": ["phone"] })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(relayed_tombstones(&state), vec![relayed]);
+    assert!(state.directory().relayed.is_empty());
+    signals_reach(&signals, 2).await;
+}
+
+#[tokio::test]
+async fn a_revocation_needs_a_current_gateway_credential() {
+    let (state, _dir) = gateway();
+    pair_a_gateway(&state).await;
+    for headers in [
+        vec![],
+        vec![(HEADER_GATEWAY_CREDENTIAL, "not-the-credential")],
+    ] {
+        let (status, _) = call(
+            &state,
+            "POST",
+            &revocations_path(),
+            &headers,
+            Some(json!({ "device_ids": ["phone"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(relayed_tombstones(&state).is_empty());
+}
+
+#[tokio::test]
+async fn a_replayed_revocation_records_and_signals_nothing_new() {
+    let (state, _dir) = gateway();
+    let answer = pair_a_gateway(&state).await;
+    let credential = [(HEADER_GATEWAY_CREDENTIAL, answer.credential.as_str())];
+    let body = json!({ "device_ids": ["phone", "phone", "tablet"] });
+    assert_eq!(
+        call(
+            &state,
+            "POST",
+            &revocations_path(),
+            &credential,
+            Some(body.clone())
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (signals, _engine) = signal_counter(&state);
+    let sequence = state.directory().sequence;
+
+    let (status, _) = call(&state, "POST", &revocations_path(), &credential, Some(body)).await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(state.directory().sequence, sequence);
+    assert_eq!(
+        relayed_tombstones(&state),
+        ["phone", "tablet"]
+            .map(|id| crate::relay::namespaced_device_id(&answer.pairing_id, id))
+            .to_vec()
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(signals.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_unusable_id_is_skipped_and_the_batch_still_acknowledged() {
+    let (state, _dir) = gateway();
+    let answer = pair_a_gateway(&state).await;
+    let other = crate::relay::namespaced_device_id("other-pairing", "phone");
+
+    let (status, _) = call(
+        &state,
+        "POST",
+        &revocations_path(),
+        &[(HEADER_GATEWAY_CREDENTIAL, &answer.credential)],
+        Some(json!({ "device_ids": [other, "", "phone"] })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        relayed_tombstones(&state),
+        vec![crate::relay::namespaced_device_id(
+            &answer.pairing_id,
+            "phone"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_revocation_under_a_forgotten_pairing_adds_nothing() {
+    let (state, _dir) = gateway();
+    let answer = pair_a_gateway(&state).await;
+    state
+        .record(|d| {
+            Ok(d.pairing_forgotten(&answer.pairing_id)
+                .into_iter()
+                .collect())
+        })
+        .unwrap()
+        .unwrap();
+
+    let (status, _) = call(
+        &state,
+        "POST",
+        &revocations_path(),
+        &[(HEADER_GATEWAY_CREDENTIAL, &answer.credential)],
+        Some(json!({ "device_ids": ["phone"] })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(relayed_tombstones(&state).is_empty());
+}
+
+#[tokio::test]
+async fn an_oversized_batch_is_refused_whole() {
+    let (state, _dir) = gateway();
+    let answer = pair_a_gateway(&state).await;
+    let ids: Vec<String> = (0..=MAX_REVOCATIONS_PER_CALL)
+        .map(|n| format!("d{n}"))
+        .collect();
+
+    let (status, _) = call(
+        &state,
+        "POST",
+        &revocations_path(),
+        &[(HEADER_GATEWAY_CREDENTIAL, &answer.credential)],
+        Some(json!({ "device_ids": ids })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(relayed_tombstones(&state).is_empty());
 }

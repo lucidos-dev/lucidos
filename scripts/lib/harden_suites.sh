@@ -492,6 +492,7 @@ HS_SOURCE_READERS='crates/lucidos-core/src crates/lucidos-wire-codegen
 crates/lucidos-core/src crates/lucidos-engine-boot
 crates/lucidos-events/src crates/lucidos-wire-codegen
 crates/lucidos-events/src crates/lucidos-engine-boot
+crates/lucidos-wire/src crates/lucidos-wire-codegen
 crates/lucidos-store/src crates/lucidos-engine-boot
 crates/lucidos-agent-runtime/src crates/lucidos-core
 crates/lucidos-agent-runtime/src crates/lucidos-engine
@@ -780,15 +781,21 @@ hs_codegen_fingerprint_matches() { # <root>
 }
 
 hs_generated_drift() { # <root>
-    local root=$1 codegen=${HS_CODEGEN:-$1/scripts/codegen.sh} base_dir head_dir base
+    local root=$1 codegen=${HS_CODEGEN:-$1/scripts/codegen.sh} base step base_dir head_dir
     hs_codegen_fingerprint_matches "$root" && return 0
     base="$(git -C "$root" merge-base main HEAD 2>/dev/null)" || { echo drift; return 0; }
-    if ! "$codegen" >&2 \
-        || ! head_dir=$("$codegen" --cache-dir) \
-        || ! base_dir=$("$codegen" --cache-dir "$base") \
-        || ! diff -rq "$base_dir" "$head_dir" >/dev/null; then
+    if ! "$codegen" >&2; then
         echo drift
+        return 0
     fi
+    for step in wire engine; do
+        if ! head_dir=$("$codegen" --cache-dir --step "$step") \
+            || ! base_dir=$("$codegen" --cache-dir --step "$step" "$base") \
+            || ! diff -rq "$base_dir" "$head_dir" >/dev/null; then
+            echo drift
+            return 0
+        fi
+    done
     return 0
 }
 
@@ -905,6 +912,8 @@ hs_script_lib_tests() { # changed paths on stdin
             scripts/check-plan-sections.sh | .agents/skills/implementation-plan/SKILL.md) t=scripts/lib/check_plan_sections_test.sh ;;
             scripts/archive-landed-plans.sh) t=scripts/lib/plan_archive_test.sh ;;
             scripts/dev-prerequisites.sh | scripts/lib/dev_prerequisites.sh) t=scripts/lib/dev_prerequisites_test.sh ;;
+            scripts/build-watch-stop.sh) t=scripts/lib/build_watch_signal_test.sh ;;
+            scripts/build-watch-start.sh) t=scripts/lib/build_watch_start_test.sh ;;
             scripts/lib/*_test.sh) t=$p ;;
             scripts/lib/*.sh) t="${p%.sh}_test.sh" ;;
             *) continue ;;

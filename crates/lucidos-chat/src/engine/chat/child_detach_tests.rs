@@ -220,6 +220,49 @@ async fn the_user_moves_a_child_with_no_owner_turn() {
     teardown_test_db(&db_name).await;
 }
 
+#[tokio::test]
+async fn an_integrated_child_keeps_its_parent_and_pending_callback() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let parent = spawn(&bus, None, "parent").await;
+    let child = spawn(&bus, Some(parent), "integrated child").await;
+    sqlx::query(
+        "UPDATE thread_summaries SET is_coding_agent = TRUE, coding_agent_integrated = TRUE, \
+         parent_callback_pending = TRUE WHERE thread_id = $1",
+    )
+    .bind(child)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before_parent = row(&pool, parent).await;
+    let before_child = row(&pool, child).await;
+
+    for caller in [DetachCaller::User, DetachCaller::Agent(Some(parent))] {
+        let refusal = move_out(&bus, caller, child)
+            .await
+            .expect_err("neither authorized caller can cut an integrated edge");
+        assert_eq!(refusal.status_code(), 409);
+        assert!(refusal.to_string().contains("integrated sub-thread"));
+    }
+    let direct = bus
+        .emit(BusEvent::Thread {
+            thread_id: parent,
+            event: ThreadEvent::ChildThreadDetached {
+                child_thread_id: child,
+                child_thread_title: None,
+            },
+            meta: EventMeta::NONE,
+        })
+        .await;
+    assert!(direct.is_err(), "live append checks the locked edge too");
+    assert_eq!(row(&pool, parent).await, before_parent);
+    assert_eq!(row(&pool, child).await, before_child);
+    assert_eq!(count_events(&pool, parent, "ChildThreadDetached").await, 0);
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
 #[test]
 fn every_refusal_maps_to_its_status() {
     let id = Uuid::new_v4();
@@ -243,7 +286,12 @@ async fn moving_a_running_child_cuts_the_edge_and_reconciles_every_count() {
     let root = spawn(&bus, None, "root").await;
     let parent = spawn(&bus, Some(root), "parent").await;
     let child = spawn(&bus, Some(parent), "child").await;
-    let grandchild = spawn(&bus, Some(child), "grandchild").await;
+    let grandchild = spawn(&bus, Some(child), "integrated grandchild").await;
+    sqlx::query("UPDATE thread_summaries SET coding_agent_integrated = TRUE WHERE thread_id = $1")
+        .bind(grandchild)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let before = row(&pool, parent).await;
     assert_eq!(before.active_children_count, 1);
@@ -318,6 +366,39 @@ async fn the_move_is_replay_safe_and_survives_the_boot_reconciles() {
     assert_eq!(row(&pool, parent).await, parent_once);
     assert_eq!(row(&pool, child).await, child_once);
     assert_eq!(row(&pool, sibling).await.parent_thread_id, Some(parent));
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn replay_still_projects_an_integrated_childs_historical_move() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let parent = spawn(&bus, None, "parent").await;
+    let child = spawn(&bus, Some(parent), "previously moved child").await;
+    sqlx::query("UPDATE thread_summaries SET coding_agent_integrated = TRUE WHERE thread_id = $1")
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    bus.update_thread_projection(
+        &mut tx,
+        parent,
+        &ThreadEvent::ChildThreadDetached {
+            child_thread_id: child,
+            child_thread_title: None,
+        },
+        &EventMeta::NONE,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(row(&pool, child).await.parent_thread_id, None);
+    assert!(!row(&pool, child).await.parent_callback_pending);
+    assert_eq!(row(&pool, parent).await.total_children_count, 0);
 
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -446,6 +527,8 @@ async fn a_card_arriving_after_the_move_is_dropped() {
 
     for event in [
         ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: child,
             child_thread_title: None,
             status: crate::engine::thread_events::ChildCompletionStatus::Success,

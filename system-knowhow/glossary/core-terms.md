@@ -89,7 +89,7 @@ The icon and the bell must never disagree *for the workspace on screen*. The OS 
 The **Lucidos mark**'s count badge totals the notification rows atop the **Lucidos menu**, including reachable paired remote gateways. Each row opens its workspace's notifications view. The OS icon counts only its own origin, so the mark can show a larger total. The mark's bottom-right badge carries this count onto the thread pane and the threads drawer, where the bell never appears.
 
 ### App lint
-The engine's check on an HTML, CSS or JS file the Lucidos Agent writes under `data/apps/<id>/`, with `create_app`, `write_file`, `edit_file` or `run_python`. It finds three mistakes: a `:hover` outside `@media (hover: hover)`, `.action-btn` variants swapped to show a choice, and a variant without its base class. Each finding comes back in the tool result as an `[APP LINT]` note with the line and the fix. It never refuses or changes the write.
+The engine's advisory check on HTML, CSS, and JS written by chat file tools under `data/apps/<id>/`. It flags touch-hover and action-button mistakes. On themed pages it also flags bare buttons, bare single-choice selects, and app-local restyling of shared controls. Each `[APP LINT]` note names the source file and line. It never refuses or changes the write.
 See also: `system-knowhow/building-an-app/scaffolding-defaults.md` § Scaffolding defaults.
 
 ### App manifest

@@ -1,7 +1,7 @@
 import { useLayoutEffect, useState } from 'preact/hooks';
-import { currentApp, appPseudoFullscreen, appRefreshKey, appsList } from '../../store/store';
+import { panelOverlay, appPseudoFullscreen, appRefreshKey, appsList } from '../../store/store';
 import { appFullscreenHost, syncAppFullscreenHost } from '../../store/appFullscreenHost';
-import { getAppFrameSrc, exitPseudoFullscreen, refreshAppUI } from '../../store/actions/apps';
+import { getAppFrameSrc, exitPseudoFullscreen, markAppBootTargetPainted, refreshAppUI } from '../../store/actions/apps';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import { showPullTravel } from '../../store/panelRefresh';
 import { ExitFullscreenIcon } from '../shared/icons';
@@ -38,7 +38,9 @@ function refreshOpenApp(reveal: AppReveal): Promise<void> {
   });
 }
 
-function ContentAppFrame({ src, reveal, appId }: { src: string; reveal: AppReveal; appId: string }) {
+function ContentAppFrame({ src, reveal, appId, onPaintReady }: {
+  src: string; reveal: AppReveal; appId: string; onPaintReady: (frame: HTMLIFrameElement) => void;
+}) {
   const [frame] = useState(() => ++framesMounted);
   return (
     <AppFrame
@@ -46,6 +48,7 @@ function ContentAppFrame({ src, reveal, appId }: { src: string; reveal: AppRevea
       reveal={reveal}
       label={{ app: appId, place: 'canvas' }}
       onRevealed={() => settleFrameLoad(frame)}
+      onPaintReady={onPaintReady}
       onLoad={() => void rerunFindOn('content')}
       onUnmount={() => showPullTravel(0)}
     />
@@ -53,7 +56,8 @@ function ContentAppFrame({ src, reveal, appId }: { src: string; reveal: AppRevea
 }
 
 export function AppUiInline({ layout }: { layout: 'desktop' | 'mobile' }) {
-  const app = currentApp.value;
+  const overlay = panelOverlay.value;
+  const app = overlay?.type === 'app-ui' ? overlay.app : null;
   const refreshKey = appRefreshKey.value;
   const isPseudo = appPseudoFullscreen.value;
   const reveal = app ? liveAppReveal(app, appsList.value) : 'on-load';
@@ -81,8 +85,7 @@ export function AppUiInline({ layout }: { layout: 'desktop' | 'mobile' }) {
     };
   }, [isActiveLayout]);
 
-  if (!app) return null;
-  if (!isActiveLayout) return null;
+  if (!app || overlay?.type !== 'app-ui' || !isActiveLayout) return null;
 
   const baseSrc = getAppFrameSrc();
   const frameSrc = (baseSrc && refreshKey > 0) ? cacheBust(baseSrc, refreshKey) : baseSrc;
@@ -102,7 +105,8 @@ export function AppUiInline({ layout }: { layout: 'desktop' | 'mobile' }) {
       )}
       <FindBar surface="content" scope={`app:${app.id}`} placeholder="Find in app" />
       {frameSrc && (
-        <ContentAppFrame key={`${refreshKey}:${splitFrameSrc(frameSrc).doc}`} src={frameSrc} reveal={reveal} appId={app.id} />
+        <ContentAppFrame key={`${refreshKey}:${splitFrameSrc(frameSrc).doc}`} src={frameSrc} reveal={reveal} appId={app.id}
+          onPaintReady={frame => markAppBootTargetPainted(overlay, frame)} />
       )}
       <div class="app-overlay-layer" data-overlay-layer="" />
     </div>

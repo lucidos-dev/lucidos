@@ -1,7 +1,7 @@
 // @ts-expect-error: Node APIs available at runtime via Vitest, no @types/node in project
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 // @ts-expect-error: same
-import { dirname, join, relative, sep } from 'node:path';
+import { dirname, join } from 'node:path';
 // @ts-expect-error: same
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,8 +10,14 @@ import type { BootstrapRead, BootstrapSliceKey, BootstrapSnapshot } from '../api
 const fetchBootstrap = vi.hoisted(() => vi.fn<(etag: string | null) => Promise<BootstrapRead>>());
 vi.mock('../api/client/bootstrap', () => ({ fetchBootstrap }));
 
-import { BOOTSTRAP_SLICES, requestBootstrap } from './bootstrap';
+import { requestBootstrap } from './bootstrap';
+import { bootstrapSlices } from './bootstrapSlices';
+
+const BOOTSTRAP_SLICES = bootstrapSlices();
+import * as store from './store';
 import { triggers, webhookIngress } from './store';
+import { embeddingModelStatus } from './backgroundActivity';
+import { spendCapHolds } from './actions/spendCapHolds';
 import { devices } from './actions/devices';
 import { users } from './actions/users';
 
@@ -82,6 +88,74 @@ describe('a snapshot applied to the store', () => {
     expect(devices.value).toEqual({ status: 'failed', error: 'devices table is locked', httpCode: 500 });
   });
 
+  it.each(['transport', 'per-slice'] as const)('keeps a full snapshot after %s failure', async (failure) => {
+    const snapshot = {
+      preferences: { data: { preferences: { 'theme-mode': 'dark' } } },
+      unread_notifications: { data: { notifications: [], unread_count: 0, has_more: false } },
+      reader_devices: { data: { devices: ['device'] } },
+      users: { data: { users: [], you: null, team: false } },
+      pinned_apps: { data: { entries: [] } },
+      apps: { data: [] },
+      chat_models: { data: { models: [] } },
+      intelligence_ladder: { data: {
+        surface: 'chat', source: 'default', estimated: '', customised: false, climbs: false,
+        shipped_rungs: [], rungs: [], default_rung: null, reference: null, long_prompt_share: null,
+      } },
+      spend_cap_holds: { data: [] },
+      last_successful_backup: { data: { at: null, stale: false, configured: false, overdue: false, overdue_at: null } },
+      release_notices: { data: { releases: [], owed_through: null, action_prompt: null } },
+      embedding_model_status: { data: { model_id: 'embedding-test', load_state: { kind: 'ready' } } },
+      webhook_ingress: { data: { degraded: null, unverified: false } },
+      webhook_refusals: { data: { refusing: [] } },
+      installed_plugins: { data: { plugins: [] } },
+      plugin_catalog: { data: { marketplaces: [], plugins: [], errors: [], scanned_at: null, scanning: false, scan_error: null } },
+      triggers: { data: { triggers: [] } },
+      historical_triggers: { data: { triggers: [] } },
+      trigger_groups: { data: { groups: [] } },
+      thread_queue: { data: { entries: [], policy: {
+        max_concurrent_total: 10, max_concurrent_event_trigger: 2, max_concurrent_cron: 2,
+        max_concurrent_sub_thread: 2, max_concurrent_coding_agent: 2, max_concurrent_per_trigger: 2,
+        max_queued_per_trigger: 2, reserved_background: 1, max_event_trigger_depth: 2,
+        max_concurrent_children_per_thread: 2, overflow: 'drop-oldest',
+      } } },
+      repositories: { data: [] },
+      filter_facets: { data: { triggers: [], repos: [], apps: [] } },
+      devices: { data: { devices: [] } },
+      changes_state: { data: {
+        pending: [], applied: [], total_pending: 0, restart_required: false, restart_groups: [],
+        client_update_available: false, has_more_applied: false, apply_all_in_progress: false,
+      } },
+      engine_version_status: { data: { build_id: 'test', packaged: false, build_state: 'building', update_available: false } },
+    } satisfies BootstrapSnapshot;
+    fetchBootstrap.mockResolvedValueOnce({ kind: 'snapshot', etag: 'W/"full"', snapshot });
+    await requestBootstrap();
+
+    const loaded = {
+      preferences: store.preferences, unread: store.servedUnreadNotifications, readerDevices: store.readerDevices,
+      users, pinnedApps: store.pinnedApps, appsList: store.appsList, chatModels: store.chatModels,
+      chatLadder: store.chatLadder, spendCapHolds, backup: store.lastSuccessfulBackup,
+      releases: store.releaseNoticeView, webhookIngress, refusals: store.webhookRefusals,
+      installedPlugins: store.installedPlugins, catalog: store.marketplaceCatalog, triggers,
+      historicalTriggers: store.historicalTriggers, groups: store.triggerGroups, queue: store.threadQueue,
+      repositories: store.repositories, facets: store.filterFacets, devices,
+      changes: store.changes, appliedChanges: store.appliedChanges, setAsideChanges: store.setAsideChanges,
+    };
+    const before = Object.entries(loaded).map(([name, signal]) => {
+      expect(signal.value.status, name).toBe('loaded');
+      return { name, signal, value: signal.value };
+    });
+    expect(embeddingModelStatus.value).toEqual(snapshot.embedding_model_status.data);
+    expect(store.engineBuilding.value).toBe(true);
+
+    if (failure === 'transport') fetchBootstrap.mockRejectedValueOnce(new Error('connection lost'));
+    else fetchBootstrap.mockResolvedValueOnce({ kind: 'snapshot', etag: 'W/"errors"', snapshot: snapshotWith({}) });
+    await requestBootstrap();
+
+    for (const { name, signal, value } of before) expect(signal.value, name).toBe(value);
+    expect(embeddingModelStatus.value).toEqual(snapshot.embedding_model_status.data);
+    expect(store.engineBuilding.value).toBe(true);
+  });
+
   it('keeps what a slice already showed when its re-read fails, where its loader does', async () => {
     const standing = { status: 'loaded' as const, data: { ingress: { outage: null }, receivedAt: 1 } };
     webhookIngress.value = standing as unknown as typeof webhookIngress.value;
@@ -94,24 +168,22 @@ describe('a snapshot applied to the store', () => {
   });
 });
 
-describe('Phase 2 changes no behaviour', () => {
-  const src = join(dirname(fileURLToPath(import.meta.url)), '..');
+describe('bootstrap remains an in-memory read', () => {
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const read = (path: string) => readFileSync(join(dir, path), 'utf8');
 
-  function sources(dir: string): string[] {
-    return readdirSync(dir, { withFileTypes: true }).flatMap((entry: { name: string; isDirectory(): boolean }) => {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) return entry.name === 'generated' ? [] : sources(path);
-      return /\.tsx?$/.test(entry.name) ? [path] : [];
-    });
-  }
+  it.each(['bootstrap.ts', 'bootstrapSlices.ts', 'bootstrapRequester.ts', 'bootstrapSliceLoads.ts', '../api/client/bootstrap.ts'])(
+    'does not persist snapshot data or ETags from %s', (path) => {
+      expect(read(path)).not.toMatch(/\b(?:localStorage|sessionStorage|indexedDB)\b/);
+    },
+  );
 
-  it('lets no module call the bootstrap until the engine serves the route', () => {
-    const own = /^store\/bootstrap(Requester)?(\.test)?\.ts$/;
-    const callers = sources(src)
-      .map((path) => relative(src, path).split(sep).join('/'))
-      .filter((path) => !own.test(path))
-      .filter((path) => /\b(requestBootstrap|holdGlobalFrame|fetchBootstrap)\b/.test(readFileSync(join(src, path), 'utf8')))
-      .sort();
-    expect(callers).toEqual(['api/client/bootstrap.test.ts', 'api/client/bootstrap.ts']);
+  it.each([
+    ['startup.ts', 4], ['actions/connection.ts', 1], ['actions/thread-sync.ts', 0],
+    ['actions/thread-loading.ts', 0], ['actions/thread-list-refresh.ts', 0],
+    ['backgroundChecks.ts', 0], ['deferredBackgroundChecks.ts', 0], ['engineVersionStatus.ts', 0],
+  ] as const)('adds no poll or wake listener to %s', (path, existing) => {
+    expect(read(path).match(/\bsetInterval\s*\(|\baddEventListener\(\s*['"](?:focus|visibilitychange)['"]/g) ?? [])
+      .toHaveLength(existing);
   });
 });

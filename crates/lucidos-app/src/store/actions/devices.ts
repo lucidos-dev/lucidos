@@ -1,12 +1,13 @@
 import { signal } from '@preact/signals';
 import type { Loadable } from '../types';
-import { toFailed, setLoadingIfFresh } from '../types';
+import { failedIfFresh, setLoadingIfFresh, toFailed } from '../types';
 import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 import type { DeviceInfo } from '../../api/types';
 import type { HandOverOutcome } from '../../api/client/settings';
-import { registerDevice as apiRegisterDevice, listDevices as apiListDevices, renameDevice as apiRenameDevice, setDevicePush as apiSetDevicePush, deleteDevice as apiDeleteDevice, handOverDevice, getCallerDevice, setPreference } from '../../api/client';
-import { pairingSession } from '../../api/client/pairing';
-import { showToast, showConfirm } from '../store';
+import { registerDevice as apiRegisterDevice, listDevices as apiListDevices, renameDevice as apiRenameDevice, setDevicePush as apiSetDevicePush, handOverDevice, getCallerDevice, setPreference } from '../../api/client';
+import { renamePairedDevice } from '../../api/client/control';
+import { pairingSession } from '../../api/client/pairingSession';
+import { showToast } from '../store';
 import { errorDetail } from '../../utils/errorDetail';
 import { postClientLog } from '../../utils/clientLog';
 import { isTauri, registrationUserAgent } from '../../utils/platform';
@@ -21,13 +22,23 @@ const NATIVE_DEVICE_ID_TIMEOUT_MS = 1500;
 
 const GATEWAY_DEVICE_ID_TIMEOUT_MS = 4000;
 
-async function withDeadline<T>(work: Promise<T>, ms: number, onTimeout: T): Promise<T> {
+async function withDeadline<T>(
+  work: (signal: AbortSignal) => Promise<T>,
+  ms: number,
+  onTimeout: T,
+  onTimeoutHook?: () => void,
+): Promise<T> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<T>((resolve) => {
-    timer = setTimeout(() => resolve(onTimeout), ms);
+    timer = setTimeout(() => {
+      controller.abort(new DOMException(`Timed out after ${ms}ms`, 'TimeoutError'));
+      onTimeoutHook?.();
+      resolve(onTimeout);
+    }, ms);
   });
   try {
-    return await Promise.race([work, deadline]);
+    return await Promise.race([work(controller.signal), deadline]);
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -65,8 +76,9 @@ export async function reconcileDeviceIdWithNativeStore(deps: {
   getOrCreate: (workspace: string, candidate: string) => Promise<string>;
   storage: Pick<Storage, 'getItem' | 'setItem'>;
   randomUUID: () => string;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const { workspace, getOrCreate, storage, randomUUID } = deps;
+  const { workspace, getOrCreate, storage, randomUUID, signal } = deps;
   try {
     const existing = storage.getItem(DEVICE_ID_KEY);
     const candidate = existing ?? randomUUID();
@@ -74,6 +86,7 @@ export async function reconcileDeviceIdWithNativeStore(deps: {
       storage.setItem(DEVICE_ID_KEY, candidate);
     }
     const durable = await getOrCreate(workspace, candidate);
+    if (signal?.aborted) return;
     if (durable && durable !== candidate) {
       storage.setItem(DEVICE_ID_KEY, durable);
     }
@@ -83,43 +96,48 @@ export async function reconcileDeviceIdWithNativeStore(deps: {
 }
 
 export async function reconcileDesktopDeviceId(workspace: string): Promise<void> {
-  const reconcile = reconcileDeviceIdWithNativeStore({
-    workspace,
-    getOrCreate: getOrCreateDeviceId,
-    storage: localStorage,
-    randomUUID: () => generateUuid(),
-  });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<void>((resolve) => {
-    timer = setTimeout(() => {
-      console.warn('[Devices] native device-id reconcile timed out; using localStorage');
-      resolve();
-    }, NATIVE_DEVICE_ID_TIMEOUT_MS);
-  });
-  await Promise.race([reconcile, timeout]);
-  if (timer) clearTimeout(timer);
+  await withDeadline(
+    (signal) => reconcileDeviceIdWithNativeStore({
+      workspace,
+      getOrCreate: getOrCreateDeviceId,
+      storage: localStorage,
+      randomUUID: () => generateUuid(),
+      signal,
+    }),
+    NATIVE_DEVICE_ID_TIMEOUT_MS,
+    undefined,
+    () => console.warn('[Devices] native device-id reconcile timed out; using localStorage'),
+  );
 }
 
 export async function adoptGatewayDeviceIdentity(deps: {
-  session: () => Promise<{ device_id?: string }>;
+  session: (signal?: AbortSignal) => Promise<{ device_id?: string }>;
   storage: Pick<Storage, 'getItem' | 'setItem'>;
   handOver?: (oldId: string, newId: string) => Promise<unknown>;
   previousId?: () => Promise<string | null>;
   remember?: (id: string) => Promise<unknown>;
+  signal?: AbortSignal;
 }): Promise<boolean> {
-  const { session, storage, handOver, previousId, remember } = deps;
-  const gatewayId = (await session()).device_id?.trim();
-  if (!gatewayId) return false;
+  const { session, storage, handOver, previousId, remember, signal } = deps;
+  if (signal?.aborted) return false;
+  const gatewayId = (await session(signal)).device_id?.trim();
+  if (signal?.aborted || !gatewayId) return false;
 
   const stored = storage.getItem(DEVICE_ID_KEY);
   if (stored === gatewayId) return true;
 
   if (handOver) {
     const previous = await readPreviousDeviceId(storage, previousId);
+    if (signal?.aborted) return false;
     if (previous && previous !== gatewayId) {
-      await handOver(previous, gatewayId);
+      const outcome = await handOver(previous, gatewayId);
+      if (outcome === 'no-such-device' && signal?.aborted) return false;
+      storage.setItem(DEVICE_ID_KEY, gatewayId);
+      if (remember) await remember(gatewayId);
+      return true;
     }
   }
+  if (signal?.aborted) return false;
   storage.setItem(DEVICE_ID_KEY, gatewayId);
   if (remember) await remember(gatewayId);
   return true;
@@ -134,7 +152,7 @@ async function readPreviousDeviceId(
 
 export async function adoptGatewayDeviceId(workspace: string | null, relayed = false): Promise<boolean> {
   const onDesktop = isTauri() && workspace !== null;
-  const adopt = (async () => {
+  return withDeadline(async (signal) => {
     try {
       return await adoptGatewayDeviceIdentity({
         session: pairingSession,
@@ -142,13 +160,15 @@ export async function adoptGatewayDeviceId(workspace: string | null, relayed = f
         handOver: relayed ? undefined : handOverWithBreadcrumb,
         previousId: onDesktop ? () => previousDeviceId(workspace) : undefined,
         remember: onDesktop ? (id) => rememberDeviceId(workspace, id) : undefined,
+        signal,
       });
     } catch (e) {
-      console.warn('[Devices] could not adopt the gateway device id', e);
+      if (!signal.aborted) {
+        console.warn('[Devices] could not adopt the gateway device id', e);
+      }
       return false;
     }
-  })();
-  return withDeadline(adopt, GATEWAY_DEVICE_ID_TIMEOUT_MS, false);
+  }, GATEWAY_DEVICE_ID_TIMEOUT_MS, false);
 }
 
 async function handOverWithBreadcrumb(oldId: string, newId: string): Promise<HandOverOutcome | undefined> {
@@ -173,25 +193,34 @@ async function handOverWithBreadcrumb(oldId: string, newId: string): Promise<Han
 const RELAYED_DEVICE_ID_KEY = 'lucidos-relayed-device-id';
 
 export async function adoptRelayedDeviceIdentity(deps: {
-  caller: () => Promise<{ device_id: string | null }>;
+  caller: (signal?: AbortSignal) => Promise<{ device_id: string | null }>;
   storage: Pick<Storage, 'getItem' | 'setItem'>;
   handOver: (oldId: string, newId: string) => Promise<HandOverOutcome | undefined>;
   barePrevious?: string | null;
+  signal?: AbortSignal;
 }): Promise<boolean> {
-  const { caller, storage, handOver } = deps;
-  const callerId = (await caller()).device_id?.trim();
-  if (!callerId) return false;
+  const { caller, storage, handOver, signal } = deps;
+  if (signal?.aborted) return false;
+  const callerId = (await caller(signal)).device_id?.trim();
+  if (signal?.aborted || !callerId) return false;
 
   const adopted = storage.getItem(RELAYED_DEVICE_ID_KEY);
+  let handedOver = false;
   if (adopted !== callerId) {
     const bare = deps.barePrevious ?? storage.getItem(DEVICE_ID_KEY);
     const candidates = adopted ? [adopted] : relayedHandOverCandidates(callerId, bare);
     for (const oldId of candidates) {
+      if (signal?.aborted) return false;
       if (oldId === callerId) continue;
-      if ((await handOver(oldId, callerId)) !== 'no-such-device') break;
+      if ((await handOver(oldId, callerId)) !== 'no-such-device') {
+        handedOver = true;
+        break;
+      }
     }
+    if (!handedOver && signal?.aborted) return false;
     storage.setItem(RELAYED_DEVICE_ID_KEY, callerId);
   }
+  if (!handedOver && signal?.aborted) return false;
   setRelayedDeviceId(callerId);
   return true;
 }
@@ -204,20 +233,22 @@ function relayedHandOverCandidates(callerId: string, bare: string | null): strin
 }
 
 export async function adoptRelayedDeviceId(barePrevious: string | null): Promise<boolean> {
-  const adopt = (async () => {
+  return withDeadline(async (signal) => {
     try {
       return await adoptRelayedDeviceIdentity({
         caller: getCallerDevice,
         storage: localStorage,
         handOver: handOverWithBreadcrumb,
         barePrevious,
+        signal,
       });
     } catch (e) {
-      console.warn('[Devices] could not adopt the relayed device id', e);
+      if (!signal.aborted) {
+        console.warn('[Devices] could not adopt the relayed device id', e);
+      }
       return false;
     }
-  })();
-  return withDeadline(adopt, GATEWAY_DEVICE_ID_TIMEOUT_MS, false);
+  }, GATEWAY_DEVICE_ID_TIMEOUT_MS, false);
 }
 
 export interface DeviceRoute {
@@ -234,11 +265,14 @@ export async function adoptRoutedDeviceId(route: DeviceRoute): Promise<boolean> 
 
 async function readBarePreviousDeviceId(workspace: string | null): Promise<string | null> {
   const native = isTauri() && workspace !== null ? () => previousDeviceId(workspace) : undefined;
-  const read = readPreviousDeviceId(localStorage, native).catch((e: unknown) => {
-    console.warn('[Devices] could not read the previous device id', e);
-    return null;
-  });
-  return withDeadline(read, NATIVE_DEVICE_ID_TIMEOUT_MS, null);
+  return withDeadline(
+    () => readPreviousDeviceId(localStorage, native).catch((e: unknown) => {
+      console.warn('[Devices] could not read the previous device id', e);
+      return null;
+    }),
+    NATIVE_DEVICE_ID_TIMEOUT_MS,
+    null,
+  );
 }
 
 export async function registerCurrentDevice(): Promise<void> {
@@ -256,19 +290,25 @@ export async function registerCurrentDevice(): Promise<void> {
 export const devicesSlice: SliceOf<'devices'> = {
   begin: () => setLoadingIfFresh(devices),
   apply: (res) => { devices.value = { status: 'loaded', data: res.devices }; },
+  fail: (e) => { devices.value = failedIfFresh(devices.value, e); },
+};
+
+const deviceReadSlice: SliceOf<'devices'> = {
+  ...devicesSlice,
   fail: (e) => { devices.value = toFailed(e); },
 };
 
 export function loadDevices(): Promise<void> {
-  return loadSlice('devices', devicesSlice, () => apiListDevices());
+  return loadSlice('devices', deviceReadSlice, apiListDevices);
 }
 
-export async function updateDeviceName(deviceId: string, name: string | null): Promise<void> {
+export async function updateDeviceName(deviceId: string, name: string | null, label: string, gateway?: string): Promise<void> {
   try {
-    await apiRenameDevice(deviceId, name);
+    if (gateway === undefined) await apiRenameDevice(deviceId, name);
+    else await renamePairedDevice(deviceId, name, gateway);
     await loadDevices();
   } catch (e) {
-    showToast('Failed to rename device: ' + errorDetail(e), 'error');
+    showToast(`Couldn't rename ${label}: ${errorDetail(e)}`, 'error');
   }
 }
 
@@ -317,15 +357,4 @@ export async function disablePushForDevices(deviceIds: string[]): Promise<void> 
     showToast('Failed to turn push off: ' + errorDetail(failure.reason), 'error');
   }
   await loadDevices();
-}
-
-export async function removeDevice(deviceId: string): Promise<void> {
-  const ok = await showConfirm('Remove this device? Its push subscription and preferences will be deleted.', 'Remove', { variant: 'danger' });
-  if (!ok) return;
-  try {
-    await apiDeleteDevice(deviceId);
-    await loadDevices();
-  } catch (e) {
-    showToast('Failed to remove device: ' + errorDetail(e), 'error');
-  }
 }

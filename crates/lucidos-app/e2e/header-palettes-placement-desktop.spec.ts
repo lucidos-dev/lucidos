@@ -37,7 +37,11 @@ test.describe('Header palettes: desktop placement', () => {
 
   test('Search Everywhere hangs on the header line, centred over the Conversation pane', async ({ page }) => {
     const line = await headerLine(page);
-    await clickHeaderAction(page, '.search-everywhere-btn');
+    const search = page.locator('.search-everywhere-btn:visible');
+    const more = page.locator('.thread-header-more:visible');
+    await expect(search.or(more)).toBeVisible();
+    if (!(await search.isVisible())) await more.click();
+    await search.click();
     await expect(page.locator('.search-everywhere-modal')).toBeVisible();
 
     const panel = await geometry(page, '.search-everywhere-modal');

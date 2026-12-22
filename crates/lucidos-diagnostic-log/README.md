@@ -29,3 +29,9 @@ fields render as `<unstructured line>` for the maintainer.
 `install_panic_hook` records a private panic payload and preserves the previous
 hook. Each process owns installing the hook and registering its secret values.
 The engine retains its workspace-specific bounded query and authorization.
+
+The writer keeps 7 days of lines, at most 256 MB per directory. A segment
+rotates at 16 MB or after a day, into a name that holds its sequence and its
+record times. `writer::list_segments` is the one listing. Queries and bundles
+read through `segment_scan`, newest segment first, within a 32 MB budget. When
+the budget stops a reader, it reports the time it covers from.

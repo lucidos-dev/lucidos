@@ -305,6 +305,7 @@ describe('diagnostics client', () => {
     ]);
     expect(fetchMock.mock.calls[1][1].headers).toMatchObject({
       'Content-Type': 'application/json',
+      Accept: 'application/x-ndjson',
       'x-lucidos-approval-key-id': 'ak_test',
       'x-lucidos-approval-signature': 'sig-1',
     });
@@ -313,5 +314,49 @@ describe('diagnostics client', () => {
       'x-lucidos-approval-key-id': 'ak_test',
       'x-lucidos-approval-signature': 'sig-1',
     });
+    expect(new Headers(fetchMock.mock.calls[2][1].headers).has('Accept')).toBe(false);
+  });
+
+  it('reads stages across chunks before the terminal result and does not wait for EOF', async () => {
+    routeState.workspaceId = 'review@cloud';
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start: controller => { stream = controller; } });
+    mockFetch(async () => new Response(body, { headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' } }));
+    const onStage = vi.fn();
+    const sent = sendDiagnostics(sampleDraft, 'pairing-cloud-1', onStage);
+    void sent.catch(() => {});
+    const encoder = new TextEncoder();
+    stream.enqueue(encoder.encode('{"type":"stage","stage":"collec'));
+    stream.enqueue(encoder.encode('ting"}\n{"type":"stage","stage":"uploading"}\n'));
+    await vi.waitFor(() => expect(onStage.mock.calls).toEqual([['collecting'], ['uploading']]));
+
+    const result = { ...sampleSent, destination: 'Équipe' };
+    const terminal = encoder.encode(`${JSON.stringify({ type: 'done', result })}\n`);
+    const withinCodePoint = terminal.indexOf(encoder.encode('É')[0]) + 1;
+    stream.enqueue(terminal.subarray(0, withinCodePoint));
+    stream.enqueue(terminal.subarray(withinCodePoint));
+    await expect(sent).resolves.toEqual(result);
+  });
+
+  it.each([false, true, undefined])('keeps the wire delivery flag (changed: %s) on streamed errors', async changed => {
+    const error = 'Could not upload the bundle.';
+    mockFetch(async () => new Response(`${JSON.stringify({ type: 'error', status: 502, error, changed })}\n`, {
+      headers: { 'Content-Type': 'application/x-ndjson' },
+    }));
+    await expect(sendDiagnostics(sampleDraft)).rejects.toMatchObject({
+      name: 'ApiError', httpCode: 502, reason: error,
+      body: { error, ...(changed === undefined ? {} : { changed }) },
+    });
+  });
+
+  it.each([
+    '{"type":"stage","stage":"uploading"}\n',
+    `${JSON.stringify({ type: 'done', result: sampleSent })}`,
+    '{"type":"done","result":{}}\n',
+    '{"type":"error","status":400,"error":"failed","changed":"false"}\n',
+    'not json\n',
+  ])('rejects a malformed or incomplete stream: %s', async frames => {
+    mockFetch(async () => new Response(frames, { headers: { 'Content-Type': 'application/x-ndjson' } }));
+    await expect(sendDiagnostics(sampleDraft)).rejects.toThrow(/diagnostic.*progress/i);
   });
 });

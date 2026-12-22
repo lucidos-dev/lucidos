@@ -75,6 +75,7 @@ pub struct ClaimedEntry {
     pub(crate) last_event_at: Arc<AtomicI64>,
     pub question_flushes: Arc<crate::engine::question_flushes::QuestionFlushes>,
     pub background_wait_gate: Arc<BackgroundWaitGate>,
+    pub unforwarded_withdraws: Arc<crate::engine::types::UnforwardedWithdraws>,
 }
 
 pub fn holds_thread(session: &AgentSession) -> bool {
@@ -165,6 +166,7 @@ pub fn claim_thread_for_with_steer(
         last_event_at: Arc::new(AtomicI64::new(0)),
         question_flushes: Default::default(),
         background_wait_gate: Default::default(),
+        unforwarded_withdraws: Default::default(),
     };
     sessions.insert(
         thread_id,
@@ -204,6 +206,7 @@ pub fn claim_thread_for_with_steer(
             withdraw_tx,
             child_reports,
             unforwarded_inputs: Default::default(),
+            unforwarded_withdraws: entry.unforwarded_withdraws.clone(),
             builtin_commands,
             skill_commands,
             current_model,
@@ -441,7 +444,11 @@ impl Drop for SpawnClaim {
             return;
         }
         match self.engine.upgrade() {
-            Some(engine) => engine.resubmit_orphans_of_failed_turn(self.thread_id, leftovers),
+            Some(engine) => engine.resubmit_orphans_after_unforwarded_withdraws(
+                self.thread_id,
+                leftovers,
+                self.entry.unforwarded_withdraws.clone(),
+            ),
             None => log_legacy!(
                 "[AgentSession] Dropped {} follow-up(s) on thread {}: no engine to re-submit them",
                 leftovers.len(),

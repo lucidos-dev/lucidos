@@ -7,6 +7,7 @@ export type DeepLinkAction =
   | { type: 'navigate'; to: NavigateUi; notification: string | null }
   | { type: 'restore-snapshot'; tap: Extract<Tap, { kind: 'restore-snapshot' }>; notification: string | null }
   | { type: 'undo-config-change'; tap: Extract<Tap, { kind: 'undo-config-change' }>; notification: string | null }
+  | { type: 'judge-gate'; notification: string | null }
   | { type: 'view-notification'; id: string }
   | { type: 'noop' };
 
@@ -29,6 +30,9 @@ export function resolveDeepLink(target: DeepLinkTarget): DeepLinkAction {
   }
   if (validTap?.kind === 'undo-config-change') {
     return { type: 'undo-config-change', tap: validTap, notification: target.notification ?? null };
+  }
+  if (validTap?.kind === 'judge-gate') {
+    return { type: 'judge-gate', notification: target.notification ?? null };
   }
   if (target.notification) return { type: 'view-notification', id: target.notification };
   return { type: 'noop' };
@@ -64,6 +68,12 @@ export function hasDeepLinkParams(target: DeepLinkTarget): boolean {
   return !!target.notification;
 }
 
+export function isAppDeepLink(target: DeepLinkTarget): boolean {
+  if (target.tap?.kind !== 'navigate') return false;
+  const destination: string = target.tap.to.target;
+  return destination === 'app' || destination === 'app-ui';
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function validateTap(raw: unknown): Tap | null {
@@ -77,6 +87,8 @@ function validateTap(raw: unknown): Tap | null {
     case 'undo-config-change':
       if (typeof obj.event_id !== 'string' || !UUID_RE.test(obj.event_id)) return null;
       return { kind: 'undo-config-change', event_id: obj.event_id };
+    case 'judge-gate':
+      return { kind: 'judge-gate' };
     case 'modal':
       return { kind: 'modal' };
     case 'navigate': {

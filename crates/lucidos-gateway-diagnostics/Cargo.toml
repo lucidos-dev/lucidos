@@ -13,7 +13,7 @@ license.workspace = true
 lucidos-gateway-base = { path = "../lucidos-gateway-base" }
 lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
 lucidos-installs = { path = "../lucidos-installs" }
-age = "0.12"
+age = "0.13"
 axum = { version = "0.7", features = ["macros"] }
 chrono = { version = "0.4", features = ["serde"] }
 # Free disk space for the slowness warning, the same call the engine makes.

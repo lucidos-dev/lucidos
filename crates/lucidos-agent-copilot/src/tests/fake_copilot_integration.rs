@@ -22,7 +22,7 @@ use crate::model_discovery::probe_copilot_models_in_root;
 use crate::runtime::agent_run_marker::AgentRun;
 use crate::runtime::agent_runtime::{AgentEvent, AgentInput, AgentQuestionReply, SpawnArgs};
 use crate::runtime::agent_sandbox::Sandbox;
-use crate::runtime_driver::CopilotRuntime;
+use crate::runtime_driver::{CopilotRuntime, StartupBudget};
 use crate::side_question::ask_side_question_in_root;
 use crate::test_support::{setup_test_db, teardown_test_db};
 
@@ -127,10 +127,10 @@ async fn fake_copilot_end_to_end_discovery_turn_permissions_question_and_side_qu
     let runtime = CopilotRuntime::new(bus, crate::llm::model_registry_db::migrated_test_registry());
     let cancel = CancellationToken::new();
     let mut agent = runtime
-        .spawn_with_timeout(
+        .spawn_with_budget(
             env.spawn_args(Some("fusion"), Some("high"), None),
             cancel.clone(),
-            Duration::from_secs(90),
+            StartupBudget::STANDARD,
             Some(&copilot_root),
         )
         .await
@@ -303,10 +303,10 @@ async fn fake_copilot_end_to_end_discovery_turn_permissions_question_and_side_qu
     // 4. Resume persisted session across restart.
     let cancel2 = CancellationToken::new();
     let mut resumed = runtime
-        .spawn_with_timeout(
+        .spawn_with_budget(
             env.spawn_args(Some("fusion"), Some("high"), Some(&session_id)),
             cancel2.clone(),
-            Duration::from_secs(90),
+            StartupBudget::STANDARD,
             Some(&copilot_root),
         )
         .await
@@ -352,12 +352,13 @@ async fn fake_copilot_startup_timeout_and_cancellation_fail_cleanly() {
     let (bus, _rx) = EventBus::new(pool.clone());
     let runtime = CopilotRuntime::new(bus, crate::llm::model_registry_db::migrated_test_registry());
 
-    // 1. Slow session.create exceeding the step timeout fails with a startup error naming the budget.
+    // 1. Slow session.create exceeding its own budget fails with a startup error naming it.
+    // The handshake keeps the standard budget, so a slow runner cannot fail it first.
     let err = match runtime
-        .spawn_with_timeout(
+        .spawn_with_budget(
             env.spawn_args(Some("fusion"), Some("high"), None),
             CancellationToken::new(),
-            Duration::from_secs(1),
+            StartupBudget::with_session(Duration::from_secs(1)),
             Some(&copilot_root),
         )
         .await
@@ -380,10 +381,10 @@ async fn fake_copilot_startup_timeout_and_cancellation_fail_cleanly() {
     });
     let started = std::time::Instant::now();
     let cancel_err = match runtime
-        .spawn_with_timeout(
+        .spawn_with_budget(
             env.spawn_args(Some("fusion"), Some("high"), None),
             cancel,
-            Duration::from_secs(30),
+            StartupBudget::STANDARD,
             Some(&copilot_root),
         )
         .await

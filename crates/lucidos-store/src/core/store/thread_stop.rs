@@ -1,6 +1,18 @@
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+/// SQL for input `m` that was neither read by the coding agent nor removed.
+pub const UNSETTLED_INPUT_SQL: &str =
+    "NOT EXISTS (SELECT 1 FROM events r WHERE r.thread_id = m.thread_id \
+     AND r.event_type = 'CodingAgentInputRead' AND r.payload->>'input_event_id' = m.id::text) \
+     AND NOT EXISTS (SELECT 1 FROM events t WHERE t.thread_id = m.thread_id \
+     AND t.event_type = 'QueuedMessageRemoved' AND t.payload->>'removed_message_id' = m.id::text)";
+
+/// SQL for input `m` that the coding agent never acknowledged taking.
+pub const NOT_TAKEN_SQL: &str =
+    "NOT EXISTS (SELECT 1 FROM events k WHERE k.thread_id = m.thread_id \
+     AND k.event_type = 'ChildReportTaken' AND k.payload->>'input_event_id' = m.id::text)";
+
 /// INVARIANT: Unknown state holds: a delayed wake is recoverable, an unwanted turn is not.
 pub async fn thread_is_stopped(pool: &PgPool, thread_id: Uuid) -> bool {
     let stopped = match pool.acquire().await {

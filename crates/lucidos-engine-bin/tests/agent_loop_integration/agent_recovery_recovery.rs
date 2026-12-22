@@ -1999,13 +1999,16 @@ async fn a_parked_question_survives_a_restart_on_an_app_coding_agent_thread() {
     teardown_test_db(&db_name).await;
 }
 
-mod unengaged_switch_resume {
+mod coding_agent_switch_resume {
     use uuid::Uuid;
 
-    use crate::engine::agent_recovery::unengaged_switch_resume_candidates;
+    use crate::engine::agent_recovery::{
+        coding_agent_switch_resume_candidates, BRANCH_CLASSIFICATION_SQL,
+    };
     use crate::engine::event_bus::{BusEvent, EventBus};
     use crate::engine::thread_events::{
-        AbortCause, EventChannel, EventMeta, MessageOrigin, ThreadEvent,
+        AbortCause, ChildCompletionStatus, CodingAgent, EventChannel, EventMeta, MessageOrigin,
+        ReviewRange, ThreadEvent,
     };
     use crate::test_support::{
         message_received, setup_test_db, start_cc_session, teardown_test_db,
@@ -2019,6 +2022,12 @@ mod unengaged_switch_resume {
         }
     }
 
+    fn device() -> Option<MessageOrigin> {
+        Some(MessageOrigin::Device {
+            device_id: "d1".into(),
+        })
+    }
+
     async fn emit(bus: &EventBus, thread_id: Uuid, event: ThreadEvent, meta: EventMeta) {
         bus.emit(BusEvent::Thread {
             thread_id,
@@ -2027,10 +2036,6 @@ mod unengaged_switch_resume {
         })
         .await
         .expect("emit succeeds");
-    }
-
-    async fn emit_switch_abort(bus: &EventBus, thread_id: Uuid) {
-        emit_teardown_abort(bus, thread_id, device()).await;
     }
 
     async fn emit_teardown_abort(bus: &EventBus, thread_id: Uuid, actor: Option<MessageOrigin>) {
@@ -2051,178 +2056,6 @@ mod unengaged_switch_resume {
     async fn seed_prompt_and_abort(bus: &EventBus, thread_id: Uuid, actor: Option<MessageOrigin>) {
         emit(bus, thread_id, message_received("fix it"), cc_meta(None)).await;
         emit_teardown_abort(bus, thread_id, actor).await;
-    }
-
-    fn device() -> Option<MessageOrigin> {
-        Some(MessageOrigin::Device {
-            device_id: "d1".into(),
-        })
-    }
-
-    #[tokio::test]
-    async fn a_switch_interrupted_thread_with_no_session_is_a_candidate() {
-        let (pool, db_name) = setup_test_db().await;
-        let (bus, _rx) = EventBus::new(pool.clone());
-        let thread_id = Uuid::new_v4();
-        seed_prompt_and_abort(&bus, thread_id, device()).await;
-
-        assert_eq!(
-            unengaged_switch_resume_candidates(&pool).await,
-            vec![thread_id]
-        );
-
-        pool.close().await;
-        teardown_test_db(&db_name).await;
-    }
-
-    #[tokio::test]
-    async fn a_crash_interrupted_thread_with_no_session_is_not_a_candidate() {
-        let (pool, db_name) = setup_test_db().await;
-        let (bus, _rx) = EventBus::new(pool.clone());
-        seed_prompt_and_abort(&bus, Uuid::new_v4(), None).await;
-
-        assert!(unengaged_switch_resume_candidates(&pool).await.is_empty());
-
-        pool.close().await;
-        teardown_test_db(&db_name).await;
-    }
-
-    #[tokio::test]
-    async fn a_started_thread_whose_agent_read_nothing_is_a_candidate() {
-        let (pool, db_name) = setup_test_db().await;
-        let (bus, _rx) = EventBus::new(pool.clone());
-        let thread_id = Uuid::new_v4();
-        emit(&bus, thread_id, message_received("fix it"), cc_meta(None)).await;
-        start_cc_session(&bus, thread_id, "claude-code/started", None).await;
-        emit_switch_abort(&bus, thread_id).await;
-
-        assert_eq!(
-            unengaged_switch_resume_candidates(&pool).await,
-            vec![thread_id]
-        );
-
-        pool.close().await;
-        teardown_test_db(&db_name).await;
-    }
-
-    #[tokio::test]
-    async fn a_thread_whose_agent_read_its_prompt_is_not_a_candidate() {
-        let (pool, db_name) = setup_test_db().await;
-        let (bus, _rx) = EventBus::new(pool.clone());
-        let thread_id = Uuid::new_v4();
-        emit(&bus, thread_id, message_received("fix it"), cc_meta(None)).await;
-        start_cc_session(&bus, thread_id, "claude-code/read", None).await;
-        emit(
-            &bus,
-            thread_id,
-            ThreadEvent::CodingAgentInputRead {
-                input_event_id: Uuid::new_v4(),
-                started_turn: true,
-                verbatim: false,
-            },
-            cc_meta(None),
-        )
-        .await;
-        emit_switch_abort(&bus, thread_id).await;
-
-        assert!(unengaged_switch_resume_candidates(&pool).await.is_empty());
-
-        pool.close().await;
-        teardown_test_db(&db_name).await;
-    }
-
-    #[tokio::test]
-    async fn a_thread_whose_resume_already_began_is_not_a_candidate() {
-        let (pool, db_name) = setup_test_db().await;
-        let (bus, _rx) = EventBus::new(pool.clone());
-        let thread_id = Uuid::new_v4();
-        seed_prompt_and_abort(&bus, thread_id, device()).await;
-        emit(
-            &bus,
-            thread_id,
-            ThreadEvent::ContinuationStarted {
-                branch: String::new(),
-                origin: None,
-                reason: Some(crate::engine::agent_recovery::AUTO_RESUME_AFTER_SWITCH_REASON.into()),
-                resumed_abort_id: None,
-            },
-            cc_meta(None),
-        )
-        .await;
-
-        assert!(unengaged_switch_resume_candidates(&pool).await.is_empty());
-
-        pool.close().await;
-        teardown_test_db(&db_name).await;
-    }
-
-    #[tokio::test]
-    async fn a_chat_thread_is_not_a_candidate() {
-        let (pool, db_name) = setup_test_db().await;
-        let (bus, _rx) = EventBus::new(pool.clone());
-        let thread_id = Uuid::new_v4();
-        let chat_meta = EventMeta {
-            channel: Some(EventChannel::Chat),
-            ..EventMeta::NONE
-        };
-        emit(&bus, thread_id, message_received("hi"), chat_meta.clone()).await;
-        crate::engine::thread_events::emit_response_aborted(
-            &bus,
-            thread_id,
-            AbortCause::EngineShutdown,
-            String::new(),
-            vec![],
-            None,
-            None,
-            EventMeta {
-                actor: device(),
-                ..chat_meta
-            },
-            "[test] teardown abort",
-        )
-        .await;
-
-        assert!(unengaged_switch_resume_candidates(&pool).await.is_empty());
-
-        pool.close().await;
-        teardown_test_db(&db_name).await;
-    }
-}
-
-mod review_switch_resume {
-    use uuid::Uuid;
-
-    use crate::engine::agent_recovery::review_switch_resume_candidates;
-    use crate::engine::event_bus::{BusEvent, EventBus};
-    use crate::engine::thread_events::{
-        AbortCause, CodingAgent, EventChannel, EventMeta, MessageOrigin, ReviewRange, ThreadEvent,
-    };
-    use crate::test_support::{
-        message_received, setup_test_db, start_cc_session, teardown_test_db,
-    };
-
-    fn cc_meta(actor: Option<MessageOrigin>) -> EventMeta {
-        EventMeta {
-            channel: Some(EventChannel::CodingAgent),
-            actor,
-            ..EventMeta::NONE
-        }
-    }
-
-    fn device() -> Option<MessageOrigin> {
-        Some(MessageOrigin::Device {
-            device_id: "d1".into(),
-        })
-    }
-
-    async fn emit(bus: &EventBus, thread_id: Uuid, event: ThreadEvent, meta: EventMeta) {
-        bus.emit(BusEvent::Thread {
-            thread_id,
-            event,
-            meta,
-        })
-        .await
-        .expect("emit succeeds");
     }
 
     async fn start_engaged_review(bus: &EventBus, thread_id: Uuid) {
@@ -2273,33 +2106,16 @@ mod review_switch_resume {
         .await;
     }
 
-    async fn emit_teardown_abort(bus: &EventBus, thread_id: Uuid, actor: Option<MessageOrigin>) {
-        crate::engine::thread_events::emit_response_aborted(
-            bus,
-            thread_id,
-            AbortCause::EngineShutdown,
-            String::new(),
-            vec![],
-            None,
-            None,
-            cc_meta(actor),
-            "[test] teardown abort",
-        )
-        .await;
-    }
-
     #[tokio::test]
-    async fn an_engaged_review_thread_interrupted_by_user_switch_is_a_candidate() {
+    async fn a_switch_interrupted_thread_with_no_session_is_a_candidate() {
         let (pool, db_name) = setup_test_db().await;
         let (bus, _rx) = EventBus::new(pool.clone());
         let thread_id = Uuid::new_v4();
-        start_engaged_review(&bus, thread_id).await;
-        emit_teardown_abort(&bus, thread_id, device()).await;
+        seed_prompt_and_abort(&bus, thread_id, device()).await;
 
         assert_eq!(
-            review_switch_resume_candidates(&pool).await,
-            vec![thread_id],
-            "an engaged review thread paused by a user Switch must auto-resume"
+            coding_agent_switch_resume_candidates(&pool).await,
+            vec![thread_id]
         );
 
         pool.close().await;
@@ -2307,30 +2123,157 @@ mod review_switch_resume {
     }
 
     #[tokio::test]
-    async fn a_review_thread_interrupted_by_crash_is_not_a_candidate() {
+    async fn a_previously_engaged_thread_interrupted_before_followup_session_started_is_a_candidate(
+    ) {
+        // Regression test for a follow-up turn cut during spawn before `SessionStarted`.
+        // The branch classifies `idle`, so the worktree pass skips it.
+        // The unified switch pass must still enqueue it instead of letting
+        // `settle_unresumed_switch_threads` emit a second `After restart` abort card.
         let (pool, db_name) = setup_test_db().await;
         let (bus, _rx) = EventBus::new(pool.clone());
-        let actorless = Uuid::new_v4();
-        start_engaged_review(&bus, actorless).await;
-        emit_teardown_abort(&bus, actorless, None).await;
+        let thread_id = Uuid::new_v4();
+        let branch = "lucidos-pi-repo-lucidos-orchestrator-followup-pre-session";
 
-        let system = Uuid::new_v4();
-        start_engaged_review(&bus, system).await;
-        emit_teardown_abort(&bus, system, Some(MessageOrigin::system())).await;
+        emit(&bus, thread_id, message_received("turn 1"), cc_meta(None)).await;
+        start_cc_session(&bus, thread_id, branch, None).await;
+        emit(
+            &bus,
+            thread_id,
+            ThreadEvent::CodingAgentInputRead {
+                input_event_id: Uuid::new_v4(),
+                started_turn: true,
+                verbatim: false,
+            },
+            cc_meta(None),
+        )
+        .await;
+        emit(
+            &bus,
+            thread_id,
+            ThreadEvent::CodingAgentIdled {
+                has_changes: false,
+                is_external_repo: false,
+                requires_restart: false,
+                cc_session_id: Some("pi-session-1".into()),
+                coding_agent: CodingAgent::Pi,
+                reason: None,
+                worktree_path: None,
+                worktree_head_sha: None,
+                bg_bash_pending: false,
+                turn_end: None,
+            },
+            cc_meta(None),
+        )
+        .await;
 
-        assert!(review_switch_resume_candidates(&pool).await.is_empty());
+        // Turn 2 wakes on ChildThreadCompleted, then user clicks Switch before
+        // SessionStarted is emitted.
+        let child_completed_id = bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::ChildThreadCompleted {
+                    child_thread_id: Uuid::new_v4(),
+                    never_started: false,
+                    child_terminal_event_id: None,
+                    child_thread_title: Some("child".into()),
+                    status: ChildCompletionStatus::Success,
+                    summary: "child finished work".into(),
+                    pending_change_ids: vec![],
+                    sub_thread_pending_changes: vec![],
+                    integrated_branch: None,
+                },
+                meta: cc_meta(None),
+            })
+            .await
+            .expect("emit succeeds")
+            .expect("persisted")
+            .event_id;
+        emit_teardown_abort(&bus, thread_id, device()).await;
+
+        // Confirm the branch classifies `idle` (the exact condition that caused
+        // the worktree pass to skip it).
+        let branch_status: String = sqlx::query_scalar(&format!(
+            "SELECT status FROM ({}) c WHERE branch = $1",
+            *BRANCH_CLASSIFICATION_SQL
+        ))
+        .bind(branch)
+        .fetch_one(&pool)
+        .await
+        .expect("branch classification row");
+        assert_eq!(branch_status, "idle");
+
+        assert_eq!(
+            coding_agent_switch_resume_candidates(&pool).await,
+            vec![thread_id],
+            "previously-engaged coding-agent thread interrupted before SessionStarted must auto-resume"
+        );
+
+        let owed = crate::engine::undelivered_input::resume_input(
+            &pool,
+            thread_id,
+            Some(crate::engine::agent_recovery::AUTO_RESUME_AFTER_SWITCH_REASON),
+        )
+        .await
+        .expect("auto-resume must carry the unread ChildThreadCompleted block");
+        assert_eq!(owed.event_ids, vec![child_completed_id]);
+        assert!(
+            owed.text.contains("CHILD THREAD COMPLETED")
+                && owed.text.contains("child finished work"),
+            "unexpected resume input text: {}",
+            owed.text
+        );
 
         pool.close().await;
         teardown_test_db(&db_name).await;
     }
 
     #[tokio::test]
-    async fn a_non_review_engaged_coding_agent_thread_is_not_a_candidate() {
+    async fn a_crash_interrupted_thread_is_not_a_candidate() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        seed_prompt_and_abort(&bus, Uuid::new_v4(), None).await;
+
+        let actorless_review = Uuid::new_v4();
+        start_engaged_review(&bus, actorless_review).await;
+        emit_teardown_abort(&bus, actorless_review, None).await;
+
+        let system_review = Uuid::new_v4();
+        start_engaged_review(&bus, system_review).await;
+        emit_teardown_abort(&bus, system_review, Some(MessageOrigin::system())).await;
+
+        assert!(coding_agent_switch_resume_candidates(&pool)
+            .await
+            .is_empty());
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn a_started_thread_whose_agent_read_nothing_is_a_candidate() {
         let (pool, db_name) = setup_test_db().await;
         let (bus, _rx) = EventBus::new(pool.clone());
         let thread_id = Uuid::new_v4();
         emit(&bus, thread_id, message_received("fix it"), cc_meta(None)).await;
-        start_cc_session(&bus, thread_id, "claude-code/ordinary", None).await;
+        start_cc_session(&bus, thread_id, "claude-code/started", None).await;
+        emit_teardown_abort(&bus, thread_id, device()).await;
+
+        assert_eq!(
+            coding_agent_switch_resume_candidates(&pool).await,
+            vec![thread_id]
+        );
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn an_engaged_coding_agent_thread_interrupted_by_user_switch_is_a_candidate() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        emit(&bus, thread_id, message_received("fix it"), cc_meta(None)).await;
+        start_cc_session(&bus, thread_id, "claude-code/read", None).await;
         emit(
             &bus,
             thread_id,
@@ -2344,16 +2287,38 @@ mod review_switch_resume {
         .await;
         emit_teardown_abort(&bus, thread_id, device()).await;
 
-        assert!(review_switch_resume_candidates(&pool).await.is_empty());
+        assert_eq!(
+            coding_agent_switch_resume_candidates(&pool).await,
+            vec![thread_id]
+        );
 
         pool.close().await;
         teardown_test_db(&db_name).await;
     }
 
     #[tokio::test]
-    async fn a_review_thread_whose_switch_abort_was_superseded_is_not_a_candidate() {
+    async fn an_engaged_review_thread_interrupted_by_user_switch_is_a_candidate() {
         let (pool, db_name) = setup_test_db().await;
         let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        start_engaged_review(&bus, thread_id).await;
+        emit_teardown_abort(&bus, thread_id, device()).await;
+
+        assert_eq!(
+            coding_agent_switch_resume_candidates(&pool).await,
+            vec![thread_id],
+            "an engaged review thread paused by a user Switch must auto-resume"
+        );
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn a_thread_whose_switch_abort_was_superseded_or_completed_is_not_a_candidate() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+
         let resumed = Uuid::new_v4();
         start_engaged_review(&bus, resumed).await;
         emit_teardown_abort(&bus, resumed, device()).await;
@@ -2386,14 +2351,54 @@ mod review_switch_resume {
         )
         .await;
 
-        assert!(review_switch_resume_candidates(&pool).await.is_empty());
+        let restarted = Uuid::new_v4();
+        seed_prompt_and_abort(&bus, restarted, device()).await;
+        emit(&bus, restarted, message_received("new turn"), cc_meta(None)).await;
+
+        assert!(coding_agent_switch_resume_candidates(&pool)
+            .await
+            .is_empty());
 
         pool.close().await;
         teardown_test_db(&db_name).await;
     }
 
     #[tokio::test]
-    async fn an_archived_review_thread_is_not_a_candidate() {
+    async fn a_chat_thread_is_not_a_candidate() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        let chat_meta = EventMeta {
+            channel: Some(EventChannel::Chat),
+            ..EventMeta::NONE
+        };
+        emit(&bus, thread_id, message_received("hi"), chat_meta.clone()).await;
+        crate::engine::thread_events::emit_response_aborted(
+            &bus,
+            thread_id,
+            AbortCause::EngineShutdown,
+            String::new(),
+            vec![],
+            None,
+            None,
+            EventMeta {
+                actor: device(),
+                ..chat_meta
+            },
+            "[test] teardown abort",
+        )
+        .await;
+
+        assert!(coding_agent_switch_resume_candidates(&pool)
+            .await
+            .is_empty());
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn an_archived_coding_agent_thread_is_not_a_candidate() {
         let (pool, db_name) = setup_test_db().await;
         let (bus, _rx) = EventBus::new(pool.clone());
         let thread_id = Uuid::new_v4();
@@ -2405,14 +2410,16 @@ mod review_switch_resume {
             .await
             .expect("archive update");
 
-        assert!(review_switch_resume_candidates(&pool).await.is_empty());
+        assert!(coding_agent_switch_resume_candidates(&pool)
+            .await
+            .is_empty());
 
         pool.close().await;
         teardown_test_db(&db_name).await;
     }
 
     #[tokio::test]
-    async fn a_review_thread_before_snapshot_restore_boundary_is_not_a_candidate() {
+    async fn a_thread_before_snapshot_restore_boundary_is_not_a_candidate() {
         let (pool, db_name) = setup_test_db().await;
         let (bus, _rx) = EventBus::new(pool.clone());
         let thread_id = Uuid::new_v4();
@@ -2427,7 +2434,9 @@ mod review_switch_resume {
         .await
         .expect("set restore boundary");
 
-        assert!(review_switch_resume_candidates(&pool).await.is_empty());
+        assert!(coding_agent_switch_resume_candidates(&pool)
+            .await
+            .is_empty());
 
         pool.close().await;
         teardown_test_db(&db_name).await;

@@ -631,6 +631,7 @@ async fn permission_held_case() {
                 reason: None,
                 persist_scope: None,
                 standing_deny: None,
+                covered_by: None,
             },
             meta: EventMeta {
                 channel: Some(EventChannel::Chat),
@@ -1232,6 +1233,17 @@ async fn waking_engine_permission(fail_wake: bool) {
         .expect("a wake failure is visible after the answer lands");
         assert!(error.contains("Permission choice recorded"));
     } else {
+        let reason: Option<String> = sqlx::query_scalar(
+            "SELECT payload->>'reason' FROM events WHERE thread_id = $1 AND event_type = 'ContinuationStarted'",
+        )
+        .bind(thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            reason.as_deref(),
+            Some(lucidos_engine::engine::continuation_reason::PERMISSION_CARD_ANSWERED_REASON)
+        );
         let note: String = sqlx::query_scalar(
             "SELECT payload->>'text' FROM events WHERE thread_id = $1 AND event_type = 'PromptInjected'",
         )

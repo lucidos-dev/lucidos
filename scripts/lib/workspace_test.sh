@@ -562,11 +562,15 @@ arrange_build_watch_checkout() { # <project>
     cat >"$project/bin/node" <<'EOF'
 #!/bin/bash
 echo "$$" >>"$BW_SPAWN_LOG"
-mkdir -p dist && echo built >dist/index.html
+mkdir -p dist && echo built >dist/index.html && echo "$$-1-0" >dist/.published
+printf '{"ok": true, "build_id": "%s-1-0"}\n' "$$" >.build-watch/status.json
 exec sleep 600
 EOF
     chmod +x "$project/bin/node"
     echo stale >"$project/crates/lucidos-app/dist/stale"
+    mkdir -p "$project/crates/lucidos-app/dist.prev" "$project/crates/lucidos-app/dist.staging"
+    echo older >"$project/crates/lucidos-app/dist.prev/index.html"
+    echo partial >"$project/crates/lucidos-app/dist.staging/partial"
     : >"$project/spawns"
 }
 
@@ -587,48 +591,51 @@ teardown_for() { # <project>
 
 spawn_count() { wc -l <"$1/spawns" | tr -d ' '; }
 
+# waits_on_start_lock <file>: whether <file> shows a launch queued on
+# start.lock within 10 s (flock.sh prints the wait).
+waits_on_start_lock() {
+    local deadline=$((SECONDS + 10))
+    until grep -q 'start.lock, held by another process' "$1" 2>/dev/null; do
+        [ "$SECONDS" -lt "$deadline" ] || return 1
+        sleep 0.1
+    done
+}
+
 test_two_launches_start_one_build_watch() {
-    echo "test: two concurrent launches start one build-watch, and only it clears dist/"
-    local p="$SANDBOX/proj-bw-race" line
+    echo "test: two concurrent launches start one build-watch, and only it clears dist.staging"
+    local p="$SANDBOX/proj-bw-race" bw watcher
     arrange_build_watch_checkout "$p"
-    channel_open 6 "$SANDBOX/bw-race.events"
-    channel_open 5 "$SANDBOX/bw-race.go"
+    bw="$p/crates/lucidos-app/.build-watch"
+    mkdir -p "$bw"
 
-    # Launch A probes, finds no watch, and pauses there, inside start.lock.
-    (
-        # shellcheck disable=SC2317 # called by start_frontend_built
-        build_watch_running() {
-            local rc=0
-            lock_is_held "$(build_watch_lock)" || rc=$?
-            echo "A probed $rc" >&6
-            read -r _ <&5
-            return "$rc"
-        }
-        launch_frontend "$p"
-    ) >"$SANDBOX/bw-race.a" 2>&1 &
+    # Both launches queue on start.lock behind this holder, then race for it.
+    start_lock_holder "$SANDBOX" "$bw/start.lock" ex
+    (launch_frontend "$p") >"$SANDBOX/bw-race.a" 2>&1 &
     local a=$!
-    read -r line <&6
-    if [ "$line" = "A probed 1" ]; then pass "A found no watch"; else fail "A saw: $line"; fi
-
-    # Launch B must wait for A's decision rather than make its own.
-    (
-        # shellcheck disable=SC2317 # called by flock_open
-        _flock_waiting() { echo "B waiting" >&6; }
-        launch_frontend "$p"
-    ) >"$SANDBOX/bw-race.b" 2>&1 &
+    (launch_frontend "$p") >"$SANDBOX/bw-race.b" 2>&1 &
     local b=$!
-    read -r line <&6
-    if [ "$line" = "B waiting" ]; then pass "B waited on the start lock"; else fail "B saw: $line"; fi
-
-    echo go >&5
+    if waits_on_start_lock "$SANDBOX/bw-race.a" && waits_on_start_lock "$SANDBOX/bw-race.b"; then
+        pass "both launches waited on the start lock"
+    else
+        fail "a launch decided without start.lock: $(cat "$SANDBOX/bw-race.a" "$SANDBOX/bw-race.b")"
+    fi
+    release_lock_holder "$HOLDER_PID" "$HOLDER_RELEASE"
     wait "$a" || fail "launch A failed: $(cat "$SANDBOX/bw-race.a")"
     wait "$b" || fail "launch B failed: $(cat "$SANDBOX/bw-race.b")"
-    channel_close 5
-    channel_close 6
 
     if [ "$(spawn_count "$p")" = 1 ]; then pass "exactly one watcher started"; else fail "$(spawn_count "$p") watchers started"; fi
-    if grep -q "Reusing shared frontend build-watch (PID $(cat "$p/spawns"))" "$SANDBOX/bw-race.b"; then pass "B reused A's watcher"; else fail "B: $(cat "$SANDBOX/bw-race.b")"; fi
-    if [ ! -e "$p/crates/lucidos-app/dist/stale" ]; then pass "the owner cleared the old dist/"; else fail "the old dist/ survived the new watcher"; fi
+    watcher="$(cat "$p/spawns")"
+    if [ "$(grep -l "Reusing shared frontend build-watch (PID $watcher)" "$SANDBOX/bw-race.a" "$SANDBOX/bw-race.b" | wc -l | tr -d ' ')" = 1 ]; then
+        pass "the other launch reused it"
+    else
+        fail "A: $(cat "$SANDBOX/bw-race.a") B: $(cat "$SANDBOX/bw-race.b")"
+    fi
+    if [ -e "$p/crates/lucidos-app/dist/stale" ] && [ -e "$p/crates/lucidos-app/dist.prev/index.html" ]; then
+        pass "the owner kept the last good dist/ and dist.prev"
+    else
+        fail "the new watcher deleted the last good build"
+    fi
+    if [ ! -e "$p/crates/lucidos-app/dist.staging" ]; then pass "the owner cleared dist.staging"; else fail "dist.staging survived the new watcher"; fi
 
     teardown_for "$p" >/dev/null
 }
@@ -689,35 +696,72 @@ test_a_watch_from_before_the_lock_is_stopped_once() {
 
 test_a_launch_in_flight_keeps_the_build_watch() {
     echo "test: teardown never races a launch that is starting the watch"
-    local p="$SANDBOX/proj-bw-midstart" line out
+    local p="$SANDBOX/proj-bw-midstart" out
     arrange_build_watch_checkout "$p"
     (launch_frontend "$p") >/dev/null 2>&1 || fail "the first launch failed"
-    channel_open 6 "$SANDBOX/bw-mid.events"
-    channel_open 5 "$SANDBOX/bw-mid.go"
-    (
-        # shellcheck disable=SC2317 # called by start_frontend_built
-        build_watch_running() {
-            local rc=0
-            lock_is_held "$(build_watch_lock)" || rc=$?
-            echo "probed $rc" >&6
-            read -r _ <&5
-            return "$rc"
-        }
-        launch_frontend "$p"
-    ) >/dev/null 2>&1 &
+
+    # The second launch holds its consumer lock while it queues on start.lock.
+    start_lock_holder "$SANDBOX" "$p/crates/lucidos-app/.build-watch/start.lock" ex
+    (launch_frontend "$p") >"$SANDBOX/bw-mid.out" 2>&1 &
     local launch=$!
-    read -r line <&6
-    if [ "$line" = "probed 0" ]; then pass "the launch is deciding to reuse the watch"; else fail "saw: $line"; fi
+    if waits_on_start_lock "$SANDBOX/bw-mid.out"; then pass "the launch is deciding whether to reuse the watch"; else fail "saw: $(cat "$SANDBOX/bw-mid.out")"; fi
 
     out="$(teardown_for "$p")"
     case "$out" in *Keeping*) pass "the teardown refused" ;; *) fail "teardown ran mid-launch: $out" ;; esac
     if kill -0 "$(cat "$p/spawns")" 2>/dev/null; then pass "the watch the launch is reusing survives"; else fail "killed the watch the launch was reusing"; fi
 
-    echo go >&5
-    wait "$launch" || fail "the paused launch failed"
-    channel_close 5
-    channel_close 6
+    release_lock_holder "$HOLDER_PID" "$HOLDER_RELEASE"
+    wait "$launch" || fail "the paused launch failed: $(cat "$SANDBOX/bw-mid.out")"
     teardown_for "$p" >/dev/null
+}
+
+lock_is_free_now() {
+    perl -MFcntl=:flock -e 'open(my $f, "<", $ARGV[0]) or exit 1; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' "$1"
+}
+
+test_a_launch_past_its_deadline_stops_the_watch_it_started() {
+    echo "test: a launch that misses its deadline stops the watcher it started, which took the lock"
+    local p="$SANDBOX/proj-bw-deadline" watcher out
+    arrange_build_watch_checkout "$p"
+    cat >"$p/bin/node" <<'EOF'
+#!/bin/bash
+echo "$$" >>"$BW_SPAWN_LOG"
+exec sleep 600
+EOF
+    if out="$( (BUILD_WATCH_START_SECS=2; launch_frontend "$p") 2>&1)"; then
+        fail "a launch with no build succeeded: $out"
+    else
+        pass "the launch fails at its deadline"
+    fi
+    watcher="$(cat "$p/spawns")"
+    if [ -n "$watcher" ] && ! kill -0 "$watcher" 2>/dev/null; then
+        pass "the watcher it started is gone"
+    else
+        fail "the watcher outlived the launch: $out"
+    fi
+    if lock_is_free_now "$p/crates/lucidos-app/.build-watch/watch.lock"; then pass "watch.lock is free"; else fail "watch.lock stayed held"; fi
+}
+
+test_a_launch_over_an_outside_holder_starts_nothing() {
+    echo "test: a launch over an outside holder of watch.lock starts nothing and frees start.lock"
+    local p="$SANDBOX/proj-bw-outside" out
+    arrange_build_watch_checkout "$p"
+    mkdir -p "$p/crates/lucidos-app/.build-watch"
+    start_lock_holder "$SANDBOX" "$p/crates/lucidos-app/.build-watch/watch.lock" ex
+    if out="$( (launch_frontend "$p") 2>&1)"; then
+        fail "the launch claimed a watch: $out"
+    else
+        pass "the launch fails"
+    fi
+    case "$out" in *"outside the build-watch's record"*) pass "it says a process outside the record holds the lock" ;; *) fail "out: $out" ;; esac
+    if lock_is_free_now "$p/crates/lucidos-app/.build-watch/start.lock"; then
+        pass "start.lock is free, so the next launch is not blocked"
+    else
+        fail "start.lock stayed held: $out"
+    fi
+    if kill -0 "$HOLDER_PID" 2>/dev/null; then pass "the outside holder got no signal"; else fail "the outside holder died"; fi
+    if [ "$(spawn_count "$p")" = 0 ]; then pass "no watcher ran beside the holder"; else fail "$(spawn_count "$p") watchers ran"; fi
+    release_lock_holder "$HOLDER_PID" "$HOLDER_RELEASE"
 }
 
 test_shared_pg_sql_quoting() {
@@ -2021,6 +2065,8 @@ test_two_launches_start_one_build_watch
 test_a_reuse_leaves_dist_alone
 test_a_consumer_keeps_the_build_watch
 test_a_launch_in_flight_keeps_the_build_watch
+test_a_launch_past_its_deadline_stops_the_watch_it_started
+test_a_launch_over_an_outside_holder_starts_nothing
 test_a_watch_from_before_the_lock_is_stopped_once
 
 # ── select_stale_dev_script_pids ───────────────────────────────────────

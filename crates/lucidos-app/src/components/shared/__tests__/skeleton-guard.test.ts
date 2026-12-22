@@ -31,6 +31,7 @@ function loadingLiterals(code: string): string[] {
 const CONSUMER_EXEMPT: Record<string, Exemption> = {
   'components/chat/ThreadUsers.tsx': { tag: 'single-value', why: 'the Users icon and panel stay absent until the roles are read, then roll in' },
   'components/chat/CacheKeepAlive.tsx': { tag: 'single-value', why: 'the cache-warm line stays absent until the engine says how long is left' },
+  'components/chat/HoldStrip.tsx': { tag: 'structure-first', why: 'the hold reason and Resume draw at once; only the detail toast depends on the change count' },
   'components/chat/chat-exchange-parts.tsx': { tag: 'single-value', why: 'a change card holds its headline line empty until it loads' },
   'components/chat/ProviderBlockActions.tsx': { tag: 'single-value', why: 'the Switch to Claude Code button stays absent until the binary probe answers' },
   'components/chat/ComposeDestinationRow.tsx': { tag: 'structure-first', why: 'destination dropdown; the lists only fill its options' },
@@ -58,6 +59,7 @@ const CONSUMER_EXEMPT: Record<string, Exemption> = {
   'components/settings/CustomSystemOneSettings.tsx': { tag: 'structure-first', why: 'real controls; defer their values' },
   'components/settings/OpenRouterProviderSettings.tsx': { tag: 'structure-first', why: 'real model field inside the provider fold; defers its value' },
   'components/settings/NotifyWhenNeededRow.tsx': { tag: 'structure-first', why: 'real settings row drawn at once; Set up stays disabled until installed plugins load' },
+  'components/settings/SettingsView.tsx': { tag: 'structure-first', why: 'inline settings keep their section headings and controls while values load; DevicesPage owns its list skeleton' },
   'components/apps/ReusableWidgetsSection.tsx': { tag: 'single-value', why: 'a group under the apps list, which draws its own skeleton' },
   'components/widgets/InlineWidget.tsx': { tag: 'single-value', why: "an inline widget's card holds its name, its accessible label, empty until the widget is read" },
   'components/widgets/DashboardItem.tsx': { tag: 'structure-first', why: 'the Add to dashboard row draws at once, inert until its dashboard is read' },

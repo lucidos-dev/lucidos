@@ -1,6 +1,6 @@
 #[cfg(unix)]
 use crate::engine::engine_version::disk_build_id_at;
-use crate::engine::engine_version::{DeferredBuild, FrontendBuildWatchStopped, QueuedBuild};
+use crate::engine::engine_version::{DeferredBuild, FrontendBuildWatch, QueuedBuild};
 
 #[test]
 fn version_status_watch_is_dev_only() {
@@ -9,19 +9,27 @@ fn version_status_watch_is_dev_only() {
 }
 
 #[test]
-fn stopped_build_watch_status_is_omitted_until_reported() {
+fn build_watch_state_is_omitted_while_it_runs() {
     let mut status = watched_status();
     let wire = serde_json::to_value(&status).unwrap();
-    assert!(wire.get("frontend_build_watch_stopped").is_none());
+    assert!(wire.get("frontend_build_watch").is_none());
 
-    status.frontend_build_watch_stopped = Some(FrontendBuildWatchStopped {
+    status.frontend_build_watch = Some(FrontendBuildWatch::Stopped {
+        notice_id: "stop:41@1000".to_owned(),
         since_ms: 123_000,
         cause: Some("SIGTERM".to_owned()),
+        acknowledged: false,
     });
     let wire = serde_json::to_value(&status).unwrap();
     assert_eq!(
-        wire["frontend_build_watch_stopped"],
-        serde_json::json!({"since_ms": 123_000, "cause": "SIGTERM"})
+        wire["frontend_build_watch"],
+        serde_json::json!({
+            "state": "stopped",
+            "notice_id": "stop:41@1000",
+            "since_ms": 123_000,
+            "cause": "SIGTERM",
+            "acknowledged": false
+        })
     );
 }
 
@@ -45,7 +53,7 @@ fn watched_status() -> super::VersionStatus {
         }),
         pending_commits: None,
         frontend_refresh_elapsed_ms: None,
-        frontend_build_watch_stopped: None,
+        frontend_build_watch: None,
     }
 }
 

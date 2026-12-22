@@ -360,6 +360,22 @@ impl SchedulerManager {
             gate_cron
         );
 
+        // INVARIANT: A sweep, not a timer per run: each attempt is an event, so a restart
+        // loses none (`command_recheck`, `retry_parked_model_runs`).
+        let host_recheck = self.host.clone();
+        let recheck_job = Job::new_async(PARKED_COMMAND_RECHECK_CRON, move |_uuid, _lock| {
+            let host = host_recheck.clone();
+            Box::pin(async move {
+                host.recheck_parked_commands().await;
+                user_tasks::retry_parked_model_runs(&host).await;
+            })
+        })?;
+        self.scheduler.add(recheck_job).await?;
+        log_legacy!(
+            "[Scheduler] Registered system task: parked_command_recheck ({})",
+            PARKED_COMMAND_RECHECK_CRON
+        );
+
         Ok(())
     }
 
@@ -824,6 +840,9 @@ impl SchedulerManager {
     }
 }
 
+/// Every minute, so a re-check runs within a minute of falling due.
+const PARKED_COMMAND_RECHECK_CRON: &str = "0 * * * * *";
+
 /// `SchedulerHandle` wrapper over an `Arc<tokio::sync::Mutex<SchedulerManager>>`.
 pub struct MutexSchedulerHandle {
     manager: Arc<tokio::sync::Mutex<SchedulerManager>>,
@@ -959,6 +978,13 @@ impl SchedulerService for SchedulerServiceImpl {
         user_tasks::park_blocked_run(&self.host, blocked).await
     }
 
+    async fn park_failed_model_run(
+        &self,
+        failure: &crate::ports::scheduler::TriggerModelFailure,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        user_tasks::park_failed_model_run(&self.host, failure).await
+    }
+
     async fn allow_blocked_run(
         &self,
         allow: BlockedRunAllow<'_>,
@@ -993,18 +1019,15 @@ impl SchedulerService for SchedulerServiceImpl {
         key: BackupSealingKey,
         provider_id: &str,
     ) {
-        let key = match key {
-            BackupSealingKey::Recipient(text) => match text.parse() {
-                Ok(recipient) => SealingKey::Recipient(recipient),
-                Err(e) => {
-                    log_legacy!(
-                        "[Backup] Invalid backup recipient passed to scheduler: {}",
-                        e
-                    );
-                    return;
-                }
-            },
-            BackupSealingKey::Legacy(secret) => SealingKey::Legacy(secret),
+        let key = match parse_backup_sealing_key(key) {
+            Ok(key) => key,
+            Err(e) => {
+                log_legacy!(
+                    "[Backup] Invalid backup recipient passed to scheduler: {}",
+                    e
+                );
+                return;
+            }
         };
         let provider = match lucidos_snapshot::core::backup::get_provider(
             provider_id,
@@ -1035,6 +1058,15 @@ impl SchedulerService for SchedulerServiceImpl {
         cause: ScanCause,
     ) -> PluginUpdateCheckReport {
         plugin_updates::run_plugin_marketplace_update_check(self.host.clone(), pool, cause).await
+    }
+}
+
+fn parse_backup_sealing_key(
+    key: BackupSealingKey,
+) -> Result<SealingKey, Box<dyn std::error::Error + Send + Sync>> {
+    match key {
+        BackupSealingKey::Recipient(text) => Ok(SealingKey::Recipient(text.parse()?)),
+        BackupSealingKey::Legacy(secret) => Ok(SealingKey::Legacy(secret)),
     }
 }
 
@@ -1964,6 +1996,8 @@ mod tests {
             "UTC".to_string()
         }
         async fn escalate_overdue_gates(&self) {}
+        async fn recheck_parked_commands(&self) {}
+        async fn recheck_after_judge_change(&self) {}
         async fn audience_of_notification(
             &self,
             _tap: &Tap,
@@ -2257,5 +2291,31 @@ mod tests {
         );
 
         crate::test_support::teardown_test_db(&db_name).await;
+    }
+
+    #[test]
+    fn parse_backup_sealing_key_accepts_pq_and_classic_recipients() {
+        let (_, pq_recipient) = lucidos_snapshot::core::backup::crypto::generate_key_pair();
+        let pq_text = pq_recipient.to_string();
+        assert!(pq_text.starts_with("age1pq1"));
+        let parsed_pq = parse_backup_sealing_key(BackupSealingKey::Recipient(pq_text.clone()))
+            .expect("PQ recipient parses");
+        assert!(matches!(parsed_pq, SealingKey::Recipient(r) if r.to_string() == pq_text));
+
+        #[allow(deprecated)]
+        let classic_text = age::x25519::Identity::generate().to_public().to_string();
+        assert!(classic_text.starts_with("age1"));
+        assert!(!classic_text.starts_with("age1pq1"));
+        let parsed_classic =
+            parse_backup_sealing_key(BackupSealingKey::Recipient(classic_text.clone()))
+                .expect("classic X25519 recipient parses");
+        assert!(
+            matches!(parsed_classic, SealingKey::Recipient(r) if r.to_string() == classic_text)
+        );
+
+        assert!(
+            parse_backup_sealing_key(BackupSealingKey::Recipient("not-a-recipient".into()))
+                .is_err()
+        );
     }
 }

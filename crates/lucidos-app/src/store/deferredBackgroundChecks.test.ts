@@ -4,6 +4,7 @@ vi.mock('../utils/idlePrefetch', () => ({ prefetchWhenIdle: (surface: { preload(
 vi.mock('../utils/lazyComponent', () => ({ lazyModule: () => ({ prefetch: m.prefetch, preload: m.preload, get: () => ({ startBackgroundChecks: m.start }) }) }));
 vi.mock('./store', () => ({ showToast: m.toast, removeToast: vi.fn() }));
 import { startDeferredBackgroundChecks } from './deferredBackgroundChecks';
+import { joinSliceLoadsDuring } from './bootstrapSliceLoads';
 
 const checks = { refreshEngine: vi.fn(), refreshRelease: vi.fn(), refreshSlowness: vi.fn(), stop: vi.fn() };
 beforeEach(() => {
@@ -13,8 +14,9 @@ beforeEach(() => {
   m.start.mockReturnValue(checks);
 });
 
-it('waits for idle and starts initial snapshots once, then forwards wake reads', async () => {
+it('waits for idle, flushes early version events once, and then forwards wake reads', async () => {
   const background = startDeferredBackgroundChecks();
+  background.refreshEngine();
   background.refreshEngine();
   background.refreshRelease();
   expect(m.prefetch).not.toHaveBeenCalled();
@@ -23,14 +25,25 @@ it('waits for idle and starts initial snapshots once, then forwards wake reads',
   expect(m.prefetch).toHaveBeenCalledOnce();
   expect(m.preload).not.toHaveBeenCalled();
   expect(m.start).toHaveBeenCalledOnce();
+  expect(checks.refreshEngine).toHaveBeenCalledOnce();
   background.refreshEngine();
   background.refreshRelease();
   background.refreshSlowness();
-  expect(checks.refreshEngine).toHaveBeenCalledOnce();
+  expect(checks.refreshEngine).toHaveBeenCalledTimes(2);
   expect(checks.refreshRelease).toHaveBeenCalledOnce();
   expect(checks.refreshSlowness).toHaveBeenCalledOnce();
   background.stop();
   expect(checks.stop).toHaveBeenCalledOnce();
+});
+
+it('does not queue or forward a version read already covered by gap repair', async () => {
+  const background = startDeferredBackgroundChecks();
+  const snapshot = Promise.resolve();
+  joinSliceLoadsDuring(snapshot, background.refreshEngine);
+  await m.idle!.preload();
+  joinSliceLoadsDuring(snapshot, background.refreshEngine);
+  expect(checks.refreshEngine).not.toHaveBeenCalled();
+  background.stop();
 });
 
 it('offers Retry after a failed chunk and then starts the checks', async () => {

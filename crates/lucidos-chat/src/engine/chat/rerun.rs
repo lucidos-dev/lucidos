@@ -23,6 +23,9 @@ const MAX_FIELD_BYTES: usize = 200;
 const ALLOWED_RUN_NOTE: &str = "[Engine note] The owner allowed what the blocked command \
     needed. Run it again and carry on.";
 
+const MODEL_RETRY_NOTE: &str = "[Engine note] Your model could not answer, so this run paused. \
+    It now tries again. Carry on from where you stopped.";
+
 async fn abort_resumed_by_unclaimed_boundary(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -51,6 +54,21 @@ pub(crate) impl LucidosEngine {
         actor: Option<MessageOrigin>,
         grants: TriggerRunGrants,
     ) -> Result<ContinueChatOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        let reason = actor
+            .as_ref()
+            .is_some_and(|a| a.mode() == ActorMode::Human)
+            .then_some(crate::engine::continuation_reason::USER_CLICKED_CONTINUE_REASON);
+        self.continue_chat_with_reason(thread_id, actor, grants, reason)
+            .await
+    }
+
+    async fn continue_chat_with_reason(
+        self: &Arc<Self>,
+        thread_id: Uuid,
+        actor: Option<MessageOrigin>,
+        grants: TriggerRunGrants,
+        reason: Option<&'static str>,
+    ) -> Result<ContinueChatOutcome, Box<dyn std::error::Error + Send + Sync>> {
         if !matches!(actor, Some(MessageOrigin::Device { .. }))
             && !crate::core::store::thread_hold::may_start_turn(self.pool(), thread_id).await
         {
@@ -59,9 +77,12 @@ pub(crate) impl LucidosEngine {
         if let Some(AnsweredPark {
             turn,
             granted: true,
+            retry_model,
         }) = answered_park(self.pool(), thread_id).await?
         {
-            return Ok(self.resume_allowed_run(thread_id, turn, grants).await);
+            return Ok(self
+                .resume_allowed_run(thread_id, turn, retry_model, grants)
+                .await);
         }
         let abort_row: Option<(Uuid, Option<Uuid>, Option<String>)> = sqlx::query_as(
             "SELECT id, \
@@ -143,6 +164,7 @@ pub(crate) impl LucidosEngine {
                 ChatResumeAnchor::NewBoundary {
                     interrupted_turn: Some(originating_event_id),
                     resumed_abort: Some(abort_event_id),
+                    reason,
                 },
             )
             .await?;
@@ -164,17 +186,23 @@ pub(crate) impl LucidosEngine {
         self: &Arc<Self>,
         thread_id: Uuid,
         turn: Uuid,
+        retry_model: Option<String>,
         grants: TriggerRunGrants,
     ) -> ContinueChatOutcome {
         let Some(config) = trigger_config_of_thread(self, thread_id).await else {
             log_legacy!("[Continue] Thread {thread_id} has no trigger to resume: nothing to do");
             return ContinueChatOutcome::NothingToContinue;
         };
+        let note = match retry_model {
+            Some(_) => MODEL_RETRY_NOTE,
+            None => ALLOWED_RUN_NOTE,
+        };
+        let model = model_to_retry(retry_model, config.model.as_deref());
         let engine = self.clone_arc();
         tokio::spawn(async move {
             let run = async {
                 let resumed = engine
-                    .resume_trigger_turn(&config, thread_id, ALLOWED_RUN_NOTE, turn)
+                    .resume_trigger_turn(&config, thread_id, note, turn, model.as_deref())
                     .await;
                 if let Err(e) = resumed.as_ref() {
                     if run_awaits_owner(e.as_ref()) {
@@ -521,6 +549,12 @@ fn build_engine_note(summary: &str) -> String {
     )
 }
 
+/// INVARIANT: A model retry runs the model that failed, never a changed default.
+/// Only a model the owner gave this trigger since, as with Switch, replaces it.
+fn model_to_retry(failed: Option<String>, trigger_model: Option<&str>) -> Option<String> {
+    failed.filter(|failed| trigger_model.is_none_or(|own| own == failed))
+}
+
 #[cfg(test)]
 #[path = "rerun_queued_tests.rs"]
 mod queued_tests;
@@ -529,6 +563,26 @@ mod queued_tests;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_model_retry_keeps_the_failed_model_unless_the_trigger_names_another() {
+        let failed = || Some("model-a".to_string());
+        assert_eq!(
+            model_to_retry(failed(), None).as_deref(),
+            Some("model-a"),
+            "an unpinned trigger retries the failed model, not today's default"
+        );
+        assert_eq!(
+            model_to_retry(failed(), Some("model-a")).as_deref(),
+            Some("model-a")
+        );
+        assert_eq!(
+            model_to_retry(failed(), Some("model-b")),
+            None,
+            "a model the owner switched to runs as the trigger's own"
+        );
+        assert_eq!(model_to_retry(None, None), None, "not a model retry");
+    }
 
     #[test]
     fn resume_channel_prefers_the_abort_then_the_thread_source() {

@@ -73,6 +73,8 @@ export interface SwitchEstimate {
   extra_cost_usd: number | null;
 }
 
+const SWITCH_ESTIMATE_TIMEOUT_MS = 2000;
+
 export async function fetchSwitchEstimate(
   threadId: string,
   model: string,
@@ -80,7 +82,11 @@ export async function fetchSwitchEstimate(
 ): Promise<SwitchEstimate> {
   const params = new URLSearchParams({ model });
   if (effort) params.set('effort', effort);
-  return json<SwitchEstimate>(`${API}/threads/${encodeURIComponent(threadId)}/switch-estimate?${params}`);
+  return json<SwitchEstimate>(
+    `${API}/threads/${encodeURIComponent(threadId)}/switch-estimate?${params}`,
+    undefined,
+    SWITCH_ESTIMATE_TIMEOUT_MS,
+  );
 }
 
 export type CacheWarmth =

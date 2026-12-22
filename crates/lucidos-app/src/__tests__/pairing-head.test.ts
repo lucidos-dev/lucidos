@@ -48,23 +48,45 @@ describe('pairing head bootstrap', () => {
     expect(html.indexOf('var hasFragment')).toBeLessThan(html.indexOf('<link'));
   });
 
-  it('creates an install manifest with absolute references and a fragment launch URL', async () => {
-    const link = { href: 'manifest.json' };
+  it('omits a static href on the install manifest link so WebKit does not latch manifest.json before the script runs', () => {
+    const tag = html.match(/<link\b[^>]*id="lucidos-install-manifest"[^>]*>/)?.[0];
+    expect(tag).toBeDefined();
+    expect(tag).toContain('rel="manifest"');
+    expect(tag).not.toMatch(/\bhref=/i);
+  });
+
+  it.each([
+    '01234567',
+    `${DEVICE_PAIRING_SECRET_PREFIX}${'a'.repeat(PAIRING_SECRET_CHARS)}`,
+  ])('creates a self-contained data: install manifest with absolute references and a fragment launch URL (%s)', (token) => {
+    const link = { href: '' };
     const template = { textContent: JSON.stringify({ icons: [{ src: 'icons/icon-192.png' }] }) };
     const document = { getElementById: (id: string) => id === 'lucidos-pairing-manifest' ? template : link };
-    let blob: Blob | undefined;
-    class BootURL extends URL {
-      static createObjectURL(value: Blob) { blob = value; return 'blob:local'; }
-    }
-    new Function('window', 'document', 'location', 'URL', 'Blob', manifest)(
-      { lucidosPairingLaunch: true, lucidosPairingSeed: '01234567' }, document,
-      new URL('https://example.test/~/'), BootURL, Blob,
+    new Function('window', 'document', 'location', 'URL', manifest)(
+      { lucidosPairingLaunch: true, lucidosPairingSeed: token }, document,
+      new URL('https://example.test/~/'), URL,
     );
-    expect(link.href).toBe('blob:local');
-    expect(JSON.parse(await blob!.text())).toEqual({
-      start_url: 'https://example.test/~/#pair=01234567',
+    const prefix = 'data:application/manifest+json;charset=utf-8,';
+    expect(link.href.startsWith(prefix)).toBe(true);
+    expect(JSON.parse(decodeURIComponent(link.href.slice(prefix.length)))).toEqual({
+      start_url: `https://example.test/~/#pair=${token}`,
       id: 'https://example.test/~/', scope: 'https://example.test/',
       icons: [{ src: 'https://example.test/~/icons/icon-192.png' }],
     });
+  });
+
+  it.each([
+    ['no pairing launch', { lucidosPairingLaunch: false, lucidosPairingSeed: '01234567' }, '{"icons":[]}'],
+    ['missing template', { lucidosPairingLaunch: true, lucidosPairingSeed: '01234567' }, null],
+    ['invalid token', { lucidosPairingLaunch: true, lucidosPairingSeed: 'not-a-token' }, '{"icons":[]}'],
+    ['malformed template json', { lucidosPairingLaunch: true, lucidosPairingSeed: '01234567' }, '{bad'],
+  ])('falls back to manifest.json when %s', (_label, win, templateJson) => {
+    const link = { href: '' };
+    const template = templateJson === null ? null : { textContent: templateJson };
+    const document = { getElementById: (id: string) => id === 'lucidos-pairing-manifest' ? template : link };
+    new Function('window', 'document', 'location', 'URL', manifest)(
+      win, document, new URL('https://example.test/~/'), URL,
+    );
+    expect(link.href).toBe('manifest.json');
   });
 });

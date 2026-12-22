@@ -328,6 +328,7 @@ pub const TABLES: &[TableRule] = &[
             events: &[
                 "DeviceRegistered",
                 "DeviceRenamed",
+                "DeviceAccessChanged",
                 "DevicePushChanged",
                 "DeviceDeleted",
                 "DeviceHandedOver",

@@ -422,13 +422,16 @@ describe('approvalKey', () => {
     Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
     Object.defineProperty(navigator, 'credentials', {
       value: {
-        create: vi.fn(async () => ({
-          rawId: new Uint8Array([1, 2, 3, 4]).buffer,
-          response: {
-            clientDataJSON: new Uint8Array([5, 6]).buffer,
-            attestationObject: new Uint8Array([7, 8]).buffer,
-          },
-        })),
+        create: vi.fn(async () => {
+          if (when === 'fallback in flight') throw new DOMException('Unavailable', 'NotSupportedError');
+          return {
+            rawId: new Uint8Array([1, 2, 3, 4]).buffer,
+            response: {
+              clientDataJSON: new Uint8Array([5, 6]).buffer,
+              attestationObject: new Uint8Array([7, 8]).buffer,
+            },
+          };
+        }),
       },
       configurable: true,
     });
@@ -522,13 +525,15 @@ describe('approvalKey', () => {
 
     const host = document.createElement('div');
     try {
-      render(h(ApprovalOobModal, {}), host);
+      render(h(ApprovalOobModal, { prompt: undefined }), host);
       const attestPromise = ensureAttestedApprovalKey(true);
-      await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('webauthn'));
-      if (approvalPrompt.value?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
-      await vi.waitFor(() => expect(host.textContent).toContain('Set up passkey (step 1 of 2)'));
-      const action = fallback ? 'oob' : 'continue';
-      host.querySelector<HTMLButtonElement>(`[data-role="approval-webauthn-${action}"]`)!.click();
+      const button = (label: string) => [...host.querySelectorAll('button')].find(el => el.textContent === label);
+      await vi.waitFor(() => expect(button('Use a code')?.disabled).toBe(false));
+      button('Use a code')!.click();
+      if (fallback) {
+        await vi.waitFor(() => expect(button('Use a session code')?.disabled).toBe(false));
+        button('Use a session code')!.click();
+      }
       await requestStarted;
       if (lostResponse) {
         await expect(attestPromise).resolves.toMatchObject({ attested: true });
@@ -541,7 +546,7 @@ describe('approvalKey', () => {
         await vi.waitFor(() => expect(host.textContent).toContain('Activate passkey (step 2 of 2)'));
         host.querySelector<HTMLButtonElement>('[data-role="approval-oob-cancel"]')!.click();
       } else {
-        host.querySelector<HTMLButtonElement>('[data-role="approval-webauthn-cancel"]')!.click();
+        button('Close')!.click();
         releaseResponse();
       }
       await expect(attestPromise).rejects.toThrow(when === 'already confirmed' ? 'already confirmed' : 'cancelled');
@@ -836,7 +841,6 @@ describe('approvalKey', () => {
 
       const prompt = approvalPrompt.value;
       if (prompt?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
-      expect(prompt.mode).toBe('assert');
       expect(prompt.errorMessage).toBeNull();
 
       prompt.retryWebAuthn();
@@ -880,15 +884,10 @@ describe('approvalKey', () => {
               { status: 200, headers: { 'Content-Type': 'application/json' } },
             );
           }
-          if (url.endsWith('/oob/request')) {
-            return new Response(
-              JSON.stringify({
-                confirmation_id: 'oob_direct_1',
-                code: '3333-4444',
-                expires_in_secs: 300,
-              }),
-              { status: 200, headers: { 'Content-Type': 'application/json' } },
-            );
+          if (url.endsWith('/webauthn/enroll/finish')) {
+            return Response.json({ enrolled: false, pending_oob: {
+              confirmation_id: 'oob_direct_1', code: '3333-4444', expires_in_secs: 300,
+            } });
           }
           if (url.includes('/oob/status/oob_direct_1')) {
             return new Response(
@@ -904,17 +903,18 @@ describe('approvalKey', () => {
         }) as typeof fetch;
 
         const attestPromise = ensureAttestedApprovalKey(true);
-        await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('webauthn'));
+        await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('pair-again'));
         expect(createMock).not.toHaveBeenCalled();
 
         const prompt = approvalPrompt.value;
-        if (prompt?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
-        expect(prompt.mode).toBe('enroll');
+        if (prompt?.kind !== 'pair-again') throw new Error('expected re-pair prompt');
         expect(prompt.errorMessage).toBeNull();
+        expect(prompt.useSessionCode).toBeUndefined();
 
-        prompt.useOobCode();
+        prompt.useCode();
+        expect(createMock).toHaveBeenCalledOnce();
         await vi.waitFor(() => expect(approvalOobPrompt.value?.code).toBe('3333-4444'));
-        expect(createMock).not.toHaveBeenCalled();
+        expect(approvalOobPrompt.value?.purpose).toBe('passkey-enrollment');
 
         await vi.advanceTimersByTimeAsync(1500);
         const key = await attestPromise;
@@ -981,17 +981,16 @@ describe('approvalKey', () => {
         }) as typeof fetch;
 
         const attestPromise = ensureAttestedApprovalKey(true);
-        await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('webauthn'));
+        await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('pair-again'));
         expect(createMock).not.toHaveBeenCalled();
 
         const initialPrompt = approvalPrompt.value;
-        if (initialPrompt?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
-        expect(initialPrompt.mode).toBe('enroll');
-        initialPrompt.retryWebAuthn();
+        if (initialPrompt?.kind !== 'pair-again') throw new Error('expected re-pair prompt');
+        initialPrompt.useCode();
 
         await vi.waitFor(() => {
-          expect(approvalPrompt.value?.kind).toBe('webauthn');
-          if (approvalPrompt.value?.kind === 'webauthn') {
+          expect(approvalPrompt.value?.kind).toBe('pair-again');
+          if (approvalPrompt.value?.kind === 'pair-again') {
             expect(approvalPrompt.value.busy).toBe(false);
             expect(approvalPrompt.value.errorMessage).toContain('Passkey setup did not complete');
           }
@@ -999,8 +998,8 @@ describe('approvalKey', () => {
         expect(createMock).toHaveBeenCalledTimes(1);
 
         const prompt = approvalPrompt.value;
-        if (prompt?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
-        prompt.useOobCode();
+        if (prompt?.kind !== 'pair-again' || !prompt.useSessionCode) throw new Error('expected session code fallback');
+        prompt.useSessionCode();
         await vi.waitFor(() => expect(approvalOobPrompt.value?.code).toBe('4242-8484'));
 
         await vi.advanceTimersByTimeAsync(1500);
@@ -1045,7 +1044,7 @@ describe('approvalKey', () => {
       }) as typeof fetch;
 
       const attestPromise = ensureAttestedApprovalKey(true);
-      await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('webauthn'));
+      await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('pair-again'));
       approvalPrompt.value?.cancel();
 
       await expect(attestPromise).rejects.toThrow('Approval session confirmation was cancelled');
@@ -1594,7 +1593,6 @@ describe('approvalKey', () => {
         await vi.waitFor(() => expect(approvalPrompt.value?.kind).toBe('webauthn'));
         const assertPrompt = approvalPrompt.value;
         if (assertPrompt?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
-        expect(assertPrompt.mode).toBe('assert');
         expect(assertPrompt.errorMessage).toContain('Passkey verification did not complete');
         expect(assertPrompt.reEnrollPasskey).toBeTypeOf('function');
 
@@ -1602,20 +1600,17 @@ describe('approvalKey', () => {
         expect(createMock).not.toHaveBeenCalled();
 
         await vi.waitFor(() => {
-          expect(approvalPrompt.value?.kind).toBe('webauthn');
-          if (approvalPrompt.value?.kind === 'webauthn') {
-            expect(approvalPrompt.value.mode).toBe('enroll');
-            expect(approvalPrompt.value.busy).toBe(false);
-          }
+          expect(approvalPrompt.value?.kind).toBe('pair-again');
+          if (approvalPrompt.value?.kind === 'pair-again') expect(approvalPrompt.value.busy).toBe(false);
         });
 
         expect(enrollRequestBodies).toEqual([{ replace: true }]);
         const enrollPrompt = approvalPrompt.value;
-        if (enrollPrompt?.kind !== 'webauthn') throw new Error('expected enroll prompt');
+        if (enrollPrompt?.kind !== 'pair-again') throw new Error('expected re-pair prompt');
         expect(enrollPrompt.errorMessage).toBeNull();
-        expect(enrollPrompt.reEnrollPasskey).toBeUndefined();
+        expect(enrollPrompt.useSessionCode).toBeUndefined();
 
-        enrollPrompt.retryWebAuthn();
+        enrollPrompt.useCode();
         expect(createMock).toHaveBeenCalledTimes(1);
         const createArg = createMock.mock.calls[0]?.[0];
         expect(createArg?.publicKey?.authenticatorSelection).toEqual({
@@ -1641,7 +1636,7 @@ describe('approvalKey', () => {
       }
     });
 
-    it('keeps the assert modal interactive when replacement enrollment options fail to load', async () => {
+    it('keeps the re-pair dialog interactive when replacement enrollment options fail to load', async () => {
       installWebAuthnEnv({ userActivationActive: false });
 
       globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
@@ -1678,17 +1673,14 @@ describe('approvalKey', () => {
 
       approvalPrompt.value.reEnrollPasskey?.();
       await vi.waitFor(() => {
-        expect(approvalPrompt.value?.kind).toBe('webauthn');
-        if (approvalPrompt.value?.kind === 'webauthn') {
-          expect(approvalPrompt.value.busy).toBe(false);
-          expect(approvalPrompt.value.errorMessage).toContain('gateway unavailable');
-        }
+        const prompt = approvalPrompt.peek();
+        if (prompt?.kind !== 'pair-again') throw new Error('expected re-pair prompt');
+        expect(prompt.busy).toBe(false);
+        expect(prompt.errorMessage).toContain('gateway unavailable');
+        expect(prompt.useSessionCode).toBeTypeOf('function');
       });
 
-      if (approvalPrompt.value?.kind !== 'webauthn') throw new Error('expected webauthn prompt');
-      expect(approvalPrompt.value.mode).toBe('assert');
-      expect(approvalPrompt.value.reEnrollPasskey).toBeTypeOf('function');
-      approvalPrompt.value.cancel();
+      approvalPrompt.peek()?.cancel();
       await expect(attestPromise).rejects.toThrow();
     });
   });

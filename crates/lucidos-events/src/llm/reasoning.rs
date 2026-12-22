@@ -199,6 +199,8 @@ mod tests {
     #[test]
     fn claude_tiers_split_on_the_adaptive_thinking_path() {
         for always_on in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-opus-5-5",
             "claude-opus-5-5[1m]",
             "claude-sonnet-5-5",
@@ -396,7 +398,12 @@ mod tests {
 
     #[test]
     fn openrouter_never_offers_none_to_a_model_that_always_thinks() {
-        for model in ["anthropic/claude-opus-5-5", "anthropic/claude-fable-5-1"] {
+        for model in [
+            "anthropic/claude-opus-5.6",
+            "anthropic/claude-sonnet-5.6",
+            "anthropic/claude-opus-5-5",
+            "anthropic/claude-fable-5-1",
+        ] {
             assert_eq!(
                 supported_efforts(ProviderKind::OpenRouter, model),
                 LOW_THROUGH_HIGH,

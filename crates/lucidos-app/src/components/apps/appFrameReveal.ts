@@ -19,9 +19,12 @@ export function revealFuseMs(reveal: AppReveal): number {
   return reveal === 'on-ready' ? READY_MAX_MS : COVER_MAX_MS;
 }
 
-export function appFrameRevealed(reveal: AppReveal, s: AppFrameSignals): boolean {
-  if (s.fused) return true;
+export function appFrameReadyToPaint(reveal: AppReveal, s: AppFrameSignals): boolean {
   return reveal === 'on-ready' ? s.ready : s.loaded;
+}
+
+export function appFrameRevealed(reveal: AppReveal, s: AppFrameSignals): boolean {
+  return s.fused || appFrameReadyToPaint(reveal, s);
 }
 
 export function appFrameLoading(reveal: AppReveal, s: AppFrameSignals): boolean {

@@ -1,6 +1,8 @@
 import { remoteConnectionFailure } from '../../utils/remoteConnection';
+import { withPreloadedHealth } from '../../utils/workspacePreload';
+import { sourceGeneration } from '../../utils/restoreSourceGeneration';
 import { toFailed } from '../../store/types';
-import { HEALTH_PROBE_TIMEOUT_MS } from '../../store/store';
+import { codingAgentSessionVersion, configuredProviders, HEALTH_PROBE_TIMEOUT_MS, intelligenceLadderVersion } from '../../store/store';
 import { API, ApiError, json, mutatingFetch, mutatingFetchIdempotent, throwIfNotOk } from './_core';
 import type { DiffFile } from '../../store/store';
 import type { AnswerKind, AllowScope } from '../../store/thread-events';
@@ -33,8 +35,15 @@ export interface HealthInfo {
 export type HealthProbe = Loadable<HealthInfo> | { status: 'stopped' };
 
 export async function checkHealth(): Promise<HealthProbe> {
+  const startedAt = Date.now();
   try {
-    const data = await json<HealthInfo>(`${API}/health`, undefined, HEALTH_PROBE_TIMEOUT_MS);
+    const data = await withPreloadedHealth(
+      (signal) => {
+        const remainingMs = Math.max(1000, HEALTH_PROBE_TIMEOUT_MS - (Date.now() - startedAt));
+        return json<HealthInfo>(`${API}/health`, signal ? { signal } : undefined, remainingMs);
+      },
+      { timeoutMs: Math.min(HEALTH_PROBE_TIMEOUT_MS, 2000) },
+    );
     remoteConnectionFailure.value = null;
     return { status: 'loaded', data };
   } catch (err) {
@@ -265,10 +274,25 @@ export type CodingAgentReasoningEffort =
   | 'max'
   | 'persistent';
 
-export async function fetchCodingAgentCommands(
+const commandReads = new Map<string, {
+  version: string;
+  request: Promise<CodingAgentCommandsResponse>;
+}>();
+
+function commandReadVersion(): string {
+  return JSON.stringify([
+    sourceGeneration(),
+    codingAgentSessionVersion.peek(),
+    intelligenceLadderVersion.peek(),
+    configuredProviders.peek(),
+  ]);
+}
+
+export function fetchCodingAgentCommands(
   threadId?: string,
   repoId?: string,
   codingAgent?: CodingAgent,
+  { fresh = false } = {},
 ): Promise<CodingAgentCommandsResponse> {
   const params = new URLSearchParams();
   if (threadId) params.set('thread_id', threadId);
@@ -277,7 +301,15 @@ export async function fetchCodingAgentCommands(
     params.set('coding_agent', codingAgent);
   }
   const qs = params.toString();
-  return json<CodingAgentCommandsResponse>(`${API}/claude-code/commands${qs ? `?${qs}` : ''}`);
+  const url = `${API}/claude-code/commands${qs ? `?${qs}` : ''}`;
+  const version = commandReadVersion();
+  const current = commandReads.get(url);
+  if (!fresh && current?.version === version) return current.request;
+  const request = json<CodingAgentCommandsResponse>(url).finally(() => {
+    if (commandReads.get(url)?.request === request) commandReads.delete(url);
+  });
+  commandReads.set(url, { version, request });
+  return request;
 }
 
 export async function stopClaudeCode(apply?: boolean, threadId?: string, discard?: boolean): Promise<boolean> {

@@ -12,7 +12,7 @@ use std::path::Path;
 
 use sqlx::PgPool;
 
-use super::crypto::{self, SealingKey};
+use super::crypto::{self, BackupIdentity, BackupRecipient, SealingKey};
 use super::key::BackupKeyStore;
 use lucidos_events::engine::event_bus::{BusEvent, EventEmitter, SystemEvent};
 use lucidos_events::engine::thread_events::MessageOrigin;
@@ -69,7 +69,7 @@ pub async fn start_setup(pool: &PgPool) -> Result<String, BoxError> {
 pub async fn confirm(
     pool: &PgPool,
     bus: &dyn EventEmitter,
-    pasted: &age::x25519::Identity,
+    pasted: &BackupIdentity,
     actor: Option<MessageOrigin>,
 ) -> Result<KeyCheck, BoxError> {
     let derived = pasted.to_public().to_string();
@@ -101,7 +101,7 @@ pub async fn confirm(
 pub async fn use_own(
     pool: &PgPool,
     bus: &dyn EventEmitter,
-    recipient: &age::x25519::Recipient,
+    recipient: &BackupRecipient,
     actor: Option<MessageOrigin>,
 ) -> Result<(), BoxError> {
     let recipient = recipient.to_string();
@@ -118,7 +118,7 @@ pub async fn use_own(
     Ok(())
 }
 
-pub async fn verify(pool: &PgPool, pasted: &age::x25519::Identity) -> Result<KeyCheck, BoxError> {
+pub async fn verify(pool: &PgPool, pasted: &BackupIdentity) -> Result<KeyCheck, BoxError> {
     let derived = pasted.to_public().to_string();
     let Some(recipient) = load(pool).await?.recipient else {
         return Ok(KeyCheck::NothingToCheck);

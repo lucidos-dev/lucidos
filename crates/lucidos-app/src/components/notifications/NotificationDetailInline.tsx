@@ -138,6 +138,11 @@ export function NotificationDetailInline() {
             Undo
           </button>
         )}
+        {detail.tap?.kind === 'judge-gate' && (
+          <button class="action-btn" onClick={() => dispatchDeepLink(parseDeepLinkFromInboxRow(detail))}>
+            Review
+          </button>
+        )}
         {actions.navTap && (
           <button class="action-btn" onClick={handleNavigateTap}>
             {navigateTapLabel(actions.navTap)}

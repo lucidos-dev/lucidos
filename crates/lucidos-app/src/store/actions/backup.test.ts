@@ -61,11 +61,11 @@ describe('loadLastSuccessfulBackup feeds the banner', () => {
     expect(lastSuccessfulBackup.value).toMatchObject({ status: 'loaded', data: { overdue: false } });
   });
 
-  it('a failed re-read replaces the old answer, so a stale overdue cannot outlive a backup', async () => {
+  it('keeps the last served backup status when a re-read fails', async () => {
     lastSuccessfulBackup.value = { status: 'loaded', data: ANSWER };
     vi.spyOn(apiClient, 'getLastSuccessfulBackup').mockRejectedValue(new ApiError(500, 'boom'));
     await loadLastSuccessfulBackup();
-    expect(lastSuccessfulBackup.value.status).toBe('failed');
+    expect(lastSuccessfulBackup.value).toEqual({ status: 'loaded', data: ANSWER });
   });
 
   it('an older read landing last cannot bring back a cleared overdue', async () => {

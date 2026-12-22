@@ -185,7 +185,7 @@ export function VoiceSection() {
             <span class="settings-row-label">
               Voice language
               <Explainer title="Voice language">
-                <p>Automatic follows the language you speak. Short replies keep the last clear language.</p>
+                <p>Automatic replies in the language you speak. A short or unclear turn keeps the last clear language. Before one, it uses your Language setting.</p>
                 <p>Choose a language to use it throughout your next call. This also guides transcription where supported.</p>
               </Explainer>
             </span>

@@ -2,6 +2,8 @@ import { ANCHOR_PREFIX, ROW_PREFIX, LINE_PREFIX, LIVE_EDGE_VALUE, readSavedScrol
 export { LIVE_EDGE_VALUE, parseSavedScroll, readSavedScroll, type SavedScroll } from '../store/savedScroll';
 import { useEffect, useRef } from 'preact/hooks';
 import type { RefObject } from 'preact';
+import { signal, type ReadonlySignal, type Signal } from '@preact/signals';
+import { USER_ACTION_EVENTS } from '../utils/userAction';
 
 import {
   deepLinkHasResolved,
@@ -62,6 +64,7 @@ const DEAD_DEEP_LINK_SLACK_MS = 500;
 
 export interface ScrollMemoryOptions {
   paused?: boolean;
+  placementHeld?: boolean;
   shouldRestore?: () => boolean;
   resetOnEmpty?: boolean;
   followsLiveEdge?: boolean;
@@ -81,6 +84,7 @@ export function attachScrollMemory(
     followsLiveEdge?: boolean;
     anchorsToContent?: boolean;
     isCurrent?: () => boolean;
+    placementHeld?: ReadonlySignal<boolean>;
   },
 ): () => void {
   const {
@@ -89,6 +93,7 @@ export function attachScrollMemory(
     followsLiveEdge = false,
     anchorsToContent = false,
     isCurrent,
+    placementHeld,
   } = opts;
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -104,8 +109,9 @@ export function attachScrollMemory(
   let mutationObserver: MutationObserver | null = null;
   let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
   let stopUserWatch: (() => void) | null = null;
+  let stopPlacementHold: (() => void) | null = null;
   let inheritedBeforeDeepLink: number | null = null;
-  const restoreStartedAt = Date.now();
+  let restoreStartedAt = Date.now();
   let lastHeight = el.scrollHeight;
 
   const readSaved = (): SavedScroll | null => {
@@ -142,6 +148,8 @@ export function attachScrollMemory(
     }
     stopUserWatch?.();
     stopUserWatch = null;
+    stopPlacementHold?.();
+    stopPlacementHold = null;
     if (settled) settleRestore();
   };
 
@@ -352,35 +360,58 @@ export function attachScrollMemory(
 
   const unsubscribeArm = subscribeToArm();
 
-  const allowRestore = openIsOurs();
+  const readerTookOver = () => {
+    reportRestore('reader-took-over');
+    stopRestore();
+  };
 
-  if (!allowRestore) {
-    standDownForDeepLink();
-  } else if (saved === null) {
-    const seeded = followsLiveEdge && applyFollowSeed(el);
-    reportRestore(seeded ? 'follow-seed' : 'top');
-    if (!seeded && resetOnEmpty) writeRestore(0);
-    restore.finish();
-  } else if (saved.kind === 'live-edge') {
-    resumeFollowingBottom(el);
-    restore.finish();
-    reportRestore('live-edge');
-  } else {
-    positionFromRecord();
-  }
+  const placeOpening = () => {
+    restoreStartedAt = Date.now();
+    lastHeight = el.scrollHeight;
+    if (!openIsOurs()) {
+      standDownForDeepLink();
+    } else if (saved === null) {
+      const seeded = followsLiveEdge && applyFollowSeed(el);
+      reportRestore(seeded ? 'follow-seed' : 'top');
+      if (!seeded && resetOnEmpty) writeRestore(0);
+      restore.finish();
+    } else if (saved.kind === 'live-edge') {
+      resumeFollowingBottom(el);
+      restore.finish();
+      reportRestore('live-edge');
+    } else {
+      positionFromRecord();
+    }
 
-  if (restore.waiting()) {
+    if (restore.waiting()) {
+      if (resetOnEmpty) writeRestore(0);
+      resizeObserver = new ResizeObserver(() => tryRestore());
+      resizeObserver.observe(el);
+      mutationObserver = new MutationObserver(() => tryRestore());
+      mutationObserver.observe(el, { childList: true, subtree: true });
+      deadlineTimer = setTimeout(onDeadline, RESTORE_DEADLINE_MS);
+      stopUserWatch = watchUserAction(readerTookOver);
+    }
+  };
+
+  const holdPlacement = (held: ReadonlySignal<boolean>) => {
     if (resetOnEmpty) writeRestore(0);
-    resizeObserver = new ResizeObserver(() => tryRestore());
-    resizeObserver.observe(el);
-    mutationObserver = new MutationObserver(() => tryRestore());
-    mutationObserver.observe(el, { childList: true, subtree: true });
-    deadlineTimer = setTimeout(onDeadline, RESTORE_DEADLINE_MS);
-    stopUserWatch = watchUserAction(() => {
-      reportRestore('reader-took-over');
-      stopRestore();
+    for (const type of USER_ACTION_EVENTS) el.addEventListener(type, readerTookOver, { passive: true });
+    const stopWatchingHold = held.subscribe((isHeld) => {
+      if (isHeld || stopPlacementHold === null) return;
+      stopPlacementHold();
+      stopPlacementHold = null;
+      placeOpening();
     });
-  }
+    stopPlacementHold = () => {
+      for (const type of USER_ACTION_EVENTS) el.removeEventListener(type, readerTookOver);
+      stopWatchingHold();
+    };
+  };
+
+  const placesFromRecord = saved !== null && saved.kind !== 'live-edge';
+  if (placesFromRecord && openIsOurs() && placementHeld?.peek()) holdPlacement(placementHeld);
+  else placeOpening();
 
   const watchContent = () => {
     if (!anchorsToContent || typeof MutationObserver !== 'function') return;
@@ -441,6 +472,7 @@ export function useScrollMemory(
 ) {
   const {
     paused = false,
+    placementHeld = false,
     resetOnEmpty = false,
     followsLiveEdge = false,
     anchorsToContent = false,
@@ -451,6 +483,13 @@ export function useScrollMemory(
   keyRef.current = key;
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  const heldRef = useRef<Signal<boolean>>();
+  heldRef.current ??= signal(placementHeld);
+  const held = heldRef.current;
+
+  useEffect(() => {
+    held.value = placementHeld;
+  }, [held, placementHeld]);
 
   useEffect(() => {
     if (!key || paused) return;
@@ -462,6 +501,7 @@ export function useScrollMemory(
       followsLiveEdge,
       anchorsToContent,
       isCurrent: () => keyRef.current === key && !pausedRef.current,
+      placementHeld: held,
     });
-  }, [ref, key, paused, resetOnEmpty, followsLiveEdge, anchorsToContent]);
+  }, [ref, key, paused, held, resetOnEmpty, followsLiveEdge, anchorsToContent]);
 }

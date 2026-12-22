@@ -81,6 +81,12 @@ pub fn inline_code(text: &str) -> String {
     format!("{ticks}{pad}{flat}{pad}{ticks}")
 }
 
+/// The backtick fence for a code block holding `text`: longer than any run
+/// of backticks inside it, and at least three.
+pub fn code_fence(text: &str) -> String {
+    "`".repeat((longest_backtick_run(text) + 1).max(3))
+}
+
 fn longest_backtick_run(text: &str) -> usize {
     text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
 }

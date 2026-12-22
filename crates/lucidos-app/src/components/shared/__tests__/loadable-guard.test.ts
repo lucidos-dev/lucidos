@@ -25,7 +25,7 @@ function hasLoadingFlagState(code: string): boolean {
 
 const READ_EXEMPT: Record<string, Exemption> = {
   'components/chat/SuccessorCard.tsx': { tag: 'best-effort', why: 'an unasked offer that is simply absent when the context is unreadable' },
-  'components/chat/useChatRungState.ts': { tag: 'returns-value', why: 'asks what a switch costs on a pick; failure toasts. The ladder it draws is the shared chatLadder Loadable' },
+  'components/chat/useChatRungState.ts': { tag: 'best-effort', why: 'asks what a switch costs on a pick; gives up on the check and switches anyway on failure. The ladder it draws is the shared chatLadder Loadable' },
   'components/credentials/CredentialItem.tsx': { tag: 'returns-value', why: 'copies a secret on a press; failure toasts' },
   'components/picker/remoteControl.ts': { tag: 'returns-value', why: 'probes the control hop and returns the refusal, which the picker footer shows as the reason its actions are off' },
   'components/settings/BackupKeyPanel.tsx': { tag: 'returns-value', why: 'reveals the legacy backup key on a press, for the switch screen; failure toasts' },
@@ -38,6 +38,7 @@ const READ_EXEMPT: Record<string, Exemption> = {
   'store/actions/cross-workspace.ts': { tag: 'returns-value', why: 'resolves a peer workspace URL for its caller' },
   'store/actions/event-navigation.ts': { tag: 'returns-value', why: 'looks up the thread owning an event for a jump' },
   'store/actions/form-requests.ts': { tag: 'best-effort', why: 'offers an open form request on each stream open' },
+  'store/actions/judge-gate.ts': { tag: 'returns-value', why: 'looks up the waiting judge card to open on a notification tap; failure toasts' },
   'store/actions/notify-when-needed-offer.ts': { tag: 'best-effort', why: 'checks workspace decline preference before showing the optional Notify When Needed offer' },
   'store/actions/push.ts': { tag: 'returns-value', why: "reads the gateway's HTTPS origin for the enable-push failure toast" },
   'store/actions/repoSelectionRestore.ts': { tag: 'returns-value', why: 'hands the selected change to repository context, which holds the Loadable; restore failures toast' },

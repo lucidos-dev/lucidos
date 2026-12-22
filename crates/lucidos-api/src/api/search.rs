@@ -248,16 +248,17 @@ async fn search_apps_internal(
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchResultItem>, String> {
-    search_apps(&state.app_manager, query, limit)
+    search_apps(&state.app_manager, query, limit).await
 }
 
-fn search_apps(
-    app_manager: &crate::core::AppManager,
+async fn search_apps(
+    app_manager: &std::sync::Arc<crate::core::AppManager>,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchResultItem>, String> {
     let apps = app_manager
-        .list_apps()
+        .list_apps_async()
+        .await
         .map_err(|e| format!("App listing failed: {}", e))?;
 
     let query_lower = query.to_lowercase();
@@ -374,19 +375,31 @@ pub(super) fn router() -> Router<AppState> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn app_search_finds_no_widget() {
-        let bus = crate::test_support::offline_event_bus();
-        let tmp = tempfile::tempdir().unwrap();
-        let manager = crate::core::AppManager::new(tmp.path()).unwrap();
-        crate::core::apps::tests::app_and_widget(&manager, &bus).await;
-        let ids: Vec<String> = search_apps(&manager, "", 50)
-            .unwrap()
-            .into_iter()
-            .map(|hit| hit.id)
-            .collect();
-        assert_eq!(ids, vec!["habit-tracker".to_string()]);
-        assert!(search_apps(&manager, "fare", 50).unwrap().is_empty());
+    #[test]
+    fn search_apps_offloads_discovery_and_finds_no_widgets() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let bus = crate::test_support::offline_event_bus();
+            let tmp = tempfile::tempdir().unwrap();
+            let manager = std::sync::Arc::new(crate::core::AppManager::new(tmp.path()).unwrap());
+            crate::core::apps::tests::app_and_widget(&manager, &bus).await;
+
+            let (release, hold) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || hold.blocking_recv());
+            let mut scan = std::pin::pin!(search_apps(&manager, "", 50));
+            let queued = futures::poll!(&mut scan).is_pending();
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            assert!(queued, "the scan must wait for the blocking pool");
+
+            let ids: Vec<String> = scan.await.unwrap().into_iter().map(|hit| hit.id).collect();
+            assert_eq!(ids, vec!["habit-tracker".to_string()]);
+            assert!(search_apps(&manager, "fare", 50).await.unwrap().is_empty());
+        });
     }
 
     #[test]

@@ -223,4 +223,5 @@ Flag direct writes to `diagnostic_bundles` or `diagnostic_drop_cursor` as **brok
 - **Agent-started frontend preview processes.** Use `lucidos frontend-preview start` so the engine supervises the process beyond the agent turn.
   Flag procedures starting Vite directly as **broken** when they promise a preview that outlives that turn.
   Reference: `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos frontend-preview`.
+- **Check scripts attesting to unchecked commits.** Flag scripts that attest without checking the entire phase on the same clean commit as **broken**. Use the repository's [integration check flow](../coding-agent-flows/implementation-plan.md).
 - **Hardening scripts assuming `main` or bare reviewed heads.** Check branch-scope scripts against `system-knowhow/lucidos-cli/subcommands-10.md`. Use `lucidos hardened base` instead of hardcoding `main`, and accept `<fork_sha>..<head_sha>` ranges from `lucidos hardened reviewed-heads`. Flag scripts that reject ranges as **stale**.

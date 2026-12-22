@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { ApprovalAttestationCancelled, ApprovalAttestationError } from '../approvalPrompt';
 
 const showToast = vi.fn();
 const apiAnswerThreadQuestion = vi.fn(async () => true);
@@ -55,6 +56,16 @@ describe('answerThreadQuestion', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     apiAnswerThreadQuestion.mockResolvedValue(true);
+  });
+
+  it.each([true, false])('leaves a question unanswered after attestation (cancelled: %s)', async cancelled => {
+    const error = cancelled ? new ApprovalAttestationCancelled() : new ApprovalAttestationError('Gateway unavailable');
+    apiAnswerThreadQuestion.mockRejectedValueOnce(error);
+    expect(await answerThreadQuestion('t1', 'approval-question', pick)).toBe('refused');
+    expect(clearThreadAnswering).toHaveBeenCalledWith('t1');
+    expect(unsentPicks.map.value.has('approval-question')).toBe(false);
+    if (cancelled) expect(showToast).not.toHaveBeenCalled();
+    else expect(showToast).toHaveBeenCalledWith(expect.stringContaining(error.message), 'error');
   });
 
   it('sends the answer without moving the transcript', async () => {

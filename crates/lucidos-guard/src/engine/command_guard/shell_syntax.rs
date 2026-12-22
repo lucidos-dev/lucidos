@@ -8,6 +8,10 @@
 //!   across the entire tree to detect danger. It can never construct
 //!   [`StrictCommands`] or prove a command safe.
 
+mod flatten;
+
+pub use flatten::flatten_cd_and_loops;
+
 use std::cell::RefCell;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -16,7 +20,7 @@ use tree_sitter::{Node, ParseOptions, Parser, Tree};
 /// Maximum input byte length accepted by the shell parser.
 pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
 /// Maximum wall-clock parse time before failing closed.
-pub const PARSE_TIMEOUT: Duration = Duration::from_millis(50);
+pub const PARSE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum AST nodes visited during parsing/reading before failing closed.
 pub const MAX_AST_NODES: usize = 50_000;
 /// Maximum recursion depth for `sh|bash|zsh -c|-lc` and substitution unwrapping.
@@ -159,6 +163,84 @@ impl StrictCommands {
     pub fn commands(&self) -> &[StrictCommand] {
         &self.commands
     }
+}
+
+/// What two strictly readable scripts must share to count as one command.
+/// Each word keeps its text and whether it was quoted. Each gap between
+/// commands keeps its operators and drops its spacing, and a bare newline
+/// reads as `;`. So the gaps keep which command each operator joins.
+#[derive(Debug, PartialEq, Eq)]
+struct CommandShape {
+    commands: Vec<ShapeCommand>,
+    gaps: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ShapeCommand {
+    words: Vec<(String, bool)>,
+    assignments: Vec<(String, String, bool)>,
+    redirects: Vec<(String, String)>,
+    literal_heredoc: Option<String>,
+}
+
+fn command_shape(source: &str) -> Option<CommandShape> {
+    let parsed = parse_shell(source);
+    let strict = read_strict(&parsed).ok()?;
+    let mut gaps = Vec::new();
+    let mut commands = Vec::new();
+    let mut at = 0;
+    for command in strict.commands() {
+        let range = command.range.clone();
+        (range.start >= at).then_some(())?;
+        gaps.push(gap_shape(
+            source.get(at..range.start)?,
+            !commands.is_empty(),
+        ));
+        at = range.end;
+        commands.push(ShapeCommand {
+            words: command
+                .words
+                .iter()
+                .map(|word| (word.text.clone(), word.quoted))
+                .collect(),
+            assignments: command
+                .assignments
+                .iter()
+                .map(|(name, word)| (name.clone(), word.text.clone(), word.quoted))
+                .collect(),
+            redirects: command
+                .redirects
+                .iter()
+                .map(|redirect| (redirect.operator.clone(), redirect.target.clone()))
+                .collect(),
+            literal_heredoc: command.literal_heredoc.clone(),
+        });
+    }
+    gaps.push(gap_shape(source.get(at..)?, false));
+    Some(CommandShape { commands, gaps })
+}
+
+/// The operators in the text between two commands. `between` is false at
+/// either end of the script, where a newline separates nothing.
+fn gap_shape(gap: &str, between: bool) -> String {
+    let operators: String = gap.chars().filter(|c| !c.is_whitespace()).collect();
+    match between && operators.is_empty() && gap.contains('\n') {
+        true => ";".to_string(),
+        false => operators,
+    }
+}
+
+/// INVARIANT: Whether `issued` is the command a once command grant allowed.
+/// Two strictly readable scripts match on their shape, so spacing may differ.
+/// Anything else must match byte for byte, apart from surrounding whitespace.
+pub fn same_command(allowed: &str, issued: &str) -> bool {
+    if allowed.trim() == issued.trim() {
+        return true;
+    }
+    matches!(
+        (command_shape(allowed), command_shape(issued)),
+        (Some(allowed), Some(issued)) if allowed == issued
+    )
 }
 
 /// One word extracted by the literal reader.
@@ -2432,6 +2514,40 @@ pub(crate) fn extract_live_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_once_command_grant_matches_the_same_command_with_new_spacing() {
+        assert!(same_command(
+            "ls reports && wc -l reports/a.csv",
+            "ls  reports   &&  wc -l reports/a.csv"
+        ));
+        assert!(same_command(
+            "ls a &&\n  ls b\nwc -l c",
+            "ls a && ls b; wc -l c"
+        ));
+        let unparsable = "for f in *.csv; do head -3 \"$f\"; done";
+        assert!(same_command(unparsable, &format!("  {unparsable}\n")));
+    }
+
+    #[test]
+    fn a_once_command_grant_never_matches_another_command() {
+        let asks_again = [
+            ("ls 'reports/*.csv'", "ls reports/*.csv"),
+            ("rm -r build", "rm -rf build"),
+            ("ls a && rm b", "ls a || rm b"),
+            ("ls a && rm b", "ls a; rm b"),
+            ("cat a > b", "cat a >> b"),
+            ("ls a\nls b && rm c", "ls a && ls b\nrm c"),
+            ("ls a && ls b\nrm c", "ls a && ls b && rm c"),
+            (
+                "for f in *.csv; do head -3 \"$f\"; done",
+                "for f in *.csv; do  head -3 \"$f\"; done",
+            ),
+        ];
+        for (allowed, issued) in asks_again {
+            assert!(!same_command(allowed, issued), "{allowed} vs {issued}");
+        }
+    }
 
     #[test]
     fn strict_reader_accepts_plain_commands_lists_pipelines_quotes_and_sinks() {

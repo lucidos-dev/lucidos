@@ -16,10 +16,11 @@ import { AppRow } from './AppCard';
 import { AppSearchBar } from './AppSearchBar';
 import { ReusableWidgetsSection } from './ReusableWidgetsSection';
 import { loadReusableWidgets } from '../../store/actions/widgets';
+import { requireSliceRefresh } from '../../store/bootstrapSliceLoads';
 
 function refreshAppsPanel(): Promise<unknown> {
   return Promise.all([
-    refreshApps(),
+    requireSliceRefresh('apps', refreshApps),
     loadReusableWidgets(),
   ]);
 }

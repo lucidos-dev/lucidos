@@ -1,12 +1,12 @@
 import { connectionStatus, removeToast, showToast, THREAD_LIST_REFRESH_TOAST_KEY } from '../store';
 import { isTransientFetchError } from '../../api/client';
 import { errorDetail } from '../../utils/errorDetail';
-import { loadAllThreads } from './thread-loading';
+import { loadAllThreads, type ThreadListLoadOptions } from './thread-loading';
 
-export async function refreshThreadList(): Promise<void> {
+export async function refreshThreadList(options?: ThreadListLoadOptions): Promise<void> {
   let landed: boolean;
   try {
-    landed = await loadAllThreads();
+    landed = await loadAllThreads(options);
   } catch (err) {
     reportThreadListRefreshFailure(err);
     return;

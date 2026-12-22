@@ -45,14 +45,14 @@ export const PREF_CHAT_MODEL = {
   key: "chat_model",
   scope: "global",
   type: "text",
-  fallback: "claude-opus-5-5",
+  fallback: "claude-opus-5-6",
 } as const;
 
 export const PREF_TRIGGER_MODEL = {
   key: "trigger_model",
   scope: "global",
   type: "text",
-  fallback: "claude-sonnet-5-5",
+  fallback: "claude-sonnet-5-6",
 } as const;
 
 export const PREF_CHAT_REASONING_EFFORTS = {
@@ -1096,7 +1096,7 @@ export const PREF_MODEL_CLAUDE_CODE = {
   key: "model_claude_code",
   scope: "global",
   type: "coding-agent-model",
-  fallback: "claude-opus-5-5",
+  fallback: "claude-opus-5-6",
 } as const;
 
 export const PREF_REASONING_CLAUDE_CODE = {

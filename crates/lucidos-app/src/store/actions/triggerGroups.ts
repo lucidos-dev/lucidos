@@ -1,6 +1,6 @@
 import { triggerGroups, showToast, showConfirm } from '../store';
 import type { TriggerGroup } from '../types';
-import { toFailed, setLoadingIfFresh } from '../types';
+import { failedIfFresh, setLoadingIfFresh } from '../types';
 import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 import {
   listTriggerGroups,
@@ -19,7 +19,7 @@ function byPanelOrder(a: TriggerGroup, b: TriggerGroup): number {
 export const triggerGroupsSlice: SliceOf<'trigger_groups'> = {
   begin: () => setLoadingIfFresh(triggerGroups),
   apply: (data) => { triggerGroups.value = { status: 'loaded', data: data.groups || [] }; },
-  fail: (error) => { triggerGroups.value = toFailed(error); },
+  fail: (error) => { triggerGroups.value = failedIfFresh(triggerGroups.value, error); },
 };
 
 export function loadTriggerGroups(): Promise<void> {

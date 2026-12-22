@@ -75,11 +75,12 @@ export function LocaleSection() {
               For best results, English is recommended: models are strongest in it.
             </p>
             <p>
-              You can still write in any language; replies come in the language set
-              here, or match yours when left on Auto.
+              Replies follow the language you use. The language set here is the
+              default until you write or speak in a clear one. Auto detects it from
+              the conversation.
             </p>
             <p>
-              Set Voice language separately in Settings → Models → Voice.
+              To pin a call to one language, set Voice language in Settings → Models → Voice.
             </p>
           </Explainer>
         </span>

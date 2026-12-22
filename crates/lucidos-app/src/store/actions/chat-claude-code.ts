@@ -18,6 +18,7 @@ import { currentPerfBaseline } from '../../utils/renderPhaseTimers';
 import { errorDetail } from '../../utils/errorDetail';
 import { generateUuid } from '../../utils/uuid';
 import { probeStreamAfterSend } from './send-probe';
+import { ApprovalAttestationCancelled, ApprovalAttestationError } from '../approvalPrompt';
 
 export function answerFailureMessage(
   failure: { kind: 'conflict' } | { kind: 'error'; err: unknown },
@@ -100,13 +101,19 @@ export async function answerThreadQuestion(
   }
   clearThreadAnswering(threadId);
   clearThreadRerenderStart(threadId);
-  const refusal = result.kind === 'refused' ? inputRefusalOf(result.error) : undefined;
+  const error = result.kind === 'refused' ? result.error : undefined;
+  if (error instanceof ApprovalAttestationCancelled) {
+    if (composerAnswer) forgetUnsentMessageRecord(eventId);
+    return 'refused';
+  }
+  const refusal = inputRefusalOf(error);
   if (result.kind !== 'landed' && (composerAnswer || result.kind === 'gave-up' || refusal)) {
     if (composerAnswer) markUnsentMessageRecordUnsent(eventId, 0, refusal);
     unsentPicks.set(toolUseId, { threadId, answer: wireAnswer, placement, refusal,
       ...('error' in result ? { failure: sendFailureOf(result) } : {}),
     });
     if (result.kind === 'done') probeStreamAfterSend(threadId, () => questionAnswerRecorded(threadId, toolUseId));
+    if (error instanceof ApprovalAttestationError) showToast(answerFailureMessage({ kind: 'error', err: error }), 'error');
     return 'unsent';
   }
   if (composerAnswer) forgetUnsentMessageRecord(eventId);

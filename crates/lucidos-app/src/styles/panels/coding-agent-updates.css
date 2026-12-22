@@ -134,23 +134,3 @@
     color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
 }
-
-.managed-progress-bar-indeterminate .progress-bar-fill {
-    width: 35%;
-    transition: none;
-    animation: managed-progress-indeterminate 1.4s ease-in-out infinite;
-}
-
-@keyframes managed-progress-indeterminate {
-    0% {
-        transform: translateX(-100%);
-    }
-    100% {
-        transform: translateX(300%);
-    }
-}
-
-:root[data-motion="reduce"] .managed-progress-bar-indeterminate .progress-bar-fill {
-    animation: none;
-    transform: translateX(93%);
-}

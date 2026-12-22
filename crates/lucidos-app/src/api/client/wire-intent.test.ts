@@ -8,6 +8,12 @@ import { applyAllChanges, applyChange } from './changes';
 import { stopClaudeCode } from './chat';
 import { fetchInstallInventory } from './control';
 import { isTransientFetchError } from './_core';
+import { ApprovalAttestationCancelled } from '../../store/approvalPrompt';
+
+vi.mock('../../store/approvalKey', async (original) => ({
+  ...(await original<typeof import('../../store/approvalKey')>()),
+  ensureAttestedApprovalKey: async () => { throw new ApprovalAttestationCancelled(); },
+}));
 
 function reply(body: unknown, status = 200) {
   const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => Response.json(body, { status }));

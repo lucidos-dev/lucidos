@@ -19,24 +19,34 @@ pub struct ListThreadsQuery {
 
 const MAX_FAMILY_THREADS: i64 = 100;
 
+fn family_seed_and_exclude_ids<'a>(
+    base: impl Iterator<Item = &'a ThreadSummary>,
+) -> (Vec<String>, Vec<String>) {
+    let mut seed_ids = Vec::new();
+    let mut exclude_ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for t in base {
+        if !seen.insert(t.thread_id.as_str()) {
+            continue;
+        }
+        if t.parent_thread_id.is_some() || t.total_children_count > 0 {
+            seed_ids.push(t.thread_id.clone());
+        }
+        exclude_ids.push(t.thread_id.clone());
+    }
+    (seed_ids, exclude_ids)
+}
+
 async fn load_family_threads<'a>(
     store: &EventStore,
     base: impl Iterator<Item = &'a ThreadSummary>,
 ) -> Result<Vec<ThreadSummary>, (StatusCode, String)> {
-    let mut any_family = false;
-    let ids: Vec<String> = base
-        .map(|t| {
-            if t.parent_thread_id.is_some() || t.total_children_count > 0 {
-                any_family = true;
-            }
-            t.thread_id.clone()
-        })
-        .collect();
-    if !any_family {
+    let (seed_ids, exclude_ids) = family_seed_and_exclude_ids(base);
+    if seed_ids.is_empty() {
         return Ok(Vec::new());
     }
     store
-        .fetch_family_extension(&ids, MAX_FAMILY_THREADS)
+        .fetch_family_extension(&seed_ids, &exclude_ids, MAX_FAMILY_THREADS)
         .await
         .map_err(|e| {
             log_legacy!("[API] Failed to fetch family extension: {}", e);
@@ -71,10 +81,24 @@ async fn home_thread_summary(
     Ok(threads.pop())
 }
 
+#[derive(serde::Serialize)]
+pub(in crate::api) struct ListThreadsResponse {
+    saved: Vec<ThreadSummary>,
+    archive: Vec<ThreadSummary>,
+    archive_count: i64,
+    active: Vec<String>,
+    active_threads: Vec<ThreadSummary>,
+    composing: Vec<ThreadSummary>,
+    family_threads: Vec<ThreadSummary>,
+    home_thread: Option<ThreadSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    focused_thread: Option<ThreadSummary>,
+}
+
 pub(in crate::api) async fn list_threads(
     State(state): State<AppState>,
     Query(query): Query<ListThreadsQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<ListThreadsResponse>, (StatusCode, String)> {
     let active_id_strings: Vec<String> = state
         .engine
         .processing_thread_ids()
@@ -92,7 +116,7 @@ pub(in crate::api) async fn list_threads(
         home_result,
     ) = tokio::join!(
         store.get_saved_threads(),
-        store.get_recent_threads(30),
+        store.get_recent_threads(500),
         store.get_threads_by_ids(&active_id_strings),
         store.get_composing_threads(),
         store.count_archived_threads(None, None, None, None),
@@ -176,30 +200,17 @@ pub(in crate::api) async fn list_threads(
         .chain(focused_thread.iter());
     let family_threads = load_family_threads(store, family_base).await?;
 
-    let mut response = serde_json::json!({
-        "saved": saved,
-        "archive": recent,
-        "archive_count": archive_count,
-        "active": active_id_strings,
-        "active_threads": active_threads,
-        "composing": composing,
-        "family_threads": family_threads,
-        "home_thread": home_thread,
-    });
-    if let Some(ft) = focused_thread {
-        response["focused_thread"] = match serde_json::to_value(&ft) {
-            Ok(v) => v,
-            Err(e) => {
-                log_legacy!("[API] Failed to serialize focused thread: {}", e);
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to serialize focused thread: {}", e),
-                ));
-            }
-        };
-    }
-
-    Ok(Json(response))
+    Ok(Json(ListThreadsResponse {
+        saved,
+        archive: recent,
+        archive_count,
+        active: active_id_strings,
+        active_threads,
+        composing,
+        family_threads,
+        home_thread,
+        focused_thread,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -522,6 +533,7 @@ pub(in crate::api) async fn get_archived_count(
 #[derive(Deserialize)]
 pub struct OlderThreadsQuery {
     pub before: String,
+    pub before_id: Option<String>,
     pub limit: Option<i64>,
     pub sources: Option<String>,
     pub trigger_ids: Option<String>,
@@ -538,7 +550,19 @@ fn parse_csv(value: &str) -> Vec<String> {
 }
 
 fn older_page_limit(requested: Option<i64>) -> i64 {
-    requested.unwrap_or(15).clamp(1, 50)
+    requested.unwrap_or(200).clamp(1, 500)
+}
+
+fn parse_before_id(raw: Option<&str>) -> Result<Option<uuid::Uuid>, (StatusCode, String)> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(value) => uuid::Uuid::parse_str(value).map(Some).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid 'before_id' UUID: {}", e),
+            )
+        }),
+    }
 }
 
 pub(in crate::api) async fn get_older_threads(
@@ -551,6 +575,7 @@ pub(in crate::api) async fn get_older_threads(
             format!("Invalid 'before' timestamp: {}", e),
         )
     })?;
+    let before_id = parse_before_id(query.before_id.as_deref())?;
     let limit = older_page_limit(query.limit);
     let sources = parse_source_filter(&query.sources);
     let trigger_ids: Option<Vec<String>> = query.trigger_ids.as_deref().map(parse_csv);
@@ -560,7 +585,7 @@ pub(in crate::api) async fn get_older_threads(
     let store = state.engine.event_store();
     let threads = store
         .get_older_threads(
-            before,
+            (before, before_id),
             limit,
             sources.as_deref(),
             trigger_ids.as_deref(),
@@ -623,6 +648,46 @@ mod tests {
     use crate::engine::thread_lifecycle::ThreadStatus;
     use axum::http::StatusCode;
 
+    #[tokio::test]
+    async fn typed_drawer_matches_the_value_envelope() {
+        use lucidos_core::test_support::{setup_test_db, teardown_test_db};
+        use serde_json::{json, Value};
+
+        let (pool, db) = setup_test_db().await;
+        let id = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO thread_summaries (thread_id, title, source, has_response) VALUES ($1, 'Example', 'chat', TRUE)")
+            .bind(id).execute(&pool).await.unwrap();
+        let active = vec![id.to_string()];
+        let rows = super::EventStore::new(pool)
+            .get_threads_by_ids(&active)
+            .await
+            .unwrap();
+        teardown_test_db(&db).await;
+        assert_eq!(rows.len(), 1);
+        for optional in [None, rows.first().cloned()] {
+            let response = super::ListThreadsResponse {
+                saved: rows.clone(),
+                archive: rows.clone(),
+                archive_count: 17,
+                active: active.clone(),
+                active_threads: rows.clone(),
+                composing: rows.clone(),
+                family_threads: rows.clone(),
+                home_thread: optional.clone(),
+                focused_thread: optional.clone(),
+            };
+            let mut expected = json!({
+                "saved": rows, "archive": rows, "archive_count": 17, "active": active,
+                "active_threads": rows, "composing": rows, "family_threads": rows, "home_thread": optional,
+            });
+            if let Some(focused) = optional {
+                expected["focused_thread"] = json!(focused);
+            }
+            let bytes = serde_json::to_vec(&response).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+        }
+    }
+
     fn query(active: Option<bool>, status: Option<&str>) -> ListThreadSummariesQuery {
         ListThreadSummariesQuery {
             active,
@@ -639,10 +704,23 @@ mod tests {
 
     #[test]
     fn the_older_page_limit_is_clamped_at_both_ends() {
-        assert_eq!(super::older_page_limit(None), 15);
+        assert_eq!(super::older_page_limit(None), 200);
         assert_eq!(super::older_page_limit(Some(-1)), 1);
         assert_eq!(super::older_page_limit(Some(0)), 1);
-        assert_eq!(super::older_page_limit(Some(9_999)), 50);
+        assert_eq!(super::older_page_limit(Some(9_999)), 500);
+    }
+
+    #[test]
+    fn before_id_parses_optional_uuid_and_rejects_invalid_values() {
+        assert_eq!(super::parse_before_id(None).unwrap(), None);
+        assert_eq!(super::parse_before_id(Some("  ")).unwrap(), None);
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            super::parse_before_id(Some(&id.to_string())).unwrap(),
+            Some(id)
+        );
+        let (code, _) = super::parse_before_id(Some("not-a-uuid")).unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
     }
 
     #[test]
@@ -760,5 +838,72 @@ mod tests {
             .expect("the wire spelling is accepted");
         assert_eq!(kebab, snake);
         assert_eq!(kebab, [ThreadStatus::WaitingForUserAnswer]);
+    }
+
+    #[tokio::test]
+    async fn family_seed_prunes_standalone_threads_while_excluding_all_base_ids() {
+        use super::{family_seed_and_exclude_ids, load_family_threads, EventStore};
+        use lucidos_core::test_support::{setup_test_db, teardown_test_db};
+        use uuid::Uuid;
+
+        let (pool, db) = setup_test_db().await;
+        let store = EventStore::new(pool.clone());
+
+        let standalone = Uuid::new_v4();
+        let parent = Uuid::new_v4();
+        let child_in_base = Uuid::new_v4();
+        let child_off_page = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO thread_summaries \
+                 (thread_id, title, source, message_count, last_activity, has_response, parent_thread_id, total_children_count) \
+             VALUES ($1, 'Standalone', 'chat', 1, NOW(), TRUE, NULL, 0), \
+                    ($2, 'Parent',     'chat', 1, NOW() - INTERVAL '2 hours', TRUE, NULL, 2), \
+                    ($3, 'BaseChild',  'chat', 1, NOW() - INTERVAL '1 hour',  TRUE, $2, 0), \
+                    ($4, 'OldChild',   'chat', 1, NOW() - INTERVAL '5 hours', TRUE, $2, 0)",
+        )
+        .bind(standalone)
+        .bind(parent)
+        .bind(child_in_base)
+        .bind(child_off_page)
+        .execute(&pool)
+        .await
+        .expect("insert mixed threads");
+
+        let base_ids = vec![
+            standalone.to_string(),
+            parent.to_string(),
+            child_in_base.to_string(),
+        ];
+        let mut base = store
+            .get_threads_by_ids(&base_ids)
+            .await
+            .expect("get_threads_by_ids");
+        let dup_parent = base
+            .iter()
+            .find(|t| t.thread_id == parent.to_string())
+            .expect("parent in base")
+            .clone();
+        base.push(dup_parent);
+
+        let (seeds, excludes) = family_seed_and_exclude_ids(base.iter());
+        assert!(
+            !seeds.contains(&standalone.to_string()),
+            "standalone thread must be pruned from recursive CTE seed"
+        );
+        assert!(seeds.contains(&parent.to_string()));
+        assert!(seeds.contains(&child_in_base.to_string()));
+        assert_eq!(
+            excludes.len(),
+            3,
+            "all deduplicated base threads stay excluded"
+        );
+
+        let family = load_family_threads(&store, base.iter())
+            .await
+            .expect("load_family_threads");
+        assert_eq!(family.len(), 1);
+        assert_eq!(family[0].thread_id, child_off_page.to_string());
+
+        teardown_test_db(&db).await;
     }
 }

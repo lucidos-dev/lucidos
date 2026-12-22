@@ -308,6 +308,37 @@ describe('bootSplash controller', () => {
     }
   });
 
+  it.each([false, true])('lifts immediately and exactly once when a fade has started: %s', async (fading) => {
+    vi.useFakeTimers();
+    try {
+      fake = installFakeSplash(true);
+      const c = await freshController();
+      const { prefetchWhenIdle } = await import('./idlePrefetch');
+      const surface = { preload: vi.fn(() => Promise.resolve()) };
+      prefetchWhenIdle(surface);
+      if (fading) c.dismissBootSplash();
+      expect(fake.isRemoved()).toBe(false);
+
+      c.dismissBootSplash({ immediate: true });
+      expect(fake.isRemoved()).toBe(true);
+      expect(fake.hasLeaving()).toBe(fading);
+      expect(document.documentElement.style.transition).toBe('');
+      expect(document.documentElement.style.background).toBe('');
+      vi.advanceTimersByTime(0);
+      expect(surface.preload).toHaveBeenCalledOnce();
+
+      document.documentElement.style.background = 'red';
+      fake.fireAnimationEnd();
+      c.dismissBootSplash({ immediate: true });
+      vi.runAllTimers();
+      expect(document.documentElement.style.background).toBe('red');
+      expect(surface.preload).toHaveBeenCalledOnce();
+    } finally {
+      document.documentElement.style.background = '';
+      vi.useRealTimers();
+    }
+  });
+
   it('dismiss starts the idle prefetch only once the splash is gone', async () => {
     vi.useFakeTimers();
     try {
@@ -1132,6 +1163,7 @@ describe('index.html inline boot splash', () => {
         formed?: boolean;
         refreshed?: boolean;
         base?: string | null;
+        peerClient?: string | null;
         stored?: Map<string, string>;
       } = {},
     ) {
@@ -1179,8 +1211,13 @@ describe('index.html inline boot splash', () => {
         removeItem: (key: string) => stored.delete(key),
       };
       const base = opts.base == null ? null : { getAttribute: () => opts.base };
+      const peerMeta = opts.peerClient ? { getAttribute: () => opts.peerClient } : null;
       new Function('document', 'location', 'sessionStorage', 'var previewStoragePrefix = "";\n' + source)(
-        { querySelector: (sel: string) => (sel === 'base' ? base : null), documentElement },
+        {
+          querySelector: (sel: string) =>
+            sel === 'base' ? base : sel === 'meta[name="lucidos-peer-client"]' ? peerMeta : null,
+          documentElement,
+        },
         { search: parsed.search, hash: parsed.hash },
         sessionStorage,
       );
@@ -1268,6 +1305,40 @@ describe('index.html inline boot splash', () => {
       expect(boot('dev').quiet).toBe(false);
       expect(boot('work').quiet).toBe(true);
       expect(boot('work').quiet).toBe(false);
+    });
+
+    it('quiets a fresh remote workspace switch and clears both quiet keys plus timestamp', () => {
+      for (const peerClient of [null, 'mac-mini']) {
+        const stored = new Map([
+          ['ws:dev@mac-mini:lucidos-splash-quiet', '1'],
+          ['peer:mac-mini:ws:dev@mac-mini:lucidos-splash-quiet', '1'],
+          ['ws:dev@mac-mini:lucidos-splash-quiet-at', String(Date.now() - 2000)],
+        ]);
+        const boot = runQuietBoot('https://host/dev@mac-mini/', {
+          base: '/dev@mac-mini/',
+          peerClient,
+          stored,
+        });
+        expect(boot.quiet, String(peerClient)).toBe(true);
+        expect(boot.leftoverKeys(), String(peerClient)).toEqual([]);
+      }
+    });
+
+    it('ignores an expired or invalid remote quiet flag (>15s) and clears all three keys', () => {
+      for (const rawTs of [String(Date.now() - 20_000), 'not-a-timestamp']) {
+        const stored = new Map([
+          ['ws:dev@mac-mini:lucidos-splash-quiet', '1'],
+          ['peer:mac-mini:ws:dev@mac-mini:lucidos-splash-quiet', '1'],
+          ['ws:dev@mac-mini:lucidos-splash-quiet-at', rawTs],
+        ]);
+        const boot = runQuietBoot('https://host/dev@mac-mini/', {
+          base: '/dev@mac-mini/',
+          peerClient: 'mac-mini',
+          stored,
+        });
+        expect(boot.quiet, rawTs).toBe(false);
+        expect(boot.leftoverKeys(), rawTs).toEqual([]);
+      }
     });
 
     it('consumes the flag even on a URL the deep-link gate would return early on', () => {

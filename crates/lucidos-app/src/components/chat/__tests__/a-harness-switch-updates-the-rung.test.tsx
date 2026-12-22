@@ -18,7 +18,7 @@ const responses: Record<CodingAgent, CodingAgentCommandsResponse> = {
         key: 'model',
         options: [
           { value: 'default', label: 'Default (recommended)', description: '' },
-          { value: 'claude-opus-5-6', label: 'Opus 5.6', description: '', reasoning_efforts: ['medium', 'high'] },
+          { value: 'claude-opus-5-5', label: 'Opus 5.5', description: '', reasoning_efforts: ['medium', 'high'] },
         ],
       }],
     }, {
@@ -34,10 +34,10 @@ const responses: Record<CodingAgent, CodingAgentCommandsResponse> = {
     current_model: null,
     current_reasoning_effort: null,
     has_active_session: false,
-    default_implementer: { model: 'claude-opus-5-6', effort: 'medium' },
+    default_implementer: { model: 'claude-opus-5-5', effort: 'medium' },
     ladder_rungs: [
-      { model: 'claude-opus-5-6', effort: 'medium', label: 'Opus 5.6', estimated: true, intelligence: { multiple: 1, label: '1.0×' } },
-      { model: 'claude-opus-5-6', effort: 'high', label: 'Opus 5.6', estimated: true, intelligence: { multiple: 1.08, label: '1.08×' } },
+      { model: 'claude-opus-5-5', effort: 'medium', label: 'Opus 5.5', estimated: true, intelligence: { multiple: 1, label: '1.0×' } },
+      { model: 'claude-opus-5-5', effort: 'high', label: 'Opus 5.5', estimated: true, intelligence: { multiple: 1.08, label: '1.08×' } },
     ],
   } as unknown as CodingAgentCommandsResponse,
   codex: {
@@ -152,7 +152,11 @@ const { intelligenceLadderVersion } = await import('../../../store/store');
 const { LADDER_PREFS } = await import('../../../store/intelligenceLadderPrefs');
 const codexLadderVersion = LADDER_PREFS.codex.version;
 
-beforeAll(() => controlMenuParts.preload());
+beforeAll(async () => {
+  const { startIdlePrefetch } = await import('../../../utils/idlePrefetch');
+  startIdlePrefetch();
+  await controlMenuParts.preload();
+});
 
 let host: HTMLDivElement;
 
@@ -237,7 +241,7 @@ describe('switching harness in a draft updates the rung', () => {
   it('shows the target agent rung immediately on the first switch without flashing pending', async () => {
     render(<RungControl composeThreadId="d-first" codingAgent="claude-code" />, host);
     await settle();
-    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.6');
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.5');
 
     let resolveFresh: ((value: CodingAgentCommandsResponse) => void) | undefined;
     fetchMock.mockImplementationOnce(() => new Promise((r) => { resolveFresh = r; }));
@@ -269,7 +273,7 @@ describe('switching harness in a draft updates the rung', () => {
 
     render(<RungControl composeThreadId="d-fast-click" codingAgent="claude-code" />, host);
     await settle();
-    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.6');
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.5');
 
     const piCallsBeforeSwitch = fetchMock.mock.calls.filter(([, , a]) => a === 'pi').length;
     expect(piCallsBeforeSwitch).toBe(1);
@@ -299,7 +303,7 @@ describe('switching harness in a draft updates the rung', () => {
       if (threadId === 't-b') return threadBPromise;
       return Promise.resolve({
         ...responses['claude-code'],
-        current_model: 'claude-opus-5-6',
+        current_model: 'claude-opus-5-5',
         current_reasoning_effort: 'high',
         has_active_session: true,
       } as unknown as CodingAgentCommandsResponse);
@@ -307,13 +311,13 @@ describe('switching harness in a draft updates the rung', () => {
 
     render(<RungControl threadId="t-a" codingAgent="claude-code" />, host);
     await settle();
-    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.6');
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.5');
 
     render(<RungControl threadId="t-b" codingAgent="codex" />, host);
 
     const pill = host.querySelector('.rung-pill')!;
     expect(pill.hasAttribute('data-pending')).toBe(true);
-    expect(host.querySelector('.rung-trigger')?.textContent).not.toContain('Opus 5.6');
+    expect(host.querySelector('.rung-trigger')?.textContent).not.toContain('Opus 5.5');
 
     resolveThreadB({
       ...responses.codex,
@@ -330,7 +334,7 @@ describe('switching harness in a draft updates the rung', () => {
     patchComposeSelection('d-repo', { scope: { kind: 'external', repoId: 'repo-a' } });
     render(<RungControl composeThreadId="d-repo" codingAgent="claude-code" />, host);
     await settle();
-    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.6');
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.5');
 
     fetchMock.mockClear();
     patchComposeSelection('d-repo', { scope: { kind: 'external', repoId: 'repo-b' } });
@@ -338,7 +342,7 @@ describe('switching harness in a draft updates the rung', () => {
 
     const pill = host.querySelector('.rung-pill')!;
     expect(pill.hasAttribute('data-pending')).toBe(false);
-    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.6');
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.5');
 
     await settle();
     expect(fetchMock).not.toHaveBeenCalled();
@@ -354,7 +358,7 @@ describe('switching harness in a draft updates the rung', () => {
     render(<RungControl composeThreadId="d1" codingAgent="claude-code" />, host);
     await settle();
 
-    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.6');
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.5');
     expect(host.querySelector('.rung-trigger')?.textContent).not.toContain('Gemini');
     expect(getComposeSelectionOverride('d1').ccModel).toBeNull();
     expect(getComposeSelectionOverride('d1').ccReasoningEffort).toBeNull();
@@ -373,14 +377,14 @@ describe('switching harness in a draft updates the rung', () => {
   it('clears an unsupported reasoning effort on a valid model while preserving the model', async () => {
     patchComposeSelection('d3', {
       codingAgent: 'claude-code',
-      ccModel: 'claude-opus-5-6',
+      ccModel: 'claude-opus-5-5',
       ccReasoningEffort: 'max',
     });
 
     render(<RungControl composeThreadId="d3" codingAgent="claude-code" />, host);
     await settle();
 
-    expect(getComposeSelectionOverride('d3').ccModel).toBe('claude-opus-5-6');
+    expect(getComposeSelectionOverride('d3').ccModel).toBe('claude-opus-5-5');
     expect(getComposeSelectionOverride('d3').ccReasoningEffort).toBeNull();
   });
 
@@ -413,7 +417,7 @@ describe('switching harness in a draft updates the rung', () => {
           key: 'model',
           options: [
             { value: 'default', label: 'Default (recommended)', description: '' },
-            { value: 'claude-opus-5-6', label: 'Opus 5.6', description: '', reasoning_efforts: ['medium', 'high'] },
+            { value: 'claude-opus-5-5', label: 'Opus 5.5', description: '', reasoning_efforts: ['medium', 'high'] },
             { value: 'claude-sonnet-6', label: 'Sonnet 6', description: '', reasoning_efforts: ['medium', 'high'] },
           ],
         }],

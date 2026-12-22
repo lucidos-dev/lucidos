@@ -12,10 +12,9 @@ pub mod service;
 pub mod test_support {
     #[cfg(feature = "test-support")]
     pub use crate::engine::agent_recovery::recovery::{
-        branch_awaits_recovery, branch_proposal_details, review_switch_resume_candidates,
-        review_switch_resume_candidates_sql, settle_orphaned_live_threads,
+        branch_awaits_recovery, branch_proposal_details, coding_agent_switch_resume_candidates,
+        coding_agent_switch_resume_candidates_sql, settle_orphaned_live_threads,
         settle_stranded_trigger_runs, settle_unresumed_switch_threads, switch_was_user_initiated,
-        unengaged_switch_resume_candidates, unengaged_switch_resume_candidates_sql,
         unresumed_switch_threads_sql, BranchProposalDetails,
     };
     #[cfg(feature = "test-support")]

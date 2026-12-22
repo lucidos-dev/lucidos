@@ -394,12 +394,20 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
         mut proposed_change: bool,
         coding_agent: crate::runtime::CodingAgent,
     ) -> Result<ProcessResult, Box<dyn std::error::Error + Send + Sync>> {
-        {
+        let unforwarded_withdraws = {
             let mut guard = self.agent_sessions.lock().await;
+            let withdraws = guard
+                .get(&thread_id)
+                .map(|s| s.unforwarded_withdraws.clone());
             mark_own_entry_exited(&mut guard, thread_id, &external_terminal_emitted);
-        }
+            withdraws
+        };
 
         let cc_orphans = lost_followups_to_orphans(drain_lost_followups(msg_rx));
+        let cc_orphans = match unforwarded_withdraws {
+            Some(withdraws) => withdraws.filter_orphans(cc_orphans).await,
+            None => cc_orphans,
+        };
 
         let safety_net_fired = !emitted_terminal_event;
         let engine_cancelled = agent_cancel.is_cancelled();
@@ -1219,6 +1227,7 @@ mod tests {
                     summary: "git status".into(),
                     auto_resolved: false,
                     grant_offer: None,
+                    judge_failure: None,
                 },
                 meta: EventMeta::NONE,
             })
@@ -1342,6 +1351,7 @@ mod tests {
                     summary: "git status".into(),
                     auto_resolved: false,
                     grant_offer: None,
+                    judge_failure: None,
                 },
                 meta: EventMeta::NONE,
             })
@@ -1441,6 +1451,7 @@ mod tests {
                     summary: "git status".into(),
                     auto_resolved: false,
                     grant_offer: None,
+                    judge_failure: None,
                 },
                 meta: EventMeta::NONE,
             })

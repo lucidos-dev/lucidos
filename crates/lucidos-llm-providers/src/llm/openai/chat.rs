@@ -435,7 +435,7 @@ impl OpenAiProvider {
             // streaming Chat Completions silently drops usage, breaking
             // cross-provider cost analytics.
             "stream_options": { "include_usage": true },
-            "max_completion_tokens": DEFAULT_MAX_COMPLETION_TOKENS,
+            "max_completion_tokens": max_completion_tokens(model),
             "messages": openai_messages,
         });
 
@@ -808,6 +808,17 @@ impl OpenAiProvider {
 const PROVIDER_DETAIL_MAX: usize = 300;
 
 const MAX_STREAMED_TOOL_CALLS: usize = 1024;
+
+/// INVARIANT: A unified-window model spends this budget on thinking and answer
+/// together. A flat 16k cap let Gemini 4 reason it away on Copilot, ending the
+/// turn at `length` with no text. Relays prefix the id (`google/`), so match the
+/// bare name.
+fn max_completion_tokens(model: &str) -> u32 {
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    crate::llm::model_registry::unified_output_limit(bare)
+        .and_then(|limit| u32::try_from(limit).ok())
+        .unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS)
+}
 
 fn is_gemini_model(model: &str) -> bool {
     let bare = model.rsplit('/').next().unwrap_or(model);
@@ -1958,6 +1969,8 @@ mod tests {
             "gpt-5.4",
             "muse-glimmer:30b-mlx",
             "z-ai/glm-5.2",
+            "anthropic/claude-opus-5.6",
+            "anthropic/claude-sonnet-5.6",
         ] {
             for effort in crate::llm::reasoning::EFFORT_LADDER {
                 let body = provider
@@ -1969,6 +1982,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn chat_body_gives_a_unified_window_model_its_whole_output_ceiling() {
+        use crate::llm::model_registry::unified_output_limit;
+        for (model, registry_id) in [
+            ("gemini-4-neon", "gemini-4-neon"),
+            ("gemini-4-argon", "gemini-4-argon"),
+            ("google/gemini-4-hydrogen", "gemini-4-hydrogen"),
+        ] {
+            let body = chat_body(model, &[], None).body;
+            let ceiling = unified_output_limit(registry_id).expect("a unified-window model");
+            assert_eq!(body["max_completion_tokens"], ceiling, "{model}");
+        }
+        let body = chat_body("gpt-4o", &[], None).body;
+        assert_eq!(body["max_completion_tokens"], DEFAULT_MAX_COMPLETION_TOKENS);
     }
 
     #[test]

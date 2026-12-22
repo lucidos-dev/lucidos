@@ -86,6 +86,21 @@ pub enum AnswerKind {
     /// nothing is coming. Here the user did reply, just not to this question,
     /// and the reply drives the very next turn.
     Superseded,
+    /// INVARIANT: A re-check of the parked command settled it, so the engine resolved the
+    /// card. It is never an owner grant, and `judge` names the model that answered.
+    JudgeCleared {
+        judge: String,
+    },
+    /// INVARIANT: A scheduled retry of a trigger run parked because its own model failed.
+    /// The engine resolved the card to try `model` again. It is never an owner answer.
+    ModelRetried {
+        model: String,
+    },
+    /// INVARIANT: The owner's standing grant on another card covers this card's
+    /// command, so the engine resolved it. `by` names that card.
+    GrantCovered {
+        by: crate::engine::thread_events::CoveringGrant,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,11 +131,21 @@ impl AnswerKind {
             }
             Self::Canceled => "canceled".to_string(),
             Self::Superseded => "superseded".to_string(),
+            Self::JudgeCleared { judge } => format!("judge-cleared:{judge}"),
+            Self::ModelRetried { model } => format!("model-retried:{model}"),
+            Self::GrantCovered { by } => format!("grant-covered:{}:{}", by.thread_id, by.card_id),
         }
     }
 
     pub fn is_a_reply(&self) -> bool {
-        !matches!(self, AnswerKind::Canceled | AnswerKind::Superseded)
+        !matches!(
+            self,
+            AnswerKind::Canceled
+                | AnswerKind::Superseded
+                | AnswerKind::JudgeCleared { .. }
+                | AnswerKind::ModelRetried { .. }
+                | AnswerKind::GrantCovered { .. }
+        )
     }
 
     pub fn image_hashes(&self) -> &[String] {
@@ -130,7 +155,10 @@ impl AnswerKind {
             AnswerKind::Selected { .. }
             | AnswerKind::HookInput { .. }
             | AnswerKind::Canceled
-            | AnswerKind::Superseded => &[],
+            | AnswerKind::Superseded
+            | AnswerKind::JudgeCleared { .. }
+            | AnswerKind::ModelRetried { .. }
+            | AnswerKind::GrantCovered { .. } => &[],
         }
     }
 
@@ -160,6 +188,9 @@ impl AnswerKind {
             AnswerKind::HookInput { value, create } => value
                 .clone()
                 .or_else(|| create.then(|| "Create".to_string())),
+            AnswerKind::JudgeCleared { judge } => Some(format!("Checked by {judge}")),
+            AnswerKind::ModelRetried { model } => Some(format!("Tried {model} again")),
+            AnswerKind::GrantCovered { .. } => Some("Allowed by an Always allow".to_string()),
             AnswerKind::Canceled | AnswerKind::Superseded => None,
         }
     }

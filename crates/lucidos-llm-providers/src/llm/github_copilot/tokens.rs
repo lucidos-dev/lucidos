@@ -57,6 +57,95 @@ pub fn derive_api_base_url(copilot_token: &str, enterprise_domain: Option<&str>)
     }
 }
 
+const MAX_REJECTION_BODY_CHARS: usize = 300;
+
+fn extract_sso_url(header: &str) -> Option<&str> {
+    header.split(';').find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        if key.trim().eq_ignore_ascii_case("url") {
+            let url = value.trim();
+            if url.starts_with("https://") || url.starts_with("http://") {
+                return Some(url);
+            }
+        }
+        None
+    })
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn format_copilot_rejection(
+    status: reqwest::StatusCode,
+    sso_header: Option<&str>,
+    body: &str,
+) -> String {
+    let mut parts = Vec::new();
+    let mut detail_url = None;
+    let trimmed_body = body.trim();
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed_body) {
+        let top_message = json
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let details = json.get("error_details");
+        let detail_message = details
+            .and_then(|d| d.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let notification_id = details
+            .and_then(|d| d.get("notification_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        detail_url = details
+            .and_then(|d| d.get("url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .map(str::to_string);
+
+        match (detail_message, top_message) {
+            (Some(detail), Some(top)) if !detail.contains(top) && !top.contains(detail) => {
+                parts.push(format!("{detail} ({top})"));
+            }
+            (Some(detail), _) => parts.push(detail.to_string()),
+            (None, Some(top)) => parts.push(top.to_string()),
+            (None, None) => {}
+        }
+        if let Some(id) = notification_id {
+            parts.push(format!("[{id}]"));
+        }
+    } else if !trimmed_body.is_empty() {
+        parts.push(truncate_chars(trimmed_body, MAX_REJECTION_BODY_CHARS));
+    }
+
+    if let Some(sso) = sso_header.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(url) = extract_sso_url(sso) {
+            parts.push(format!("SAML SSO required: {url}"));
+        } else {
+            parts.push(format!("SAML SSO: {sso}"));
+        }
+    } else if let Some(url) = detail_url {
+        parts.push(url);
+    }
+
+    if parts.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status}: {}", parts.join(" "))
+    }
+}
+
 pub async fn exchange_copilot_token(
     client: &reqwest::Client,
     token_exchange_url: &str,
@@ -80,8 +169,14 @@ pub async fn exchange_copilot_token(
         return Err(CopilotTokenError::Unauthorized(body));
     }
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::NOT_FOUND {
+        let sso_header = resp
+            .headers()
+            .get("x-github-sso")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let body = resp.text().await.unwrap_or_default();
-        return Err(CopilotTokenError::NoCopilotSeat(body));
+        let detail = format_copilot_rejection(status, sso_header.as_deref(), &body);
+        return Err(CopilotTokenError::NoCopilotSeat(detail));
     }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -455,7 +550,13 @@ mod tests {
         let err = exchange_copilot_token(&client, &format!("http://{addr}/no-seat"), "ghu_x", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, CopilotTokenError::NoCopilotSeat(_)), "{err}");
+        match &err {
+            CopilotTokenError::NoCopilotSeat(detail) => {
+                assert!(detail.contains("403 Forbidden"), "{detail}");
+                assert!(detail.contains("no copilot seat"), "{detail}");
+            }
+            other => panic!("expected NoCopilotSeat, got {other:?}"),
+        }
 
         let err = exchange_copilot_token(&client, &format!("http://{addr}/unauth"), "ghu_x", None)
             .await
@@ -463,5 +564,45 @@ mod tests {
         assert!(matches!(err, CopilotTokenError::Unauthorized(_)), "{err}");
 
         server.abort();
+    }
+
+    #[test]
+    fn format_copilot_rejection_surfaces_status_sso_and_error_details() {
+        let sso = format_copilot_rejection(
+            reqwest::StatusCode::FORBIDDEN,
+            Some("required; url=https://github.com/orgs/acme/sso?authorization_request=abc"),
+            r#"{"message":"Resource protected by organization SAML enforcement."}"#,
+        );
+        assert!(sso.contains("403 Forbidden"), "{sso}");
+        assert!(sso.contains("SAML enforcement"), "{sso}");
+        assert!(
+            sso.contains(
+                "SAML SSO required: https://github.com/orgs/acme/sso?authorization_request=abc"
+            ),
+            "{sso}"
+        );
+
+        let detailed = format_copilot_rejection(
+            reqwest::StatusCode::FORBIDDEN,
+            None,
+            r#"{"message":"Forbidden","error_details":{"message":"User does not have Copilot access","notification_id":"no_copilot_access","url":"https://github.com/settings/copilot"}}"#,
+        );
+        assert!(detailed.contains("403 Forbidden"), "{detailed}");
+        assert!(
+            detailed.contains("User does not have Copilot access"),
+            "{detailed}"
+        );
+        assert!(detailed.contains("[no_copilot_access]"), "{detailed}");
+        assert!(
+            detailed.contains("https://github.com/settings/copilot"),
+            "{detailed}"
+        );
+
+        let not_found = format_copilot_rejection(
+            reqwest::StatusCode::NOT_FOUND,
+            None,
+            r#"{"message":"Not Found"}"#,
+        );
+        assert_eq!(not_found, "404 Not Found: Not Found");
     }
 }

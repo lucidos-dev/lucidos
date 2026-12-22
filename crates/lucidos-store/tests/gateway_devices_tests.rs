@@ -2,9 +2,7 @@ mod common;
 
 mod gateway_devices {
     use super::common::{setup_test_db, teardown_test_db};
-    use lucidos_store::gateway_devices::{
-        held_names, import_held, DeviceIdentities, DeviceIdentity, HeldDeviceName,
-    };
+    use lucidos_store::gateway_devices::{held_names, import_held, HeldDeviceName};
     use sqlx::PgPool;
 
     const MOVE_NAMES: &str =
@@ -106,41 +104,5 @@ mod gateway_devices {
         assert_eq!(held_names(&pool).await.unwrap().len(), 1, "nothing is lost");
         pool.close().await;
         teardown_test_db(&db_name).await;
-    }
-
-    #[test]
-    fn only_a_typed_name_that_moved_reads_as_a_rename() {
-        let identity = |id: &str, name: Option<&str>, label: Option<&str>| DeviceIdentity {
-            id: id.into(),
-            name: name.map(str::to_string),
-            label: label.map(str::to_string),
-        };
-        let earlier = DeviceIdentities {
-            devices: vec![
-                identity("a", Some("A"), None),
-                identity("b", None, None),
-                identity("gone", Some("G"), None),
-                identity("relabelled", None, None),
-            ],
-        };
-        let now = DeviceIdentities {
-            devices: vec![
-                identity("a", Some("A"), Some("Safari")),
-                identity("b", Some("B"), None),
-                identity("new", Some("N"), None),
-                identity("paired", None, Some("Chrome")),
-                identity("relabelled", None, Some("Firefox")),
-            ],
-        };
-        let renamed: Vec<String> = now
-            .renamed_since(&earlier)
-            .into_iter()
-            .map(|d| format!("{}={}", d.id, d.name.unwrap_or_default()))
-            .collect();
-        assert_eq!(renamed, vec!["b=B", "gone=", "new=N"]);
-        assert_eq!(
-            now.identified_ids(),
-            vec!["a", "b", "new", "paired", "relabelled"]
-        );
     }
 }

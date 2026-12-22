@@ -145,6 +145,8 @@ pub struct ChangesListQuery {
     pub limit: Option<i64>,
     pub before: Option<f64>,
     pub sub_threads_of: Option<Uuid>,
+    #[serde(default)]
+    pub include_history: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -209,12 +211,13 @@ const BOOTSTRAP_SLICES: &[SliceReader] = &[
     )
     .await),
     slice!("changes_state", |context| {
-        let first_page = ChangesListQuery {
-            limit: Some(changes::CHANGES_DEFAULT_LIMIT),
+        let query = ChangesListQuery {
+            limit: None,
             before: None,
             sub_threads_of: None,
+            include_history: context.query.include_changes_history,
         };
-        SliceResult::of(changes::read_changes(&context.state, &first_page).await).await
+        SliceResult::of(changes::read_changes(&context.state, &query).await).await
     }),
     slice!("engine_version_status", |context| SliceResult::data(
         &history::read_engine_version_status(&context.state).await

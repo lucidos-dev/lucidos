@@ -97,8 +97,8 @@ install_stem_version() {
 }
 
 # install_version_lt <a> <b>: true when release <a> sorts before <b>. Compares
-# the dotted numbers and ignores a pre-release suffix, so 0.70.0-rc.1 is not
-# before 0.70.0. Returns 2 for a part that is not a number.
+# the dotted numbers and ignores a pre-release suffix, so 0.43.76-rc.1 is not
+# before 0.43.76. Returns 2 for a part that is not a number.
 install_version_lt() {
     local a="${1%%-*}" b="${2%%-*}" x y
     while [ -n "$a" ] || [ -n "$b" ]; do

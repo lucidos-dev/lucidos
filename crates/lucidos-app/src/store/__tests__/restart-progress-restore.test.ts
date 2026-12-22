@@ -20,12 +20,9 @@ vi.mock('../actions/thread-loading', () => ({
   clearThreadFetchGuards: vi.fn(),
   markLoadedThreadsStale: vi.fn(),
 }));
-vi.mock('../actions/chat-changes', async () => {
-  const actual = await vi.importActual('../actions/chat-changes') as any;
-  return { ...actual, refreshChangesState: vi.fn() };
-});
-vi.mock('../actions/notifications', () => ({
-  loadUnreadNotifications: vi.fn(),
+vi.mock('../bootstrap', () => ({
+  requestBootstrap: vi.fn().mockResolvedValue(undefined),
+  reportBootstrapError: vi.fn(),
 }));
 
 const { checkConnection } = await import('../actions/connection');

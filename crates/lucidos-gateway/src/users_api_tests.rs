@@ -164,6 +164,7 @@ async fn old_and_dual_pairing_queries_keep_the_selected_user() {
                 body["secret"].as_str().unwrap(),
                 crate::pairing::PairingChannel::Public,
                 Some("Laptop"),
+                None,
             )
             .unwrap();
         assert!(matches!(outcome, crate::server::PairingOutcome::Paired(_)));
@@ -369,6 +370,7 @@ async fn a_pairing_code_names_its_user_and_refuses_a_stranger() {
             &secret,
             crate::pairing::PairingChannel::Public,
             Some("Laptop"),
+            None,
         )
         .unwrap();
     assert_eq!(state.directory().devices_of(&sam).len(), 1);

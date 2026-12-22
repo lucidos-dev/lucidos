@@ -67,15 +67,17 @@ fn an_unsettled_request_renders_its_unreached_stages() {
 #[test]
 fn b_renders_its_own_stages() {
     let mut clock = ReceiveClock::start();
+    clock.kind = Label("events");
     clock.verify = StageMs(Some(Duration::from_millis(1)));
     clock.engine_first_byte = StageMs(Some(Duration::from_millis(250)));
     let text = clock
         .slow_line(Duration::from_millis(250))
         .render(Destination::Maintainer);
     assert!(
-        text.contains("total=250ms verify=1ms contract=- engine_first_byte=250ms"),
+        text.contains("total=250ms verify=1ms contract=- engine_first_byte=250ms kind=events"),
         "{text}"
     );
+    assert!(!text.contains("private"), "{text}");
 }
 
 #[test]

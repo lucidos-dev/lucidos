@@ -267,16 +267,19 @@ Pass `wake_mode` to `run_thread` or `run_coding_agent`, or `--wake-mode` to
 - **A filed report is not lost.** A chat parent reads it as a
   `[CHILD THREAD REPORT FILED]` block on its next turn. A coding-agent parent
   reads it at the front of its next prompt.
-- **An identical integrated report files.** The same hardened head and report
-  content can be filed on a follow-up turn. An explicit wake request and the
+- **An identical integrated report files.** The same checked commit and report
+  content can be filed on a follow-up turn. An explicit decision report and the
   final wake for a batch take precedence.
 - **A coding-agent parent mid-turn reads a report through its own calls.** A
   report that wakes you while your turn runs waits for the turn to end. Most
   `lucidos` calls note it on stderr, `lucidos background-task wait` returns
   early with it, and `lucidos threads child-reports` reads it now. The engine
   retries delivery if the CLI does not acknowledge the report (ADR 0566).
-- **A batch** is every child of yours spawned `wake-when-all-done` and still
-  working. Two finishing at once can both wake you, so expect that.
+- **A batch** counts every child spawned `wake-when-all-done` until it settles.
+  An idle integrated child can still owe a hand-up after its own awaited work.
+  A dropped queued member reports `Canceled before start`; if it is last, its
+  report wakes you to account for the missing work. Concurrent clean finishes
+  settle to one final wake.
 - **The mode lasts the child's life.** A follow-up keeps it. To hear back from
   a `no-wake` child, spawn a new child with `wake`.
 - **A child spawned before wake modes** has none. Its turns end with a *wake
@@ -340,10 +343,10 @@ Archive a child by its id with the `threads` tool's `archive` action (or
 
 ## Moving a child to top level
 
-When you no longer need a child's result, stop waiting for it: the `threads`
-tool's `detach_child` action (or `lucidos threads detach --thread <id>`) moves
-it to top level. The user can move any nested thread with the thread menu's
-**Move to top level**. You can move only your own direct children.
+When you no longer need an independent child's result, use `detach_child` in
+the `threads` tool or run `lucidos threads detach --thread <id>`. You can move
+only your own direct children. The user's thread menu offers **Move to top level**
+for independent children. Integrated sub-threads stay with their parents.
 
 - **It needs no permission.** The child becomes a top-thread, which any
   thread may create (ADR 0475).
@@ -370,8 +373,9 @@ preferred:
   Under `wake`, or as the last of a batch, your terminal re-opens the parent,
   and its follow-up revives you. Under `no-wake` your report is filed for the
   parent's next turn. An independent child can ask the user on its own card.
-  An integrated sub-thread reports its ordinary questions to its parent.
-  A child with no wake mode says its parent must act (`wake_parent` true,
+  An integrated sub-thread in either waking mode reports its ordinary questions
+  early with `lucidos wake-parent yes --decision`. A live event wait still
+  takes precedence. A child with no wake mode says its parent must act (`wake_parent` true,
   or `lucidos wake-parent yes`).
 - *Emit and park.* Emit a domain event naming what you need, arm `await_event`
   for the answer, then end the turn. It is faster (a measured handoff ran in

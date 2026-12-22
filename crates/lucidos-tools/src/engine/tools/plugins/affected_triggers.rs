@@ -179,7 +179,10 @@ mod tests {
     fn tap_target(tap: &Tap) -> (NavigateTarget, Option<String>) {
         match tap {
             Tap::Navigate { to } => (to.target, to.id.clone()),
-            Tap::Modal | Tap::RestoreSnapshot { .. } | Tap::UndoConfigChange { .. } => {
+            Tap::Modal
+            | Tap::RestoreSnapshot { .. }
+            | Tap::UndoConfigChange { .. }
+            | Tap::JudgeGate => {
                 panic!("the notice must navigate")
             }
         }

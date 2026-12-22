@@ -166,6 +166,38 @@ pub enum PickedBy {
 pub struct JudgeFailureInfo {
     pub reason: String,
     pub permanent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<JudgeSuggestion>,
+    /// The tool call the judge failed on. A re-check asks the judge about it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<JudgedCommand>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgedCommand {
+    pub tool_name: String,
+    pub input: serde_json::Value,
+}
+
+/// What one re-check of a parked command found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecheckOutcome {
+    /// The judge let `command` run. The card resolves as a judge clearance, and the
+    /// run resumes holding a once command grant for it.
+    Cleared { judge: String, command: String },
+    /// The judge answered, and the command still needs the owner.
+    Judged { judge: String },
+    /// The judge failed again. The card stays open.
+    StillFailing { reason: String },
+}
+
+/// INVARIANT: The one model a judge-failure notice offers. The provider travels with
+/// it, so the copy names where command text would go and a switch can refuse a stale offer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeSuggestion {
+    pub model: String,
+    pub provider: crate::llm::model_registry::ProviderKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

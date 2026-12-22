@@ -1,107 +1,107 @@
 
-import { useEffect, useState } from 'preact/hooks';
-import { revokePairedDevice, type PairedDevice } from '../../api/client/control';
-import {
-  loadPairedDevices,
-  pairedDevices,
-  type PairedDevicesLoadable,
-} from '../../store/actions/pairedDevices';
-import { pairingSession } from '../../api/client/pairing';
+import { GatewayError, revokePairedDevice, revokePairedDeviceIfStale } from '../../api/client/control';
+import { forgetOldDeviceRecords } from '../../api/client/settings';
+import type { DeviceInfo } from '../../api/types';
+import { loadDevices } from '../../store/actions/devices';
+import { ensureAttestedApprovalKey } from '../../store/approvalKey';
+import { ApprovalAttestationCancelled } from '../../store/approvalPrompt';
+import { countWords } from '../../utils/formatTime';
+import { errorDetail } from '../../utils/errorDetail';
 import { showConfirm, showToast } from '../../store/store';
+import { deviceRowName, newestDeviceObservation } from './deviceSections';
+import { revokeConfirmMessage } from './gatewayDevicePairings';
 
-export function revokeConfirmMessage(device: {
-  label: string;
-  isSelf: boolean;
-  isLast: boolean;
-}): string {
-  const fromTheMachine =
-    'Getting back in starts on the machine itself: open the Lucidos desktop app, '
-    + 'which pairs itself, or run lucidos pair there.';
-  if (device.isSelf && device.isLast) {
-    return (
-      'This is the device you are using, and the only one paired. Revoking it '
-      + 'signs you out with nothing left that can reach this machine.\n\n'
-      + fromTheMachine
-    );
+export type RevokeTarget = { deviceId: string; gateway: string | null };
+
+export function revokeTarget(row: DeviceInfo, servingGateway: string | null, servingManageRefused: boolean): RevokeTarget | undefined {
+  const via = row.revoke_via;
+  if (via?.route === 'caller-home') return { deviceId: via.device_id, gateway: null };
+  if (via?.route === 'this-gateway' && !servingManageRefused) {
+    return { deviceId: via.device_id, gateway: servingGateway };
   }
-  if (device.isSelf) {
-    return (
-      'This is the device you are using. Revoking it signs you out here, and '
-      + 'getting back in takes a new pairing code.\n\n'
-      + 'Your other paired devices keep working.'
-    );
-  }
-  if (device.isLast) {
-    return (
-      `${device.label} is the only paired device. Revoking it leaves this `
-      + 'machine with nothing paired.\n\n'
-      + fromTheMachine
-    );
-  }
-  return `Lucidos will stop answering ${device.label}. You can pair it again whenever you like.`;
 }
 
-export function timeAgo(iso: string, now: number): string {
-  const then = Date.parse(iso);
-  if (Number.isNaN(then)) return '';
-  const days = Math.floor((now - then) / 86_400_000);
-  if (days <= 0) return 'today';
-  if (days === 1) return 'yesterday';
-  if (days < 30) return `${days} days ago`;
-  const months = Math.floor(days / 30);
-  return months === 1 ? 'a month ago' : `${months} months ago`;
-}
-
-export function deviceDetails(
-  device: { paired_at: string; last_seen_at?: string },
-  now: number,
-): string {
-  const paired = timeAgo(device.paired_at, now);
-  const seen = device.last_seen_at ? timeAgo(device.last_seen_at, now) : '';
-  const clauses = [paired && `Paired ${paired}`, seen && `last seen ${seen}`].filter(Boolean);
-  return clauses.join(', ');
-}
-
-export interface PairedDevicesState {
-  paired: PairedDevicesLoadable;
-  selfId: string | null;
-  reload: () => void;
-}
-
-export function usePairedDevices(): PairedDevicesState {
-  const [selfId, setSelfId] = useState<string | null>(null);
-
-  useEffect(() => {
-    void loadPairedDevices();
-    pairingSession()
-      .then((s) => setSelfId(s.device_id ?? null))
-      .catch(() => setSelfId(null));
-  }, []);
-
-  return { paired: pairedDevices.value, selfId, reload: () => void loadPairedDevices() };
-}
-
-export async function revokePaired(
-  device: PairedDevice,
-  state: { name: string; selfId: string | null; count: number; reload: () => void },
+export async function revokeWorkspaceDevice(
+  row: DeviceInfo, target: RevokeTarget, options: { current: boolean; lastPairedHere: boolean; servingGateway: string | null },
 ): Promise<void> {
-  const isSelf = state.selfId !== null && device.id === state.selfId;
-  const confirmed = await showConfirm(
-    revokeConfirmMessage({ label: state.name, isSelf, isLast: state.count === 1 }),
-    'Revoke',
-    { title: 'Revoke this device', variant: 'danger' },
-  );
-  if (!confirmed) return;
-
+  const label = deviceRowName(row);
+  const relayed = row.access?.kind === 'relayed';
+  const message = revokeConfirmMessage({ label, isSelf: options.current, isLast: relayed ? undefined : options.lastPairedHere });
+  const extra = relayed
+    ? `\n\nIts notifications from this workspace stop once ${options.servingGateway ?? 'this gateway'} hears about it.`
+    : '';
+  if (!await showConfirm(message + extra, 'Revoke', { title: 'Revoke this device', variant: 'danger' })) return;
   try {
-    await revokePairedDevice(device.id);
-    if (isSelf) {
+    await revokePairedDevice(target.deviceId, target.gateway);
+    if (options.current) {
       window.location.reload();
       return;
     }
-    showToast(`${state.name} can no longer reach this machine`, 'success');
-    state.reload();
-  } catch (e) {
-    showToast(e instanceof Error ? e.message : 'Could not revoke that device', 'error');
+    showToast(`${label} can no longer reach this workspace`, 'success');
+    await loadDevices();
+  } catch (error) {
+    showToast(`Couldn't revoke ${label}: ${errorDetail(error)}`, 'error');
+  }
+}
+
+export type StaleRevoke = { row: DeviceInfo; target: RevokeTarget };
+
+export async function revokeStaleDevices(targets: readonly StaleRevoke[], servingGateway: string | null): Promise<void> {
+  const count = targets.length;
+  if (!count) return;
+  const label = `Revoke all ${count}`;
+  const names = targets.map(({ row }) => deviceRowName(row)).join(', ');
+  const relayed = targets.some(({ row }) => row.access?.kind === 'relayed');
+  const extra = relayed
+    ? `\n\nNotifications from this workspace to devices paired on another gateway stop once ${servingGateway ?? 'this gateway'} hears about the revoke.`
+    : '';
+  if (!await showConfirm(`Revoke access for these devices?\n\n${names}${extra}`, label, { variant: 'danger' })) return;
+  const failures: string[] = [];
+  for (const { row, target } of targets) {
+    const name = deviceRowName(row);
+    try {
+      await revokePairedDeviceIfStale(target.deviceId, target.gateway);
+    } catch (error) {
+      if (error instanceof GatewayError && error.status === 409 && error.reasonKind === 'device-active') {
+        failures.push(`${name} is active again`);
+      } else if (error instanceof GatewayError && (error.isAbsent || error.status === 405 || error.reasonKind === 'remote-gateway-too-old')) {
+        failures.push(`${name}: ${target.gateway ?? 'this gateway'} needs an update`);
+      } else {
+        failures.push(`${name}: ${errorDetail(error)}`);
+      }
+    }
+  }
+  const revoked = count - failures.length;
+  if (failures.length) showToast(`Revoked ${revoked} of ${count}. Could not revoke ${failures.join('; ')}`, 'error');
+  else showToast(`Revoked ${countWords(revoked, 'device')}`, 'success');
+  await loadDevices();
+}
+
+export async function forgetOldRecords(rows: readonly DeviceInfo[]): Promise<void> {
+  if (rows.length === 0) return;
+  const count = rows.length;
+  const message = `Forget ${countWords(count, 'old record')}? Their push and preferences in this workspace go too.`;
+  if (!await showConfirm(message, 'Forget all', { variant: 'danger' })) return;
+  try {
+    const { deleted } = await forgetOldDeviceRecords(rows.map((row) => row.id), newestDeviceObservation(rows));
+    if (deleted.length < count) {
+      showToast(`Forgot ${deleted.length} of ${count} old records. The rest are no longer old or have changed.`, 'warning');
+    } else {
+      showToast(`Forgot ${countWords(deleted.length, 'old record')}`, 'success');
+    }
+    await loadDevices();
+  } catch (error) {
+    showToast(`Couldn't forget old records: ${errorDetail(error)}`, 'error');
+  }
+}
+
+export async function setupDeviceApproval(): Promise<void> {
+  try {
+    await ensureAttestedApprovalKey(true);
+    await loadDevices();
+  } catch (error) {
+    if (!(error instanceof ApprovalAttestationCancelled)) {
+      showToast(`Couldn't set up device approval: ${errorDetail(error)}`, 'error');
+    }
   }
 }

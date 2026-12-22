@@ -1,16 +1,20 @@
 
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync, watch } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync, watch } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BUILD_ID_ENV, publishedBuildId, restoreLastGoodDist } from './atomic-dist.mjs';
 
 const APP_DIR = dirname(fileURLToPath(import.meta.url));
 export const PROJECT_DIR = resolve(APP_DIR, '../..');
 const DEPS_STATE = resolve(PROJECT_DIR, 'scripts/deps-state.sh');
+const IDENTITY = resolve(PROJECT_DIR, 'scripts/lib/build_watch_identity.sh');
 const STATE_DIR = resolve(APP_DIR, '.build-watch');
 const STATUS_FILE = resolve(STATE_DIR, 'status.json');
 const EXIT_FILE = resolve(STATE_DIR, 'exit.json');
+const FIRST_BUILD_FILE = resolve(STATE_DIR, 'first-build.json');
+const CHILDREN_FILE = resolve(STATE_DIR, 'children');
 const DEBOUNCE_MS = 200;
 const POLL_MS = 10_000;
 const PROBE_TIMEOUT_MS = 5_000;
@@ -29,6 +33,7 @@ export const watchDirs = [
 export const watchFiles = [
   resolve(APP_DIR, 'index.html'),
   resolve(APP_DIR, 'vite.config.ts'),
+  resolve(APP_DIR, 'atomic-dist.mjs'),
   resolve(APP_DIR, 'package.json'),
   resolve(PROJECT_DIR, 'package.json'),
   resolve(PROJECT_DIR, 'package-lock.json'),
@@ -86,18 +91,45 @@ export function firstErrorLine(output) {
   return lines.length ? lines[lines.length - 1].trim() : 'the build failed with no output';
 }
 
-export function buildStatusRecord({ ok, at, error, skippedInstall, chunkBudgets }) {
+export function buildStatusRecord({ ok, at, error, stage, buildId, chunkBudgets }) {
   return {
     ok,
     at,
     error: ok ? null : (error ?? null),
-    skippedInstall: skippedInstall ?? null,
+    stage: ok ? null : (stage ?? 'build'),
+    build_id: buildId ?? null,
     chunkBudgets: chunkBudgets ?? {},
   };
 }
 
-export function buildChildEnv(baseEnv, watcherPid) {
-  return { ...baseEnv, LUCIDOS_ATOMIC_DIST: '1', [DEV_BUILD_WATCH_ENV]: String(watcherPid) };
+export function firstBuildRecord({ pid, ok, at, stage, buildId }) {
+  return { pid, ok, at, stage: ok ? null : (stage ?? 'build'), build_id: buildId ?? null };
+}
+
+export function publishOutcome(exitOk, buildId, published) {
+  if (!exitOk) return 'failed';
+  return published === buildId ? 'ok' : 'unpublished';
+}
+
+export const IGNORED_SIGNALS = ['SIGTERM'];
+export const STOP_SIGNALS = ['SIGUSR2', 'SIGINT', 'SIGHUP'];
+
+export function buildChildOutcome(code, signal) {
+  if (signal) return 'killed';
+  return code === 0 ? 'ok' : 'failed';
+}
+
+export function repeatedFailureAction(failuresInRow) {
+  return failuresInRow === 1 ? 'retry' : 'report';
+}
+
+export function buildChildEnv(baseEnv, watcherPid, buildId) {
+  return {
+    ...baseEnv,
+    LUCIDOS_ATOMIC_DIST: '1',
+    [DEV_BUILD_WATCH_ENV]: String(watcherPid),
+    [BUILD_ID_ENV]: buildId,
+  };
 }
 
 export function budgetFromLine(line) {
@@ -163,7 +195,44 @@ function depsState(arg) {
   }
 }
 
-function ensureDeps() {
+function recordChild(pid) {
+  if (!pid) return;
+  try {
+    const out = spawnSync('bash', [IDENTITY, 'token', String(pid)], {
+      encoding: 'utf8',
+      timeout: PROBE_TIMEOUT_MS,
+    });
+    const token = typeof out.stdout === 'string' ? out.stdout.trim() : '';
+    if (out.status !== 0 || token === '') {
+      log(`could not read the start token of child ${pid}, so a stop cannot reach it`);
+      return;
+    }
+    mkdirSync(STATE_DIR, { recursive: true });
+    const tmp = `${CHILDREN_FILE}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${pid} ${token}\n`);
+    renameSync(tmp, CHILDREN_FILE);
+  } catch (err) {
+    log(`could not record child ${pid}: ${err.message}`);
+  }
+}
+
+function runInstall(root) {
+  return new Promise((settle) => {
+    let installer;
+    try {
+      installer = spawn('npm', ['ci'], { cwd: root, stdio: 'inherit' });
+    } catch (err) {
+      settle({ code: null, signal: null, error: err.message });
+      return;
+    }
+    child = installer;
+    recordChild(installer.pid);
+    installer.once('error', (err) => settle({ code: null, signal: null, error: err.message }));
+    installer.once('exit', (code, signal) => settle({ code, signal, error: null }));
+  });
+}
+
+async function ensureDeps() {
   const want = depsState('fingerprint');
   const stampPath = depsState('stamp-path');
   if (want === null || stampPath === null) return null;
@@ -179,8 +248,11 @@ function ensureDeps() {
   const root = depsState('install-root');
   if (root === null) return null;
   log('dependencies changed, running npm ci');
-  const rc = spawnSync('npm', ['ci'], { cwd: root, stdio: 'inherit' }).status;
-  if (rc !== 0) return `npm ci failed (exit ${rc})`;
+  const { code, signal, error } = await runInstall(root);
+  child = null;
+  if (error) return `could not start npm ci: ${error}`;
+  if (buildChildOutcome(code, signal) === 'killed') return `npm ci was killed by ${signal}`;
+  if (code !== 0) return `npm ci failed (exit ${code})`;
   try {
     writeFileSync(stampPath, `${want}\n`);
   } catch {
@@ -233,13 +305,29 @@ const buildAlerts = createBuildAlerts({
 });
 let budgetsWithin = {};
 
-function recordOutcome(ok, error, skippedInstall, chunkBudgets) {
+let firstBuildRecorded = false;
+
+function recordFirstBuild(ok, stage, buildId, at) {
+  if (firstBuildRecorded) return;
+  firstBuildRecorded = true;
+  try {
+    const tmp = `${FIRST_BUILD_FILE}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(firstBuildRecord({ pid: process.pid, ok, at, stage, buildId }))}\n`);
+    renameSync(tmp, FIRST_BUILD_FILE);
+  } catch (err) {
+    log(`could not record the first build: ${err.message}`);
+  }
+}
+
+function recordOutcome(ok, error, stage, chunkBudgets, buildId) {
+  const at = new Date().toISOString();
   try {
     mkdirSync(STATE_DIR, { recursive: true });
+    recordFirstBuild(ok, stage, buildId, at);
     writeFileSync(
       STATUS_FILE,
       `${JSON.stringify(
-        buildStatusRecord({ ok, at: new Date().toISOString(), error, skippedInstall, chunkBudgets }),
+        buildStatusRecord({ ok, at, error, stage, buildId, chunkBudgets }),
         null,
         2,
       )}\n`,
@@ -279,7 +367,7 @@ function drainPendingBuild() {
   }
 }
 
-export function handleBuildSpawnError(err, skippedInstall, {
+export function handleBuildSpawnError(err, buildId, {
   reset = resetBuild,
   record = recordOutcome,
   drain = drainPendingBuild,
@@ -287,18 +375,37 @@ export function handleBuildSpawnError(err, skippedInstall, {
   reset();
   const error = `could not start vite build: ${err.message}`;
   log(error);
-  record(false, error, skippedInstall, {});
+  record(false, error, 'build', {}, buildId);
   drain();
 }
 
-function runBuild() {
+let installFailures = 0;
+let killedBuilds = 0;
+let buildCount = 0;
+
+async function runBuild() {
   if (building) { pending = true; return; }
   building = true;
+  buildCount += 1;
+  const buildId = `${process.pid}-${buildCount}-${Date.now()}`;
   builtFingerprint = inputsFingerprint();
   eventSinceBuild = false;
+  const installError = await ensureDeps();
+  if (installError) {
+    building = false;
+    installFailures += 1;
+    if (repeatedFailureAction(installFailures) === 'retry') {
+      log(`${installError}; installing again, and no build runs over a half install`);
+      runBuild();
+      return;
+    }
+    log(`${installError} again; no build runs over a half install`);
+    recordOutcome(false, installError, 'install', {}, buildId);
+    drainPendingBuild();
+    return;
+  }
+  installFailures = 0;
   const started = Date.now();
-  const skippedInstall = ensureDeps();
-  if (skippedInstall) log(skippedInstall);
 
   let bin;
   try {
@@ -306,21 +413,22 @@ function runBuild() {
   } catch (err) {
     building = false;
     log(`vite build FAILED: cannot resolve vite (${err.message})`);
-    recordOutcome(false, `cannot resolve vite: ${err.message}`, skippedInstall, {});
+    recordOutcome(false, `cannot resolve vite: ${err.message}`, 'build', {}, buildId);
     return;
   }
 
   try {
     child = spawn(process.execPath, [bin, 'build'], {
       cwd: APP_DIR,
-      env: buildChildEnv(process.env, process.pid),
+      env: buildChildEnv(process.env, process.pid, buildId),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (err) {
-    handleBuildSpawnError(err, skippedInstall);
+    handleBuildSpawnError(err, buildId);
     return;
   }
-  child.once('error', (err) => handleBuildSpawnError(err, skippedInstall));
+  recordChild(child.pid);
+  child.once('error', (err) => handleBuildSpawnError(err, buildId));
   let tail = '';
   let partialLine = '';
   const chunkBudgets = {};
@@ -341,13 +449,34 @@ function runBuild() {
   child.stdout?.on('data', keepStdout);
   child.stderr?.on('data', keep);
 
-  child.on('exit', (code) => {
+  child.on('exit', (code, signal) => {
     resetBuild();
+    const outcome = buildChildOutcome(code, signal);
+    if (outcome === 'killed') {
+      if (restoreLastGoodDist(APP_DIR)) log('restored the last good dist/ from dist.prev');
+      killedBuilds += 1;
+      if (repeatedFailureAction(killedBuilds) === 'retry') {
+        log(`vite build was killed by ${signal}; building again with no source change`);
+        pending = false;
+        runBuild();
+        return;
+      }
+    } else {
+      killedBuilds = 0;
+    }
     measure(partialLine);
     const ms = Date.now() - started;
-    const ok = code === 0;
-    log(`vite build ${ok ? 'ok' : `FAILED (exit ${code})`} in ${ms}ms`);
-    recordOutcome(ok, ok ? null : firstErrorLine(tail), skippedInstall, chunkBudgets);
+    const published = publishOutcome(outcome === 'ok', buildId, publishedBuildId(APP_DIR));
+    const ok = published === 'ok';
+    if (published === 'unpublished') {
+      log(`vite build exited 0 in ${ms}ms but published no dist/ for build ${buildId}`);
+      recordOutcome(false, 'the build published no dist/: its staged output had no index.html', 'publish', chunkBudgets, buildId);
+      drainPendingBuild();
+      return;
+    }
+    const failure = outcome === 'killed' ? `vite build was killed by ${signal} twice in a row` : firstErrorLine(tail);
+    log(`vite build ${ok ? 'ok' : `FAILED (${outcome === 'killed' ? signal : `exit ${code}`})`} in ${ms}ms`);
+    recordOutcome(ok, ok ? null : failure, 'build', chunkBudgets, buildId);
     drainPendingBuild();
   });
 }
@@ -443,13 +572,17 @@ function shutdown(cause, code) {
 const invokedDirectly = process.argv[1]
   && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedDirectly) {
-  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  for (const signal of IGNORED_SIGNALS) {
+    process.on(signal, () => log(`${signal} ignored: the build-watch stops on ${STOP_SIGNALS.join(', ')}`));
+  }
+  for (const signal of STOP_SIGNALS) {
     process.on(signal, () => shutdown(signal, 0));
   }
   process.on('uncaughtException', (err) => {
     console.error(err?.stack ?? String(err));
     shutdown(String(err?.message ?? err), 1);
   });
+  if (restoreLastGoodDist(APP_DIR)) log('restored the last good dist/ from dist.prev');
   runBuild();
   startWatching();
   setInterval(pollInputs, POLL_MS);

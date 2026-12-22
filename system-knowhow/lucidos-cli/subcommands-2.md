@@ -79,6 +79,12 @@ Prints the newest matching lines, oldest first, as `ts pid [source] [label] msg`
 The footer reports unavailable sources, omitted matches, and where retention starts.
 `--json` adds a `sources` status map alongside the timeline and budget fields.
 
+Each log keeps 7 days of lines, up to 256 MB per log. One query reads at most
+32 MB of a log, newest first. When older history goes unread, the footer says
+`cut by the scan budget, covers from <time> for <source>`. `--json` puts the
+same in `partial_sources`. Narrow `--since` and `--until` to reach the older
+lines: a query reads only the parts of a log that overlap its window.
+
 Authorized workspace agents can read the local gateway log on personal and
 team gateways. The current team can read retained gateway records about former
 members. The client source requires the packaged macOS client's own gateway.

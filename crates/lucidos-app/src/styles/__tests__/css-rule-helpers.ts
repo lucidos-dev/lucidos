@@ -66,8 +66,8 @@ export function decl(body: string, prop: string): string | null {
 }
 
 export function focusRingWidthRem(baseCss: string): number {
-  const m = /--focus-ring-width:\s*([\d.]+)rem;/.exec(baseCss);
-  expect(m, '--focus-ring-width is no longer a rem token in base.css').not.toBeNull();
+  const m = /--focus-ring-width:\s*round\(nearest,\s*([\d.]+)rem,\s*1px\);/.exec(baseCss);
+  expect(m, '--focus-ring-width is no longer round(nearest, <rem>, 1px) in base.css').not.toBeNull();
   return parseFloat(m![1]);
 }
 
@@ -140,10 +140,13 @@ function flattenCombinators(selector: string): string {
   return out;
 }
 
-function stripHas(selector: string): string {
+function stripConditions(selector: string): string {
   let out = '';
   for (let i = 0; i < selector.length; i++) {
-    if (!selector.startsWith(':has(', i)) { out += selector[i]; continue; }
+    if (!selector.startsWith(':has(', i) && !selector.startsWith(':not(', i)) {
+      out += selector[i];
+      continue;
+    }
     let depth = 0;
     for (i += 4; i < selector.length; i++) {
       if (selector[i] === '(') depth++;
@@ -157,7 +160,7 @@ export function rulesTargeting(css: string, className: string): CssRule[] {
   const token = new RegExp(`\\.${className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`);
   return cssRules(css).filter(rule =>
     postcss.list.comma(rule.selector).some(one => {
-      const compounds = postcss.list.space(flattenCombinators(stripHas(one)));
+      const compounds = postcss.list.space(flattenCombinators(stripConditions(one)));
       const subject = compounds[compounds.length - 1] ?? '';
       return !subject.includes('::') && token.test(subject);
     }),

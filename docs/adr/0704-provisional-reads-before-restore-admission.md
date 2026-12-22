@@ -27,8 +27,10 @@ Until a document's first admission, a GET for `/api/v1/threads/<uuid>` or
   state. Its only capture-relevant read is a summary's compose fields, and
   `acceptComposeReport` ignores those until admission.
 - Stream frames are dropped until admission, so a provisional read opens an
-  event gap. Admission after one runs the full gap reconcile, which also loads
-  the compose fields it skipped.
+  event gap on that thread. Admission after one discards pre-admission event
+  prefetches and fetches the focused thread's admitted summary to load skipped
+  compose fields. It also refreshes loaded or loading events and syncs pending
+  form requests, avoiding a duplicate full-workspace gap reconcile.
 - Two URL shapes are enough to show a notification's thread, and small enough
   to audit.
 

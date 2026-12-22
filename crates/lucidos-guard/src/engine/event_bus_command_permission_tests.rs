@@ -86,6 +86,7 @@ async fn command_permission_request_waits_then_resolution_clears() {
         thread_id,
         event: ThreadEvent::CommandPermissionResolved {
             standing_deny: None,
+            covered_by: None,
             request_id: "req-1".into(),
             allowed: true,
             reason: None,
@@ -159,6 +160,7 @@ async fn startup_skips_already_resolved_command_permission() {
         thread_id,
         event: ThreadEvent::CommandPermissionResolved {
             standing_deny: None,
+            covered_by: None,
             request_id: "req-done".into(),
             allowed: true,
             reason: None,
@@ -201,6 +203,7 @@ async fn superseded_resolves_pending_command_permission_and_unblocks_waiter() {
             key.clone(),
             PermissionEntry {
                 grant_offer: Default::default(),
+                recheck: None,
                 thread_id,
                 request_id: "req-super".into(),
                 tool_name: "run_bash".into(),

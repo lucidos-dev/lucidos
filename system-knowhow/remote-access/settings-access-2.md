@@ -153,10 +153,11 @@ would).
   user has not turned the grant on. `remote-gateway-too-old` (409) means B
   predates the hop. `remote-refused` (502) means B no longer accepts A.
 - **In the app.** Inside a remote workspace (`/<slug>@<name>/`), **Settings →
-  Devices** and **Settings → Users** show B's lists first, under "On <name>".
-  Below them come the devices that use this workspace and A's own users.
-  A refused grant says how to turn it on, and a B too old for the hop hides
-  the section. On B, turn on **Users & devices** for A under Settings → Access → Paired gateways.
+  Devices** starts on the serving gateway's pill. Its directory shows devices
+  that reach B, including relayed devices. The other pills list their own
+  pairings without workspace push switches. **Settings → Users** on B's pill
+  shows B's users. A refused grant says how to turn it on: on B, enable
+  **Users & devices** for A under Settings → Access → Paired gateways.
 
 #### Control a remote gateway's workspaces
 
@@ -283,7 +284,8 @@ lacks the nudge just follows on its usual interval.
 
 ### What a device is called
 
-Each half carries its own name, and the row prefers the one you can edit.
+A device can have both a pairing label and a name you can edit. The row
+prefers the name.
 
 The pairing screen suggests a name read off the browser, such as `Chrome on
 Mac` or `Safari on iPhone`. The person at the device may overwrite it, and that
@@ -293,20 +295,24 @@ when it prints the code. An unrecognised browser suggests nothing and leaves
 the field blank, which keeps the fallback reachable. With neither, the device
 is listed as "Paired device".
 
-That *pairing label* is fixed: revoke and pair again to change it. The name on
-the **Devices** row is not. Click it and type, and the row shows that from then
-on. The gateway keeps the name, so a rename shows in every workspace on it.
+That *pairing label* is fixed: revoke and pair again to change it. To change
+the name on the **Devices** row, open **⋯ → Rename**. For a device paired with
+the serving gateway, the gateway keeps the name, so a rename shows in every
+workspace on it. The device need not have opened this workspace yet. If you
+opened the workspace through a remote gateway pill, renaming a device paired
+there requires the **Users & devices** grant.
 
 **One rule names a device everywhere.** It is the typed name, else the pairing label.
-Else it is the browser and machine from its user-agent plus the start of its id, as
-in "Chrome on Mac (109371a3)". Failing all three, it is `device-` plus the
-first eight characters of its id. The Devices row, a message's Origin popover,
-an actor chip and the agent's list of your devices all follow it.
+Otherwise the browser and machine description takes a short id, as in
+"Chrome on Mac (109371a3)". With no description, the fallback is `device-`
+plus the short id. The joined directory uses a relayed device's native id
+for that label, not the prefix shared by devices on its home gateway.
 
-The gateway holds every device's typed name and pairing label, and each
-workspace reads them from it. A workspace keeps only its own device state:
-push, presence, subscriptions and preferences. Revoking a device forgets its
-name too.
+The gateway holds the names and pairing labels for its own pairings. A
+workspace also keeps its device state: push, presence, subscriptions and
+preferences, plus names for devices not paired with the serving gateway.
+Revoking a pairing clears its gateway name. A workspace record can remain
+under **Old records** until you forget it.
 
 A message's Origin shows the device's current name, so a rename reaches older
 messages too. The device you read on is marked "(this device)". The whole id

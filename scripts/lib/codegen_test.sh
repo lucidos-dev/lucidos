@@ -44,11 +44,13 @@ codegen_cli_surface() { :; }
 codegen_build_sdk() { echo sdk >> "$TMP/sdk-log"; }
 
 WIRE=crates/lucidos-app/src/generated/thread-event-wire.ts
+ENGINE_OUT=crates/lucidos-app/src/generated/thread-lifecycle.ts
 
 new_repo() { # <dir>
     git init -q -b main "$1"
-    mkdir -p "$1/crates/lucidos-engine/src" "$1/crates/lucidos-app/src" "$1/scripts"
+    mkdir -p "$1/crates/lucidos-engine/src" "$1/crates/lucidos-events/src/engine/thread_events" "$1/crates/lucidos-app/src" "$1/scripts"
     echo 'pub const A: u32 = 1;' > "$1/crates/lucidos-engine/src/lib.rs"
+    echo 'pub struct EventA;' > "$1/crates/lucidos-events/src/engine/thread_events/event.rs"
     echo '# lock' > "$1/Cargo.lock"
     echo 'export {};' > "$1/crates/lucidos-app/src/main.ts"
     mkdir -p "$1/system-knowhow" "$1/scripts/lib"
@@ -58,10 +60,9 @@ new_repo() { # <dir>
     git -C "$1" -c user.email=t@example.com -c user.name=t commit -q -m base
 }
 
-# A stand-in for lucidos-codegen: writes one generated file whose content
-# follows the engine source, and a dep-info file listing <deps>.
+# Stand-ins for lucidos-codegen and sibling lucidos-wire-codegen.
 new_stub_bin() { # <repo> <dep>...
-    local repo=$1 bin=$TMP/stub-codegen
+    local repo=$1 bin=$TMP/stub-codegen wire_bin=$TMP/lucidos-wire-codegen
     shift
     cat > "$bin" <<'STUB'
 #!/bin/bash
@@ -69,7 +70,7 @@ while [ $# -gt 0 ]; do
     case $1 in --out) out=$2; shift 2 ;; --repo-root) root=$2; shift 2 ;; *) exit 2 ;; esac
 done
 mkdir -p "$out/crates/lucidos-app/src/generated"
-cp "$root/crates/lucidos-engine/src/lib.rs" "$out/crates/lucidos-app/src/generated/thread-event-wire.ts"
+cp "$root/crates/lucidos-engine/src/lib.rs" "$out/crates/lucidos-app/src/generated/thread-lifecycle.ts"
 if [ -n "${SURFACE_FIXTURE:-}" ]; then
     mkdir -p "$out/docs/generated"
     cp "$SURFACE_FIXTURE" "$out/docs/generated/agent-surface.json"
@@ -83,6 +84,20 @@ STUB
         printf ' %s' "$@"
         echo
     } > "$bin.d"
+    cat > "$wire_bin" <<'WSTUB'
+#!/bin/bash
+while [ $# -gt 0 ]; do
+    case $1 in --out) out=$2; shift 2 ;; --repo-root) root=$2; shift 2 ;; *) exit 2 ;; esac
+done
+mkdir -p "$out/crates/lucidos-app/src/generated"
+cp "$root/crates/lucidos-events/src/engine/thread_events/event.rs" "$out/crates/lucidos-app/src/generated/thread-event-wire.ts"
+WSTUB
+    chmod +x "$wire_bin"
+    {
+        printf '%s:' "$repo/target/debug/lucidos-wire-codegen"
+        printf ' %s' "$repo/Cargo.lock"
+        echo
+    } > "$wire_bin.d"
     echo "$bin"
 }
 
@@ -128,19 +143,27 @@ rm "$R/packages/lucidos-sdk/src/index.ts"
 echo "render, cache and copy"
 BIN=$(new_stub_bin "$R" "$R/crates/lucidos-engine/src/lib.rs" "$R/Cargo.lock")
 : > "$TMP/sdk-log"
+clean_engine=$(codegen_step_fingerprint "$R" engine)
+clean_wire=$(codegen_step_fingerprint "$R" wire)
 expect_eq "a miss renders and succeeds" "0" "$(codegen_main "$R" --bin "$BIN" 2>/dev/null; echo $?)"
-expect_eq "the rendering reached the tree" "pub const A: u32 = 1;" "$(cat "$R/$WIRE")"
+expect_eq "the rendering reached the tree" "pub const A: u32 = 1;" "$(cat "$R/$ENGINE_OUT")"
+expect_eq "the wire rendering reached the tree" "pub struct EventA;" "$(cat "$R/$WIRE")"
 expect_eq "the SDK built after it" "sdk" "$(cat "$TMP/sdk-log")"
-cached=$(codegen_cached "$R" "$clean")
-expect_eq "the rendering is cached under the fingerprint" "pub const A: u32 = 1;" "$(cat "$cached/$WIRE" 2>/dev/null)"
-touch -t 202001010000 "$R/$WIRE"
-before=$(ls -l -T "$R/$WIRE" 2>/dev/null || stat -c %y "$R/$WIRE")
+cached=$(codegen_step_cached "$R" engine "$clean_engine")
+expect_eq "the rendering is cached under the fingerprint" "pub const A: u32 = 1;" "$(cat "$cached/$ENGINE_OUT" 2>/dev/null)"
+cached_wire=$(codegen_step_cached "$R" wire "$clean_wire")
+expect_eq "the wire rendering is cached under its fingerprint" "pub struct EventA;" "$(cat "$cached_wire/$WIRE" 2>/dev/null)"
+expect_eq "--cache-dir --step wire returns the wire cache dir" "$cached_wire" "$(codegen_main "$R" --cache-dir --step wire)"
+expect_eq "--cache-dir --step engine returns the engine cache dir" "$cached" "$(codegen_main "$R" --cache-dir --step engine)"
+expect_eq "--cache-dir without --step returns the engine cache dir when both are cached" "$cached" "$(codegen_main "$R" --cache-dir)"
+touch -t 202001010000 "$R/$ENGINE_OUT"
+before=$(ls -l -T "$R/$ENGINE_OUT" 2>/dev/null || stat -c %y "$R/$ENGINE_OUT")
 codegen_main "$R" --cached-only 2>/dev/null
-after=$(ls -l -T "$R/$WIRE" 2>/dev/null || stat -c %y "$R/$WIRE")
+after=$(ls -l -T "$R/$ENGINE_OUT" 2>/dev/null || stat -c %y "$R/$ENGINE_OUT")
 expect_eq "a hit leaves an unchanged file's mtime alone" "$before" "$after"
-echo 'stale' > "$R/$WIRE"
+echo 'stale' > "$R/$ENGINE_OUT"
 codegen_main "$R" --cached-only 2>/dev/null
-expect_eq "a hit rewrites a changed file" "pub const A: u32 = 1;" "$(cat "$R/$WIRE")"
+expect_eq "a hit rewrites a changed file" "pub const A: u32 = 1;" "$(cat "$R/$ENGINE_OUT")"
 sed -i.bak 's/Handwritten/Edited prose/' "$R/system-knowhow/sample.md"
 rm "$R/system-knowhow/sample.md.bak"
 prose=$(cat "$R/system-knowhow/sample.md")
@@ -156,29 +179,29 @@ echo "cached-only on a miss"
 echo 'pub const A: u32 = 3;' > "$R/crates/lucidos-engine/src/lib.rs"
 expect_eq "a miss with outputs present keeps them and succeeds" "0" \
     "$(codegen_main "$R" --cached-only 2>/dev/null; echo $?)"
-expect_eq "the kept output is untouched" "pub const A: u32 = 1;" "$(cat "$R/$WIRE")"
-rm "$R/$WIRE"
+expect_eq "the kept output is untouched" "pub const A: u32 = 1;" "$(cat "$R/$ENGINE_OUT")"
+rm "$R/$ENGINE_OUT"
 expect_eq "a miss with no outputs fails" "1" "$(codegen_main "$R" --cached-only 2>/dev/null; echo $?)"
 git -C "$R" reset -q --hard
 
 echo "fill-cache"
-echo 'kept' > "$R/$WIRE"
+echo 'kept' > "$R/$ENGINE_OUT"
 echo 'pub const A: u32 = 7;' > "$R/crates/lucidos-engine/src/lib.rs"
 sleep 1
 touch "$BIN"
 : > "$TMP/sdk-log"
 expect_eq "a miss renders and succeeds" "0" "$(codegen_main "$R" --fill-cache --bin "$BIN" 2>/dev/null; echo $?)"
 expect_eq "the rendering is cached" "pub const A: u32 = 7;" \
-    "$(cat "$(codegen_cached "$R" "$(codegen_fingerprint "$R")")/$WIRE" 2>/dev/null)"
-expect_eq "the checkout keeps its outputs" "kept" "$(cat "$R/$WIRE")"
+    "$(cat "$(codegen_step_cached "$R" engine "$(codegen_step_fingerprint "$R" engine)")/$ENGINE_OUT" 2>/dev/null)"
+expect_eq "the checkout keeps its outputs" "kept" "$(cat "$R/$ENGINE_OUT")"
 expect_eq "no SDK builds" "" "$(cat "$TMP/sdk-log")"
 expect_eq "a hit succeeds" "0" "$(codegen_main "$R" --fill-cache --bin "$BIN" 2>/dev/null; echo $?)"
-expect_eq "and still writes nothing" "kept" "$(cat "$R/$WIRE")"
+expect_eq "and still writes nothing" "kept" "$(cat "$R/$ENGINE_OUT")"
 expect_eq "it needs a binary" "2" "$(codegen_main "$R" --fill-cache 2>/dev/null; echo $?)"
 expect_eq "it never mixes with cached-only" "2" \
     "$(codegen_main "$R" --fill-cache --cached-only --bin "$BIN" 2>/dev/null; echo $?)"
 git -C "$R" reset -q --hard
-rm -f "$R/$WIRE"
+rm -f "$R/$ENGINE_OUT" "$R/$WIRE"
 
 echo "dep-info check"
 printf '%s: %s %s %s %s\n' "$R/target/debug/x" \
@@ -258,13 +281,13 @@ expect_eq "rustc metadata comments are not paths" "Cargo.lock" "$(codegen_repo_i
 echo "a rendering already cached"
 BIN=$(new_stub_bin "$R" "$R/crates/lucidos-engine/src/lib.rs")
 echo 'pub const A: u32 = 6;' > "$R/crates/lucidos-engine/src/lib.rs"
-fp=$(codegen_fingerprint "$R")
-mkdir -p "$(codegen_cache_root "$R")/$fp/crates/lucidos-app/src/generated"
-echo 'theirs' > "$(codegen_cache_root "$R")/$fp/$WIRE"
+fp=$(codegen_step_fingerprint "$R" engine)
+mkdir -p "$(codegen_step_cache_root "$R" engine)/$fp/crates/lucidos-app/src/generated"
+echo 'theirs' > "$(codegen_step_cache_root "$R" engine)/$fp/$ENGINE_OUT"
 codegen_render "$R" "$fp" "$BIN" 2>/dev/null
 expect_eq "a lost race leaves no rendering nested inside the winner" "" \
-    "$(find "$(codegen_cache_root "$R")/$fp" -name '.rendering.*')"
-expect_eq "the rendering already there stays" "theirs" "$(cat "$(codegen_cache_root "$R")/$fp/$WIRE")"
+    "$(find "$(codegen_step_cache_root "$R" engine)/$fp" -name '.rendering.*')"
+expect_eq "the rendering already there stays" "theirs" "$(cat "$(codegen_step_cache_root "$R" engine)/$fp/$ENGINE_OUT")"
 git -C "$R" reset -q --hard
 
 echo "stale bin"
@@ -367,15 +390,55 @@ expect_eq "a crate outside the fingerprint is reported" "crates/lucidos-fresh" \
 # shellcheck disable=SC2031 # the subshells above re-source codegen.sh; the top-level source defines it here
 expect_eq "a covered crate, a vendored one and a registry one are not" "" \
     "$(CODEGEN_INPUT_ROOTS+=(crates/lucidos-fresh); codegen_uncovered_crates_in < "$TMP/metadata.json")"
+# shellcheck disable=SC2031 # subshell intentionally scopes the temporary entry
+expect_eq "a compile-only crate is also covered" "" \
+    "$(CODEGEN_COMPILE_ONLY+=(crates/lucidos-fresh); codegen_uncovered_crates_in < "$TMP/metadata.json")"
 UNCOVERED=$(codegen_uncovered_crates "$SCRIPT_DIR/../..")
 expect_eq "cargo metadata reads the real checkout" 0 "$?"
 expect_eq "every crate the renderers depend on is in CODEGEN_INPUT_ROOTS" "" "$UNCOVERED"
 
+echo "real-roots wire vs engine step isolation"
+REAL_SCRATCH="$TMP/real-roots"
+mkdir -p "$REAL_SCRATCH/crates/lucidos-wire/src" "$REAL_SCRATCH/crates/lucidos-engine-boot/src"
+git -C "$REAL_SCRATCH" init -q
+git -C "$REAL_SCRATCH" config user.email test@example.com
+git -C "$REAL_SCRATCH" config user.name Test
+echo "pub struct Wire;" > "$REAL_SCRATCH/crates/lucidos-wire/src/lib.rs"
+echo "pub struct Engine;" > "$REAL_SCRATCH/crates/lucidos-engine-boot/src/lib.rs"
+git -C "$REAL_SCRATCH" add -A
+git -C "$REAL_SCRATCH" commit -qm init
+REAL_WIRE_BEFORE=$(codegen_step_fingerprint "$REAL_SCRATCH" wire)
+REAL_ENGINE_BEFORE=$(codegen_step_fingerprint "$REAL_SCRATCH" engine)
+echo "pub struct WireV2;" > "$REAL_SCRATCH/crates/lucidos-wire/src/lib.rs"
+REAL_WIRE_AFTER=$(codegen_step_fingerprint "$REAL_SCRATCH" wire)
+REAL_ENGINE_AFTER=$(codegen_step_fingerprint "$REAL_SCRATCH" engine)
+expect_ne "editing crates/lucidos-wire invalidates the wire step" "$REAL_WIRE_BEFORE" "$REAL_WIRE_AFTER"
+expect_eq "editing crates/lucidos-wire keeps the engine step a cache hit" "$REAL_ENGINE_BEFORE" "$REAL_ENGINE_AFTER"
+
+echo "renderer crate coverage on a cold cargo cache"
+# The stub refuses the offline read until a fetch fills the cache.
+cargo() {
+    case "$1" in
+        metadata)
+            [ -e "$TMP/cargo-cache" ] || { echo "error: failed to download" >&2; return 101; }
+            cat "$TMP/metadata.json" ;;
+        fetch) echo fetch >> "$TMP/cargo-fetches"; touch "$TMP/cargo-cache" ;;
+    esac
+}
+expect_eq "a cache miss fetches the lockfile and reads it" "crates/lucidos-fresh" \
+    "$(codegen_uncovered_crates "$TMP" 2> /dev/null)"
+expect_eq "a warm cache reads without fetching" "crates/lucidos-fresh" \
+    "$(codegen_uncovered_crates "$TMP")"
+expect_eq "the lockfile is fetched once" "fetch" "$(cat "$TMP/cargo-fetches")"
+unset -f cargo
+
 echo "prune"
-CACHE=$(codegen_cache_root "$R")
+CACHE=$(codegen_step_cache_root "$R" engine)
+rm -rf "$CACHE"
+mkdir -p "$CACHE"
 for i in $(seq 1 40); do mkdir -p "$CACHE/fp$i"; done
 touch -t 202001010000 "$CACHE/fp1"
-codegen_cached "$R" fp1 > /dev/null
+codegen_step_cached "$R" engine fp1 > /dev/null
 CODEGEN_CACHE_KEEP=5 codegen_prune "$CACHE"
 expect_eq "the cache keeps the newest renderings" "5" "$(find "$CACHE" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
 expect_eq "a cache hit counts as recent" "yes" "$([ -d "$CACHE/fp1" ] && echo yes)"

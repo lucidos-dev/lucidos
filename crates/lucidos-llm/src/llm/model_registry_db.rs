@@ -184,6 +184,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_override_keeps_saved_generation_and_effort_after_reload() {
+        use crate::llm::coding_agent_models::current_builtin;
+        use crate::llm::model_registry::{self, GenerationRule};
+        let (pool, db) = setup_test_db().await;
+        let registry = model_registry::empty();
+        sqlx::raw_sql(r#"UPDATE models SET successor=NULL WHERE id IN ('gemini-3.8-flash','gemini-4-argon');
+          UPDATE models SET default_effort=NULL,routes='[{"provider":"vertex","id":"custom-target"}]' WHERE id='gemini-4-hydrogen';"#).execute(&pool).await.unwrap();
+        reload(&registry, &pool).await;
+        assert_eq!(
+            model_registry::default_effort(&registry, "gemini-4-hydrogen"),
+            None
+        );
+        for id in ["gemini-3.8-flash", "gemini-4-argon"] {
+            let row = model_registry::routing_for(&registry, id).unwrap();
+            assert!(!current_builtin(&row));
+            let saved = model_registry::resolve_generation(
+                &registry,
+                id,
+                GenerationRule::AnyGeneration,
+                |_| true,
+            );
+            assert_eq!(saved.model, id);
+            assert_eq!(
+                model_registry::resolve_route(&registry, &saved.model, None, |_| true)
+                    .unwrap()
+                    .wire_id,
+                id
+            );
+        }
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
     async fn a_failed_reload_keeps_the_last_successful_registry() {
         let (pool, db) = setup_test_db().await;
         let registry = crate::llm::model_registry::empty();

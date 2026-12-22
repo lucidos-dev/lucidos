@@ -26,6 +26,7 @@ function makeThread(id: string, overrides: Partial<ThreadState['meta']> = {}): T
       status: 'idle',
       summaryVersion: 0,
       messageCount: 1,
+      hasResponse: true,
       section: 'archived',
       activeChildrenCount: 0,
       totalChildrenCount: 0,

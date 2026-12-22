@@ -187,6 +187,18 @@ impl SchedulerHost for EngineSchedulerHost {
         lucidos_engine::engine::thread_users::escalate_overdue_gates(&self.engine).await;
     }
 
+    async fn recheck_parked_commands(&self) {
+        if let Some(guard) = self.engine.guard_service() {
+            guard.recheck_parked_commands().await;
+        }
+    }
+
+    async fn recheck_after_judge_change(&self) {
+        if let Some(guard) = self.engine.guard_service() {
+            guard.recheck_after_judge_change().await;
+        }
+    }
+
     async fn audience_of_notification(
         &self,
         tap: &Tap,

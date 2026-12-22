@@ -107,7 +107,7 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
 - `model_claude_code`, `reasoning_claude_code`, `model_codex`,
   `reasoning_codex`, `model_pi`, `reasoning_pi`, `model_copilot`, and
   `reasoning_copilot`: the *default implementer*
-  pairs. Claude Code ships with `claude-opus-5-5`, Codex with `gpt-6.2-sol`,
+  pairs. Claude Code ships with `claude-opus-5-6`, Codex with `gpt-6.2-sol`,
   Pi with `gemini-4-neon`, and Copilot with `fusion`, all at `medium`. Lucidos
   pins the pair at spawn when
   nobody picks one. A model-only pick runs at that model's default effort.

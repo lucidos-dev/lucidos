@@ -419,13 +419,18 @@ fn workspace_gateway() -> (GatewayState, tempfile::TempDir, Seen) {
     let dir = test_engine::scratch();
     let seen: Seen = Arc::default();
     let sink = seen.clone();
-    let app = Router::new().fallback(move |headers: HeaderMap, RawQuery(q): RawQuery| {
-        let sink = sink.clone();
-        async move {
-            sink.lock().unwrap().push((q.unwrap_or_default(), headers));
-            "ok"
-        }
-    });
+    let app = Router::new()
+        .route(
+            "/api/v1/threads/list",
+            get(move |headers: HeaderMap, RawQuery(q): RawQuery| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().unwrap().push((q.unwrap_or_default(), headers));
+                    "ok"
+                }
+            }),
+        )
+        .fallback(|| async { StatusCode::NO_CONTENT });
     state.set_route_for_test("dev", test_engine::serve(&dir, app));
     (state, dir, seen)
 }

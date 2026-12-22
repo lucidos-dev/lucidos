@@ -32,8 +32,23 @@ impl Route {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelDefaults {
+    pub label: String,
+    pub routes: Vec<Route>,
+    pub preferred_provider: Option<String>,
+    pub vision: bool,
+    pub default_effort: Option<String>,
+    pub successor: Option<String>,
+    pub sort_order: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
+    #[serde(skip)]
+    pub builtin_defaults: Option<ModelDefaults>,
+    #[serde(skip)]
+    pub override_revision: Option<String>,
     pub id: String,
     pub label: String,
     pub routes: Vec<Route>,

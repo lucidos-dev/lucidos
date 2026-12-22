@@ -430,7 +430,7 @@ async fn device_session_refuses_a_paired_device_even_after_a_successful_check() 
         .unwrap()
         .secret;
     state
-        .redeem_pairing(&code, crate::pairing::PairingChannel::Public, None)
+        .redeem_pairing(&code, crate::pairing::PairingChannel::Public, None, None)
         .unwrap();
     let paired = state.paired_devices().devices[0].clone();
     let device = paired.id.clone();

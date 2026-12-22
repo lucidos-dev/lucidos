@@ -2,7 +2,7 @@ use git2::Repository;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::core::repository_lock::WorkspaceRepoLock;
 use crate::core::system_widgets::{built_in_widget_prefix, has_built_in_prefix};
@@ -480,6 +480,45 @@ impl AppManager {
         })
     }
 
+    async fn scan_on_blocking_pool<T, E>(
+        self: &Arc<Self>,
+        scan: impl FnOnce(&Self) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<std::io::Error> + Send + 'static,
+    {
+        let manager = Arc::clone(self);
+        tokio::task::spawn_blocking(move || scan(&manager))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
+    pub async fn list_apps_async(self: &Arc<Self>) -> std::io::Result<Vec<App>> {
+        self.scan_on_blocking_pool(Self::list_apps).await
+    }
+
+    pub async fn list_reusable_widgets_async(self: &Arc<Self>) -> std::io::Result<Vec<App>> {
+        self.scan_on_blocking_pool(Self::list_reusable_widgets)
+            .await
+    }
+
+    pub async fn apps_and_reusable_widgets_async(
+        self: &Arc<Self>,
+    ) -> std::io::Result<(Vec<App>, Vec<App>)> {
+        self.scan_on_blocking_pool(Self::apps_and_reusable_widgets)
+            .await
+    }
+
+    pub async fn widgets_owned_by_async(
+        self: &Arc<Self>,
+        thread_ids: &[uuid::Uuid],
+    ) -> std::io::Result<Vec<String>> {
+        let thread_ids = thread_ids.to_vec();
+        self.scan_on_blocking_pool(move |manager| manager.widgets_owned_by(&thread_ids))
+            .await
+    }
+
     pub fn list_apps(&self) -> Result<Vec<App>, std::io::Error> {
         Ok(self.apps_and_reusable_widgets()?.0)
     }
@@ -948,6 +987,14 @@ impl AppManager {
             log_legacy!("[Apps] Removed widgets {:?} in {}", removed, commit);
         }
         Ok((removed, failure))
+    }
+
+    pub async fn read_app_source_async(
+        self: &Arc<Self>,
+        app_id: String,
+    ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error + Send + Sync>> {
+        self.scan_on_blocking_pool(move |manager| manager.read_app_source(&app_id))
+            .await
     }
 
     pub fn read_app_source(
@@ -1978,11 +2025,15 @@ pub mod tests {
     async fn reusable_widgets_are_listed_and_reversible() {
         let bus = crate::test_support::MockEventEmitter::new();
         let tmp = tempfile::tempdir().unwrap();
-        let manager = AppManager::new(tmp.path()).unwrap();
+        let manager = Arc::new(AppManager::new(tmp.path()).unwrap());
         let origin = app_and_widget(&manager, &bus).await;
-        assert!(manager.list_reusable_widgets().unwrap().is_empty());
+        assert!(manager
+            .list_reusable_widgets_async()
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(
-            manager.widgets_owned_by(&[origin]).unwrap(),
+            manager.widgets_owned_by_async(&[origin]).await.unwrap(),
             vec!["fare-grid"]
         );
 
@@ -1990,7 +2041,7 @@ pub mod tests {
             .set_widget_reusable(&bus, "fare-grid", true, None)
             .await
             .unwrap();
-        let reusable = manager.list_reusable_widgets().unwrap();
+        let reusable = manager.list_reusable_widgets_async().await.unwrap();
         assert_eq!(reusable.len(), 1);
         assert_eq!(
             reusable[0].origin_thread(),
@@ -1998,11 +2049,16 @@ pub mod tests {
             "origin stays recorded"
         );
         assert!(
-            manager.widgets_owned_by(&[origin]).unwrap().is_empty(),
+            manager
+                .widgets_owned_by_async(&[origin])
+                .await
+                .unwrap()
+                .is_empty(),
             "a reusable widget belongs to no thread"
         );
         assert!(manager
-            .list_apps()
+            .list_apps_async()
+            .await
             .unwrap()
             .iter()
             .all(|a| a.id != "fare-grid"));
@@ -2012,7 +2068,7 @@ pub mod tests {
             .await
             .unwrap();
         assert_eq!(
-            manager.widgets_owned_by(&[origin]).unwrap(),
+            manager.widgets_owned_by_async(&[origin]).await.unwrap(),
             vec!["fare-grid"]
         );
     }

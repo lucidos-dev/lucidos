@@ -4,6 +4,12 @@ import {
   moveDeviceToGatewayUser, removeGatewayUser, removeGatewayUserEmail, renameGatewayUser,
 } from './control';
 import { mintPairingCode } from './pairing';
+import { ApprovalAttestationCancelled } from '../../store/approvalPrompt';
+
+vi.mock('../../store/approvalKey', async (original) => ({
+  ...(await original<typeof import('../../store/approvalKey')>()),
+  ensureAttestedApprovalKey: async () => { throw new ApprovalAttestationCancelled(); },
+}));
 
 afterEach(() => vi.unstubAllGlobals());
 

@@ -1,5 +1,5 @@
 import { COPILOT_FUSION_MODEL_ID } from '../copilotFusion';
-import { MODELS, REASONING_LEVELS } from '../models';
+import { MODELS, MODELS_WITH_1M_ALIAS, REASONING_LEVELS } from '../models';
 import { chatModels } from '../store';
 import { CODING_AGENT_NAME } from '../../utils/formatChannel';
 import { ENGINE_LABEL, RESPONSE_CANCELED_SUMMARY, continuationStartedSummary, isChildNote, responseAbortedSummary } from './thread-event-types';
@@ -249,15 +249,19 @@ export function sessionCodingAgents(
 
 const STATIC_MODEL_LABELS: Record<string, string> = Object.fromEntries([
   ...MODELS.map(m => [m.value, m.label]),
+  ...MODELS_WITH_1M_ALIAS.map(m => [`${m.value}[1m]`, `${m.label} (1M)`]),
   [COPILOT_FUSION_MODEL_ID, 'Copilot Fusion'],
-  ['claude-opus-4-8@default', 'Opus 4.8'],
-  ['claude-opus-4-8@default[1m]', 'Opus 4.8 (1M)'],
-  ['claude-opus-4-7', 'Opus 4.7'],
-  ['claude-opus-4-7[1m]', 'Opus 4.7 (1M)'],
-  ['claude-sonnet-4-6', 'Sonnet 4.6'],
-  ['claude-sonnet-4-6[1m]', 'Sonnet 4.6 (1M)'],
-  ['claude-opus-4-6', 'Opus 4.6'],
-  ['claude-opus-4-6[1m]', 'Opus 4.6 (1M)'],
+  ...[
+    ['claude-opus-4-8@default', 'Opus 4.8'],
+    ['claude-opus-4-7', 'Opus 4.7'],
+    ['claude-sonnet-4-6', 'Sonnet 4.6'],
+    ['claude-opus-4-6', 'Opus 4.6'],
+    ['claude-opus-4-8', 'Opus 4.8'],
+    ['claude-fable-5', 'Fable 5'],
+    ['claude-opus-5', 'Opus 5'],
+    ['claude-sonnet-5', 'Sonnet 5'],
+    ['claude-opus-5@default', 'Opus 5'],
+  ].flatMap(([id, label]) => [[id, label], [`${id}[1m]`, `${label} (1M)`]]),
   ['claude-opus-4-5@20251101', 'Opus 4.5'],
   ['gpt-5.5', 'GPT-5.5'],
   ['gpt-5.4', 'GPT-5.4'],
@@ -265,17 +269,6 @@ const STATIC_MODEL_LABELS: Record<string, string> = Object.fromEntries([
   ['gpt-5.2-codex', 'GPT-5.2 Codex'],
   ['gpt-5.3-codex-spark', 'Codex Spark'],
   ['claude-opus-4-1', 'Opus 4.1'],
-  ['claude-opus-4-8[1m]', 'Opus 4.8 (1M)'],
-  ['claude-opus-4-8', 'Opus 4.8'],
-  ['claude-fable-5', 'Fable 5'],
-  ['claude-fable-5[1m]', 'Fable 5 (1M)'],
-  ['claude-opus-5', 'Opus 5'],
-  ['claude-opus-5[1m]', 'Opus 5 (1M)'],
-  ['claude-sonnet-5', 'Sonnet 5'],
-  ['claude-sonnet-5[1m]', 'Sonnet 5 (1M)'],
-  ['claude-fable-5-1[1m]', 'Fable 5.1 (1M)'],
-  ['claude-opus-5-5[1m]', 'Opus 5.5 (1M)'],
-  ['claude-sonnet-5-5[1m]', 'Sonnet 5.5 (1M)'],
   ['claude-haiku-4-5', 'Haiku 4.5'],
   ['gemini-3-flash-preview', 'Gemini 3 Flash'],
   ['gemini-3.1-pro-preview', 'Gemini 3.1 Pro'],
@@ -290,8 +283,6 @@ const STATIC_MODEL_LABELS: Record<string, string> = Object.fromEntries([
   ['gpt-5.6-luna', 'GPT-5.6 Luna'],
   ['gpt-5.5-pro', 'GPT-5.5 Pro'],
   ['gpt-5.4-mini', 'GPT-5.4 mini'],
-  ['claude-opus-5@default', 'Opus 5'],
-  ['claude-opus-5@default[1m]', 'Opus 5 (1M)'],
   ['claude-haiku-4-5-20251001', 'Haiku 4.5'],
   ['claude-haiku-4-5@20251001', 'Haiku 4.5'],
   ['opus', 'Opus (latest)'],

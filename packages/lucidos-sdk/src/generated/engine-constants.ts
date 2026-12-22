@@ -109,6 +109,9 @@ export const REPORTS_REQUESTED_REASON = "reports_requested";
 /** `EFFORT_RESTART_REASON` in `engine/agent_recovery/helpers.rs`. */
 export const EFFORT_RESTART_REASON = "effort_restart";
 
+/** `PERMISSION_CARD_ANSWERED_REASON` in `engine/agent_recovery/helpers.rs`. */
+export const PERMISSION_CARD_ANSWERED_REASON = "permission_card_answered";
+
 /** `KEEP_ALIVE_IDLE_REASON` in `engine/thread_events/event_impl.rs`. */
 export const KEEP_ALIVE_IDLE_REASON = "cache_keep_alive";
 

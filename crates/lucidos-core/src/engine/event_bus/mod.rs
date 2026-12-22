@@ -23,6 +23,7 @@ enum ThreadAppendEffect<'a> {
     },
     Mutation(ThreadMutation),
     TriggerWrite(Box<SystemEvent>),
+    QueueDrop(Box<SystemEvent>),
     QuestionOptionEvents(Vec<SystemEvent>),
     /// The domain events an allowing *event hook* returned (ADR 0746).
     HookReturned {
@@ -321,14 +322,26 @@ use parent_wake_hold::ParentWakeHold;
 
 #[doc(hidden)]
 pub mod parent_callback;
-pub use {
-    parent_callback::batch_still_working_sql, parent_callback::ChildSettle,
-    parent_callback::Delivery,
+use parent_callback::FanInLocks;
+pub use parent_callback::{
+    batch_still_working_sql, integrated_awaits_child_report_sql, wait_delivered_report_sql,
+    ChildSettle, Delivery,
 };
 
 #[doc(hidden)]
 pub mod append_horizon;
 const CARD_TOPOLOGY_LOCK: i64 = i64::from_be_bytes(*b"cardtree");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegratedChildMoveRefused;
+
+impl std::fmt::Display for IntegratedChildMoveRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("An integrated sub-thread must stay with its parent.")
+    }
+}
+
+impl std::error::Error for IntegratedChildMoveRefused {}
 
 pub(crate) mod card_slot;
 pub use card_slot::{prompt_resolution_id, CardSlotTaken};
@@ -556,6 +569,8 @@ pub struct EventBus {
     /// Parent wakes queued during boot recovery and teardown. See
     /// [`ParentWakeHold`].
     parent_wake_hold: ParentWakeHold,
+    /// Serialize sibling report selection and settlement after terminal projection.
+    fan_in_locks: FanInLocks,
     /// Rows written without a broadcast. A [`LagReplay`] skips them, because
     /// no live subscriber saw them and none was meant to.
     unbroadcast: UnbroadcastRows,
@@ -636,6 +651,7 @@ impl EventBus {
                 changes_projection,
                 auto_resume_holds: AutoResumeHolds::default(),
                 parent_wake_hold: ParentWakeHold::default(),
+                fan_in_locks: FanInLocks::default(),
                 unbroadcast: UnbroadcastRows::default(),
                 append_tickets: AppendTickets::default(),
                 keep_alive_turns: Default::default(),
@@ -1676,6 +1692,38 @@ impl EventBus {
             .is_some())
     }
 
+    /// INVARIANT: Record a re-check that settled a parked command, and resolve its card as a
+    /// judge clearance, in one commit. An owner answer that landed first refuses it.
+    pub async fn emit_judge_clearance(
+        &self,
+        thread_id: Uuid,
+        rechecked: ThreadEvent,
+        answer: ThreadEvent,
+        meta: EventMeta,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let cleared = matches!(
+            &answer,
+            ThreadEvent::UserQuestionAnswered {
+                answer: AnswerKind::JudgeCleared { .. },
+                ..
+            }
+        );
+        if !cleared || !matches!(rechecked, ThreadEvent::CommandJudgeRechecked { .. }) {
+            return Err("a judge clearance requires its re-check and a cleared answer".into());
+        }
+        Ok(self
+            .append_thread_events_with_question(
+                thread_id,
+                vec![(rechecked, meta.clone()), (answer, meta)],
+                thread_emit_depth(thread_id),
+                current_trigger_id(),
+                None,
+                None,
+            )
+            .await?
+            .is_some())
+    }
+
     pub async fn emit_question_with_permission_grant(
         &self,
         thread_id: Uuid,
@@ -2159,7 +2207,14 @@ impl EventBus {
                 {
                     return Err("question_queued".into());
                 }
-                if matches!(&effect, Some(ThreadAppendEffect::QuestionOptionEvents(_)))
+                let needs_open =
+                    matches!(
+                        answer,
+                        AnswerKind::JudgeCleared { .. }
+                            | AnswerKind::ModelRetried { .. }
+                            | AnswerKind::GrantCovered { .. }
+                    ) || matches!(&effect, Some(ThreadAppendEffect::QuestionOptionEvents(_)));
+                if needs_open
                     && !card_slot::is_open_question(&mut tx, thread_id, tool_use_id).await?
                 {
                     return Err("The question changed or is no longer open.".into());
@@ -2379,7 +2434,9 @@ impl EventBus {
             }
         }
         let mutation = match effect {
-            Some(ThreadAppendEffect::TriggerWrite(event)) => {
+            Some(
+                ThreadAppendEffect::TriggerWrite(event) | ThreadAppendEffect::QueueDrop(event),
+            ) => {
                 system_events.push(*event);
                 None
             }
@@ -2715,8 +2772,8 @@ impl EventBus {
         Ok(())
     }
 
-    /// Lock what a move to top level writes, and report whether `child_id`
-    /// is still `parent_id`'s child. A missing row is no edge.
+    /// Lock the subtree and validate its live move. Projection replay does not
+    /// call this guard, so a move accepted by an older engine still replays.
     ///
     /// The detach rebases `depth` over the child's subtree. So the rows are
     /// locked deepest first, the child last: a descendant's own terminal locks
@@ -2725,15 +2782,15 @@ impl EventBus {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         parent_id: Uuid,
         child_id: Uuid,
-    ) -> Result<bool, sqlx::Error> {
-        let locked: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let locked: Vec<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
             "WITH RECURSIVE subtree AS ( \
                 SELECT $1::uuid AS thread_id \
                 UNION \
                 SELECT c.thread_id FROM thread_summaries c \
                 JOIN subtree s ON c.parent_thread_id = s.thread_id \
              ) \
-             SELECT t.thread_id, t.parent_thread_id FROM thread_summaries t \
+             SELECT t.thread_id, t.parent_thread_id, t.coding_agent_integrated FROM thread_summaries t \
              WHERE t.thread_id IN (SELECT thread_id FROM subtree) \
              ORDER BY t.depth DESC, t.thread_id \
              FOR UPDATE OF t",
@@ -2741,9 +2798,14 @@ impl EventBus {
         .bind(child_id)
         .fetch_all(&mut **tx)
         .await?;
-        Ok(locked
-            .iter()
-            .any(|(id, parent)| *id == child_id && *parent == Some(parent_id)))
+        match locked
+            .into_iter()
+            .find(|(id, parent, _)| *id == child_id && *parent == Some(parent_id))
+        {
+            Some((_, _, true)) => Err(IntegratedChildMoveRefused.into()),
+            Some((_, _, false)) => Ok(true),
+            None => Ok(false),
+        }
     }
 
     /// Apply a contract transition result to the database. Only effect is the

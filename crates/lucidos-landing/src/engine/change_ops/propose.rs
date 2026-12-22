@@ -2,7 +2,9 @@ use super::*;
 use crate::core::changes::ChangeStatus;
 use crate::engine::event_bus::{Asked, EventBus, HookRefusal};
 use crate::engine::git_ops::{branch_head_sha, HardenCertificate, HardenTier};
-use crate::engine::ports::landing::{head_differs_from_last_idle, read_proposal_readiness};
+use crate::engine::ports::landing::{
+    emit_proposal_withheld_at_head, head_differs_from_last_idle, read_proposal_readiness,
+};
 use crate::engine::thread_events::{EventMeta, ThreadEvent, UnproposedReason};
 
 enum Proposal {
@@ -80,13 +82,14 @@ async fn withhold_work(
         }
     };
     if let Some(reason) = reason.filter(|_| !matches!(open, OpenChangeAfterHold::StillCarries(_))) {
-        emit_proposal_withheld(
+        emit_proposal_withheld_at_head(
             bus,
             input.thread_id,
             input.branch_name,
             input.files,
             reason,
             agent_returns,
+            head,
         )
         .await;
     }

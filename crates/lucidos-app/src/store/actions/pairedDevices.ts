@@ -24,7 +24,3 @@ export function pairedRows(paired: PairedDevicesLoadable): PairedDevice[] | null
   if (paired.status !== 'loaded' || paired.data === NO_GATEWAY) return null;
   return paired.data;
 }
-
-export function pairingIsKnown(paired: PairedDevicesLoadable): boolean {
-  return paired.status === 'loaded' && paired.data !== NO_GATEWAY;
-}

@@ -164,6 +164,21 @@ async fn the_hop_is_refused_until_b_grants_it() {
 }
 
 #[tokio::test]
+async fn bulk_revoke_rechecks_the_target_stamp_on_b() {
+    let p = paired().await;
+    grant(&p, true);
+    seed_b_device(&p, "b-laptop");
+    seed_b_device(&p, "b-phone");
+    assert!(p.b.touch_device("b-phone", chrono::Utc::now()));
+    let (active, _) = through_a(&p, "POST", "/devices/b-phone/revoke-if-stale", None).await;
+    assert_eq!(active, StatusCode::CONFLICT);
+    assert!(p.b.device_is_paired("b-phone"));
+    let (stale, _) = through_a(&p, "POST", "/devices/b-laptop/revoke-if-stale", None).await;
+    assert_eq!(stale, StatusCode::NO_CONTENT);
+    assert!(!p.b.device_is_paired("b-laptop"));
+}
+
+#[tokio::test]
 async fn a_device_on_a_revokes_a_device_on_b() {
     let p = paired().await;
     grant(&p, true);

@@ -137,7 +137,7 @@ async fn an_install_without_vertex_runs_and_records_the_model_it_ran() {
     let purpose = ContextPurpose::ConversationSummary;
 
     let call = AuxCall::resolve(&pool, &registry, router.clone(), purpose).await;
-    assert_eq!(call.selection().model, "claude-sonnet-5-5");
+    assert_eq!(call.selection().model, "claude-sonnet-5-6");
     assert_eq!(call.selection().source, ModelSource::Default);
     assert!(call.selection().reachable);
 
@@ -151,13 +151,13 @@ async fn an_install_without_vertex_runs_and_records_the_model_it_ran() {
     assert_eq!(
         router.seen.lock().unwrap().as_slice(),
         [(
-            Some("claude-sonnet-5-5".to_string()),
+            Some("claude-sonnet-5-6".to_string()),
             Some(budget_for(purpose).attempt_timeout)
         )]
     );
     let captures = aux_captures(&pool, thread_id, "conversation_summary").await;
     assert_eq!(captures.len(), 1);
-    assert_eq!(captures[0]["model"], "claude-sonnet-5-5");
+    assert_eq!(captures[0]["model"], "claude-sonnet-5-6");
 
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -246,60 +246,16 @@ async fn a_retired_stored_pick_fails_without_moving() {
     assert_eq!(router.seen.lock().unwrap().len(), 1);
     assert_eq!(
         router.rules.lock().unwrap().as_slice(),
-        [GenerationRule::AnyGeneration]
+        [GenerationRule::NamedOrNewer]
     );
     let notified: i64 =
         sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = 'NotificationCreated'")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(notified, 1);
-    pool.close().await;
-    teardown_test_db(&db_name).await;
-}
-
-#[tokio::test]
-async fn a_judge_on_a_refused_successor_runs_the_earlier_generation() {
-    use crate::llm::routing::lineage_stub::{lineage_registry, lineage_router};
-    let (pool, db_name) = setup_test_db().await;
-    let registry = lineage_registry();
-    crate::core::PreferenceStore::set_row_for_test(&pool, prefs::MODEL_COMMAND_JUDGE.key(), "new")
-        .await
-        .unwrap();
-    let (router, seen) = lineage_router(&["new"]).await;
-    let router: Arc<dyn LlmProvider> = Arc::new(router);
-    let purpose = ContextPurpose::CommandJudge;
-    let bus = MockEventEmitter::with_pool(pool.clone());
-    let judge = || async {
-        let call = AuxCall::resolve(&pool, &registry, router.clone(), purpose)
-            .await
-            .reporting_to(&bus, &pool, &registry, purpose);
-        let capture = crate::engine::AuxCapture::new(&bus, uuid::Uuid::new_v4(), purpose);
-        run_aux_chat(call.provider().as_ref(), None, &capture)
-            .await
-            .expect("the earlier generation answers");
-        (call.selection().clone(), call.running_model().to_string())
-    };
-
-    let (first, first_runs) = judge().await;
-    assert_eq!(first_runs, "new");
     assert_eq!(
-        (first.model.as_str(), first.source),
-        ("new", ModelSource::Preference)
-    );
-    let (second, second_runs) = judge().await;
-    assert_eq!(second_runs, "old", "the compactor's lane follows what runs");
-    assert!(second.reachable);
-    assert_eq!(
-        second.generation,
-        Some(GenerationStep::Predecessor {
-            model: "old".to_string()
-        })
-    );
-    assert_eq!(
-        seen.lock().unwrap().as_slice(),
-        ["new", "old", "old"],
-        "one refusal, then the earlier generation directly"
+        notified, 0,
+        "the judge sends its own judge-failing notification"
     );
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -550,22 +506,31 @@ async fn a_task_tier_binds_only_its_recommended_models() {
     teardown_test_db(&db_name).await;
 }
 
+async fn judge_unresolved(
+    pool: &sqlx::PgPool,
+    registry: &ModelRegistry,
+    router: &dyn crate::llm::LlmProvider,
+) -> Option<String> {
+    let selection = resolve_selection(pool, registry, router, ContextPurpose::CommandJudge).await;
+    unresolved_judge(pool, &selection, registry).await
+}
+
 #[tokio::test]
-async fn a_guarded_turn_refuses_only_without_a_judge_model() {
+async fn the_judge_is_unresolved_only_without_a_judge_model() {
     let (pool, db_name) = setup_test_db().await;
     let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
     let xai = StubRouter::defaulting_to(&[ProviderKind::XAi], "grok-4.6");
-    let refusal = guarded_turn_refusal(&pool, &registry, xai.as_ref(), true)
+    let reason = judge_unresolved(&pool, &registry, xai.as_ref())
         .await
         .expect("no judge model reaches xAI");
     assert!(
-        refusal.contains("Settings → Models → Background tasks → Command judge"),
-        "{refusal}"
+        reason.contains("Settings → Models → Background tasks → Command judge"),
+        "{reason}"
     );
-    assert!(!refusal.contains("grok-4.6"), "{refusal}");
+    assert!(!reason.contains("grok-4.6"), "{reason}");
     let anthropic = StubRouter::holding(&[ProviderKind::Anthropic]);
     assert_eq!(
-        guarded_turn_refusal(&pool, &registry, anthropic.as_ref(), true).await,
+        judge_unresolved(&pool, &registry, anthropic.as_ref()).await,
         None
     );
     pool.close().await;
@@ -591,29 +556,13 @@ async fn a_picked_system_one_judge_resolves_without_a_chat_judge_model() {
     .await;
     let site = JudgmentSite::CommandGuard.preference_key().key();
     seed_preference(&pool, site, "jev").await.unwrap();
-    assert_eq!(
-        guarded_turn_refusal(&pool, &registry, xai.as_ref(), true).await,
-        None
-    );
+    assert_eq!(judge_unresolved(&pool, &registry, xai.as_ref()).await, None);
     pool.close().await;
     teardown_test_db(&db_name).await;
 }
 
 #[tokio::test]
-async fn a_turn_with_the_judge_off_never_refuses() {
-    let (pool, db_name) = setup_test_db().await;
-    let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
-    let xai = StubRouter::defaulting_to(&[ProviderKind::XAi], "grok-4.6");
-    assert_eq!(
-        guarded_turn_refusal(&pool, &registry, xai.as_ref(), false).await,
-        None
-    );
-    pool.close().await;
-    teardown_test_db(&db_name).await;
-}
-
-#[tokio::test]
-async fn an_unserved_judge_pick_refuses_by_name() {
+async fn an_unserved_judge_pick_is_named() {
     let (pool, db_name) = setup_test_db().await;
     let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
     crate::core::PreferenceStore::set_row_for_test(
@@ -624,23 +573,92 @@ async fn an_unserved_judge_pick_refuses_by_name() {
     .await
     .unwrap();
     let anthropic = StubRouter::holding(&[ProviderKind::Anthropic]);
-    let refusal = guarded_turn_refusal(&pool, &registry, anthropic.as_ref(), true)
+    let reason = judge_unresolved(&pool, &registry, anthropic.as_ref())
         .await
         .expect("Anthropic does not serve the pick");
-    assert!(refusal.contains("'gemini-3.1-flash-lite'"), "{refusal}");
+    assert!(reason.contains("'gemini-3.1-flash-lite'"), "{reason}");
     pool.close().await;
     teardown_test_db(&db_name).await;
 }
 
 #[tokio::test]
-async fn a_mock_engine_never_refuses_a_guarded_turn() {
+async fn a_mock_engine_always_resolves_the_judge() {
     let (pool, db_name) = setup_test_db().await;
     let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
     let mock = crate::llm::mock::MockProvider::new(crate::llm::MOCK_MODEL.to_string());
+    assert_eq!(judge_unresolved(&pool, &registry, &mock).await, None);
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_failing_judge_default_is_never_skipped_or_retried_on_another_model() {
+    let (pool, db_name) = setup_test_db().await;
+    let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
+    let purpose = ContextPurpose::CommandJudge;
+    let healthy = StubRouter::holding(&[ProviderKind::Vertex]);
+    let first = AuxCall::resolve(&pool, &registry, healthy, purpose).await;
+    let judge: &'static str = Box::leak(first.selection().model.clone().into_boxed_str());
+    let router = StubRouter::refusing(&[ProviderKind::Vertex], &[judge]);
+    let bus = MockEventEmitter::with_pool(pool.clone());
+    let thread_id = uuid::Uuid::new_v4();
+    for _ in 0..2 {
+        let call = AuxCall::resolve(&pool, &registry, router.clone(), purpose).await;
+        assert_eq!(
+            call.selection().model,
+            judge,
+            "a past refusal moves nothing"
+        );
+        assert_eq!(call.selection().fallback, None);
+        assert_eq!(
+            call.selection().generation_rule,
+            GenerationRule::NamedOrNewer
+        );
+        let capture = crate::engine::AuxCapture::new(&bus, thread_id, purpose);
+        run_aux_chat(call.provider().as_ref(), None, &capture)
+            .await
+            .expect_err("the judge model is not served");
+    }
+    let seen: Vec<_> = router
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect();
+    assert_eq!(seen, vec![Some(judge.to_string()), Some(judge.to_string())]);
+    assert!(router
+        .rules
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|rule| *rule == GenerationRule::NamedOrNewer));
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_stored_judge_pick_never_steps_back_to_a_predecessor() {
+    let (pool, db_name) = setup_test_db().await;
+    let registry: ModelRegistry = Arc::new(RwLock::new(load_from_db(&pool).await));
+    crate::core::PreferenceStore::set_row_for_test(
+        &pool,
+        prefs::MODEL_COMMAND_JUDGE.key(),
+        "claude-haiku-5-5",
+    )
+    .await
+    .unwrap();
+    let router = StubRouter::holding(&[ProviderKind::Anthropic]);
+    let call = AuxCall::resolve(&pool, &registry, router, ContextPurpose::CommandJudge).await;
+    assert_eq!(call.selection().source, ModelSource::Preference);
     assert_eq!(
-        guarded_turn_refusal(&pool, &registry, &mock, true).await,
-        None
+        call.selection().generation_rule,
+        GenerationRule::NamedOrNewer
     );
+    assert!(!matches!(
+        call.selection().generation,
+        Some(GenerationStep::Predecessor { .. })
+    ));
     pool.close().await;
     teardown_test_db(&db_name).await;
 }

@@ -97,7 +97,11 @@ class EventReadTest(unittest.TestCase):
 
 class ControllerTest(unittest.TestCase):
     def setUp(self):
-        self.ops = Mock()
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.state_dir = Path(scratch.name)
+        self.retry_file = self.state_dir / "github-read-failure.json"
+        self.ops = Mock(work_dir=self.state_dir)
         self.ops.branch.return_value = BRANCH
         self.ops.dispatch.return_value = URL
         self.ops.lookup.return_value = URL
@@ -122,6 +126,91 @@ class ControllerTest(unittest.TestCase):
 
     def add(self, *events):
         self.events.extend(events)
+
+    def test_github_failure_streak_alerts_on_third_attempt_and_resets_on_success(self):
+        for operation in ("lookup", "read"):
+            with self.subTest(operation=operation):
+                self.events = [start()] + ([link()] if operation == "read" else [])
+                call = getattr(self.ops, operation)
+                error = OperationError("GitHub temporarily unavailable.")
+                call.side_effect = [error, error, error, error, None, error]
+
+                for count in (1, 2):
+                    with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                        self.fire()
+                    self.assertEqual(stderr.getvalue(), "")
+                    self.assertEqual(json.loads(self.retry_file.read_text()), {
+                        "check_id": CHECK, "operation": operation, "count": count,
+                    })
+
+                for _ in range(2):
+                    with self.assertRaisesRegex(OperationError, "GitHub temporarily unavailable"):
+                        self.fire()
+                self.fire()
+                self.assertFalse(self.retry_file.exists())
+                self.fire()
+                self.assertEqual(json.loads(self.retry_file.read_text())["count"], 1)
+
+    def test_github_failure_streak_belongs_to_the_active_check_and_operation(self):
+        self.add(start())
+        self.ops.lookup.side_effect = OperationError("Lookup failed.")
+        self.fire()
+        self.fire()
+
+        self.events = [start("next")]
+        self.fire()
+        self.assertEqual(json.loads(self.retry_file.read_text()), {
+            "check_id": "next", "operation": "lookup", "count": 1,
+        })
+        self.fire()
+
+        self.add(event("FactoryMainCheckRunLinked", check_id="next", branch=BRANCH, run_url=URL))
+        self.ops.read.side_effect = OperationError("Read failed.")
+        self.fire()
+        self.assertEqual(json.loads(self.retry_file.read_text()), {
+            "check_id": "next", "operation": "read", "count": 1,
+        })
+
+    def test_invalid_retry_state_fails_loudly(self):
+        self.add(start(), link())
+        self.retry_file.write_text("{")
+        self.ops.read.side_effect = OperationError("Read failed.")
+        with self.assertRaisesRegex(OperationError, "GitHub retry state"):
+            self.fire()
+
+    def test_retry_state_write_failure_fails_loudly_and_removes_staging_file(self):
+        self.add(start(), link())
+        self.ops.read.side_effect = OperationError("Read failed.")
+        with patch.object(controller.os, "replace", side_effect=OSError("Disk full.")), \
+                self.assertRaisesRegex(OSError, "Disk full"):
+            self.fire()
+        self.assertEqual(list(self.state_dir.iterdir()), [])
+
+    def test_github_failure_at_deadline_abandons_and_alerts_before_next_dispatch(self):
+        for operation, deadline, summary in (
+            ("lookup", controller.LINK_DEADLINE_SECS, "The run never linked to GitHub."),
+            ("read", controller.SETTLEMENT_DEADLINE_SECS, "GitHub settlement timed out."),
+        ):
+            with self.subTest(operation=operation):
+                self.head = C
+                self.events = [start(), landing(B, C)] + ([link()] if operation == "read" else [])
+                self.ops.cleanup.reset_mock()
+                self.ops.dispatch.reset_mock()
+                getattr(self.ops, operation).side_effect = OperationError("GitHub read failed.")
+                self.fire(age=deadline - 1)
+                self.assertTrue(self.retry_file.exists())
+                with patch("sys.stderr", new_callable=io.StringIO), \
+                        self.assertRaisesRegex(OperationError, "GitHub read failed"):
+                    self.fire(age=deadline)
+                self.assertEqual(self.state().last["reason"], summary)
+                self.assertIsNone(self.state().running)
+                self.ops.cleanup.assert_called_once_with(BRANCH)
+                self.ops.dispatch.assert_not_called()
+                self.assertFalse(self.retry_file.exists())
+                self.fire(age=deadline + 1)
+                self.ops.dispatch.assert_called_once()
+                self.assertEqual(self.state().running["to_sha"], C)
+                self.assertEqual(self.state().running["from_sha"], A if operation == "lookup" else B)
 
     def test_carries_linked_legacy_run_and_red_owner(self):
         self.add(start(factory=False), link(False), failure(False),
@@ -198,10 +287,58 @@ class ControllerTest(unittest.TestCase):
                      lambda tip, sha: commits.index(sha) <= commits.index(tip))
         self.assertEqual(state.queued, {"from_sha": C, "to_sha": D})
 
-    def test_unlinked_legacy_reservation_abandons_and_dispatches_followup(self):
+    def test_unlinked_legacy_reservation_dispatches_only_the_followup_on_next_tick(self):
         self.add(start(factory=False), landing(B, C))
         self.fire()
         self.ops.lookup.assert_not_called()
+        self.ops.dispatch.assert_not_called()
+        self.assertEqual(self.state().queued, {"from_sha": B, "to_sha": C})
+        self.fire()
+        self.ops.dispatch.assert_called_once()
+        self.assertEqual(self.state().running["to_sha"], C)
+
+    def test_unlinked_abandonment_requeues_the_full_range_at_newer_head(self):
+        self.add(start(), landing(B, C),
+                 event("FactoryMainCheckAbandoned", check_id=CHECK))
+        commits = (A, B, C, D)
+        state = fold(self.events, SOURCE, set(commits), D,
+                     lambda tip, sha: commits.index(sha) <= commits.index(tip))
+        self.assertEqual(state.queued, {"from_sha": A, "to_sha": D})
+
+    def test_linked_abandonment_does_not_requeue_same_tip(self):
+        self.head = B
+        self.add(start(), link(), event("FactoryMainCheckAbandoned", check_id=CHECK))
+        self.fire()
+        self.ops.dispatch.assert_not_called()
+        self.assertIn(B, self.state().checked_targets)
+
+    def test_dispatch_failure_waits_for_link_deadline_and_then_a_later_tick(self):
+        self.head = B
+        self.add(landing(A, B))
+        self.ops.dispatch.side_effect = OperationError("dispatch failed")
+        self.ops.lookup.side_effect = OperationError("lookup failed")
+        with self.assertRaisesRegex(OperationError, "dispatch failed"):
+            self.fire()
+        self.fire(age=controller.LINK_DEADLINE_SECS - 1)
+        with self.assertRaisesRegex(OperationError, "lookup failed"):
+            self.fire(age=controller.LINK_DEADLINE_SECS)
+        self.ops.dispatch.assert_called_once()
+        self.assertIsNone(self.state().running)
+        with self.assertRaisesRegex(OperationError, "dispatch failed"):
+            self.fire(age=controller.LINK_DEADLINE_SECS + 1)
+        self.assertEqual(self.ops.dispatch.call_count, 2)
+        self.assertEqual(self.state().running["from_sha"], A)
+        self.assertEqual(self.state().running["to_sha"], B)
+
+    def test_settlement_cleans_up_and_starts_repair_before_later_dispatch(self):
+        self.add(start(), link(), landing(B, C))
+        self.ops.read.return_value = {"verdict": "pass", "flaky": [{"name": "retry"}]}
+        self.fire()
+        self.ops.cleanup.assert_called_once_with(BRANCH)
+        self.ops.spawn.assert_called_once()
+        self.ops.dispatch.assert_not_called()
+        self.ops.repair_started.return_value = True
+        self.fire()
         self.ops.dispatch.assert_called_once()
         self.assertEqual(self.state().running["to_sha"], C)
 
@@ -338,6 +475,8 @@ class ControllerTest(unittest.TestCase):
                       and row["payload"]["check_id"] == "follow-up")
         self.assertEqual(failed["superseded_by_fix"], FIX)
         self.assertNotIn("fix_thread_id", failed)
+        self.assertIsNone(self.state().running)
+        self.fire()
         self.assertEqual(self.state().running["to_sha"], D)
 
     def test_a_repair_reported_late_does_not_supersede_a_check_of_its_landing(self):
@@ -426,7 +565,7 @@ class MainEntryTest(unittest.TestCase):
             raise AssertionError(args)
 
         idle_state = fold([landing(A, B)], SOURCE, {A, B}, B)
-        ops = Mock()
+        ops = Mock(work_dir=self.state_dir)
         ops.snapshot.return_value = idle_state
 
         with patch.dict("os.environ", {"LUCIDOS_WORKSPACE": str(self.root / "ws")}), \
@@ -451,7 +590,7 @@ class MainEntryTest(unittest.TestCase):
             raise AssertionError(args)
 
         events = [start(), link(), landing(B, C)]
-        ops = Mock()
+        ops = Mock(work_dir=self.state_dir)
         ops.read.return_value = {"verdict": "pass"}
         ops.snapshot.side_effect = lambda: fold(events, SOURCE, {A, B, C}, C)
         ops.emit.side_effect = lambda kind, **payload: events.append(event(kind, **payload))

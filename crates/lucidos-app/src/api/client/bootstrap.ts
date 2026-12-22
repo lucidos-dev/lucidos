@@ -5,10 +5,16 @@ import type { listModels } from './models';
 import type { fetchInstalledPlugins, fetchPluginCatalog } from './pluginMarketplaces';
 import type { readerDevices } from './readerDevices';
 import type { releaseNotices } from './releaseNotices';
-import type {
-  getChatLadder, getEmbeddingModelStatus, getLastSuccessfulBackup, getNotifications, getPreferences,
-  listDevices,
+import {
+  toStoreNotificationsResponse,
+  type getChatLadder,
+  type getEmbeddingModelStatus,
+  type getLastSuccessfulBackup,
+  type getNotifications,
+  type getPreferences,
+  type listDevices,
 } from './settings';
+import type { NotificationsResponse } from '../types';
 import type { getSpendCapHolds } from './spendCapHolds';
 import type { getThreadQueue } from './threadQueue';
 import type { fetchFilterFacets } from '../threads';
@@ -65,16 +71,29 @@ export type BootstrapRead =
   | { kind: 'not-modified' }
   | { kind: 'route-missing' };
 
+type BootstrapWireSnapshot = Omit<BootstrapSnapshot, 'unread_notifications'> & {
+  unread_notifications: SliceResult<NotificationsResponse>;
+};
+
 /** Ask for the snapshot, with the ETag of the one already held.
  *
  *  A 404 is an engine older than the route, and the one failure this answers
  *  instead of throwing (docs/temporary-measures.md § Bootstrap 404 fallback). */
 export async function fetchBootstrap(etag: string | null): Promise<BootstrapRead> {
   try {
-    const read = await conditionalJson<BootstrapSnapshot>(`${API}/bootstrap`, etag);
-    return read.modified
-      ? { kind: 'snapshot', snapshot: read.body, etag: read.etag }
-      : { kind: 'not-modified' };
+    const read = await conditionalJson<BootstrapWireSnapshot>(`${API}/bootstrap?include_changes_history=false`, etag);
+    if (!read.modified) return { kind: 'not-modified' };
+    const wire = read.body;
+    const snapshot: BootstrapSnapshot =
+      wire.unread_notifications && 'data' in wire.unread_notifications
+        ? {
+            ...wire,
+            unread_notifications: {
+              data: toStoreNotificationsResponse(wire.unread_notifications.data),
+            },
+          }
+        : (wire as unknown as BootstrapSnapshot);
+    return { kind: 'snapshot', snapshot, etag: read.etag };
   } catch (error) {
     if (error instanceof ApiError && error.httpCode === 404) return { kind: 'route-missing' };
     throw error;

@@ -58,6 +58,12 @@ pub const REPORTS_REQUESTED_MESSAGE: &str = "Reports arrived while this thread w
 
 pub const EFFORT_RESTART_REASON: &str = "effort_restart";
 
+/// INVARIANT: Tag stamped on `ContinuationStarted.reason` when the owner answers
+/// an engine-raised permission card whose `wake_on_grant_answer` flag is set,
+/// starting a follow-up turn. Nothing stopped or restarted; the UI must not
+/// present this turn as an interrupted-reply resume.
+pub const PERMISSION_CARD_ANSWERED_REASON: &str = "permission_card_answered";
+
 pub fn continue_should_open_resume_exchange(reason: Option<&str>) -> bool {
     matches!(
         reason,

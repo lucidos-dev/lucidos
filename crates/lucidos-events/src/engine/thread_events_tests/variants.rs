@@ -509,6 +509,8 @@ fn tool_result_round_trips_success_false() {
 #[test]
 fn child_thread_completed_event_round_trips() {
     let evt = ThreadEvent::ChildThreadCompleted {
+        never_started: false,
+        child_terminal_event_id: None,
         child_thread_id: uuid::Uuid::new_v4(),
         child_thread_title: Some("Nightly Step 1: Build & Test".into()),
         status: ChildCompletionStatus::Success,
@@ -526,6 +528,8 @@ fn child_thread_completed_event_round_trips() {
 #[test]
 fn child_thread_completed_event_type_is_pascal_case_name() {
     let evt = ThreadEvent::ChildThreadCompleted {
+        never_started: false,
+        child_terminal_event_id: None,
         child_thread_id: uuid::Uuid::new_v4(),
         child_thread_title: None,
         status: ChildCompletionStatus::NoChanges,
@@ -541,6 +545,8 @@ fn child_thread_completed_event_type_is_pascal_case_name() {
 #[test]
 fn child_thread_completed_skips_empty_optional_fields() {
     let evt = ThreadEvent::ChildThreadCompleted {
+        never_started: false,
+        child_terminal_event_id: None,
         child_thread_id: uuid::Uuid::new_v4(),
         child_thread_title: None,
         status: ChildCompletionStatus::Failure,
@@ -574,6 +580,8 @@ fn child_completion_status_serializes_snake_case() {
 #[test]
 fn child_thread_completed_indexable_text_returns_summary() {
     let evt = ThreadEvent::ChildThreadCompleted {
+        never_started: false,
+        child_terminal_event_id: None,
         child_thread_id: uuid::Uuid::new_v4(),
         child_thread_title: Some("Title".into()),
         status: ChildCompletionStatus::Success,
@@ -737,6 +745,7 @@ fn is_per_token_streaming_allows_per_action_lifecycle_and_blocking_request_varia
         summary: String::new(),
         auto_resolved: false,
         grant_offer: None,
+        judge_failure: None,
     }
     .is_per_token_streaming());
     assert!(!ThreadEvent::CredentialRequested {

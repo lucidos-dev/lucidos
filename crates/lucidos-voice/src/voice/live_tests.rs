@@ -11,6 +11,7 @@ fn opening() -> SessionOpening {
         transcriber: "gpt-transcribe".to_string(),
         audio: AudioFormat::default(),
         language: None,
+        transcription_prompt: None,
     }
 }
 
@@ -34,13 +35,13 @@ fn talker_streamed(pcm: &[u8]) -> serde_json::Value {
 #[test]
 fn the_call_language_instruction_reaches_the_session() {
     for (preference, expected) in [
-        ("", "last clear language"),
+        ("", "keeps the language already in use"),
         ("Norwegian", "Speak Norwegian."),
         ("Klingon", "Speak Klingon."),
     ] {
         let mut config = opening();
         config.language = crate::voice::SpokenLanguage::resolve(preference);
-        config.instructions = crate::voice::instructions_for(config.language.as_ref(), None);
+        config.instructions = crate::voice::instructions_for(config.language.as_ref(), None, None);
         let frame = session_start("gpt-live-1", &config);
         assert!(frame["session"]["instructions"]
             .as_str()
@@ -652,6 +653,7 @@ fn a_delegation_hands_over_the_callers_words_and_then_asks() {
             VoiceEvent::DelegationRequested {
                 tool_call_id: "item_9tA".to_string(),
                 reason: String::new(),
+                retry_cut_request: None,
                 finalized_timed_caller_turn: false,
             },
         ]
@@ -683,8 +685,7 @@ fn a_delegation_carries_no_reason_of_its_own() {
     }
 }
 
-#[test]
-fn a_delegation_with_no_held_words_still_asks() {
+pub(crate) fn untimed_delegation() -> VoiceEvent {
     let mut turn = TurnState::default();
     let events = frame(
         serde_json::json!({
@@ -694,8 +695,13 @@ fn a_delegation_with_no_held_words_still_asks() {
         &mut turn,
     );
     assert_eq!(events.len(), 1);
+    events.into_iter().next().unwrap()
+}
+
+#[test]
+fn a_delegation_with_no_held_words_still_asks() {
     assert!(matches!(
-        &events[0],
+        untimed_delegation(),
         VoiceEvent::DelegationRequested { tool_call_id, .. } if tool_call_id == "item_9tA"
     ));
 }
@@ -1097,6 +1103,7 @@ fn an_ask_cuts_the_caller_off_where_the_frame_says_it_landed() {
             VoiceEvent::DelegationRequested {
                 tool_call_id: "item_9tA".to_string(),
                 reason: String::new(),
+                retry_cut_request: None,
                 finalized_timed_caller_turn: true,
             },
             VoiceEvent::CallerWordsStillHeld {

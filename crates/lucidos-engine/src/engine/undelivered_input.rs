@@ -1,7 +1,11 @@
 use uuid::Uuid;
 
 use crate::engine::continuation_reason::{
-    OWNER_ALLOWED_START_REASON, USER_CLICKED_CONTINUE_REASON,
+    AUTO_RESUME_AFTER_SWITCH_REASON, OWNER_ALLOWED_START_REASON, USER_CLICKED_CONTINUE_REASON,
+};
+use crate::engine::replay_inputs::rebuilt_inputs;
+use crate::engine::thread_stop::{
+    CHILD_REPORT_OFFERED_SQL, NOT_TAKEN_SQL, OWED_ROW_COLUMNS, UNSETTLED_INPUT_SQL,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +24,19 @@ const SEARCHED_EVENT_TYPES: &[&str] = &[
     "ResponseCanceled",
     "ResponseAborted",
     "CodingAgentInputRead",
+];
+
+const SWITCH_SEARCHED_EVENT_TYPES: &[&str] = &[
+    "MessageReceived",
+    "ChildThreadCompleted",
+    "ResponseFailed",
+    "ResponseGenerated",
+    "ResponseCanceled",
+    "ResponseAborted",
+    "CodingAgentInputRead",
+    "CodingAgentTextStreamed",
+    "CodingAgentThoughtStreamed",
+    "CodingAgentToolCalled",
 ];
 
 const SEARCH_WINDOW: i64 = 100;
@@ -47,6 +64,9 @@ async fn resume_input_before(
     let owed = match continue_reason {
         Some(USER_CLICKED_CONTINUE_REASON) => Owed::FailedStarts,
         Some(OWNER_ALLOWED_START_REASON) => Owed::ParkedStart,
+        Some(AUTO_RESUME_AFTER_SWITCH_REASON) => {
+            return switch_cut_input(pool, thread_id, before).await;
+        }
         _ => return None,
     };
     owed_input(pool, thread_id, owed, before).await
@@ -315,6 +335,73 @@ async fn owed_input(
         Vec::new()
     });
     owed_input_from(&rows, owed)
+}
+
+/// INVARIANT: Unread follow-up inputs cut by a switch before the agent engaged.
+/// Stops at the newest engagement or terminal event so already-read turns keep
+/// the bare switch-resume prompt.
+async fn switch_cut_input(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    before: Option<i64>,
+) -> Option<UndeliveredInput> {
+    let sql = format!(
+        "SELECT {OWED_ROW_COLUMNS} FROM events m \
+          WHERE m.thread_id = $1 AND m.event_type = ANY($2::text[]) \
+            AND ($4::bigint IS NULL OR m.sequence < $4) \
+            AND NOT (m.event_type = 'MessageReceived' AND ( \
+                  NOT ({UNSETTLED_INPUT_SQL}) \
+                  OR EXISTS ( \
+                      SELECT 1 FROM events p \
+                       WHERE p.thread_id = $1 \
+                         AND p.event_type = 'CodingAgentPromptSent' \
+                         AND p.payload->>'input_event_id' = m.id::text) \
+                  OR EXISTS ( \
+                      SELECT 1 FROM events d \
+                       WHERE d.thread_id = $1 \
+                         AND d.event_type = 'CodingAgentInputDiscarded' \
+                         AND d.payload->>'input_event_id' = m.id::text))) \
+            AND NOT (m.event_type = 'ChildThreadCompleted' AND ( \
+                  NOT ({UNSETTLED_INPUT_SQL} AND {NOT_TAKEN_SQL}) \
+                  OR {CHILD_REPORT_OFFERED_SQL} \
+                  OR EXISTS ( \
+                      SELECT 1 FROM events d \
+                       WHERE d.thread_id = $1 \
+                         AND d.event_type = 'CodingAgentInputDiscarded' \
+                         AND d.payload->>'input_event_id' = m.id::text))) \
+          ORDER BY m.sequence DESC LIMIT $3"
+    );
+    let rows: Vec<crate::core::EventRow> = sqlx::query_as(&sql)
+        .bind(thread_id)
+        .bind(SWITCH_SEARCHED_EVENT_TYPES)
+        .bind(SEARCH_WINDOW)
+        .bind(before)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|e| {
+            crate::log_legacy!(
+                "[Recovery] Could not read thread {thread_id} for switch-cut input: {e}"
+            );
+            Vec::new()
+        });
+    let mut collected = Vec::new();
+    for row in rows {
+        match row.event_type.as_str() {
+            "ResponseAborted" if row.payload["cause"].as_str() == Some("engine_shutdown") => {}
+            "MessageReceived" | "ChildThreadCompleted" => collected.push(row),
+            _ => break,
+        }
+    }
+    if collected.is_empty() {
+        return None;
+    }
+    collected.reverse();
+    let rebuilt = rebuilt_inputs(pool, collected).await;
+    joined(
+        rebuilt
+            .iter()
+            .map(|r| (r.row.id, r.text.as_str(), &r.row.payload)),
+    )
 }
 
 #[doc(hidden)]

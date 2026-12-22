@@ -1,5 +1,5 @@
 use axum::extract::{Path, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -13,6 +13,9 @@ use crate::server::GatewayState;
 use lucidos_gateway_base::auth::{self, Authorization};
 use lucidos_gateway_base::error::ApiError;
 use lucidos_gateway_base::registry::SIGIL;
+use lucidos_gateway_stamp::owner_approval::{
+    body_sha256_hex, OwnerApprovalBinding, OwnerApprovalCardKind, PAIRING_MINT_DECISION,
+};
 use lucidos_gateway_tls as tls;
 
 pub fn router() -> Router<GatewayState> {
@@ -34,6 +37,7 @@ pub(crate) fn device_routes() -> Router<GatewayState> {
     Router::new()
         .route("/devices", get(list_devices))
         .route("/devices/:id", axum::routing::delete(revoke_device))
+        .route("/devices/:id/revoke-if-stale", post(revoke_if_stale))
         .merge(crate::device_names_api::routes())
 }
 
@@ -369,6 +373,8 @@ fn refreshed_credential_cookie(
 struct SessionBody {
     paired: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    gateway_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     device_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     device_label: Option<String>,
@@ -384,18 +390,21 @@ async fn session(
         match state.authorize(&headers, auth::CookieForm::of(&headers, &connection)) {
             Authorization::LocalProcess => SessionBody {
                 paired: true,
+                gateway_id: Some(state.gateway_id().to_owned()),
                 device_id: None,
                 device_label: None,
                 local: true,
             },
             Authorization::Device { id, label } => SessionBody {
                 paired: true,
+                gateway_id: None,
                 device_id: Some(id),
                 device_label: Some(label),
                 local: false,
             },
             Authorization::Unauthorized => SessionBody {
                 paired: false,
+                gateway_id: None,
                 device_id: None,
                 device_label: None,
                 local: false,
@@ -406,6 +415,7 @@ async fn session(
 
 #[derive(Deserialize, Default)]
 struct PairingCodeQuery {
+    replaces: Option<String>,
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
@@ -429,9 +439,56 @@ struct PairingCodeBody {
 
 async fn pairing_code(
     State(state): State<GatewayState>,
+    local: Option<axum::Extension<auth::AuthenticatedLocalProcess>>,
     device: Option<axum::Extension<auth::AuthenticatedDevice>>,
+    uri: Uri,
+    headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<PairingCodeQuery>,
 ) -> Result<Json<PairingCodeBody>, ApiError> {
+    let minter = device_pairing_minter(&state, device.as_ref(), &uri, &headers)?;
+    let renewal = if let Some(id) = query.replaces {
+        if local.is_none() || minter != crate::pairing::Minter::LocalProcess {
+            return Err(ApiError::forbidden(
+                "only a local process can renew a pairing",
+            ));
+        }
+        let unknown = || {
+            ApiError::bad_request("the previous device cannot be renewed")
+                .with_reason("replaced_device_unknown")
+        };
+        let token = headers
+            .get("x-lucidos-renewal-token")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(unknown)?;
+        let directory = state.directory();
+        let digest = auth::digest(token);
+        if !directory
+            .renewal_digests
+            .get(&id)
+            .is_some_and(|held| auth::ct_eq(held, &digest))
+            || directory.tombstones.iter().any(|t| t.covers(&id))
+        {
+            return Err(unknown());
+        }
+        let paired = directory
+            .devices
+            .devices
+            .iter()
+            .find(|d| d.id == id)
+            .ok_or_else(unknown)?;
+        let name = directory
+            .device_names
+            .get(&id)
+            .unwrap_or(&paired.label)
+            .clone();
+        Some(crate::pairing::Renewal {
+            device_id: id,
+            digest,
+            name,
+        })
+    } else {
+        None
+    };
     let label = query
         .label
         .as_deref()
@@ -461,7 +518,8 @@ async fn pairing_code(
         .mint_pairing(crate::pairing::PairingIntent {
             label,
             user_id,
-            minter: crate::pairing_requests::minter(device.as_ref()),
+            minter,
+            renewal,
             ..Default::default()
         })
         .map_err(ApiError::internal)?;
@@ -479,6 +537,44 @@ async fn pairing_code(
     }))
 }
 
+/// Who minted a device pairing. Only a paired device's signature, by a live
+/// attested approval key, makes the mint owner-proven (ADR 0883). A stale key
+/// is refused with `approval_attestation_required`, never downgraded.
+fn device_pairing_minter(
+    state: &GatewayState,
+    device: Option<&axum::Extension<auth::AuthenticatedDevice>>,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<crate::pairing::Minter, ApiError> {
+    let Some(axum::Extension(caller)) = device else {
+        return Ok(crate::pairing_requests::minter(device));
+    };
+    let Some(signed) = crate::approval_keys::read_approval_headers(headers)? else {
+        return Ok(crate::pairing_requests::minter(device));
+    };
+    let query_digest = body_sha256_hex(uri.query().unwrap_or("").as_bytes());
+    let binding = OwnerApprovalBinding {
+        card_kind: OwnerApprovalCardKind::PairingMint,
+        thread_id: "",
+        card_or_request_id: &query_digest,
+        decision: PAIRING_MINT_DECISION,
+        persist_scope: "",
+        always_deny: false,
+    };
+    state.approval_keys().verify_approval_signature(
+        &crate::approval_keys::VerifyApprovalInput {
+            device_id: &caller.id,
+            key_id: signed.key_id,
+            nonce: signed.nonce,
+            timestamp: signed.timestamp,
+            signature_b64: signed.signature_b64,
+            binding: &binding,
+            now: chrono::Utc::now().timestamp(),
+        },
+    )?;
+    Ok(crate::pairing::Minter::AttestedDevice)
+}
+
 pub(crate) const PUBLIC_SHORT_CODE_REFUSAL: &str =
     "A typed code works only from another device on this machine's local network or tailnet. \
      Lucidos could not verify this request came from one. \
@@ -493,6 +589,9 @@ struct PairRequest {
     code: String,
     #[serde(default)]
     label: Option<String>,
+    /// The redeeming shell's session approval key. A pairing grant binds to it.
+    #[serde(default)]
+    approval_key: Option<crate::server::ApprovalSetupKey>,
 }
 
 async fn pair(
@@ -505,11 +604,16 @@ async fn pair(
     let channel = crate::pairing::classify(peer.map(|p| p.0), &headers, |local| {
         state.certs().is_tailnet_address(local)
     });
-    let credential = match state
-        .redeem_pairing(&body.code, channel, body.label.as_deref())
+    let paired = match state
+        .redeem_pairing(
+            &body.code,
+            channel,
+            body.label.as_deref(),
+            body.approval_key.as_ref(),
+        )
         .map_err(ApiError::internal)?
     {
-        crate::server::PairingOutcome::Paired(credential) => credential,
+        crate::server::PairingOutcome::Paired(paired) => paired,
         crate::server::PairingOutcome::Rejected => {
             let message = if crate::pairing::valid_pairing_secret(
                 &body.code,
@@ -540,13 +644,18 @@ async fn pair(
         }
     };
     let form = auth::CookieForm::of(&headers, &connection);
+    let mut reply = serde_json::json!({"paired": true, "approval_setup": paired.approval_setup});
+    if let Some(token) = paired.renewal_token {
+        reply["device_id"] = paired.device_id.into();
+        reply["renewal_token"] = token.into();
+    }
     Ok((
         StatusCode::OK,
         [(
             header::SET_COOKIE,
-            auth::credential_cookie(state.device_cookie_name(), &credential, form),
+            auth::credential_cookie(state.device_cookie_name(), &paired.credential, form),
         )],
-        Json(serde_json::json!({ "paired": true })),
+        Json(reply),
     )
         .into_response())
 }
@@ -586,6 +695,21 @@ async fn list_devices(State(state): State<GatewayState>) -> Result<Json<Vec<Devi
             })
             .collect(),
     ))
+}
+
+async fn revoke_if_stale(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    match state.revoke_if_stale(&id).map_err(ApiError::internal)? {
+        Some(true) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Some(false) => Err(ApiError::bad_request("no paired device with that id")),
+        None => Ok((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"reason": "device-active"})),
+        )
+            .into_response()),
+    }
 }
 
 async fn revoke_device(
@@ -1028,6 +1152,30 @@ mod tests {
 
     fn own_device_cookie(state: &GatewayState) -> String {
         format!("{}=cred-abc", state.device_cookie_name())
+    }
+
+    #[tokio::test]
+    async fn a_revoked_device_reopening_lucidos_gets_the_pairing_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_device(dir.path(), None);
+        let own = own_device_cookie(&state);
+        let navigation = [("cookie", own.as_str()), ("sec-fetch-mode", "navigate")];
+        let before = get(&state, "/dev/", &navigation).await;
+        assert_eq!(before.status(), StatusCode::IM_A_TEAPOT);
+
+        assert!(state.revoke_device("device-1").unwrap());
+        for path in ["/dev/", "/dev/threads/example"] {
+            let response = get(&state, path, &navigation).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(crate::server::PAIRING_SHELL_HEADER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{path} must serve the pairing screen to a revoked device"
+            );
+        }
     }
 
     #[tokio::test]

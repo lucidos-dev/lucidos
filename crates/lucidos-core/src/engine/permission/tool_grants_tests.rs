@@ -464,6 +464,7 @@ async fn old_coding_agent_thread_allows_import_as_thread_grants() {
             summary: "Edit a file".into(),
             auto_resolved: false,
             grant_offer: Some(offer),
+            judge_failure: None,
         },
     )
     .await;
@@ -476,6 +477,7 @@ async fn old_coding_agent_thread_allows_import_as_thread_grants() {
             reason: None,
             persist_scope: Some(AllowScope::Session),
             standing_deny: None,
+            covered_by: None,
         },
     )
     .await;
@@ -539,6 +541,7 @@ async fn a_refused_old_thread_grant_never_blocks_the_import() {
                 summary: "Edit a file".into(),
                 auto_resolved: false,
                 grant_offer: Some(offer),
+                judge_failure: None,
             },
         )
         .await;
@@ -551,6 +554,7 @@ async fn a_refused_old_thread_grant_never_blocks_the_import() {
                 reason: None,
                 persist_scope: Some(AllowScope::Session),
                 standing_deny: None,
+                covered_by: None,
             },
         )
         .await;

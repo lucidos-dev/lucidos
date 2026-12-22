@@ -17,6 +17,14 @@ impl ApiError {
         self
     }
 
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub fn is_unchanged(&self) -> bool {
+        self.unchanged
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }

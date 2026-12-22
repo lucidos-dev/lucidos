@@ -5,17 +5,23 @@ use uuid::Uuid;
 use crate::core::grants::GrantFile;
 use crate::core::LaunchSpecExt as _;
 use crate::engine::agent_permission::{DedupKey, PermissionAnswer, PermissionEntry};
+use crate::engine::blocking_guard::run_blocking_guard;
+#[cfg(test)]
+use crate::engine::blocking_guard::{
+    BlockingTestHook, BlockingTestState, RuntimeTimerHandshake, BLOCKING_TEST_STATE,
+};
 use crate::engine::card_queue;
 use crate::engine::command_guard::{
     self, Catastrophe, CommandSite, GuardDecision, JudgeInput, JudgedClassification, RiskLane,
     SideEffectCategory, StaticVerdict, TrustedHeads,
 };
+use crate::engine::command_guard::{BlockedCommand, BlockedGrant};
 use crate::engine::command_judge::JudgeVerdict;
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::git_ops::CheckpointEffects;
 use crate::engine::permission::standing_deny::{self, CommandKind};
 use crate::engine::permission::tool_grants::{self, AnsweredBy};
-use crate::engine::thread_events::permission::JudgeFailureInfo;
+use crate::engine::thread_events::permission::{JudgeFailureInfo, JudgedCommand};
 use crate::engine::thread_events::{AllowScope, GrantOffer, OfferWithheld};
 use crate::engine::thread_events::{EventChannel, EventMeta, MessageOrigin, ThreadEvent};
 use crate::llm::tool_names as tn;
@@ -174,6 +180,90 @@ fn command_is_allowed_with_paths(
     }
 }
 
+/// The chat card's own grant check, kept for a standing grant on another card.
+fn command_recheck(
+    tool_name: &str,
+    command: &str,
+    site: CommandSite<'_>,
+    paths: &command_guard::SecretPaths,
+) -> crate::ports::guard::GrantRecheck {
+    let tool_name = tool_name.to_string();
+    let command = command.to_string();
+    let site = crate::ports::guard::OwnedCommandSite::of(site);
+    let paths = paths.clone();
+    std::sync::Arc::new(move |granted, _| {
+        command_is_allowed_with_paths(&tool_name, &command, site.site(), &paths, |p| {
+            granted.contains(p)
+        })
+    })
+}
+
+fn blocking_guard_refusal(step: &str, err: &tokio::task::JoinError) -> GuardDecision {
+    crate::log_legacy!("[CommandGuard] blocking guard step '{step}' failed: {err}");
+    GuardDecision::Refuse(format!(
+        "Refused by the command guard: safety check failed ({step})."
+    ))
+}
+
+/// INVARIANT: The chat card's own judge call, kept for a judge change. Only a verdict
+/// that lets the command proceed clears the card; any other leaves it with the owner.
+fn chat_judge_recheck(
+    tool_name: &str,
+    input: &Value,
+    thread_id: Uuid,
+    channel: Option<EventChannel>,
+    paths: &command_guard::SecretPaths,
+) -> crate::ports::guard::JudgeRecheck {
+    let tool_name = tool_name.to_string();
+    let input = input.clone();
+    let paths = paths.clone();
+    std::sync::Arc::new(move |host| {
+        let tool_name = tool_name.clone();
+        let input = input.clone();
+        let paths = paths.clone();
+        Box::pin(async move {
+            let verdict = {
+                let tool_name = tool_name.clone();
+                let input = input.clone();
+                let workspace_path = host.workspace_path().to_path_buf();
+                let paths = paths.clone();
+                match run_blocking_guard(move || {
+                    command_guard::static_classify_with_paths(
+                        &tool_name,
+                        &input,
+                        CommandSite::Workspace(&workspace_path),
+                        &TrustedHeads::NONE,
+                        &paths,
+                    )
+                })
+                .await
+                {
+                    Ok(verdict) => verdict,
+                    Err(err) => {
+                        crate::log_legacy!(
+                            "[CommandGuard] blocking guard step 'judge recheck' failed: {err}"
+                        );
+                        return None;
+                    }
+                }
+            };
+            let StaticVerdict::NeedsJudge(judge_input) = verdict else {
+                return None;
+            };
+            let verdict =
+                crate::engine::command_judge::judge_command(host, &judge_input, thread_id).await;
+            if verdict.judge_failure.is_some() {
+                return None;
+            }
+            let proceeds = matches!(
+                action_for_lane(verdict.lane, channel, verdict.category),
+                GuardAction::Proceed
+            );
+            verdict.judged_by.filter(|_| proceeds)
+        })
+    })
+}
+
 #[cfg(test)]
 fn tool_call_reads_secret(tool_name: &str, input: &Value) -> bool {
     command_guard::command_text(tool_name, input)
@@ -270,7 +360,7 @@ fn command_kind(tool_name: &str) -> Option<CommandKind> {
 /// INVARIANT: The refusal a *standing deny* gives this tool call, if one covers it. The
 /// chat and trigger lanes both read it here, after the floor and before any
 /// allow or the judge.
-async fn standing_deny_refusal(
+pub(crate) async fn standing_deny_refusal(
     pool: &sqlx::PgPool,
     tool_name: &str,
     input: &Value,
@@ -340,7 +430,6 @@ fn trigger_block_refusal(
     tool_name: &str,
     input: &Value,
     summary: Option<&str>,
-    has_grant_pattern: bool,
 ) -> String {
     let mut msg = format!(
         "Blocked by the command guard: this trigger is not authorized to perform {reason}, so the \
@@ -350,18 +439,15 @@ fn trigger_block_refusal(
     if let Some(why) = summary.map(str::trim).filter(|s| !s.is_empty()) {
         msg.push_str(&format!("\n\nWhy it was gated: {why}"));
     }
-    let remedy = if !category.is_grantable() {
-        ungrantable_remedy(category)
-    } else if has_grant_pattern {
+    let remedy = if category.is_grantable() {
         TRIGGER_GRANT_REMEDY
     } else {
-        "No permission card was opened because this run could not offer a program grant that \
-         covers the command."
+        ungrantable_remedy(category)
     };
     msg.push_str(&format!("\n\n{remedy}"));
     // INVARIANT: Keep the command in the run transcript and out of the notification.
     if let Some(excerpt) = blocked_command_excerpt(tool_name, input) {
-        let fence = code_fence_for(&excerpt);
+        let fence = crate::engine::thread_events::permission::request::code_fence(&excerpt);
         msg.push_str(&format!(
             "\n\nWhat it tried ({tool_name}):\n{fence}\n{excerpt}\n{fence}"
         ));
@@ -383,11 +469,6 @@ fn ungrantable_remedy(category: SideEffectCategory) -> &'static str {
              instead: `lucidos proxy --url <https-url>`."
         }
     }
-}
-
-fn code_fence_for(excerpt: &str) -> String {
-    let longest_run = excerpt.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    "`".repeat(longest_run.saturating_add(1).max(3))
 }
 
 fn blocked_command_excerpt(tool_name: &str, input: &Value) -> Option<String> {
@@ -495,6 +576,11 @@ pub async fn resolve_command_permission(
     if let Some(scope) = persist_scope {
         record_command_allow_grant(host.event_bus(), &entry, scope, answered_by.clone()).await;
     }
+    let covering = crate::engine::thread_events::CoveringGrant {
+        thread_id: entry.thread_id,
+        card_id: request_id.clone(),
+    };
+    let actor = answered_by.actor.clone();
     emit_command_permission_resolved(
         host.event_bus(),
         entry.thread_id,
@@ -515,7 +601,78 @@ pub async fn resolve_command_permission(
             "The command was denied. Could not save the standing deny: {error}"
         ));
     }
+    if persist_scope.is_some_and(AllowScope::is_standing) {
+        crate::engine::covered_gates::resolve_covered_gates(host, covering, actor).await;
+    }
     Ok(true)
+}
+
+/// INVARIANT: Allow one waiting chat card that another card's standing grant covers.
+/// A standing deny that now matches leaves the card open for the owner.
+pub(crate) async fn allow_covered_command_card(
+    host: &dyn GuardHost,
+    request_id: &str,
+    by: &crate::engine::thread_events::CoveringGrant,
+    actor: Option<MessageOrigin>,
+) {
+    let reason = crate::ports::guard::COVERED_ALLOW_REASON.to_string();
+    allow_waiting_command_card(host, request_id, reason, Some(by.clone()), actor).await;
+}
+
+/// INVARIANT: Resolve a chat card the new judge cleared. A judge clearance, never an
+/// owner grant: no actor, no scope.
+pub(crate) async fn clear_judged_command_card(host: &dyn GuardHost, request_id: &str, judge: &str) {
+    let reason = crate::ports::guard::judge_cleared_reason(judge);
+    allow_waiting_command_card(host, request_id, reason, None, None).await;
+}
+
+async fn allow_waiting_command_card(
+    host: &dyn GuardHost,
+    request_id: &str,
+    reason: String,
+    covered_by: Option<crate::engine::thread_events::CoveringGrant>,
+    actor: Option<MessageOrigin>,
+) {
+    let call = host
+        .pending_command_permission()
+        .lock()
+        .unwrap()
+        .tool_call(request_id);
+    let Some((tool_name, input)) = call else {
+        return;
+    };
+    if standing_deny_refusal(host.pool(), &tool_name, &input)
+        .await
+        .is_some()
+    {
+        return;
+    }
+    let entry = host
+        .pending_command_permission()
+        .lock()
+        .unwrap()
+        .take(request_id);
+    let Some(entry) = entry else {
+        return;
+    };
+    let _ = entry.tx.send(PermissionAnswer::Allowed);
+    host.event_bus()
+        .emit_or_log(
+            BusEvent::Thread {
+                thread_id: entry.thread_id,
+                event: ThreadEvent::CommandPermissionResolved {
+                    request_id: entry.request_id,
+                    allowed: true,
+                    reason: Some(reason),
+                    persist_scope: None,
+                    standing_deny: None,
+                    covered_by,
+                },
+                meta: EventMeta::with_actor(actor),
+            },
+            "[CommandGuard] CommandPermissionResolved (allowed by the engine)",
+        )
+        .await;
 }
 
 #[doc(hidden)]
@@ -628,10 +785,7 @@ fn checkpoint_outcome(effects: Result<Option<CheckpointEffects>, String>) -> Che
     }
 }
 
-fn judged(
-    outcome: Result<JudgeVerdict, Box<dyn std::error::Error + Send + Sync>>,
-) -> JudgedClassification {
-    let verdict = outcome.unwrap_or_else(|e| JudgeVerdict::judge_failed(e.as_ref()));
+fn judged(verdict: JudgeVerdict) -> JudgedClassification {
     JudgedClassification {
         lane: verdict.lane,
         summary: Some(verdict.summary),
@@ -693,13 +847,26 @@ pub async fn command_guard_decision(
         }
     };
     // INVARIANT: The catastrophic floor is unconditional, including preference-off calls.
-    let floor = command_guard::static_classify_with_paths(
-        tool_name,
-        input,
-        CommandSite::Workspace(host.workspace_path()),
-        &TrustedHeads::NONE,
-        paths,
-    );
+    let floor = {
+        let tool_name = tool_name.to_string();
+        let input = input.clone();
+        let workspace_path = host.workspace_path().to_path_buf();
+        let paths = paths.clone();
+        match run_blocking_guard(move || {
+            command_guard::static_classify_with_paths(
+                &tool_name,
+                &input,
+                CommandSite::Workspace(&workspace_path),
+                &TrustedHeads::NONE,
+                &paths,
+            )
+        })
+        .await
+        {
+            Ok(verdict) => verdict,
+            Err(err) => return blocking_guard_refusal("static classification", &err),
+        }
+    };
     if floor == StaticVerdict::Settled(RiskLane::Catastrophic) {
         crate::log_legacy!("[CommandGuard] decision layer=floor lane=Catastrophic static_verdict=settled judge=not-called");
         return GuardDecision::Refuse(command_guard::catastrophic_refusal(tool_name, input));
@@ -720,17 +887,29 @@ pub async fn command_guard_decision(
             .to_string(),
         );
     }
-    if !ctx.enabled
-        && !unproven_floor
-        && !command_guard::command_text(tool_name, input)
-            .is_some_and(|text| paths.gates_tool(tool_name, text))
-    {
-        crate::log_legacy!(
-            "[CommandGuard] decision layer=preference guard_enabled=false judge=not-called"
-        );
-        return GuardDecision::Proceed;
+    if !ctx.enabled && !unproven_floor {
+        let gated_by_secret_path = {
+            let tool_name = tool_name.to_string();
+            let input = input.clone();
+            let paths = paths.clone();
+            match run_blocking_guard(move || {
+                command_guard::command_text(&tool_name, &input)
+                    .is_some_and(|text| paths.gates_tool(&tool_name, text))
+            })
+            .await
+            {
+                Ok(gated) => gated,
+                Err(err) => return blocking_guard_refusal("secret path gate", &err),
+            }
+        };
+        if !gated_by_secret_path {
+            crate::log_legacy!(
+                "[CommandGuard] decision layer=preference guard_enabled=false judge=not-called"
+            );
+            return GuardDecision::Proceed;
+        }
     }
-    let Some((classification, mut trace)) = resolve_command_lane(
+    let (classification, mut trace) = match resolve_command_lane(
         host,
         ctx,
         tool_name,
@@ -741,9 +920,15 @@ pub async fn command_guard_decision(
         floor,
     )
     .await
-    else {
-        crate::log_legacy!("[CommandGuard] decision layer=cancellation result=refuse");
-        return GuardDecision::Refuse(canceled_refusal());
+    {
+        LaneResolution::Resolved(classification, trace) => (classification, trace),
+        LaneResolution::Canceled => {
+            crate::log_legacy!("[CommandGuard] decision layer=cancellation result=refuse");
+            return GuardDecision::Refuse(canceled_refusal());
+        }
+        LaneResolution::BlockingFailed(step, err) => {
+            return blocking_guard_refusal(step, &err);
+        }
     };
     let JudgedClassification {
         lane,
@@ -771,11 +956,20 @@ pub async fn command_guard_decision(
         _ => CommandSite::Workspace(root),
     };
     let action = action_for_lane(lane, meta.channel, category);
-    let (action, trigger_pattern) = match action {
+    let (action, trigger_grant) = match action {
         GuardAction::FailTrigger(category) => {
-            trigger_program_action(host, category, tool_name, input, grant_site, paths)
+            trigger_program_action(
+                host,
+                category,
+                tool_name,
+                input,
+                grant_site,
+                paths,
+                judge_failure.is_some(),
+            )
+            .await
         }
-        _ => (action, None),
+        _ => (action, BlockedGrant::Nothing),
     };
     trace.push_str(&format!(
         " lane={lane:?} category={category:?} action={action:?}"
@@ -806,6 +1000,9 @@ pub async fn command_guard_decision(
             GuardDecision::Refuse(command_guard::catastrophic_refusal(tool_name, input))
         }
         GuardAction::Ask => {
+            let judge_recheck =
+                (judge_failure.is_some() && mcp_launch.is_none() && !unproven_floor)
+                    .then(|| chat_judge_recheck(tool_name, input, thread_id, meta.channel, paths));
             ask_command_permission(
                 host,
                 tool_name,
@@ -816,6 +1013,7 @@ pub async fn command_guard_decision(
                 cancel_token,
                 gated_summary.as_deref(),
                 judge_failure,
+                judge_recheck,
                 &trace,
                 grant_site,
                 paths,
@@ -824,23 +1022,26 @@ pub async fn command_guard_decision(
             .await
         }
         GuardAction::FailTrigger(cat) => {
-            GuardDecision::FailTrigger(command_guard::TriggerCommandBlocked {
-                judge_failure,
+            GuardDecision::FailTrigger(Box::new(command_guard::TriggerCommandBlocked {
+                judge_failure: judge_failure.map(|failure| JudgeFailureInfo {
+                    command: mcp_launch.is_none().then(|| {
+                        let mut input = input.clone();
+                        crate::core::redact_postgres_secrets_in_json(&mut input);
+                        JudgedCommand {
+                            tool_name: tool_name.to_string(),
+                            input,
+                        }
+                    }),
+                    ..failure
+                }),
                 saved_deny_reason: None,
                 reason: format!(
                     "{}\nDecision trace: {trace}",
-                    trigger_block_refusal(
-                        cat,
-                        tool_name,
-                        input,
-                        gated_summary.as_deref(),
-                        trigger_pattern.is_some(),
-                    )
+                    trigger_block_refusal(cat, tool_name, input, gated_summary.as_deref())
                 ),
-                pattern: trigger_pattern,
-                folder: None,
+                grant: trigger_grant,
                 thread_id,
-            })
+            }))
         }
     };
     // INVARIANT: With the guard on, a launch it let through is approved. The start
@@ -1000,44 +1201,190 @@ pub async fn undo_command_checkpoint(
 }
 
 /// INVARIANT: Consult this fire's trigger grants after the standing deny and static floor.
-fn trigger_program_action(
+async fn trigger_program_action(
     host: &dyn GuardHost,
     category: SideEffectCategory,
     tool_name: &str,
     input: &Value,
     site: CommandSite<'_>,
     paths: &command_guard::SecretPaths,
-) -> (GuardAction, Option<String>) {
+    judge_failed: bool,
+) -> (GuardAction, BlockedGrant) {
     use crate::scheduler::user_tasks::{current_trigger_id, TRIGGER_DEFINITION};
 
     let blocked = GuardAction::FailTrigger(category);
     let Some(command) =
         command_guard::command_text(tool_name, input).filter(|_| category.is_grantable())
     else {
-        return (blocked, None);
+        return (blocked, BlockedGrant::Nothing);
     };
     let Some((id, digest)) =
         current_trigger_id().zip(TRIGGER_DEFINITION.try_with(Clone::clone).ok())
     else {
-        return (blocked, None);
+        return (blocked, BlockedGrant::Nothing);
     };
-    let configs = host.trigger_configs().read().unwrap();
-    let Some(config) = configs
-        .get(&id)
-        .filter(|config| config.definition_digest() == digest)
-    else {
-        return (blocked, None);
+    let config = {
+        let configs = host.trigger_configs().read().unwrap();
+        configs
+            .get(&id)
+            .filter(|config| config.definition_digest() == digest)
+            .cloned()
+    };
+    let Some(config) = config else {
+        return (blocked, BlockedGrant::Nothing);
     };
     let once = crate::scheduler::user_tasks::run_program_grants();
-    if trigger_program_covers(&config.program_grants, tool_name, command, site, paths)
-        || trigger_program_covers(&once, tool_name, command, site, paths)
+    let run_commands = crate::scheduler::user_tasks::run_command_grants();
+    let tool_name = tool_name.to_string();
+    let command = command.to_string();
+    let site = crate::ports::guard::OwnedCommandSite::of(site);
+    let paths = paths.clone();
+    match run_blocking_guard(move || {
+        let site = site.site();
+        // A deny saved while the run waited still wins over a once grant or a
+        // clearance. The card then lists every program, so parking ends the run.
+        let denied = trigger_denies_command(&config, &tool_name, &command);
+        let allowed_once = !masks_secret(&command)
+            && run_commands
+                .iter()
+                .any(|allowed| command_guard::shell_syntax::same_command(allowed, &command));
+        if !denied
+            && (allowed_once
+                || trigger_program_covers(
+                    &config.program_grants,
+                    &tool_name,
+                    &command,
+                    site,
+                    &paths,
+                )
+                || trigger_program_covers(&once, &tool_name, &command, site, &paths))
+        {
+            return (GuardAction::Proceed, BlockedGrant::Nothing);
+        }
+        (
+            GuardAction::FailTrigger(category),
+            trigger_block_grant(&tool_name, &command, site, &paths, judge_failed, denied),
+        )
+    })
+    .await
     {
-        return (GuardAction::Proceed, None);
+        Ok(result) => result,
+        Err(err) => {
+            crate::log_legacy!(
+                "[CommandGuard] blocking guard step 'trigger program action' failed: {err}"
+            );
+            (blocked, BlockedGrant::Nothing)
+        }
     }
-    (
-        blocked,
-        trigger_program_pattern(tool_name, command, site, paths),
-    )
+}
+
+/// INVARIANT: A command whose Postgres password the card would mask. Masked text
+/// can hide any password, shell text included, so no once grant may match it.
+fn masks_secret(command: &str) -> bool {
+    crate::core::redact_postgres_secrets(command) != command
+}
+
+/// Whether the trigger denies a program `command` runs.
+pub(crate) fn trigger_denies_command(
+    config: &crate::triggers::config::TriggerConfig,
+    tool_name: &str,
+    command: &str,
+) -> bool {
+    segment_program_grants(tool_name, command)
+        .iter()
+        .any(|pattern| config.denies_program(pattern))
+}
+
+/// INVARIANT: What a parked trigger run's card offers. A judge failure always
+/// gets the once command grant, so Allow once covers only that command
+/// (plan decision 12). A command with a masked Postgres password gets no
+/// once grant, so the run fails. A denied command's card lists every program,
+/// so parking ends the run.
+fn trigger_block_grant(
+    tool_name: &str,
+    command: &str,
+    site: CommandSite<'_>,
+    paths: &command_guard::SecretPaths,
+    judge_failed: bool,
+    denied: bool,
+) -> BlockedGrant {
+    match trigger_program_pattern(tool_name, command, site, paths) {
+        Some(pattern) if !judge_failed && !denied => BlockedGrant::Program(pattern),
+        _ if masks_secret(command) && !denied => BlockedGrant::Nothing,
+        _ => BlockedGrant::Command(BlockedCommand {
+            command: crate::core::redact_postgres_secrets(command),
+            covering: covering_program_grants(tool_name, command, site, paths),
+            programs: segment_program_grants(tool_name, command),
+        }),
+    }
+}
+
+/// INVARIANT: The fewest program grants that together cover `command`, each
+/// verified by the same check the guard runs on a later fire. Empty when no
+/// set of program grants covers it.
+fn covering_program_grants(
+    tool_name: &str,
+    command: &str,
+    site: CommandSite<'_>,
+    paths: &command_guard::SecretPaths,
+) -> Vec<String> {
+    let seen = std::cell::RefCell::new(Vec::<String>::new());
+    let covered = command_is_allowed_with_paths(tool_name, command, site, paths, |pattern| {
+        if pattern == "Bash" {
+            return false;
+        }
+        let mut seen = seen.borrow_mut();
+        if !seen.iter().any(|known| known == pattern) {
+            seen.push(pattern.to_string());
+        }
+        true
+    });
+    if !covered {
+        return Vec::new();
+    }
+    let mut needed = seen.into_inner();
+    let mut index = 0;
+    while index < needed.len() {
+        let without: Vec<&String> = needed
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| *at != index)
+            .map(|(_, pattern)| pattern)
+            .collect();
+        let still_covered = command_is_allowed_with_paths(tool_name, command, site, paths, |p| {
+            without.iter().any(|pattern| pattern.as_str() == p)
+        });
+        if still_covered {
+            needed.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+    needed
+}
+
+/// Every segment's program grant, for the trigger's deny check.
+fn segment_program_grants(tool_name: &str, command: &str) -> Vec<String> {
+    match command_kind(tool_name) {
+        Some(CommandKind::Shell) => {
+            let mut patterns: Vec<String> = Vec::new();
+            for head in command_guard::program_heads(command) {
+                let pattern = format!("Bash({head}:*)");
+                if !patterns.contains(&pattern) {
+                    patterns.push(pattern);
+                }
+            }
+            patterns
+        }
+        Some(CommandKind::Python) => vec!["Python".to_string()],
+        None => Vec::new(),
+    }
+}
+
+enum LaneResolution {
+    Resolved(JudgedClassification, String),
+    Canceled,
+    BlockingFailed(&'static str, tokio::task::JoinError),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1050,9 +1397,9 @@ async fn resolve_command_lane(
     cancel_token: &CancellationToken,
     paths: &command_guard::SecretPaths,
     verdict: StaticVerdict,
-) -> Option<(JudgedClassification, String)> {
+) -> LaneResolution {
     match verdict {
-        StaticVerdict::Settled(lane) => Some((
+        StaticVerdict::Settled(lane) => LaneResolution::Resolved(
             JudgedClassification {
                 lane,
                 summary: None,
@@ -1061,37 +1408,54 @@ async fn resolve_command_lane(
                 judge_failure: None,
             },
             decision_trace("static", None, None),
-        )),
-        StaticVerdict::SettledIrreversible(category) => Some((
-            JudgedClassification {
-                lane: RiskLane::IrreversibleDanger,
-                summary: Some(format!("May perform {}.", category.reason())),
-                category: Some(category),
-                judge_reason: None,
-                judge_failure: None,
-            },
-            decision_trace(
-                if command_guard::command_text(tool_name, input)
-                    .is_some_and(|text| paths.tool(tool_name, text))
+        ),
+        StaticVerdict::SettledIrreversible(category) => {
+            let secret_layer = {
+                let tool_name = tool_name.to_string();
+                let input = input.clone();
+                let paths = paths.clone();
+                match run_blocking_guard(move || {
+                    command_guard::command_text(&tool_name, &input)
+                        .is_some_and(|text| paths.tool(&tool_name, text))
+                })
+                .await
                 {
-                    "static-secret-path"
-                } else {
-                    "static-side-effect"
+                    Ok(secret) => secret,
+                    Err(err) => return LaneResolution::BlockingFailed("secret path trace", err),
+                }
+            };
+            LaneResolution::Resolved(
+                JudgedClassification {
+                    lane: RiskLane::IrreversibleDanger,
+                    summary: Some(format!("May perform {}.", category.reason())),
+                    category: Some(category),
+                    judge_reason: None,
+                    judge_failure: None,
                 },
-                None,
-                None,
-            ),
-        )),
+                decision_trace(
+                    if secret_layer {
+                        "static-secret-path"
+                    } else {
+                        "static-side-effect"
+                    },
+                    None,
+                    None,
+                ),
+            )
+        }
         StaticVerdict::NeedsJudge(ji) => {
             tokio::select! {
                 biased;
-                _ = cancel_token.cancelled() => None,
-                resolved = judge_or_fallback(host, ctx, ji.clone(), thread_id) => {
-                    let trace = decision_trace(
-                        if ctx.judge_enabled { "judge" } else { "static-fallback" },
-                        Some(&ji), resolved.judge_reason.as_deref(),
-                    );
-                    Some((resolved, trace))
+                _ = cancel_token.cancelled() => LaneResolution::Canceled,
+                resolved = judge_or_fallback(host, ctx, ji.clone(), thread_id) => match resolved {
+                    Ok(resolved) => {
+                        let trace = decision_trace(
+                            if ctx.judge_enabled { "judge" } else { "static-fallback" },
+                            Some(&ji), resolved.judge_reason.as_deref(),
+                        );
+                        LaneResolution::Resolved(resolved, trace)
+                    }
+                    Err(err) => LaneResolution::BlockingFailed("fallback classification", err),
                 },
             }
         }
@@ -1110,19 +1474,23 @@ async fn judge_or_fallback(
     ctx: &mut CommandGuardCtx<'_>,
     ji: JudgeInput,
     thread_id: Uuid,
-) -> JudgedClassification {
+) -> Result<JudgedClassification, tokio::task::JoinError> {
     let key = ji.cache_key();
     if let Some(hit) = ctx.judge_cache.get(&key) {
-        return hit.clone();
+        return Ok(hit.clone());
     }
-    let site = CommandSite::Workspace(host.workspace_path());
     let resolved = if ctx.judge_enabled {
         judged(crate::engine::command_judge::judge_command(host, &ji, thread_id).await)
     } else {
-        command_guard::fallback_classify(&ji, site)
+        let workspace_path = host.workspace_path().to_path_buf();
+        let ji = ji.clone();
+        run_blocking_guard(move || {
+            command_guard::fallback_classify(&ji, CommandSite::Workspace(&workspace_path))
+        })
+        .await?
     };
     ctx.judge_cache.insert(key, resolved.clone());
-    resolved
+    Ok(resolved)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1136,6 +1504,7 @@ async fn ask_command_permission(
     cancel_token: &CancellationToken,
     summary_override: Option<&str>,
     judge_failure: Option<JudgeFailureInfo>,
+    judge_recheck: Option<crate::ports::guard::JudgeRecheck>,
     trace: &str,
     site: CommandSite<'_>,
     paths: &command_guard::SecretPaths,
@@ -1149,16 +1518,50 @@ async fn ask_command_permission(
         let granted =
             tool_grants::granted_lines(host.event_bus(), GrantFile::AgentCommands, Some(thread_id))
                 .await;
-        if command_is_allowed_with_paths(tool_name, &command, site, paths, |p| granted.contains(p))
-        {
+        let allowed = {
+            let tool_name = tool_name.to_string();
+            let command = command.clone();
+            let owned_site = crate::ports::guard::OwnedCommandSite::of(site);
+            let paths = paths.clone();
+            match run_blocking_guard(move || {
+                command_is_allowed_with_paths(
+                    &tool_name,
+                    &command,
+                    owned_site.site(),
+                    &paths,
+                    |p| granted.contains(p),
+                )
+            })
+            .await
+            {
+                Ok(allowed) => allowed,
+                Err(err) => return blocking_guard_refusal("grant pre-check", &err),
+            }
+        };
+        if allowed {
             return GuardDecision::Proceed;
         }
     }
-    let head = grant_head(tool_name, &command, site);
-    let offer = if unproven_floor {
-        GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
-    } else {
-        command_card_offer_with_paths(tool_name, &command, site, paths, head.as_deref())
+    let (head, offer) = {
+        let tool_name = tool_name.to_string();
+        let command = command.clone();
+        let owned_site = crate::ports::guard::OwnedCommandSite::of(site);
+        let paths = paths.clone();
+        match run_blocking_guard(move || {
+            let site = owned_site.site();
+            let head = grant_head(&tool_name, &command, site);
+            let offer = if unproven_floor {
+                GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
+            } else {
+                command_card_offer_with_paths(&tool_name, &command, site, &paths, head.as_deref())
+            };
+            (head, offer)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => return blocking_guard_refusal("grant offer", &err),
+        }
     };
 
     let canonical_input = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string());
@@ -1171,8 +1574,15 @@ async fn ask_command_permission(
             tool_name.to_string(),
             input.clone(),
             offer.clone(),
+            (!unproven_floor).then(|| command_recheck(tool_name, &command, site, paths)),
         )
     };
+    if let (true, Some(recheck)) = (is_canonical, judge_recheck) {
+        host.pending_command_permission()
+            .lock()
+            .unwrap()
+            .set_judge_recheck(&request_id, recheck);
+    }
 
     if is_canonical {
         let summary = summary_override
@@ -1295,6 +1705,7 @@ mod tests {
                     &CancellationToken::new(),
                     None,
                     None,
+                    None,
                     "test",
                     CommandSite::Workspace(host.workspace_path()),
                     &command_guard::SecretPaths::conservative(),
@@ -1333,6 +1744,230 @@ mod tests {
                 .expect("both calls get an answer")
                 .unwrap();
             assert!(matches!(decision, GuardDecision::Proceed), "{decision:?}");
+        }
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    async fn resolved_payload(pool: &sqlx::PgPool, request_id: &str) -> Option<serde_json::Value> {
+        sqlx::query_scalar(
+            "SELECT payload FROM events \
+             WHERE event_type = 'CommandPermissionResolved' AND payload->>'request_id' = $1",
+        )
+        .bind(request_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn always_allow_resolves_the_chat_cards_it_covers_and_no_others() {
+        use crate::test_support::{seed_chat_thread, setup_test_db};
+        let (pool, db) = setup_test_db().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let host = TestGuardHost::new(pool, workspace.path().to_path_buf());
+        let ask = |thread_id: Uuid, command: &'static str| {
+            let host = host.clone();
+            tokio::spawn(async move {
+                ask_command_permission(
+                    host.as_ref(),
+                    tn::RUN_BASH,
+                    &serde_json::json!({ "command": command }),
+                    thread_id,
+                    command,
+                    &EventMeta::NONE,
+                    &CancellationToken::new(),
+                    None,
+                    None,
+                    None,
+                    "test",
+                    CommandSite::Workspace(host.workspace_path()),
+                    &command_guard::SecretPaths::conservative(),
+                    false,
+                )
+                .await
+            })
+        };
+        let answered = seed_chat_thread(&host.event_bus, "post a").await;
+        let covered = seed_chat_thread(&host.event_bus, "post b").await;
+        let other = seed_chat_thread(&host.event_bus, "remove build").await;
+        let _answered_waiter = ask(answered, "curl -X POST https://example.com -d @a");
+        let covered_waiter = ask(covered, "curl -X POST https://example.com -d @b");
+        let other_waiter = ask(other, "rm -rf build");
+        for thread_id in [answered, covered, other] {
+            wait_for_command_requests(host.pool(), thread_id, 1).await;
+        }
+
+        let answered_id = command_request_ids(host.pool(), answered).await[0].clone();
+        let resolved = resolve_command_permission(
+            host.as_ref(),
+            answered_id,
+            true,
+            Some(AllowScope::Narrow),
+            false,
+            AnsweredBy::tap(None),
+            "test",
+        )
+        .await;
+        assert_eq!(resolved, Ok(true));
+
+        let decision = tokio::time::timeout(std::time::Duration::from_secs(10), covered_waiter)
+            .await
+            .expect("the covered card gets an answer")
+            .unwrap();
+        assert!(matches!(decision, GuardDecision::Proceed), "{decision:?}");
+        let covered_id = command_request_ids(host.pool(), covered).await[0].clone();
+        let payload = resolved_payload(host.pool(), &covered_id)
+            .await
+            .expect("the covered card is resolved");
+        assert_eq!(payload["reason"], crate::ports::guard::COVERED_ALLOW_REASON);
+        assert!(!payload["covered_by"].is_null(), "{payload}");
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!other_waiter.is_finished(), "the uncovered card stays open");
+        let other_id = command_request_ids(host.pool(), other).await[0].clone();
+        assert_eq!(resolved_payload(host.pool(), &other_id).await, None);
+        other_waiter.abort();
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_judge_change_clears_a_chat_card_the_judge_failed_on() {
+        use crate::core::prefs::{COMMAND_GUARD, COMMAND_GUARD_JUDGE};
+        use crate::core::PreferenceStore;
+        use crate::test_support::{seed_chat_thread, setup_test_db};
+        let (pool, db) = setup_test_db().await;
+        for key in [COMMAND_GUARD.key(), COMMAND_GUARD_JUDGE.key()] {
+            PreferenceStore::set_row_for_test(&pool, key, "true")
+                .await
+                .unwrap();
+        }
+        let judge = crate::test_host::SwitchableJudge::answering(serde_json::json!({
+            "lane": { "safe": 1.0 },
+        }));
+        let workspace = tempfile::tempdir().unwrap();
+        let host = TestGuardHost::routing_to(pool, workspace.path().to_path_buf(), judge.clone());
+        let thread_id = seed_chat_thread(&host.event_bus, "deploy").await;
+        let ask = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                let mut cache = HashMap::new();
+                let mut ctx = CommandGuardCtx {
+                    enabled: true,
+                    judge_enabled: true,
+                    judge_cache: &mut cache,
+                    bash_directory_resolution: None,
+                };
+                command_guard_decision(
+                    host.as_ref(),
+                    &mut ctx,
+                    tn::RUN_BASH,
+                    &serde_json::json!({ "command": "make deploy" }),
+                    thread_id,
+                    "deploy",
+                    &EventMeta::NONE,
+                    &CancellationToken::new(),
+                    &command_guard::SecretPaths::conservative(),
+                )
+                .await
+            })
+        };
+        wait_for_command_requests(host.pool(), thread_id, 1).await;
+        let request_id = command_request_ids(host.pool(), thread_id).await[0].clone();
+
+        crate::engine::judge_recheck::recheck_after_judge_change(host.as_ref()).await;
+        assert!(
+            !ask.is_finished(),
+            "a judge that still fails leaves the card open"
+        );
+        assert_eq!(resolved_payload(host.pool(), &request_id).await, None);
+
+        judge.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::engine::judge_recheck::recheck_after_judge_change(host.as_ref()).await;
+        let decision = tokio::time::timeout(std::time::Duration::from_secs(10), ask)
+            .await
+            .expect("the cleared card answers its call")
+            .unwrap();
+        assert!(matches!(decision, GuardDecision::Proceed), "{decision:?}");
+        let payload = resolved_payload(host.pool(), &request_id)
+            .await
+            .expect("the card is resolved");
+        let reason = payload["reason"].as_str().unwrap();
+        assert!(reason.starts_with("Checked by "), "{payload}");
+        assert!(payload["persist_scope"].is_null(), "never an owner grant");
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn the_judge_failing_tap_opens_the_oldest_card_still_waiting() {
+        use crate::core::prefs::{COMMAND_GUARD, COMMAND_GUARD_JUDGE};
+        use crate::core::PreferenceStore;
+        use crate::engine::question_park_sql::oldest_waiting_judge_gate;
+        use crate::test_support::{seed_chat_thread, setup_test_db};
+        let (pool, db) = setup_test_db().await;
+        for key in [COMMAND_GUARD.key(), COMMAND_GUARD_JUDGE.key()] {
+            PreferenceStore::set_row_for_test(&pool, key, "true")
+                .await
+                .unwrap();
+        }
+        let judge = crate::test_host::SwitchableJudge::answering(serde_json::json!({
+            "lane": { "safe": 1.0 },
+        }));
+        let workspace = tempfile::tempdir().unwrap();
+        let host = TestGuardHost::routing_to(pool, workspace.path().to_path_buf(), judge);
+        let ask = |thread_id: Uuid| {
+            let host = host.clone();
+            tokio::spawn(async move {
+                let mut cache = HashMap::new();
+                let mut ctx = CommandGuardCtx {
+                    enabled: true,
+                    judge_enabled: true,
+                    judge_cache: &mut cache,
+                    bash_directory_resolution: None,
+                };
+                command_guard_decision(
+                    host.as_ref(),
+                    &mut ctx,
+                    tn::RUN_BASH,
+                    &serde_json::json!({ "command": "make deploy" }),
+                    thread_id,
+                    "deploy",
+                    &EventMeta::NONE,
+                    &CancellationToken::new(),
+                    &command_guard::SecretPaths::conservative(),
+                )
+                .await
+            })
+        };
+        let first = seed_chat_thread(&host.event_bus, "deploy a").await;
+        let second = seed_chat_thread(&host.event_bus, "deploy b").await;
+        let first_waiter = ask(first);
+        wait_for_command_requests(host.pool(), first, 1).await;
+        let second_waiter = ask(second);
+        wait_for_command_requests(host.pool(), second, 1).await;
+
+        let gate = oldest_waiting_judge_gate(host.pool()).await.unwrap();
+        assert_eq!(gate.map(|gate| gate.thread_id), Some(first));
+
+        for (thread_id, waiter) in [(first, first_waiter), (second, second_waiter)] {
+            let request_id = command_request_ids(host.pool(), thread_id).await[0].clone();
+            let resolved = resolve_command_permission(
+                host.as_ref(),
+                request_id,
+                true,
+                None,
+                false,
+                AnsweredBy::tap(None),
+                "test",
+            )
+            .await;
+            assert_eq!(resolved, Ok(true));
+            tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+                .await
+                .expect("the answered card returns")
+                .unwrap();
+            let next = oldest_waiting_judge_gate(host.pool()).await.unwrap();
+            let expected = (thread_id == first).then_some(second);
+            assert_eq!(next.map(|gate| gate.thread_id), expected);
         }
         crate::test_support::teardown_test_db(&db).await;
     }
@@ -1534,6 +2169,58 @@ mod tests {
             }
         ));
         assert_eq!(serde_json::to_value(&event).unwrap(), old);
+    }
+
+    #[test]
+    fn a_judge_failure_card_allows_only_its_command_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = CommandSite::Workspace(dir.path());
+        let paths = command_guard::SecretPaths::conservative();
+        let command = "curl -X POST https://example.invalid --data x";
+        let grant = |judge_failed| {
+            trigger_block_grant(tn::RUN_BASH, command, site, &paths, judge_failed, false)
+        };
+        assert_eq!(grant(false), BlockedGrant::Program("Bash(curl:*)".into()));
+        let BlockedGrant::Command(once) = grant(true) else {
+            panic!("a judge failure offers the command grant");
+        };
+        assert_eq!(once.command, command);
+        assert_eq!(once.covering, ["Bash(curl:*)"]);
+    }
+
+    #[test]
+    fn a_command_with_a_postgres_password_gets_no_once_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = CommandSite::Workspace(dir.path());
+        let paths = command_guard::SecretPaths::conservative();
+        let issued = "psql postgres://app:hunter2secret@db.invalid/app -c 'delete from t'";
+        let swapped = "psql postgres://app:$(reboot)@db.invalid/app -c 'delete from t'";
+        for command in [issued, swapped] {
+            assert!(masks_secret(command), "{command}");
+            assert_eq!(
+                trigger_block_grant(tn::RUN_BASH, command, site, &paths, true, false),
+                BlockedGrant::Nothing,
+                "{command}"
+            );
+        }
+        let BlockedGrant::Command(denied) =
+            trigger_block_grant(tn::RUN_BASH, issued, site, &paths, true, true)
+        else {
+            panic!("a denied command's card lists its programs");
+        };
+        assert!(
+            !denied.command.contains("hunter2secret"),
+            "{}",
+            denied.command
+        );
+    }
+
+    #[test]
+    fn a_trigger_deny_reads_the_programs_inside_a_loop() {
+        let programs = segment_program_grants(tn::RUN_BASH, "for f in a b; do rm \"$f\"; done");
+        assert!(programs.contains(&"Bash(rm:*)".to_string()), "{programs:?}");
+        let nested = segment_program_grants(tn::RUN_BASH, "if true; then curl -X POST x; fi");
+        assert!(nested.contains(&"Bash(curl:*)".to_string()), "{nested:?}");
     }
 
     #[test]
@@ -1975,25 +2662,11 @@ mod tests {
                 "make clean",
             ),
         ] {
-            let msg =
-                trigger_block_refusal(category, tn::RUN_BASH, &bash_input(command), None, false);
+            let msg = trigger_block_refusal(category, tn::RUN_BASH, &bash_input(command), None);
             assert!(msg.contains(ungrantable_remedy(category)), "{msg}");
             assert!(!msg.contains(TRIGGER_GRANT_REMEDY), "{msg}");
             assert!(!msg.contains("grant the"), "{msg}");
         }
-    }
-
-    #[test]
-    fn a_trigger_refusal_without_a_pattern_explains_the_absent_card() {
-        let msg = trigger_block_refusal(
-            SideEffectCategory::ExternalApi,
-            tn::RUN_BASH,
-            &bash_input("cd ..; curl -X POST https://example.invalid"),
-            None,
-            false,
-        );
-        assert!(msg.contains("No permission card was opened"), "{msg}");
-        assert!(!msg.contains(TRIGGER_GRANT_REMEDY), "{msg}");
     }
 
     #[test]
@@ -2003,7 +2676,6 @@ mod tests {
             tn::RUN_BASH,
             &bash_input("pkill -x \"Google Chrome\""),
             Some("Kills processes outside the workspace."),
-            true,
         );
         assert!(msg.contains("pkill -x \"Google Chrome\""), "{msg}");
         assert!(msg.contains(tn::RUN_BASH), "{msg}");
@@ -2022,7 +2694,6 @@ mod tests {
             tn::RUN_BASH,
             &bash_input("gh release delete v1.2.3"),
             None,
-            true,
         );
         assert!(msg.contains("gh release delete v1.2.3"), "{msg}");
         assert!(!msg.contains("Why it was gated"), "{msg}");
@@ -2036,7 +2707,6 @@ mod tests {
             tn::RUN_BASH,
             &bash_input(&long),
             None,
-            true,
         );
         assert!(
             msg.len() < 1_000,
@@ -2054,7 +2724,6 @@ mod tests {
             tn::RUN_BASH,
             &bash_input("curl -X POST https://api.example.com/pay"),
             Some("Charges a payment endpoint."),
-            true,
         );
         let why = msg.find("Why it was gated").expect("summary line");
         let remedy = msg.find(TRIGGER_GRANT_REMEDY).expect("remedy line");
@@ -2069,7 +2738,6 @@ mod tests {
             tn::RUN_BASH,
             &bash_input("echo '```' && rm -rf /etc/x"),
             None,
-            false,
         );
         assert!(
             msg.contains("\n````\necho '```' && rm -rf /etc/x\n````"),
@@ -2079,10 +2747,22 @@ mod tests {
 
     #[test]
     fn code_fence_grows_past_the_longest_backtick_run() {
-        assert_eq!(code_fence_for("plain command"), "```");
-        assert_eq!(code_fence_for("echo `date`"), "```");
-        assert_eq!(code_fence_for("echo '```'"), "````");
-        assert_eq!(code_fence_for("`````"), "``````");
+        assert_eq!(
+            crate::engine::thread_events::permission::request::code_fence("plain command"),
+            "```"
+        );
+        assert_eq!(
+            crate::engine::thread_events::permission::request::code_fence("echo `date`"),
+            "```"
+        );
+        assert_eq!(
+            crate::engine::thread_events::permission::request::code_fence("echo '```'"),
+            "````"
+        );
+        assert_eq!(
+            crate::engine::thread_events::permission::request::code_fence("`````"),
+            "``````"
+        );
     }
 
     #[test]
@@ -2092,7 +2772,6 @@ mod tests {
             tn::RUN_BASH,
             &bash_input("psql postgres://u:hunter2@localhost/db -c 'delete from t'"),
             None,
-            true,
         );
         assert!(!msg.contains("hunter2"), "{msg}");
         assert!(msg.contains("postgres://u:***@localhost/db"), "{msg}");
@@ -2105,7 +2784,6 @@ mod tests {
             tn::RUN_BASH,
             &bash_input("   "),
             None,
-            false,
         );
         assert!(!msg.contains("What it tried"), "{msg}");
         assert!(msg.contains("was NOT run"), "{msg}");
@@ -2136,13 +2814,14 @@ mod tests {
             fast_path_refused: false,
             script_sources: vec![],
         };
-        let classification = judged(Ok(JudgeVerdict {
+        let classification = judged(JudgeVerdict {
             lane: RiskLane::Safe,
             category: None,
             summary: "Safe".to_string(),
             reason: "safe 0.90, reversible 0.05, irreversible 0.05".to_string(),
             judge_failure: None,
-        }));
+            judged_by: None,
+        });
         let trace = decision_trace(
             "judge",
             Some(&input),
@@ -2181,7 +2860,8 @@ mod tests {
 
     #[test]
     fn a_judge_that_never_answered_asks() {
-        let c = judged(Err("network down".into()));
+        let err: Box<dyn std::error::Error + Send + Sync> = "network down".into();
+        let c = judged(JudgeVerdict::judge_failed(err.as_ref()));
         assert_eq!(c.lane, RiskLane::IrreversibleDanger);
         assert_eq!(c.category, Some(SideEffectCategory::Other));
         let failure = c
@@ -2453,5 +3133,262 @@ mod tests {
         assert!(refusal.contains("was NOT started"), "{refusal}");
         assert!(refusal.contains("set it up again"), "{refusal}");
         crate::test_support::teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn command_guard_decision_offloads_guard_work_without_starving_tokio_timer() {
+        use crate::test_support::{seed_chat_thread, setup_test_db, teardown_test_db};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (pool, db) = setup_test_db().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let host = TestGuardHost::new(pool, workspace.path().to_path_buf());
+        let thread_id = seed_chat_thread(&host.event_bus, "check status").await;
+
+        let timer = Arc::new(RuntimeTimerHandshake::default());
+        let state = Arc::new(BlockingTestState {
+            hook: BlockingTestHook::WaitForRuntimeTimer(timer.clone()),
+            calls: AtomicUsize::new(0),
+        });
+        let decision_fut = BLOCKING_TEST_STATE.scope(state.clone(), async {
+            let mut cache = HashMap::new();
+            let mut ctx = CommandGuardCtx {
+                enabled: true,
+                judge_enabled: false,
+                judge_cache: &mut cache,
+                bash_directory_resolution: None,
+            };
+            command_guard_decision(
+                host.as_ref(),
+                &mut ctx,
+                tn::RUN_BASH,
+                &serde_json::json!({ "command": "git status" }),
+                thread_id,
+                "timer-safe",
+                &EventMeta::NONE,
+                &CancellationToken::new(),
+                &command_guard::SecretPaths::conservative(),
+            )
+            .await
+        });
+        let decision = tokio::select! {
+            decision = decision_fut => decision,
+            never = timer.release_steps_after_runtime_timer() => match never {},
+        };
+
+        assert!(
+            matches!(decision, GuardDecision::Proceed),
+            "safe command should still proceed: {decision:?}"
+        );
+        assert!(
+            state.calls.load(Ordering::SeqCst) >= 1,
+            "expected static classification to run off-worker"
+        );
+        assert!(
+            !timer.starved(),
+            "concurrent Tokio timer was starved by command_guard work"
+        );
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn command_guard_decision_fails_closed_with_no_allow_or_grant_on_join_error() {
+        use crate::test_support::{seed_chat_thread, setup_test_db, teardown_test_db};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (pool, db) = setup_test_db().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let host = TestGuardHost::new(pool, workspace.path().to_path_buf());
+        let thread_id = seed_chat_thread(&host.event_bus, "join error tests").await;
+        let paths = command_guard::SecretPaths::conservative();
+
+        // 1. Static classification JoinError on a safe command must refuse, never proceed.
+        {
+            let state = Arc::new(BlockingTestState {
+                hook: BlockingTestHook::FailAt(0),
+                calls: AtomicUsize::new(0),
+            });
+            let mut cache = HashMap::new();
+            let mut ctx = CommandGuardCtx {
+                enabled: true,
+                judge_enabled: false,
+                judge_cache: &mut cache,
+                bash_directory_resolution: None,
+            };
+            let decision = BLOCKING_TEST_STATE
+                .scope(
+                    state.clone(),
+                    command_guard_decision(
+                        host.as_ref(),
+                        &mut ctx,
+                        tn::RUN_BASH,
+                        &serde_json::json!({ "command": "git status" }),
+                        thread_id,
+                        "fail-static",
+                        &EventMeta::NONE,
+                        &CancellationToken::new(),
+                        &paths,
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(decision, GuardDecision::Refuse(_)),
+                "static classification JoinError must refuse: {decision:?}"
+            );
+            assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        }
+
+        // 2. Secret-path gate JoinError with guard preference off must still refuse.
+        {
+            let state = Arc::new(BlockingTestState {
+                hook: BlockingTestHook::FailAt(1),
+                calls: AtomicUsize::new(0),
+            });
+            let mut cache = HashMap::new();
+            let mut ctx = CommandGuardCtx {
+                enabled: false,
+                judge_enabled: false,
+                judge_cache: &mut cache,
+                bash_directory_resolution: None,
+            };
+            let decision = BLOCKING_TEST_STATE
+                .scope(
+                    state.clone(),
+                    command_guard_decision(
+                        host.as_ref(),
+                        &mut ctx,
+                        tn::RUN_BASH,
+                        &serde_json::json!({ "command": "git status" }),
+                        thread_id,
+                        "fail-secret-gate",
+                        &EventMeta::NONE,
+                        &CancellationToken::new(),
+                        &paths,
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(decision, GuardDecision::Refuse(_)),
+                "secret path gate JoinError must refuse: {decision:?}"
+            );
+            assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+        }
+
+        // 3. Fallback classification JoinError on a NeedsJudge command must refuse and not cache.
+        {
+            let state = Arc::new(BlockingTestState {
+                hook: BlockingTestHook::FailAt(1),
+                calls: AtomicUsize::new(0),
+            });
+            let mut cache = HashMap::new();
+            let mut ctx = CommandGuardCtx {
+                enabled: true,
+                judge_enabled: false,
+                judge_cache: &mut cache,
+                bash_directory_resolution: None,
+            };
+            let decision = BLOCKING_TEST_STATE
+                .scope(
+                    state.clone(),
+                    command_guard_decision(
+                        host.as_ref(),
+                        &mut ctx,
+                        tn::RUN_BASH,
+                        &serde_json::json!({ "command": "make deploy" }),
+                        thread_id,
+                        "fail-fallback",
+                        &EventMeta::NONE,
+                        &CancellationToken::new(),
+                        &paths,
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(decision, GuardDecision::Refuse(_)),
+                "fallback classification JoinError must refuse: {decision:?}"
+            );
+            assert!(
+                cache.is_empty(),
+                "failed fallback classification must not populate judge_cache"
+            );
+            assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+        }
+
+        // 4. ask_command_permission grant pre-check (step 2) and grant offer (step 3) JoinErrors
+        //    on an irreversible command (steps: 0 static_classify, 1 secret path trace,
+        //    2 grant pre-check, 3 grant offer).
+        for step in [2usize, 3usize] {
+            let state = Arc::new(BlockingTestState {
+                hook: BlockingTestHook::FailAt(step),
+                calls: AtomicUsize::new(0),
+            });
+            let mut cache = HashMap::new();
+            let mut ctx = CommandGuardCtx {
+                enabled: true,
+                judge_enabled: false,
+                judge_cache: &mut cache,
+                bash_directory_resolution: None,
+            };
+            let decision = BLOCKING_TEST_STATE
+                .scope(
+                    state.clone(),
+                    command_guard_decision(
+                        host.as_ref(),
+                        &mut ctx,
+                        tn::RUN_BASH,
+                        &serde_json::json!({
+                            "command": "curl -X POST https://example.com -d @a"
+                        }),
+                        thread_id,
+                        &format!("fail-ask-{step}"),
+                        &EventMeta::NONE,
+                        &CancellationToken::new(),
+                        &paths,
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(decision, GuardDecision::Refuse(_)),
+                "ask_command_permission step {step} JoinError must refuse: {decision:?}"
+            );
+            assert_eq!(state.calls.load(Ordering::SeqCst), step + 1);
+        }
+
+        assert!(
+            command_request_ids(host.pool(), thread_id).await.is_empty(),
+            "failing blocking tasks must emit no command permission card or grant offer"
+        );
+        let granted =
+            tool_grants::granted_lines(host.event_bus(), GrantFile::AgentCommands, Some(thread_id))
+                .await;
+        assert!(
+            granted.thread.is_empty() && granted.standing.is_empty(),
+            "failing blocking tasks must record no grants: {granted:?}"
+        );
+
+        // 5. chat_judge_recheck must fail closed (return None) on JoinError.
+        let recheck = chat_judge_recheck(
+            tn::RUN_BASH,
+            &serde_json::json!({ "command": "make deploy" }),
+            thread_id,
+            None,
+            &paths,
+        );
+        let recheck_state = Arc::new(BlockingTestState {
+            hook: BlockingTestHook::FailAt(0),
+            calls: AtomicUsize::new(0),
+        });
+        let cleared_by = BLOCKING_TEST_STATE
+            .scope(recheck_state, recheck(host.as_ref()))
+            .await;
+        assert_eq!(
+            cleared_by, None,
+            "chat_judge_recheck must not clear a card on JoinError"
+        );
+
+        teardown_test_db(&db).await;
     }
 }

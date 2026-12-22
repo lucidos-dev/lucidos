@@ -175,6 +175,9 @@ check whose run has started.
 
 ## Amendment: Software Factory owns dispatch and repair
 
+[ADR 0917](0917-factory-main-check-tick-and-retry.md) defines the Factory
+settlement and dispatch cadence and the retry for unlinked reservations.
+
 The Software Factory main-check trigger is the on-demand caller. It reacts to
 source main moving through a landing or follow. A five-minute schedule catches
 up missed deliveries and settles linked runs. A signed completion webhook

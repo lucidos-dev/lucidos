@@ -1,13 +1,55 @@
 #!/usr/bin/env bash
-# Couple main...HEAD surface changes to knowhow and declared audit sources.
+# Couple branch surface changes to knowhow and declared audit sources.
+#
+#   ./scripts/check-knowhow-coupling.sh                 # vs merge-base with main
+#   ./scripts/check-knowhow-coupling.sh --base <ref>    # vs another base ref
+#   ./scripts/check-knowhow-coupling.sh --base <ref> --defer <surface>...
+#
 # Registry format and trailer names live in docs/knowhow-surfaces.tsv.
 # Reads committed inputs only. Missing or malformed inputs fail closed.
 set -euo pipefail
-if [ "$#" -ne 0 ]; then
-    echo 'check-knowhow-coupling: takes no arguments.' >&2
+
+BASE_REF="main"
+HAS_BASE=0
+HAS_DEFER=0
+DEFERRED=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --base)
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
+                echo 'check-knowhow-coupling: --base needs a commit ref.' >&2
+                exit 1
+            fi
+            BASE_REF="$2"
+            HAS_BASE=1
+            shift 2
+            ;;
+        --defer)
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
+                echo 'check-knowhow-coupling: --defer needs a surface name.' >&2
+                exit 1
+            fi
+            DEFERRED+=("$2")
+            HAS_DEFER=1
+            shift 2
+            ;;
+        -h | --help)
+            awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
+        *)
+            echo "check-knowhow-coupling: unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [ "$HAS_DEFER" -eq 1 ] && [ "$HAS_BASE" -ne 1 ]; then
+    echo 'check-knowhow-coupling: --defer requires --base.' >&2
     exit 1
 fi
-python3 - <<'PY'
+
+python3 - "$BASE_REF" "$HAS_BASE" ${DEFERRED[@]+"${DEFERRED[@]}"} <<'PY'
 import fnmatch
 import json
 import pathlib
@@ -103,11 +145,15 @@ def changed(*args):
 
 
 def main():
+    base_ref = sys.argv[1]
+    has_base = sys.argv[2] == '1'
+    deferred = set(sys.argv[3:])
     root = git('rev-parse', '--show-toplevel').decode().strip()
     # All following git calls use this checkout, including nested invocations.
     import os
     os.chdir(root)
-    base = git('merge-base', 'main', 'HEAD').decode().strip()
+    base_sha = git('rev-parse', '--verify', f'{base_ref}^{{commit}}').decode().strip()
+    base = git('merge-base', base_sha, 'HEAD').decode().strip()
     before, after = paths(base), paths('HEAD')
     current = declarations('HEAD', after)
     versions = [current]
@@ -115,9 +161,21 @@ def main():
     if 'docs/knowhow-surfaces.tsv' in before:
         versions.append(declarations(base, before))
     names = set().union(*(r.keys() for r in versions))
+    unknown = sorted(deferred - names)
+    if unknown:
+        raise ValueError(f'unknown deferred surface: {", ".join(unknown)}')
     diff = changed(base, 'HEAD')
+    doc_diff = diff
+    if has_base:
+        try:
+            main_sha = git('rev-parse', '--verify', 'main^{commit}').decode().strip()
+            main_base = git('merge-base', main_sha, 'HEAD').decode().strip()
+        except subprocess.CalledProcessError:
+            main_base = None
+        if main_base:
+            doc_diff = diff | changed(main_base, 'HEAD')
     commits = []
-    for commit in git('rev-list', 'main..HEAD').decode().splitlines():
+    for commit in git('rev-list', f'{base_sha}..HEAD').decode().splitlines():
         message = git('show', '-s', '--format=%B', commit)
         parsed = git('interpret-trailers', '--parse', data=message).decode().splitlines()
         exemptions = set()
@@ -139,8 +197,10 @@ def main():
     failures = set()
     for rules in versions:
         for name, (sources, targets, guidance) in rules.items():
+            if name in deferred:
+                continue
             touched = {p for p in diff if matches(p, sources)}
-            if not touched or any(matches(p, targets) for p in diff):
+            if not touched or any(matches(p, targets) for p in doc_diff):
                 continue
             for path in touched:
                 related = [exempt for changes, exempt in commits if path in changes]

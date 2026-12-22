@@ -1124,6 +1124,9 @@ fn static_classify_at(
     let Some(declined) = declined else {
         return StaticVerdict::Settled(RiskLane::Safe);
     };
+    if is_bash && flattened_is_safe(tool_name, cmd, root, disk, trusted, paths) {
+        return StaticVerdict::Settled(RiskLane::Safe);
+    }
     StaticVerdict::NeedsJudge(JudgeInput {
         tool_name: tool_name.to_string(),
         // The judge reads one text, so the install goes in front of the code.
@@ -1151,6 +1154,30 @@ fn static_classify_at(
         } else {
             vec![]
         },
+    })
+}
+
+/// A line with a `cd` or a `for` loop is safe when its flattened form is, with
+/// every gate run again on that form. The flattened form holds neither, so this
+/// recursion is one level deep.
+fn flattened_is_safe(
+    tool_name: &str,
+    cmd: &str,
+    root: Option<&Path>,
+    disk: Option<OnDisk<'_>>,
+    trusted: &TrustedHeads,
+    paths: &SecretPaths,
+) -> bool {
+    let base = root.and_then(Path::to_str);
+    shell_syntax::flatten_cd_and_loops(cmd, base).is_some_and(|flat| {
+        static_classify_at(
+            tool_name,
+            &serde_json::json!({ "command": flat }),
+            root,
+            disk,
+            trusted,
+            paths,
+        ) == StaticVerdict::Settled(RiskLane::Safe)
     })
 }
 
@@ -3000,7 +3027,7 @@ pub fn catastrophic_refusal(tool_name: &str, input: &Value) -> String {
     )
 }
 
-pub use lucidos_core::ports::scheduler::TriggerCommandBlocked;
+pub use lucidos_core::ports::scheduler::{BlockedCommand, BlockedGrant, TriggerCommandBlocked};
 
 /// Extract the inspectable command text from a tool call: the `command` field
 /// for the bash tools, the `code` field for the python tools. `None` for any
@@ -7977,6 +8004,24 @@ fn python_side_effect_category(code: &str) -> Option<SideEffectCategory> {
 /// Every proven shell wrapper layer is unwrapped first ([`shell_layers`]).
 pub fn segment_heads(command: &str) -> Vec<String> {
     heads_of(command, |head| head.rsplit('/').next().unwrap_or(head))
+}
+
+/// INVARIANT: Every program `command` can run, for a check by program name
+/// such as a deny. In a loop or `if` body the segment head is a shell keyword.
+/// So this adds the head of each command the parser finds in those bodies.
+/// A longer list only makes such a check match more often.
+pub fn program_heads(command: &str) -> Vec<String> {
+    let parsed = shell_syntax::parse_shell(command);
+    let mut heads = segment_heads(command);
+    for nested in shell_syntax::read_literal(&parsed).commands {
+        let words: Vec<&str> = nested.words.iter().map(|word| word.text.as_str()).collect();
+        for head in segment_heads(&words.join(" ")) {
+            if !heads.contains(&head) {
+                heads.push(head);
+            }
+        }
+    }
+    heads
 }
 
 /// Whether the shell text invokes a command with this program name.
@@ -14658,6 +14703,81 @@ subprocess.run('ls\x3b id', shell=True)",
         _dir: tempfile::TempDir,
         ws: PathBuf,
         outside: PathBuf,
+    }
+
+    #[test]
+    fn read_only_loops_and_workspace_cds_need_no_judge() {
+        let d = disk();
+        std::fs::write(d.ws.join("data/sub/b.csv"), "b").unwrap();
+        for cmd in [
+            "cd data/sub; head -3 a.txt",
+            "cd data/sub && ls",
+            "for f in data/sub/*.csv; do head -3 \"$f\"; done",
+            "for f in data/sub/*.csv; do head -3 \"$f\"; tail -1 \"$f\"; done",
+            "cd data/sub; for f in *.csv; do head -3 \"$f\"; tail -1 \"$f\"; done",
+            "for f in a b; do echo $f; done",
+        ] {
+            assert_settled(d.static_lane(cmd), RiskLane::Safe, cmd);
+        }
+    }
+
+    #[test]
+    fn loops_and_cds_the_rewrite_cannot_prove_still_need_the_judge() {
+        let d = disk();
+        for cmd in [
+            "for f in data/sub/*; do rm \"$f\"; done",
+            "cd data/sub; for f in *.txt; do cat \"$f\" | sh; done",
+            "cd ../outside; cat keep.txt",
+            "for f in $(ls data); do cat \"$f\"; done",
+            "for f in data/sub/*; do cat \"$f\" > copy.txt; done",
+            "cd data; for f in sub/*; do cp \"$f\" /tmp/x; done",
+            "for f in '. -delete'; do find $f; done",
+            "for f in 'a -o pwned.txt'; do sort ${f}; done",
+            "for f in data/sub/*; do find $f; done",
+            "for PATH in data/sub; do ls; done",
+            "for path in data/sub; do ls; done",
+            "for http_proxy in localhost:9; do ls; done",
+        ] {
+            assert_ne!(
+                d.static_lane(cmd),
+                StaticVerdict::Settled(RiskLane::Safe),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loop_or_cd_into_a_secret_folder_is_never_safe() {
+        let d = disk();
+        let secret = d.ws.join("data/sub").to_string_lossy().into_owned();
+        let paths = SecretPaths {
+            hidden: vec![secret.clone()],
+            private: vec![],
+            open: vec![],
+            text_gate: true,
+        };
+        let lane = |cmd: &str| {
+            static_classify_with_paths(
+                tn::RUN_BASH,
+                &json!({ "command": cmd }),
+                CommandSite::Workspace(&d.ws),
+                &TrustedHeads::NONE,
+                &paths,
+            )
+        };
+        for into in [
+            "cd data; for f in sub/*; do cat \"$f\"; done",
+            "cd data/sub && ls -la",
+            "cd data/sub && find",
+        ] {
+            assert_ne!(lane(into), StaticVerdict::Settled(RiskLane::Safe), "{into}");
+        }
+        let named = format!("for f in {secret}/*; do cat \"$f\"; done");
+        assert_eq!(
+            lane(&named),
+            StaticVerdict::SettledIrreversible(SideEffectCategory::SecretRead),
+            "{named}"
+        );
     }
 
     fn disk() -> Disk {

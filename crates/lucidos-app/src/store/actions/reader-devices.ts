@@ -1,12 +1,12 @@
 import { readerDevices } from '../store';
-import { setLoadingIfFresh, toFailed } from '../types';
+import { setLoadingIfFresh, failedIfFresh } from '../types';
 import { readerDevices as fetchReaderDevices } from '../../api/client';
 import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 
 export const readerDevicesSlice: SliceOf<'reader_devices'> = {
   begin: () => setLoadingIfFresh(readerDevices),
   apply: (data) => { readerDevices.value = { status: 'loaded', data }; },
-  fail: (error) => { readerDevices.value = toFailed(error); },
+  fail: (error) => { readerDevices.value = failedIfFresh(readerDevices.value, error); },
 };
 
 export function loadReaderDevices(): Promise<void> {

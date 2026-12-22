@@ -1,5 +1,5 @@
 import { test, expect } from './fixtures';
-import { addTriggerCard, assertHealthy, navigateToApp, openTriggersPanel } from './helpers';
+import { addTriggerCard, assertHealthy, navigateToApp, openTriggersPanel, watchPreferenceReads } from './helpers';
 
 
 test.describe('The keyboard band holds the scroll anchor', () => {
@@ -8,7 +8,9 @@ test.describe('The keyboard band holds the scroll anchor', () => {
   });
 
   test('a button below a focused field stays under the press and takes the click', async ({ page }) => {
+    const preferencesSettled = watchPreferenceReads(page);
     await navigateToApp(page);
+    await preferencesSettled();
     await openTriggersPanel(page);
     await addTriggerCard(page).click();
     const form = page.locator('.inline-form:visible').first();

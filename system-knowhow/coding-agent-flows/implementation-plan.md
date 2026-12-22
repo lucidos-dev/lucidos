@@ -165,13 +165,18 @@ lucidos spawn-thread --to "$LUCIDOS_WORKSPACE" --message "$phase_prompt" \
 ```
 
 Omit `--reasoning-effort` when the rung does not support it. Tell each sub-thread
-its scope, checks and where to find the approved plan. Each sub-thread runs
-fast-tier `/harden` over `fork_sha..HEAD` and hands its branch up.
-End the parent turn after spawning the wave.
+its scope, targeted checks and where to find the approved plan. The sub-thread
+commits its slice and runs all those checks in one
+`./scripts/harden-gates.sh integration-check -- <command> [args...]` invocation.
+It hands up the exact checked SHA without starting review. End the parent turn
+after spawning the wave.
 
-When the batch settles, merge the hardened branches in phase order. Resolve
-unexpected overlap and run a quick compile or typecheck before the next step.
-A failure can wake the parent before the batch settles. Fix, re-spawn or run
-the failed phase serially. Do not advance until all phases in the wave are
-integrated. The parent still runs its full `/harden` over the combined work.
+Merge reported SHAs, not branch refs. Resolve unexpected overlap and run a quick
+compile or typecheck before the next step. A failure can wake the parent before
+the batch settles. Fix, re-spawn or run the failed phase serially. Account for
+all intended slices before advancing.
+
+The thread landing the work runs `/harden`
+once over the combined diff. An intermediate integrated parent hands up its
+combined checked SHA instead.
 <!-- /default-flow: implementation-plan -->

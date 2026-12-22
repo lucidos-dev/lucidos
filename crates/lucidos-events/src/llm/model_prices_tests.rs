@@ -69,6 +69,8 @@ fn no_claude_row_undercuts_the_fallback() {
 fn claude_ratios_match_the_pricing_page() {
     for (id, (five, hour)) in [
         ("claude-fable-5-1", (50.0, 80.0)),
+        ("claude-opus-5-6", (25.0, 40.0)),
+        ("claude-sonnet-5-6", (25.0, 40.0)),
         ("claude-opus-5-5", (25.0, 40.0)),
         ("claude-sonnet-5-5", (25.0, 40.0)),
         ("claude-opus-5", (12.5, 20.0)),

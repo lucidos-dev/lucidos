@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::segment_scan::{self, Item, RecordKey, Window, SCAN_BUDGET_BYTES};
 use super::writer::{self, Record};
 use super::{sanitize, Destination};
 
@@ -18,7 +19,6 @@ pub const DEFAULT_LIMIT: usize = 200;
 pub const MAX_LIMIT: usize = 2000;
 pub const DEFAULT_BYTE_LIMIT: usize = 64 * 1024;
 pub const MAX_BYTE_LIMIT: usize = 256 * 1024;
-const MAX_LINE_BYTES: u64 = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -52,6 +52,7 @@ pub struct Query {
     pid: Option<u32>,
     limit: usize,
     byte_limit: usize,
+    retained_from: DateTime<Utc>,
 }
 
 impl Query {
@@ -75,16 +76,7 @@ impl Query {
             ("until", self.until.to_rfc3339()),
             ("limit", self.limit.to_string()),
             ("byte_limit", self.byte_limit.to_string()),
-            (
-                "source",
-                match self.source {
-                    Some(Source::Engine) => "engine",
-                    Some(Source::Gateway) => "gateway",
-                    Some(Source::Client) => "client",
-                    None => "all",
-                }
-                .into(),
-            ),
+            ("source", self.source.map_or("all", source_name).into()),
         ];
         params.extend(
             self.contains
@@ -204,6 +196,7 @@ fn parse_query(raw: Option<&str>, now: DateTime<Utc>, live: bool) -> Result<Quer
         pid,
         limit: limit.unwrap_or(DEFAULT_LIMIT),
         byte_limit: byte_limit.unwrap_or(DEFAULT_BYTE_LIMIT),
+        retained_from: now - writer::RETENTION,
     })
 }
 
@@ -289,12 +282,22 @@ pub struct QueryResult {
     pub hint: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<Source, SourceStatus>,
+    /// Each source the scan budget stopped early, with the time it covers
+    /// from. It drops no line.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub partial_sources: BTreeMap<Source, DateTime<Utc>>,
+    /// The newest line a byte limit cut. Lines before it drop in a merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    real_byte_cut: Option<TimelineKey>,
+    /// Wire only, for an engine that predates `real_byte_cut`: the later of
+    /// the real cut and the newest budget cut, so it still reads truncated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     byte_cut: Option<TimelineKey>,
 }
 
 impl QueryResult {
     pub fn into_public(mut self) -> Self {
+        self.real_byte_cut = None;
         self.byte_cut = None;
         self
     }
@@ -309,7 +312,19 @@ impl QueryResult {
             coverage_starts_at: None,
             hint: None,
             sources: BTreeMap::from([(source, status)]),
+            partial_sources: BTreeMap::new(),
+            real_byte_cut: None,
             byte_cut: None,
+        }
+    }
+
+    /// A reply that names neither new field came from a writer that knew
+    /// only `byte_cut`, and there it was always a real byte cut.
+    fn real_cut(&self) -> Option<TimelineKey> {
+        if self.real_byte_cut.is_some() || !self.partial_sources.is_empty() {
+            self.real_byte_cut
+        } else {
+            self.byte_cut
         }
     }
 }
@@ -337,9 +352,41 @@ pub fn run_source(dir: &Path, query: &Query, source: Source) -> QueryResult {
 }
 
 pub fn run(dir: &Path, query: &Query, source: Source) -> std::io::Result<QueryResult> {
+    run_with_budget(dir, query, source, SCAN_BUDGET_BYTES)
+}
+
+fn run_with_budget(
+    dir: &Path,
+    query: &Query,
+    source: Source,
+    budget: u64,
+) -> std::io::Result<QueryResult> {
+    let window = Window {
+        since: query.since,
+        until: query.until,
+        retained_from: query.retained_from,
+    };
     let mut scan = Scan::default();
-    scan.read(dir, query, source)?;
-    Ok(scan.finish(query, BTreeMap::from([(source, SourceStatus::Ok)])))
+    let mut outcome = segment_scan::scan(dir, &window, budget, |item| {
+        if let Item::Record { key, record } = item {
+            scan.add(query, key, record, Some(source));
+        }
+        ControlFlow::Continue(())
+    })?;
+    if let Some(error) = std::mem::take(&mut outcome.errors).into_iter().next() {
+        return Err(error);
+    }
+    let coverage = outcome.coverage_start(&window);
+    Ok(scan.finish(
+        query,
+        coverage,
+        outcome
+            .covered_from
+            .map(|ts| (source, ts))
+            .into_iter()
+            .collect(),
+        BTreeMap::from([(source, SourceStatus::Ok)]),
+    ))
 }
 
 pub fn run_records(
@@ -347,100 +394,107 @@ pub fn run_records(
     records: impl IntoIterator<Item = Record>,
 ) -> std::io::Result<QueryResult> {
     let mut scan = Scan::default();
-    scan.add(query, records, None);
-    Ok(scan.finish(query, BTreeMap::new()).into_public())
+    let mut coverage = None;
+    for (index, record) in records.into_iter().enumerate() {
+        let Ok(ts) = record.ts.parse::<DateTime<Utc>>() else {
+            continue;
+        };
+        coverage = Some(coverage.map_or(ts, |oldest: DateTime<Utc>| oldest.min(ts)));
+        scan.add(query, (ts, 0, index as u64), record, None);
+    }
+    Ok(scan
+        .finish(query, coverage, BTreeMap::new(), BTreeMap::new())
+        .into_public())
 }
 
+/// Keeps the newest `limit` matches in key order and counts the rest, so
+/// memory holds only what the output cap allows.
 #[derive(Default)]
 struct Scan {
-    kept: BTreeMap<(DateTime<Utc>, usize), QueryLine>,
+    kept: BTreeMap<RecordKey, QueryLine>,
     matches: usize,
-    coverage: Option<DateTime<Utc>>,
 }
 
 impl Scan {
-    fn read(&mut self, dir: &Path, query: &Query, source: Source) -> std::io::Result<()> {
-        let segments = read_segments(dir)?;
-        let records = segments
-            .iter()
-            .flat_map(|text| text.lines())
-            .filter_map(|line| {
-                if line.len() as u64 > MAX_LINE_BYTES {
-                    return None;
-                }
-                serde_json::from_str::<Record>(line).ok()
-            });
-        self.add(query, records, Some(source));
-        Ok(())
-    }
-
-    fn add(
-        &mut self,
-        query: &Query,
-        records: impl IntoIterator<Item = Record>,
-        source: Option<Source>,
-    ) {
-        for record in records {
-            let Ok(ts) = record.ts.parse::<DateTime<Utc>>() else {
-                continue;
-            };
-            self.coverage = Some(self.coverage.map_or(ts, |oldest| oldest.min(ts)));
-            if let Some(line) = matching(query, ts, record, source) {
-                self.kept.insert((ts, self.matches), line);
-                self.matches += 1;
-                if self.kept.len() > query.limit {
-                    self.kept.pop_first();
-                }
+    fn add(&mut self, query: &Query, key: RecordKey, record: Record, source: Option<Source>) {
+        if let Some(line) = matching(query, key.0, record, source) {
+            self.kept.insert(key, line);
+            self.matches += 1;
+            if self.kept.len() > query.limit {
+                self.kept.pop_first();
             }
         }
     }
 
-    fn finish(self, query: &Query, sources: BTreeMap<Source, SourceStatus>) -> QueryResult {
+    fn finish(
+        self,
+        query: &Query,
+        coverage: Option<DateTime<Utc>>,
+        partial_sources: BTreeMap<Source, DateTime<Utc>>,
+        sources: BTreeMap<Source, SourceStatus>,
+    ) -> QueryResult {
         let earlier_matches = self.matches - self.kept.len();
         finish(
             query,
             self.kept.into_values().collect(),
-            earlier_matches,
-            self.coverage,
-            None,
+            Coverage {
+                earlier_matches,
+                starts_at: coverage,
+                real_byte_cut: None,
+                partial_sources,
+            },
             sources,
         )
     }
 }
 
+/// Merges per-source results. Coverage starts at the newest per-source
+/// start, the earliest time every source covered, so one complete source
+/// never hides a partial one.
 pub fn merge(query: &Query, results: impl IntoIterator<Item = QueryResult>) -> QueryResult {
     let mut lines = Vec::new();
-    let mut earlier_matches = 0;
-    let mut coverage = None;
-    let mut byte_cut = None;
+    let mut coverage = Coverage::default();
     let mut sources = BTreeMap::new();
     for result in results {
+        coverage.real_byte_cut = coverage.real_byte_cut.max(result.real_cut());
+        coverage.earlier_matches += result.earlier_matches;
+        coverage.starts_at = coverage.starts_at.max(
+            result
+                .coverage_starts_at
+                .as_deref()
+                .and_then(|ts| ts.parse().ok()),
+        );
+        for (source, from) in result.partial_sources {
+            let newest = coverage.partial_sources.entry(source).or_insert(from);
+            *newest = (*newest).max(from);
+        }
         lines.extend(result.lines);
-        earlier_matches += result.earlier_matches;
-        coverage = coverage
-            .into_iter()
-            .chain(
-                result
-                    .coverage_starts_at
-                    .as_deref()
-                    .and_then(|ts| ts.parse().ok()),
-            )
-            .min();
-        byte_cut = byte_cut.max(result.byte_cut);
         sources.extend(result.sources);
     }
     lines.sort_by_cached_key(QueryLine::key);
-    finish(query, lines, earlier_matches, coverage, byte_cut, sources)
+    finish(query, lines, coverage, sources)
+}
+
+#[derive(Default)]
+struct Coverage {
+    earlier_matches: usize,
+    starts_at: Option<DateTime<Utc>>,
+    real_byte_cut: Option<TimelineKey>,
+    partial_sources: BTreeMap<Source, DateTime<Utc>>,
 }
 
 fn finish(
     query: &Query,
     mut candidates: Vec<QueryLine>,
-    mut earlier_matches: usize,
-    coverage: Option<DateTime<Utc>>,
-    mut byte_cut: Option<TimelineKey>,
+    coverage: Coverage,
     sources: BTreeMap<Source, SourceStatus>,
 ) -> QueryResult {
+    let Coverage {
+        mut earlier_matches,
+        starts_at,
+        mut real_byte_cut,
+        partial_sources,
+    } = coverage;
     let mut lines = Vec::new();
     let mut byte_size = 0;
     while let Some(line) = candidates.pop() {
@@ -453,8 +507,8 @@ fn finish(
             .expect("query line serializes")
             .len()
             + 1;
-        if byte_cut.is_some_and(|cut| key < cut) || byte_size + size > query.byte_limit {
-            byte_cut = byte_cut.max(Some(key));
+        if real_byte_cut.is_some_and(|cut| key < cut) || byte_size + size > query.byte_limit {
+            real_byte_cut = real_byte_cut.max(Some(key));
             earlier_matches += candidates.len() + 1;
             break;
         }
@@ -462,24 +516,22 @@ fn finish(
         lines.push(line);
     }
     lines.reverse();
-    let truncated = byte_cut.is_some();
-    let coverage_starts_at = coverage.map(|ts| ts.to_rfc3339());
-    let mut hint = hint(
+    let truncated = real_byte_cut.is_some() || !partial_sources.is_empty();
+    let byte_cut = real_byte_cut.max(partial_sources.values().max().map(|ts| (*ts, None)));
+    let coverage_starts_at = starts_at.map(|ts| ts.to_rfc3339());
+    let mut warnings = hint(
         query,
         &lines,
         earlier_matches,
-        truncated,
-        &coverage_starts_at,
+        real_byte_cut.is_some(),
+        &partial_sources,
+        starts_at,
     );
     if sources
         .values()
         .any(|status| *status == SourceStatus::TeamGateway)
     {
-        let message = "Client logs on a team or paired gateway require Send diagnostics";
-        hint = Some(match hint {
-            Some(previous) => format!("{previous}; {message}"),
-            None => message.into(),
-        });
+        warnings.push("Client logs on a team or paired gateway require Send diagnostics".into());
     }
     QueryResult {
         returned: lines.len(),
@@ -488,101 +540,12 @@ fn finish(
         truncated,
         byte_size,
         coverage_starts_at,
-        hint,
+        hint: (!warnings.is_empty()).then(|| warnings.join("; ")),
         sources,
+        partial_sources,
+        real_byte_cut,
         byte_cut,
     }
-}
-
-fn read_segments(dir: &Path) -> std::io::Result<Vec<String>> {
-    let directory = open_directory(dir)?;
-    let current = open_segment(&directory, dir, writer::FILE_NAME)?;
-    let rotated = open_segment(&directory, dir, writer::ROTATED_FILE_NAME)?;
-    let rotated = match (&current, rotated) {
-        (Some(current), Some(rotated)) if same_file(current, &rotated)? => None,
-        (_, rotated) => rotated,
-    };
-    [rotated, current]
-        .into_iter()
-        .flatten()
-        .map(read_segment)
-        .collect()
-}
-
-fn open_directory(dir: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-    }
-    options.open(dir)
-}
-
-#[cfg(unix)]
-fn open_segment(
-    dir: &std::fs::File,
-    _path: &Path,
-    name: &str,
-) -> std::io::Result<Option<std::fs::File>> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let name = std::ffi::CString::new(name).expect("segment names contain no NUL");
-    // SAFETY: the directory handle and NUL-terminated name live through openat.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    let file = if fd < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        // SAFETY: openat returned a new descriptor owned by this function.
-        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-    };
-    checked_segment(file)
-}
-
-#[cfg(not(unix))]
-fn open_segment(
-    _dir: &std::fs::File,
-    path: &Path,
-    name: &str,
-) -> std::io::Result<Option<std::fs::File>> {
-    checked_segment(std::fs::File::open(path.join(name)))
-}
-
-fn checked_segment(file: std::io::Result<std::fs::File>) -> std::io::Result<Option<std::fs::File>> {
-    match file {
-        Ok(file) if file.metadata()?.is_file() => Ok(Some(file)),
-        Ok(_) => Err(std::io::Error::other(
-            "diagnostic segment is not a regular file",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(unix)]
-fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let (a, b) = (a.metadata()?, b.metadata()?);
-    Ok(a.dev() == b.dev() && a.ino() == b.ino())
-}
-
-#[cfg(not(unix))]
-fn same_file(_: &std::fs::File, _: &std::fs::File) -> std::io::Result<bool> {
-    Ok(false)
-}
-
-fn read_segment(file: std::fs::File) -> std::io::Result<String> {
-    let mut bytes = Vec::new();
-    file.take(writer::SEGMENT_MAX_BYTES * 2)
-        .read_to_end(&mut bytes)?;
-    Ok(String::from_utf8(bytes)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 fn matching(
@@ -631,28 +594,43 @@ fn hint(
     query: &Query,
     lines: &[QueryLine],
     earlier_matches: usize,
-    truncated: bool,
-    coverage_starts_at: &Option<String>,
-) -> Option<String> {
-    let predates = coverage_starts_at
-        .as_deref()
-        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-        .is_some_and(|oldest| query.since < oldest);
+    byte_cut: bool,
+    partial_sources: &BTreeMap<Source, DateTime<Utc>>,
+    coverage_starts_at: Option<DateTime<Utc>>,
+) -> Vec<String> {
+    let predates = coverage_starts_at.is_some_and(|oldest| query.since < oldest);
     let mut warnings = Vec::new();
     if predates {
-        warnings.push(if lines.is_empty() && earlier_matches == 0 {
-            "no match; the window starts before the oldest retained line".to_string()
-        } else {
-            "partial history; the window starts before the oldest retained line".to_string()
-        });
+        warnings.push(
+            if lines.is_empty() && earlier_matches == 0 && partial_sources.is_empty() {
+                "no match; the window starts before the oldest retained line".to_string()
+            } else {
+                "partial history; the window starts before the oldest retained line".to_string()
+            },
+        );
+    }
+    for (source, from) in partial_sources {
+        warnings.push(format!(
+            "the scan budget stopped the {} log early; it covers from {}",
+            source_name(*source),
+            from.to_rfc3339()
+        ));
     }
     if earlier_matches > 0 {
-        let cause = if truncated { "byte_limit" } else { "limit" };
+        let cause = if byte_cut { "byte_limit" } else { "limit" };
         warnings.push(format!(
             "{earlier_matches} earlier matches left out by {cause}; narrow the filters or move `until` back"
         ));
     }
-    (!warnings.is_empty()).then(|| warnings.join("; "))
+    warnings
+}
+
+fn source_name(source: Source) -> &'static str {
+    match source {
+        Source::Engine => "engine",
+        Source::Gateway => "gateway",
+        Source::Client => "client",
+    }
 }
 
 #[cfg(test)]

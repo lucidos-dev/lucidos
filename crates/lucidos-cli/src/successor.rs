@@ -2,7 +2,7 @@
 //! in a *successor session*: a fresh session in the same thread, which carries
 //! on with a clean context.
 
-use crate::http::{client as http_client, ConnectRetry};
+use crate::http::{client as http_client, format_request_error, ConnectRetry};
 use crate::workspace::{BoxError, Workspace};
 
 /// `lucidos successor --help`: the whole procedure, so the engine prompt can
@@ -161,7 +161,7 @@ pub(crate) enum AutomaticVerdict {
         risk_rung: OfferedIntelligenceRung,
     },
     DoesNotPay,
-    /// The engine could not be asked, or could not make a reading.
+    /// The engine answered, but its verdict holds no reading.
     Unknown,
 }
 
@@ -386,10 +386,26 @@ fn other_backend_text(body: &serde_json::Value, verdict: &AutomaticVerdict) -> S
 
 /// Run a checkpoint: record it with the engine and print what to do. An
 /// offered run prints the card's shape, an automatic one the verdict.
-pub(crate) fn cmd_offer(ws: &Workspace, run: CheckpointRun, kind: CheckpointKind) {
-    let body = post_checkpoint(ws, &run, kind);
+pub(crate) fn cmd_offer(
+    ws: &Workspace,
+    run: CheckpointRun,
+    kind: CheckpointKind,
+) -> Result<(), BoxError> {
+    let thread_id = own_thread_id()?;
+    let output = offer_for_thread(ws, &thread_id, &run, kind)?;
+    println!("{output}");
+    Ok(())
+}
+
+fn offer_for_thread(
+    ws: &Workspace,
+    thread_id: &str,
+    run: &CheckpointRun,
+    kind: CheckpointKind,
+) -> Result<String, BoxError> {
+    let body = post_checkpoint(ws, thread_id, run, kind)?;
     if kind == CheckpointKind::Offered {
-        let reading = match body.map_or(ContextReading::Unknown, |b| parse_reading(&b)) {
+        let reading = match parse_reading(&body) {
             ContextReading::Read {
                 input_tokens,
                 can_hand_off,
@@ -397,54 +413,68 @@ pub(crate) fn cmd_offer(ws: &Workspace, run: CheckpointRun, kind: CheckpointKind
                 past_ceiling,
                 implementer,
                 ..
-            } => ContextReading::Read {
-                input_tokens,
-                can_hand_off,
-                pays,
-                past_ceiling,
-                implementer,
-                ladder: crate::intelligence_ladder::read_own(ws).map(Box::new),
-            },
-            unknown => unknown,
+            } => {
+                let ladder = if can_hand_off {
+                    Some(Box::new(crate::intelligence_ladder::read_for_thread(
+                        ws, thread_id,
+                    )?))
+                } else {
+                    None
+                };
+                ContextReading::Read {
+                    input_tokens,
+                    can_hand_off,
+                    pays,
+                    past_ceiling,
+                    implementer,
+                    ladder,
+                }
+            }
+            ContextReading::Unknown => {
+                return Err(
+                    "The engine returned a checkpoint response without a `handoff` verdict.".into(),
+                );
+            }
         };
-        println!("{}", crate::planned::card_shape(reading, &run.flags()));
+        Ok(crate::planned::card_shape(reading, &run.flags()))
     } else {
-        let verdict = body
-            .as_ref()
-            .map_or(AutomaticVerdict::Unknown, parse_verdict);
-        let other = body
-            .as_ref()
-            .map(|body| other_backend_text(body, &verdict))
-            .unwrap_or_default();
-        println!("{}{}", automatic_text(&verdict, &run), other);
+        if body.get("handoff").is_none() {
+            return Err(
+                "The engine returned a checkpoint response without a `handoff` verdict.".into(),
+            );
+        }
+        let verdict = parse_verdict(&body);
+        let other = other_backend_text(&body, &verdict);
+        Ok(format!("{}{}", automatic_text(&verdict, run), other))
     }
 }
 
-/// POST the run for the calling thread. `None` when the engine could not be
-/// asked or refused, which reads as unknown, never as small.
+/// POST the run for `thread_id`. Propagates transport, refusal, and decode
+/// errors so a broken or timed-out checkpoint never degrades silently into
+/// "unavailable".
 fn post_checkpoint(
     ws: &Workspace,
+    thread_id: &str,
     run: &CheckpointRun,
     kind: CheckpointKind,
-) -> Option<serde_json::Value> {
-    let thread_id = own_thread_id().ok()?;
+) -> Result<serde_json::Value, BoxError> {
     let url = format!(
         "{}/api/v1/threads/{thread_id}/handoff-checkpoints",
         ws.base_url()
     );
-    let resp = http_client()
-        .ok()?
+    let started = std::time::Instant::now();
+    let resp = http_client()?
         .post(&url)
         .json(&checkpoint_body(run, kind))
         .send_with_connect_retry()
-        .ok()?;
+        .map_err(|e| format_request_error("POST", &url, &e, started.elapsed()))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let reason = resp.text().unwrap_or_default();
-        eprintln!("{}", refusal_text(status, &reason));
-        return None;
+        return Err(refusal_text(status, &reason).into());
     }
-    resp.json().ok()
+    resp.json()
+        .map_err(|e| format!("POST {url} returned a non-JSON body: {e}").into())
 }
 
 /// What to print when the engine answers a checkpoint with a failure. A 404
@@ -522,11 +552,12 @@ pub(crate) fn cmd_start(
     let thread_id = own_thread_id()?;
     let url = format!("{}/api/v1/threads/{thread_id}/successor", ws.base_url());
     let chosen_backend = choice.coding_agent;
+    let started = std::time::Instant::now();
     let resp = http_client()?
         .post(&url)
         .json(&start_body(narrative, choice, at))
         .send_with_connect_retry()
-        .map_err(|e| format!("POST {url} failed: {e}"))?;
+        .map_err(|e| format_request_error("POST", &url, &e, started.elapsed()))?;
     let status = resp.status();
     let body: serde_json::Value = resp
         .json()
@@ -544,7 +575,9 @@ pub(crate) fn cmd_start(
                     None,
                     Some(agent.as_wire()),
                 ),
-                None => crate::intelligence_ladder::read_own(ws).map(|l| l.render()),
+                None => crate::intelligence_ladder::read_own(ws)
+                    .ok()
+                    .map(|l| l.render()),
             })
             .flatten()
             .map(|ladder| format!("\n\n{ladder}"))
@@ -1114,5 +1147,121 @@ mod tests {
         assert!(!text.contains("unknown-agent"), "{text}");
         body["can_hand_off"] = false.into();
         assert!(other_backend_text(&body, &verdict).is_empty());
+    }
+
+    fn spawn_stub_responses(responses: Vec<(&'static str, &'static str)>) -> Workspace {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        Workspace {
+            root: std::path::PathBuf::from("/tmp/test-ws"),
+            api_port: port,
+            proto: "http".to_string(),
+            api_base_override: None,
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_request_that_gets_no_answer_names_the_request_and_its_cause() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        let ws = Workspace {
+            root: std::path::PathBuf::from("/tmp/test-ws"),
+            api_port: port,
+            proto: "http".to_string(),
+            api_base_override: None,
+        };
+        let thread = "00000000-0000-0000-0000-000000000001";
+        let err = offer_for_thread(
+            &ws,
+            thread,
+            &run("plan-approval", Some("0/3")),
+            CheckpointKind::Automatic {
+                default_floor: false,
+            },
+        )
+        .expect_err("a dropped connection must fail, never read as no estimate")
+        .to_string();
+        assert!(
+            err.contains(&format!(
+                "POST http://127.0.0.1:{port}/api/v1/threads/{thread}/handoff-checkpoints"
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains("failed after"),
+            "names how long it waited: {err}"
+        );
+    }
+
+    #[test]
+    fn offer_propagates_checkpoint_refusal_bad_json_missing_verdict_and_ladder_error() {
+        let thread = "00000000-0000-0000-0000-000000000001";
+        let checkpoint = run("plan-approval", Some("0/3"));
+
+        let ws = spawn_stub_responses(vec![("500 Internal Server Error", r#"{"error":"boom"}"#)]);
+        let err = offer_for_thread(&ws, thread, &checkpoint, CheckpointKind::Offered)
+            .expect_err("500 must fail instead of falling back to unavailable");
+        assert!(err.to_string().contains("500"), "{err}");
+        assert!(err.to_string().contains("boom"), "{err}");
+
+        let ws = spawn_stub_responses(vec![("200 OK", "not-json")]);
+        let err = offer_for_thread(
+            &ws,
+            thread,
+            &checkpoint,
+            CheckpointKind::Automatic {
+                default_floor: false,
+            },
+        )
+        .expect_err("non-JSON must fail");
+        assert!(err.to_string().contains("non-JSON"), "{err}");
+
+        let ws = spawn_stub_responses(vec![("200 OK", r#"{"can_hand_off":true}"#)]);
+        let err = offer_for_thread(&ws, thread, &checkpoint, CheckpointKind::Offered)
+            .expect_err("missing handoff verdict must fail");
+        assert!(err.to_string().contains("handoff"), "{err}");
+
+        let ws = spawn_stub_responses(vec![
+            (
+                "200 OK",
+                r#"{"can_hand_off":true,"handoff":{"name":"plan-approval","pays":true}}"#,
+            ),
+            ("503 Service Unavailable", r#"{"error":"ladder down"}"#),
+        ]);
+        let err = offer_for_thread(&ws, thread, &checkpoint, CheckpointKind::Offered)
+            .expect_err("ladder error must fail instead of hiding handoff options");
+        assert!(err.to_string().contains("503"), "{err}");
+
+        let ws = spawn_stub_responses(vec![(
+            "200 OK",
+            r#"{"can_hand_off":false,"handoff":{"name":"plan-approval","pays":false}}"#,
+        )]);
+        let text = offer_for_thread(&ws, thread, &checkpoint, CheckpointKind::Offered)
+            .expect("explicit can_hand_off=false is a valid engine verdict");
+        assert!(text.contains("Offer no handoff"), "{text}");
     }
 }

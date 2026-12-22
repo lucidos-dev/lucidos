@@ -98,6 +98,7 @@ pub async fn ask_prepared(bus: &EventBus, thread_id: Uuid, request_id: &str) -> 
     else {
         panic!("the ask names a prepared request");
     };
+    let request = *request;
     let parsed = crate::engine::question_parsing::parse_ask_user_question_inputs(
         &serde_json::json!({ "questions": questions }),
     )

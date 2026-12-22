@@ -4,7 +4,6 @@ import {
   DESKTOP_APP_UA_TOKEN,
   isTauriPreGatewayEntryFor,
   isMobileDeviceUserAgent,
-  describeDeviceUserAgent,
   isWebKitUserAgent,
   cameraIsAvailableIn,
 } from './platform';
@@ -88,19 +87,6 @@ describe('isWebKitUserAgent', () => {
     expect(isWebKitUserAgent(UA.macEdge)).toBe(false);
     expect(isWebKitUserAgent(UA.android)).toBe(false);
     expect(isWebKitUserAgent(UA.macFirefox)).toBe(false);
-  });
-});
-
-describe('describeDeviceUserAgent', () => {
-  it('names the browser and the OS', () => {
-    expect(describeDeviceUserAgent(UA.iphone)).toBe('Safari/604.1 on iOS');
-    expect(describeDeviceUserAgent(UA.android)).toBe('Chrome/140.0.0.0 on Android');
-    expect(describeDeviceUserAgent(UA.macChrome)).toBe('Chrome/140.0.0.0 on macOS');
-  });
-
-  it('falls back to a whole label rather than an empty string', () => {
-    expect(describeDeviceUserAgent(null)).toBe('Unknown device');
-    expect(describeDeviceUserAgent('something/1.0')).toBe('Unknown browser on Unknown OS');
   });
 });
 

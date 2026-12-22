@@ -194,6 +194,8 @@ describe('the header palettes are one shape, over their own pane', () => {
       expect(source, path).toMatch(/surface-pane-centred/);
       expect(source, path).toMatch(/usePaneCentre\(/);
     }
+    expect(decl(rule(css.surface, '.surface-pane-centred'), 'translate'))
+      .toMatch(/^round\(nearest,\s*clamp\([\s\S]+\),\s*1px\) 0$/);
   });
 });
 

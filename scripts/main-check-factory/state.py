@@ -140,6 +140,14 @@ def reduce_events(state, rows, source, source_commits, contains):
             result = {**active, **data, "verdict": name}
             state.last = result
             state.running = None
+            if name == "Abandoned" and active["factory"] and not active.get("run_url"):
+                target, base = active["to_sha"], active["from_sha"]
+                state.checked_targets.discard(target)
+                if state.queued:
+                    if not contains(base, state.queued["from_sha"]):
+                        state.queued["from_sha"] = base
+                else:
+                    state.queued = {"from_sha": base, "to_sha": target}
             if factory and active.get("branch"):
                 state.branches[check_id] = active["branch"]
             if name == "Failed" and not result.get("superseded_by_fix"):
@@ -185,6 +193,7 @@ def reconcile_head(state, source_commits, source_head, contains):
             if latest:
                 checked = latest["to_sha"]
                 base = state.queued["from_sha"]
-                if checked in source_commits and base in source_commits and checked != base:
+                if (checked in state.checked_targets and checked in source_commits
+                        and base in source_commits and checked != base):
                     if contains(checked, base):
                         state.queued["from_sha"] = checked

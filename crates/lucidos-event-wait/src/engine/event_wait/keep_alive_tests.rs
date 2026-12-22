@@ -3264,6 +3264,7 @@ fn permission_requested() -> ThreadEvent {
         summary: "Run a command".to_string(),
         auto_resolved: false,
         grant_offer: None,
+        judge_failure: None,
     }
 }
 

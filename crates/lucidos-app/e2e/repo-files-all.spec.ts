@@ -1,7 +1,7 @@
 import { test, expect, Page } from './fixtures';
 import {
   apiRequest, assertHealthy, clickHeaderAction, clickVisibleElement, headerActionOffered,
-  hideDashboardRail, navigateToApp, openFilesPanel,
+  hideDashboardRail, navigateToApp, openFilesPanel, openFilesSourceMenu,
 } from './helpers';
 import { WORKSPACE, psql, git, getDbPort } from './db-helpers';
 import { randomUUID } from 'crypto';
@@ -71,9 +71,7 @@ test.describe('Repo File Explorer', () => {
     await navigateToApp(page);
     await openFilesPanel(page);
 
-    await clickVisibleElement(page, '.files-source-switcher .dropdown-trigger');
-
-    await page.waitForSelector('.dropdown-option:visible', { timeout: 5_000 });
+    await openFilesSourceMenu(page);
     await clickVisibleElement(page, '.dropdown-option', repoName);
 
     await page.waitForFunction(() => {
@@ -93,8 +91,7 @@ test.describe('Repo File Explorer', () => {
     await navigateToApp(page);
     await openFilesPanel(page);
 
-    await clickVisibleElement(page, '.files-source-switcher .dropdown-trigger');
-    await page.waitForSelector('.dropdown-option:visible', { timeout: 5_000 });
+    await openFilesSourceMenu(page);
     await clickVisibleElement(page, '.dropdown-option', repoName);
 
     await page.waitForFunction(() => {
@@ -120,13 +117,11 @@ test.describe('Repo File Explorer', () => {
     await navigateToApp(page);
     await openFilesPanel(page);
 
-    await clickVisibleElement(page, '.files-source-switcher .dropdown-trigger');
-    await page.waitForSelector('.dropdown-option:visible', { timeout: 5_000 });
+    await openFilesSourceMenu(page);
     await clickVisibleElement(page, '.dropdown-option', repoName);
     await page.waitForSelector('.folder-header:visible', { timeout: 15_000 });
 
-    await clickVisibleElement(page, '.files-source-switcher .dropdown-trigger');
-    await page.waitForSelector('.dropdown-option:visible', { timeout: 5_000 });
+    await openFilesSourceMenu(page);
     await clickVisibleElement(page, '.dropdown-option', 'Workspace');
 
     await page.waitForTimeout(500);
@@ -186,8 +181,7 @@ test.describe('Repo File Explorer — changes view', () => {
     await navigateToApp(page);
     await openFilesPanel(page);
 
-    await clickVisibleElement(page, '.files-source-switcher .dropdown-trigger');
-    await page.waitForSelector('.dropdown-option:visible', { timeout: 5_000 });
+    await openFilesSourceMenu(page);
     await clickVisibleElement(page, '.dropdown-option', repoName);
 
     await page.waitForSelector('.change-selector .dropdown-trigger:visible', { timeout: 10_000 });
@@ -267,8 +261,7 @@ test.describe('Repo File Explorer, side-by-side diff', () => {
     await navigateToApp(page);
     await openFilesPanel(page);
 
-    await clickVisibleElement(page, '.files-source-switcher .dropdown-trigger');
-    await page.waitForSelector('.dropdown-option:visible', { timeout: 5_000 });
+    await openFilesSourceMenu(page);
     await clickVisibleElement(page, '.dropdown-option', repoName);
 
     await page.waitForSelector('.change-selector .dropdown-trigger:visible', { timeout: 10_000 });

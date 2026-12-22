@@ -2282,7 +2282,7 @@ describe('a compose backend pick is per-draft', () => {
     threadMap.value = new Map<string, ThreadState>()
       .set('d-A', composingChat('d-A', 'first'))
       .set('d-B', composingChat('d-B', 'second'));
-    patchComposeSelection('d-A', { model: 'claude-opus-5-6', provider: 'anthropic' });
+    patchComposeSelection('d-A', { model: 'claude-opus-5-5', provider: 'anthropic' });
 
     expect(resolveProvider('d-B')).toBeNull();
 
@@ -2290,8 +2290,10 @@ describe('a compose backend pick is per-draft', () => {
     await sendCompose('d-B', { useCodingAgent: false });
 
     expect(chatBodies).toHaveLength(2);
-    expect(chatBodies[0]).toMatchObject({ model: 'claude-opus-5-6', provider: 'anthropic' });
+    expect(chatBodies[0]).toMatchObject({ model: 'claude-opus-5-5', provider: 'anthropic' });
     expect(chatBodies[1].provider).toBeUndefined();
+    expect(chatBodies[1]).not.toHaveProperty('model');
+    expect(chatBodies[1]).not.toHaveProperty('reasoning_effort');
   });
 });
 
@@ -2538,12 +2540,12 @@ describe('remembered composer coding agent', () => {
   it('keeps the draft coding-agent model override when re-selecting the active harness', async () => {
     patchComposeSelection('legacy', {
       codingAgent: 'claude-code',
-      ccModel: 'claude-opus-5-6',
+      ccModel: 'claude-opus-5-5',
       ccReasoningEffort: 'high',
     });
 
     await selectComposeCodingAgent('legacy', 'claude-code');
-    expect(getComposeSelectionOverride('legacy').ccModel).toBe('claude-opus-5-6');
+    expect(getComposeSelectionOverride('legacy').ccModel).toBe('claude-opus-5-5');
     expect(getComposeSelectionOverride('legacy').ccReasoningEffort).toBe('high');
   });
 

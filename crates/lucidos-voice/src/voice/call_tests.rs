@@ -315,9 +315,14 @@ impl TurnStarter for RecordingTurns {
 }
 
 fn asks_for_the_doer(reason: &str) -> VoiceEvent {
+    delegation(reason, false)
+}
+
+fn delegation(reason: &str, retry_cut_request: bool) -> VoiceEvent {
     VoiceEvent::DelegationRequested {
         tool_call_id: "call_1".to_string(),
         reason: reason.to_string(),
+        retry_cut_request: Some(retry_cut_request),
         finalized_timed_caller_turn: false,
     }
 }
@@ -531,6 +536,7 @@ fn opening() -> SessionOpening {
         transcriber: "gpt-transcribe".to_string(),
         audio: AudioFormat::default(),
         language: None,
+        transcription_prompt: None,
     }
 }
 
@@ -2317,10 +2323,16 @@ async fn a_wordless_cut_recovers_once_after_quiet_unless_words_arrive() {
                     }
                 }
                 tokio::time::resume();
-                assert_eq!(
-                    log.lock().unwrap().asked_to_speak.len(),
-                    usize::from(!spoke)
-                );
+                // The caller's words arm their own answer watchdog, which may
+                // also ask the talker to speak. Only the recovery is under test.
+                let recoveries = log
+                    .lock()
+                    .unwrap()
+                    .asked_to_speak
+                    .iter()
+                    .filter(|asked| asked.as_str() == super::FINISH_THE_CUT_POINT)
+                    .count();
+                assert_eq!(recoveries, usize::from(!spoke));
                 hang_up(&from_caller).await;
             }
         );
@@ -4084,6 +4096,7 @@ async fn a_permission_card_is_put_to_the_caller_out_loud_in_every_lane() {
                 summary: "Bash git push".to_string(),
                 auto_resolved: false,
                 grant_offer: None,
+                judge_failure: None,
             },
             "Bash git push",
             "agent:req-agent#allow-once",
@@ -4213,6 +4226,7 @@ async fn a_permission_settled_mid_call_is_appended_and_never_asked_again() {
                 thread_id,
                 ThreadEvent::CommandPermissionResolved {
                     standing_deny: None,
+                    covered_by: None,
                     request_id: "req-cmd".to_string(),
                     allowed: true,
                     reason: None,
@@ -4784,7 +4798,18 @@ async fn an_answer_to_a_turn_begun_before_the_call_is_kept_not_said() {
             say(&talker, the_talker_is_saying("Tomorrow.")).await;
             say(&talker, VoiceEvent::Audio(vec![4; 64])).await;
             say(&talker, the_talker_says("Tomorrow.")).await;
-            the_call_has_taken(&talker).await;
+            // The muted reply is kept only once its saved row echoes back
+            // over the bus, after the call has taken the talker's frames.
+            until("the muted reply to be kept", || {
+                log.lock()
+                    .unwrap()
+                    .history
+                    .iter()
+                    .filter(|h| h.starts_with(EARLIER_TAG))
+                    .count()
+                    == 2
+            })
+            .await;
             hang_up(&from_caller).await;
         }
     );
@@ -8667,6 +8692,101 @@ async fn voice_a_failed_transcription_asks_the_caller_aloud_to_repeat() {
 }
 
 #[tokio::test]
+async fn speech_held_for_echo_cannot_answer_a_newer_card() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread = a_chat_thread(&pool).await;
+    let decisions = NoDecisions::default();
+    let turns = RecordingTurns::default();
+    let (provider, talker) = MockVoiceProvider::driven();
+    let log = provider.log();
+    let (mut caller, from_caller) = ScriptedCaller::driven();
+    let sent = Arc::clone(&caller.sent);
+    let mut call = subject(thread, uuid::Uuid::new_v4());
+    call.actor = Some(MessageOrigin::Device {
+        device_id: "phone".into(),
+    });
+    tokio::join!(
+        run_call(
+            &bus,
+            &provider,
+            &mut caller,
+            &turns,
+            &decisions,
+            always_answer(),
+            opening(),
+            call
+        ),
+        async {
+            await_frames(&sent, 0, "open").await;
+            from_caller
+                .send(CallerFrame::Control(ClientControl::CaptureWindow {
+                    active: true,
+                }))
+                .await
+                .unwrap();
+            from_caller.send(CallerFrame::Audio(vec![0])).await.unwrap();
+            until("capture boundary", || {
+                log.lock().unwrap().audio_in_bytes == 1
+            })
+            .await;
+            let turn = a_turn_starts(&bus, thread).await;
+            emit_for_turn(
+                turn,
+                &bus,
+                thread,
+                ThreadEvent::CommandPermissionRequested {
+                    decision_trace: None,
+                    judge_failure: None,
+                    request_id: "req-cmd".into(),
+                    tool_use_id: "toolu_b0".into(),
+                    tool_name: "run_bash".into(),
+                    command: "rm -rf build".into(),
+                    summary: "Deletes files.".into(),
+                    grant_head: None,
+                    grant_offer: None,
+                },
+            )
+            .await;
+            until("new card", || {
+                !log.lock().unwrap().asked_to_speak.is_empty()
+            })
+            .await;
+            let mut card = NoDecisions::parked_on_a_permission().parked.unwrap();
+            card.sequence = sqlx::query_scalar("SELECT sequence FROM events WHERE thread_id=$1 AND event_type='CommandPermissionRequested'")
+                .bind(thread).fetch_one(&pool).await.unwrap();
+            decisions
+                .card_snapshots
+                .lock()
+                .unwrap()
+                .push_back(Some(card));
+            the_device_hears_a_sound(&from_caller).await;
+            from_caller
+                .send(CallerFrame::Control(ClientControl::CaptureWindow {
+                    active: false,
+                }))
+                .await
+                .unwrap();
+            say(&talker, the_caller_says("Allow once")).await;
+            until("caller words", || {
+                sent.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|f| matches!(f, ServerFrame::UserTurnEnded { .. }))
+            })
+            .await;
+            hang_up(&from_caller).await;
+        }
+    );
+    let events = thread_events(&pool, thread).await;
+    assert!(voice_rows(&events)[0]
+        .1
+        .get("permission_sequence")
+        .is_none());
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn voice_a_card_newer_than_the_onset_never_takes_the_callers_words() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
@@ -9078,6 +9198,113 @@ async fn voice_live_refuses_an_old_delegation_after_new_words() {
     assert_live_delegation_after_cut(false).await;
 }
 
+#[tokio::test]
+async fn a_fresh_delegation_after_a_cut_carries_the_original_request_once() {
+    assert_retry_after_cut(false, true).await;
+}
+
+#[tokio::test]
+async fn a_fresh_delegation_before_the_next_transcript_keeps_the_cut_request() {
+    assert_retry_after_cut(true, true).await;
+}
+
+#[tokio::test]
+async fn a_replacement_does_not_carry_a_refused_request() {
+    assert_retry_after_cut(false, false).await;
+}
+
+async fn assert_retry_after_cut(tool_first: bool, retry: bool) {
+    use crate::engine::ports::agent_loop::{framed_injected_prompt, InjectionDelivery};
+    use crate::engine::{InjectedPrompt, InjectedPromptKind};
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (provider, talker) = MockVoiceProvider::driven();
+    let log = provider.log();
+    let (mut caller, from_caller) = ScriptedCaller::driven();
+    let sent = Arc::clone(&caller.sent);
+    let turns = RecordingTurns::default();
+    let woken = turns.woken();
+    let thread = a_chat_thread(&pool).await;
+    tokio::join!(
+        run_call(
+            &bus,
+            &provider,
+            &mut caller,
+            &turns,
+            free_doer(),
+            always_answer(),
+            opening(),
+            subject(thread, uuid::Uuid::new_v4())
+        ),
+        async {
+            say(&talker, VoiceEvent::InputCommitted).await;
+            say(&talker, the_caller_says("Check my calendar")).await;
+            say(&talker, the_talker_is_saying("On it.")).await;
+            until("the acknowledgement", || {
+                sent.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|frame| matches!(frame, ServerFrame::TalkerTranscript { .. }))
+            })
+            .await;
+            cut_in(&from_caller).await;
+            until("cut", || log.lock().unwrap().cancels == 1).await;
+            say(&talker, asks_for_the_doer("First attempt")).await;
+            until("refusal", || {
+                !log.lock().unwrap().resolved_tool_calls.is_empty()
+            })
+            .await;
+            assert!(woken.lock().unwrap().is_empty());
+            say(&talker, the_talker_says("On it.")).await;
+            let ask = delegation(
+                if retry {
+                    "Check schedule"
+                } else {
+                    "Check weather"
+                },
+                retry,
+            );
+            let words = the_caller_says(if retry {
+                "On it."
+            } else {
+                "Check the weather instead."
+            });
+            if tool_first {
+                say(&talker, ask).await;
+                say(&talker, words).await;
+            } else {
+                say(&talker, VoiceEvent::InputCommitted).await;
+                say(&talker, words).await;
+                say(&talker, ask).await;
+            }
+            until("new handoff", || !woken.lock().unwrap().is_empty()).await;
+            hang_up(&from_caller).await;
+        }
+    );
+    let expected = if retry {
+        "Check my calendar On it."
+    } else {
+        "Check the weather instead."
+    };
+    assert_eq!(*woken.lock().unwrap(), [expected]);
+    let injected = InjectedPrompt {
+        text: woken.lock().unwrap()[0].clone(),
+        event_id: Some(turns.anchors().lock().unwrap()[0]),
+        mode: ActorMode::Human,
+        spawning_event_id: None,
+        images: None,
+        origin: None,
+        kind: InjectedPromptKind::UserText,
+    };
+    assert!(framed_injected_prompt(&injected, InjectionDelivery::MidTurn).ends_with(expected));
+    assert_eq!(
+        log.lock().unwrap().resolved_tool_calls[0].1,
+        super::CUT_BEFORE_IT_WENT_THROUGH
+    );
+    teardown_test_db(&db).await;
+}
+
 async fn assert_live_delegation_after_cut(finalized_by_delegation: bool) {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
@@ -9130,15 +9357,16 @@ async fn assert_live_delegation_after_cut(finalized_by_delegation: bool) {
                 .await;
             } else {
                 say(&talker, the_caller_says("Check my calendar")).await;
-                say(&talker, asks_for_the_doer("Stale request")).await;
+                let stale = crate::voice::live::tests::untimed_delegation();
+                say(&talker, stale).await;
                 until("the stale delegation to be resolved", || {
                     !log.lock().unwrap().resolved_tool_calls.is_empty()
                 })
                 .await;
-                assert_eq!(
-                    log.lock().unwrap().resolved_tool_calls[0].1,
-                    super::NEVER_HEARD
-                );
+                let note = log.lock().unwrap().resolved_tool_calls[0].1.clone();
+                assert!(note.contains("cut short"));
+                assert!(!note.contains("retry_cut_request"));
+                assert_eq!(note, super::CUT_WITHOUT_RETRY_ARGUMENT);
             }
             hang_up(&from_caller).await;
         }
@@ -11680,5 +11908,21 @@ async fn a_cough_over_an_audio_first_reply_keeps_the_reply_audible() {
         384,
         "the reply's audio was muted"
     );
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn the_call_opening_carries_the_language_preference_as_the_talkers_default() {
+    use crate::core::PreferenceStore;
+    let (pool, db_name) = setup_test_db().await;
+    PreferenceStore::set_row_for_test(&pool, crate::core::prefs::LANGUAGE.key(), "English")
+        .await
+        .unwrap();
+    let language = crate::voice::language::for_workspace(&pool).await.unwrap();
+    assert_eq!(language, None, "Automatic: no voice_language pin");
+
+    let instructions = crate::voice::call::talker_instructions(&pool, language.as_ref()).await;
+
+    assert!(instructions.contains(&crate::engine::reply_language::rule(Some("English"))));
     teardown_test_db(&db_name).await;
 }

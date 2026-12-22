@@ -140,6 +140,8 @@ impl Thread {
 
     async fn child_completed(&self, summary: &str) -> Uuid {
         self.emit(ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: Some("child".into()),
             status: ChildCompletionStatus::Success,
@@ -153,6 +155,7 @@ impl Thread {
 
     async fn child_report_filed(&self, summary: &str) -> Uuid {
         self.emit(ThreadEvent::ChildReportFiled {
+            never_started: false,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: Some("child".into()),
             status: ChildCompletionStatus::Success,
@@ -243,6 +246,208 @@ where
     .await;
     pool.close().await;
     teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn duplicate_candidates_replay_once_in_input_order() {
+    with_thread(|thread| async move {
+        thread.session_started().await;
+        let message = thread.user_says("forwarded and discarded").await;
+        let card = thread.child_completed("offered and discarded").await;
+        for _ in 0..2 {
+            thread.offered(card).await;
+            thread.discarded(card).await;
+            thread.discarded(message).await;
+            thread.forwarded(message).await;
+        }
+        assert_eq!(thread.stranded(Uuid::new_v4()).await, [message, card]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn offers_after_restore_do_not_replay_completions_at_or_before_the_boundary() {
+    with_thread(|thread| async move {
+        thread.session_started().await;
+        let old = thread.child_completed("before restore").await;
+        let boundary = thread.child_completed("at the boundary").await;
+        let new = thread.child_completed("after restore").await;
+        let pool = thread.bus.pool();
+        let cutoff: i64 = sqlx::query_scalar("SELECT sequence FROM events WHERE id = $1")
+            .bind(boundary)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        for card in [new, boundary, old, new] {
+            thread.offered(card).await;
+        }
+
+        let owed =
+            crate::engine::thread_stop::owed_offered_child_reports_since(pool, thread.id, cutoff)
+                .await
+                .unwrap();
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].origin_event_id, Some(new));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn no_real_session_keeps_the_entire_forwarding_window() {
+    with_thread(|thread| async move {
+        let queued = thread.user_says("forwarded before a real start").await;
+        thread.forwarded(queued).await;
+        assert_eq!(thread.stranded(Uuid::new_v4()).await, [queued]);
+        thread.keep_alive_session_started().await;
+        assert_eq!(thread.stranded(Uuid::new_v4()).await, [queued]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_event_references_do_not_break_or_expand_replay() {
+    with_thread(|thread| async move {
+        let pool = thread.bus.pool();
+        let old = thread.user_says("forwarded before the start").await;
+        thread.forwarded(old).await;
+        let unforwarded = thread.user_says("not forwarded").await;
+        let unoffered = thread.child_completed("not offered").await;
+        for (event, key, reference) in [
+            ("SessionStarted", "request_event_id", "not a uuid".into()),
+            (
+                "CodingAgentPromptSent",
+                "input_event_id",
+                "not a uuid".into(),
+            ),
+            (
+                "CodingAgentInputDiscarded",
+                "input_event_id",
+                "not a uuid".into(),
+            ),
+            (
+                "ChildReportTakeOffered",
+                "input_event_id",
+                "not a uuid".into(),
+            ),
+            (
+                "CodingAgentPromptSent",
+                "input_event_id",
+                format!("{{{unforwarded}}}"),
+            ),
+            (
+                "CodingAgentInputDiscarded",
+                "input_event_id",
+                format!("{{{unforwarded}}}"),
+            ),
+            (
+                "ChildReportTakeOffered",
+                "input_event_id",
+                format!("{{{unoffered}}}"),
+            ),
+        ] {
+            // INVARIANT: Insert invalid historical payloads that typed events cannot represent.
+            sqlx::query(
+                "INSERT INTO events (id, thread_id, aggregate, aggregate_id, event_type, payload) \
+                 VALUES (gen_random_uuid(), $1, 'thread', $1::uuid::text, $2, \
+                         jsonb_build_object($3::text, $4::text))",
+            )
+            .bind(thread.id)
+            .bind(event)
+            .bind(key)
+            .bind(reference)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let queued = thread.user_says("forwarded after the start").await;
+        thread.forwarded(queued).await;
+        let card = thread.child_completed("offered").await;
+        thread.offered(card).await;
+
+        assert_eq!(thread.stranded(Uuid::new_v4()).await, [queued, card]);
+        let owed = crate::engine::thread_stop::owed_offered_child_reports(pool, thread.id)
+            .await
+            .unwrap();
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].origin_event_id, Some(card));
+    })
+    .await;
+}
+
+fn find_plan_node<'a>(
+    node: &'a serde_json::Value,
+    matches: &impl Fn(&serde_json::Value) -> bool,
+) -> Option<&'a serde_json::Value> {
+    if matches(node) {
+        Some(node)
+    } else {
+        node["Plans"]
+            .as_array()?
+            .iter()
+            .find_map(|child| find_plan_node(child, matches))
+    }
+}
+
+#[tokio::test]
+async fn long_history_replay_uses_indexed_candidates_and_primary_key_lookups() {
+    use crate::engine::ports::agent_session::STRANDED_FOLLOW_UPS_SQL;
+    use crate::engine::thread_events::CACHE_KEEP_ALIVE_REASON_KIND;
+
+    with_thread(|thread| async move {
+        let pool = thread.bus.pool();
+        thread.session_started().await;
+        // INVARIANT: Seed history in bulk. These rows have no follow-up references.
+        sqlx::query(
+            "INSERT INTO events (id, thread_id, aggregate, aggregate_id, event_type, payload) \
+             SELECT gen_random_uuid(), $1, 'thread', $1::uuid::text, 'CodingAgentToolCalled', '{}' \
+             FROM generate_series(1, 10000)",
+        )
+        .bind(thread.id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let owed = thread.user_says("still owed").await;
+        let read = thread.user_says("already read").await;
+        thread.forwarded(owed).await;
+        thread.forwarded(read).await;
+        thread.read(read).await;
+        let card = thread.child_completed("offered report").await;
+        thread.offered(card).await;
+        sqlx::query("ANALYZE events").execute(pool).await.unwrap();
+
+        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            *STRANDED_FOLLOW_UPS_SQL
+        ))
+        .bind(thread.id)
+        .bind(Vec::<Uuid>::new())
+        .bind(CACHE_KEEP_ALIVE_REASON_KIND)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let root = &plan[0]["Plan"];
+        let input_index = "idx_events_thread_type_input_event_id";
+        for event_type in ["ChildReportTakeOffered", "CodingAgentInputRead"] {
+            assert!(
+                find_plan_node(root, &|node| {
+                    node["Index Name"] == input_index
+                        && node["Index Cond"]
+                            .as_str()
+                            .is_some_and(|cond| cond.contains(event_type))
+                })
+                .is_some(),
+                "{event_type} must use the input-reference index: {plan}"
+            );
+        }
+        let messages = find_plan_node(root, &|node| node["Alias"] == "m")
+            .unwrap_or_else(|| panic!("missing message lookup: {plan}"));
+        assert_eq!(messages["Index Name"], "events_pkey", "{plan}");
+        let rows_per_loop = messages["Actual Rows"].as_f64().unwrap();
+        let loops = messages["Actual Loops"].as_f64().unwrap();
+        assert!(rows_per_loop * loops <= 3.0, "{plan}");
+        assert_eq!(thread.stranded(Uuid::new_v4()).await, [owed, card]);
+    })
+    .await;
 }
 
 #[tokio::test]

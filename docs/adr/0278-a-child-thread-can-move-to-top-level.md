@@ -5,6 +5,8 @@
 - **Amends**: [0011: A blocking child's completion is durably delivered to its parent](0011-parent-child-fan-in-durability.md)
 - **Amended by**: [0475: Any thread creates a top-thread](0475-any-thread-creates-a-top-thread.md).
   An agent's move of its own child needs no owner authority again.
+- **Amended by**: [0908: Integrated hand-up checks](0908-integrated-hand-up-checks.md).
+  An integrated sub-thread cannot move away from its parent.
 
 ## Context
 

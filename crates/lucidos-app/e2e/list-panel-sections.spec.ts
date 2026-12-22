@@ -1,6 +1,6 @@
 import { test, expect, type Page } from './fixtures';
 import {
-  apiRequest, assertHealthy, gotoWithRetry, mockChangesState, navigateToApp, openTriggersPanel, waitForEventStream,
+  apiRequest, assertHealthy, gotoWithRetry, mockChangesState, navigateToApp, openTriggersPanel, patchBootstrap, waitForEventStream,
 } from './helpers';
 
 test.use({ serviceWorkers: 'block' });
@@ -191,6 +191,9 @@ test.describe('list panel sections', () => {
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ triggers: TRIGGERS }) }));
     await page.route(/\/api\/v1\/trigger-groups(\?.*)?$/, (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ groups: GROUPS }) }));
+    await patchBootstrap(page, () => ({
+      triggers: { data: { triggers: TRIGGERS } }, trigger_groups: { data: { groups: GROUPS } },
+    }));
     await navigateToApp(page);
     await openTriggersPanel(page);
     await settle(page);
@@ -205,8 +208,8 @@ test.describe('list panel sections', () => {
   });
 
   test('Thread queue: drawer headers, the policy button beside the toggle, hairlines under rows', async ({ page }) => {
-    await page.route('**/api/v1/thread-queue', (route) =>
-      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(QUEUE) }));
+    await page.route('**/api/v1/thread-queue', route => route.fulfill({ json: QUEUE }));
+    await patchBootstrap(page, () => ({ thread_queue: { data: QUEUE } }));
     await navigateToApp(page);
     await waitForEventStream(page);
     const res = await apiRequest(page).post('/api/v1/ui/navigate', {

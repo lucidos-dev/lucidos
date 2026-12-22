@@ -18,7 +18,6 @@ e2e-test-hooks = [
 ]
 
 [dependencies]
-age = "0.12"
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 async-trait = "0.1"
 base64 = "0.22"
@@ -61,6 +60,7 @@ web-push = "0.11"
 zstd = "0.13"
 
 [dev-dependencies]
+age = "0.13"
 lucidos-core = { path = "../lucidos-core", features = ["test-support"] }
 lucidos-llm = { path = "../lucidos-llm", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }

@@ -3,7 +3,7 @@ import type { BootstrapSliceBody, BootstrapSliceKey } from '../api/client/bootst
 
 export interface BootstrapSlice<Body, Ctx = void> {
   begin(): Ctx;
-  apply(body: Body, ctx: Ctx): void | Promise<void>;
+  apply(body: Body, ctx: Ctx): undefined;
   fail(error: unknown, ctx: Ctx): void;
   abandon?(ctx: Ctx): void;
 }
@@ -14,6 +14,49 @@ const starts = new Map<BootstrapSliceKey, number>();
 const applied = new Map<BootstrapSliceKey, number>();
 const outstanding = new Map<BootstrapSliceKey, Set<number>>();
 let joinable: Promise<void> | null = null;
+
+export type SliceOutcome = { ok: true } | { ok: false; error: unknown };
+const lastOutcomes = new Map<BootstrapSliceKey, SliceOutcome>();
+const outcomeGenerations = new Map<BootstrapSliceKey, number>();
+const streamRevisions = new Map<BootstrapSliceKey, number>();
+
+export function sliceStreamRevision(key: BootstrapSliceKey): number {
+  return streamRevisions.get(key) ?? 0;
+}
+
+export function noteSliceStreamUpdate(key: BootstrapSliceKey): void {
+  streamRevisions.set(key, sliceStreamRevision(key) + 1);
+}
+
+function recordOutcome(key: BootstrapSliceKey, outcome: SliceOutcome): void {
+  lastOutcomes.set(key, outcome);
+  outcomeGenerations.set(key, (outcomeGenerations.get(key) ?? 0) + 1);
+}
+
+export function hasOutstandingSliceRead(key: BootstrapSliceKey): boolean {
+  return (outstanding.get(key)?.size ?? 0) > 0;
+}
+
+export function sliceOutcomeGeneration(key: BootstrapSliceKey): number {
+  return outcomeGenerations.get(key) ?? 0;
+}
+
+export function sliceFailedSince(key: BootstrapSliceKey, generation: number): boolean {
+  const outcome = lastOutcomes.get(key);
+  return Boolean(outcome && !outcome.ok && (outcomeGenerations.get(key) ?? 0) > generation);
+}
+
+export async function requireSliceRefresh(
+  key: BootstrapSliceKey,
+  load: () => Promise<void>,
+): Promise<void> {
+  const before = outcomeGenerations.get(key) ?? 0;
+  await load();
+  const outcome = lastOutcomes.get(key);
+  if (outcome && !outcome.ok && (outcomeGenerations.get(key) ?? 0) > before) {
+    throw outcome.error;
+  }
+}
 
 export function sliceLoadStarts(key: BootstrapSliceKey): number {
   return starts.get(key) ?? 0;
@@ -44,7 +87,10 @@ export function releaseSliceRead<Ctx>(key: BootstrapSliceKey, start: number, sli
 
 export function failUnsentSliceRead<Ctx>(key: BootstrapSliceKey, slice: BootstrapSlice<unknown, Ctx>, ctx: Ctx, error: unknown): void {
   if (outstanding.get(key)?.size) slice.abandon?.(ctx);
-  else slice.fail(error, ctx);
+  else {
+    recordOutcome(key, { ok: false, error });
+    slice.fail(error, ctx);
+  }
 }
 
 function newerReadSettles(key: BootstrapSliceKey, start: number): boolean {
@@ -53,31 +99,39 @@ function newerReadSettles(key: BootstrapSliceKey, start: number): boolean {
   return false;
 }
 
-export async function settleSliceRead<Key extends BootstrapSliceKey, Body, Ctx>(
+export function settleSliceRead<Key extends BootstrapSliceKey, Body, Ctx>(
   key: Key,
   start: number,
   slice: BootstrapSlice<Body, Ctx>,
   ctx: Ctx,
   landed: SliceLanding<Body>,
-): Promise<void> {
+): void {
   outstanding.get(key)?.delete(start);
   if ('error' in landed) {
     if (newerReadSettles(key, start)) slice.abandon?.(ctx);
-    else slice.fail(landed.error, ctx);
+    else {
+      recordOutcome(key, { ok: false, error: landed.error });
+      slice.fail(landed.error, ctx);
+    }
     return;
   }
   if (start <= (applied.get(key) ?? 0)) {
     slice.abandon?.(ctx);
     return;
   }
-  const appliedBefore = applied.get(key) ?? 0;
-  applied.set(key, start);
   try {
-    await slice.apply(landed.body, ctx);
+    const result: unknown = slice.apply(landed.body, ctx);
+    if (typeof (result as PromiseLike<unknown> | null | undefined)?.then === 'function') {
+      throw new TypeError('Bootstrap slice apply must be synchronous');
+    }
+    applied.set(key, Math.max(start, applied.get(key) ?? 0));
+    recordOutcome(key, { ok: true });
   } catch (error) {
-    if (applied.get(key) === start) applied.set(key, appliedBefore);
     if (newerReadSettles(key, start)) slice.abandon?.(ctx);
-    else slice.fail(error, ctx);
+    else {
+      recordOutcome(key, { ok: false, error });
+      slice.fail(error, ctx);
+    }
   }
 }
 
@@ -93,12 +147,17 @@ export function startSliceLoad(key: BootstrapSliceKey): Promise<void> | null {
   return null;
 }
 
+export function isJoiningSliceLoads(): boolean {
+  return joinable !== null;
+}
+
 export function joinSliceLoadsDuring(bootstrap: Promise<void>, section: () => void): void {
+  const previous = joinable;
   joinable = bootstrap;
   try {
     section();
   } finally {
-    joinable = null;
+    joinable = previous;
   }
 }
 

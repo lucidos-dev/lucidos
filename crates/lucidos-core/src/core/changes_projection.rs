@@ -498,6 +498,14 @@ impl ChangesProjection {
         .await
     }
 
+    pub async fn has_any_applied(&self) -> sqlx::Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM changes WHERE status IN ($1, $2))")
+            .bind(ChangeStatus::Applied)
+            .bind(ChangeStatus::Reverted)
+            .fetch_one(&self.pool)
+            .await
+    }
+
     pub async fn list_recently_applied(
         &self,
         limit: i64,

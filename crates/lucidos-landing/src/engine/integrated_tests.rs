@@ -87,9 +87,12 @@ fn an_old_session_started_reads_as_independent() {
 async fn the_integrated_flag_is_recorded_and_kept() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let (child, independent) = (Uuid::new_v4(), Uuid::new_v4());
+    let (child, independent, parent) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    start_cc_session(&bus, parent, "claude-code/parent", None).await;
     start_session(&bus, child, "claude-code/child", true).await;
+    set_parent(&pool, child, parent).await;
     start_cc_session(&bus, independent, "claude-code/independent", None).await;
+    set_parent(&pool, independent, parent).await;
 
     assert!(thread_is_integrated(&pool, child).await);
     assert!(!thread_is_integrated(&pool, independent).await);
@@ -116,11 +119,32 @@ async fn the_integrated_flag_is_recorded_and_kept() {
 }
 
 #[tokio::test]
+async fn an_integrated_branch_previously_moved_to_top_level_needs_the_full_tier() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread = Uuid::new_v4();
+    let branch = "claude-code/previously-moved";
+    start_session_with_fork(&bus, thread, branch, true, Some("fork-sha")).await;
+
+    assert!(
+        !thread_is_integrated(&pool, thread).await,
+        "there is no parent"
+    );
+    assert_eq!(expected_harden_tier(&pool, branch).await, HardenTier::Full);
+    assert_eq!(branch_fork_sha(&pool, branch).await, None);
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn an_integrated_branch_with_its_own_change_needs_the_full_tier() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let child = Uuid::new_v4();
+    let (child, parent) = (Uuid::new_v4(), Uuid::new_v4());
+    start_cc_session(&bus, parent, "claude-code/parent", None).await;
     start_session(&bus, child, "claude-code/set-aside-child", true).await;
+    set_parent(&pool, child, parent).await;
     assert_eq!(
         expected_harden_tier(&pool, "claude-code/set-aside-child").await,
         HardenTier::Fast
@@ -312,16 +336,50 @@ async fn a_child_hands_up_its_branch_only_once_its_work_waits_for_the_parent() {
     record_hardened(&pool, repo.path(), branch, "feed1", HardenTier::Fast)
         .await
         .expect("record the fast marker");
-    let withhold = |reason| {
-        crate::engine::change_ops::emit_proposal_withheld(&bus, child, branch, &[], reason, false)
+    let idle = |reason, head: &'static str| {
+        let bus = &bus;
+        async move {
+            crate::engine::change_ops::emit_proposal_withheld(
+                bus,
+                child,
+                branch,
+                &[],
+                reason,
+                false,
+            )
+            .await;
+            bus.emit(BusEvent::Thread {
+                thread_id: child,
+                event: ThreadEvent::CodingAgentIdled {
+                    has_changes: true,
+                    is_external_repo: false,
+                    requires_restart: false,
+                    cc_session_id: None,
+                    coding_agent: crate::runtime::CodingAgent::ClaudeCode,
+                    reason: None,
+                    worktree_path: None,
+                    worktree_head_sha: Some(head.into()),
+                    bg_bash_pending: false,
+                    turn_end: None,
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .event_id
+        }
     };
-
-    withhold(UnproposedReason::HardeningMissing).await;
-    assert_eq!(handed_up_branch(&pool, child).await, None);
-
-    withhold(UnproposedReason::IntegratedIntoParent).await;
+    let held = idle(UnproposedReason::HardeningMissing, "feed1").await;
+    let ready = idle(UnproposedReason::IntegratedIntoParent, "feed1").await;
+    let unchecked = idle(UnproposedReason::IntegratedIntoParent, "feed2").await;
+    assert_eq!(handed_up_branch(&pool, child, held).await.unwrap(), None);
     assert_eq!(
-        handed_up_branch(&pool, child).await,
+        handed_up_branch(&pool, child, unchecked).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        handed_up_branch(&pool, child, ready).await.unwrap(),
         Some(IntegratedBranch {
             branch_name: branch.into(),
             head_sha: "feed1".into(),

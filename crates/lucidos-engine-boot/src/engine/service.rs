@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use lucidos_core::engine::boot_types::{
-    BuildDeferral, ChangelogRelease, FrontendBuildWatchStopped, FrontendPreviewStatus,
+    BuildDeferral, BuildWatchRestart, ChangelogRelease, FrontendBuildWatch, FrontendPreviewStatus,
     GuardExposure, NoticeView, VersionStatus,
 };
 use lucidos_core::engine::thread_events::MessageOrigin;
@@ -15,6 +15,7 @@ use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
 use super::background_build::BackgroundBuild;
+use super::build_watch_tracking::BuildWatchExt;
 use super::config_change;
 use super::engine_version::{
     BuildState, DiskDirectionCache, EngineBuildRunner, EngineVersionExt, HeadShaCache,
@@ -46,7 +47,7 @@ pub struct BootService {
     pub(crate) frontend_refresh_generation: std::sync::atomic::AtomicU64,
     pub(crate) frontend_refresh_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(crate) frontend_refresh_started: std::sync::Mutex<Option<(u64, std::time::Instant)>>,
-    pub(crate) frontend_build_watch_stopped: std::sync::Mutex<Option<FrontendBuildWatchStopped>>,
+    pub(crate) frontend_build_watch: std::sync::Mutex<Option<FrontendBuildWatch>>,
     pub(crate) frontend_worktree_pin_warned: std::sync::atomic::AtomicBool,
     pub(crate) frontend_preview: tokio::sync::Mutex<Option<RunningPreview>>,
     pub(crate) frontend_preview_lifecycle: tokio::sync::Mutex<()>,
@@ -85,7 +86,7 @@ impl BootService {
             frontend_refresh_generation: std::sync::atomic::AtomicU64::new(0),
             frontend_refresh_task: std::sync::Mutex::new(None),
             frontend_refresh_started: std::sync::Mutex::new(None),
-            frontend_build_watch_stopped: std::sync::Mutex::new(None),
+            frontend_build_watch: std::sync::Mutex::new(None),
             frontend_worktree_pin_warned: std::sync::atomic::AtomicBool::new(false),
             frontend_preview: tokio::sync::Mutex::new(None),
             frontend_preview_lifecycle: tokio::sync::Mutex::new(()),
@@ -276,5 +277,26 @@ impl BootPort for BootService {
 
     fn published_launch_dir(&self, exe: &Path) -> Option<PathBuf> {
         super::engine_version::published_launch_dir(exe)
+    }
+
+    async fn request_build_watch_restart(
+        &self,
+        engine: &LucidosEngine,
+        actor: MessageOrigin,
+    ) -> Result<Option<BuildWatchRestart>, String> {
+        BuildWatchExt::request_build_watch_restart(engine, actor).await
+    }
+
+    async fn acknowledge_build_watch_notice(
+        &self,
+        engine: &LucidosEngine,
+        notice_id: String,
+        actor: MessageOrigin,
+    ) -> Result<(), String> {
+        BuildWatchExt::acknowledge_build_watch_notice(engine, notice_id, actor).await
+    }
+
+    fn build_watch_log_path(&self, engine: &LucidosEngine) -> Option<PathBuf> {
+        BuildWatchExt::build_watch_log_path(engine)
     }
 }

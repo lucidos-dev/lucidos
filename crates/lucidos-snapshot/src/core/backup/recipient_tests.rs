@@ -12,8 +12,18 @@ async fn everything_stored(pool: &PgPool) -> String {
     rows.join("\n")
 }
 
-fn key(backup_key: &str) -> age::x25519::Identity {
+fn key(backup_key: &str) -> BackupIdentity {
     crypto::parse_backup_key(backup_key).unwrap()
+}
+
+#[allow(deprecated)]
+fn classic_key_pair() -> (BackupIdentity, BackupRecipient) {
+    let identity = age::x25519::Identity::generate();
+    let recipient = identity.to_public();
+    (
+        BackupIdentity::X25519(identity),
+        BackupRecipient::X25519(recipient),
+    )
 }
 
 fn recipient_of(backup_key: &str) -> String {
@@ -163,6 +173,27 @@ async fn a_recipient_seals_ahead_of_any_legacy_key() {
     use_own(&pool, &bus, &own, None).await.unwrap();
     let key = sealing_key(&pool, workspace.path()).await.unwrap();
     assert!(matches!(key, Some(SealingKey::Recipient(r)) if r.to_string() == own.to_string()));
+
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_classic_x25519_own_recipient_seals_and_verifies() {
+    let (pool, db) = setup_test_db().await;
+    let bus = MockEventEmitter::with_pool(pool.clone());
+    let workspace = tempfile::tempdir().unwrap();
+
+    let (classic_id, classic_recipient) = classic_key_pair();
+    use_own(&pool, &bus, &classic_recipient, None)
+        .await
+        .unwrap();
+    assert_eq!(verify(&pool, &classic_id).await.unwrap(), KeyCheck::Matches);
+    let (pq_id, _) = crypto::generate_key_pair();
+    assert_eq!(verify(&pool, &pq_id).await.unwrap(), KeyCheck::Differs);
+    let loaded = sealing_key(&pool, workspace.path()).await.unwrap();
+    assert!(
+        matches!(loaded, Some(SealingKey::Recipient(r)) if r.to_string() == classic_recipient.to_string())
+    );
 
     teardown_test_db(&db).await;
 }

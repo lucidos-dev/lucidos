@@ -60,6 +60,12 @@ e2e_github_gh() (
     GH_TOKEN="$GH_TOKEN" gh "$@"
 )
 
+main_check_git_credentials() {
+    unset GH_TOKEN
+    export GIT_TERMINAL_PROMPT=0
+    github_auth
+}
+
 e2e_github_now() { date +%s; }
 
 # e2e_github_is_spec_arg <previous-arg> <arg>: whether a Playwright argument
@@ -362,44 +368,75 @@ e2e_github_commit_projects() {
 # from that commit, the tree GitHub tests. An empty one reads the working
 # tree. Fails naming a spec that is not there. Needs scripts/lib/e2e.sh.
 e2e_github_split_specs() {
-    local repo="$1" commit="$2" name path spec names=()
+    local repo="$1" commit="$2" name path listed marked="" missing="" prefix=""
+    local newline=$'\n' names=() selected=() paths=()
     shift 2
+    if [ -n "$commit" ]; then
+        local tree="$commit:$E2E_GITHUB_SPEC_DIR"
+        # The historical commit may predate the spec directory.
+        listed="$(git -C "$repo" ls-tree -rtz --name-only "$tree" 2>/dev/null | tr '\000' '\n')" || listed=""
+        listed="$newline$listed$newline"
+        prefix="$tree:"
+    fi
     if [ "$#" -gt 0 ]; then
         names=("$@")
     elif [ -n "$commit" ]; then
         while IFS= read -r name; do
-            case "$name" in *.spec.ts) names+=("$name") ;; esac
-        done <<EOF
-$(git -C "$repo" ls-tree --name-only "$commit:$E2E_GITHUB_SPEC_DIR" 2>/dev/null || true)
-EOF
+            case "$name" in
+                */*) ;;
+                *.spec.ts) names+=("$name") ;;
+            esac
+        done <<<"$listed"
     else
         for path in "$repo/$E2E_GITHUB_SPEC_DIR"/*.spec.ts; do
-            [ -f "$path" ] && names+=("$(basename "$path")")
+            [ -f "$path" ] && names+=("${path##*/}")
         done
     fi
     for name in ${names[@]+"${names[@]}"}; do
-        path="$E2E_GITHUB_SPEC_DIR/$name"
         if [ -n "$commit" ]; then
-            git -C "$repo" cat-file -e "$commit:$path" 2>/dev/null \
-                || { echo "e2e-github.sh: no spec named $name in $commit" >&2; return 1; }
-            # Read whole before the check: grep -q stops at the first match, and
-            # a git still writing into that pipe dies of SIGPIPE.
-            spec="$(git -C "$repo" show "$commit:$path")" \
-                || { echo "e2e-github.sh: could not read $name from $commit" >&2; return 1; }
-            if e2e_spec_needs_real_claude_code - <<<"$spec"; then
-                echo "local $name"
-            else
-                echo "remote $name"
+            if [[ "$listed" != *"$newline$name$newline"* ]] || [ -z "$name" ]; then
+                missing="e2e-github.sh: no spec named $name in $commit"
+                break
             fi
+            path="$name"
         else
-            [ -f "$repo/$path" ] || { echo "e2e-github.sh: no spec named $name" >&2; return 1; }
-            if e2e_spec_needs_real_claude_code "$repo/$path"; then
-                echo "local $name"
-            else
-                echo "remote $name"
+            path="$repo/$E2E_GITHUB_SPEC_DIR/$name"
+            if [ ! -f "$path" ]; then
+                missing="e2e-github.sh: no spec named $name"
+                break
             fi
         fi
+        selected+=("$name")
+        paths+=("$path")
     done
+
+    if [ "${#paths[@]}" -gt 0 ]; then
+        if [ -n "$commit" ]; then
+            # -l reports matching files without cutting off another process's output.
+            if marked="$(set -o pipefail; GIT_LITERAL_PATHSPECS=1 git -C "$repo" grep -lFz --no-textconv \
+                -e "$E2E_REAL_CLAUDE_CODE_TAG" "$tree" -- "${paths[@]}" | tr '\000' '\n')"; then
+                :
+            elif [ "$?" -ne 1 ]; then
+                echo "e2e-github.sh: could not read selected specs from $commit" >&2
+                return 1
+            fi
+        else
+            marked="$(grep -lF -e "$E2E_REAL_CLAUDE_CODE_TAG" -- "${paths[@]}" 2>/dev/null)" || true
+            prefix="$repo/$E2E_GITHUB_SPEC_DIR/"
+        fi
+        marked="$newline$marked$newline"
+        for name in "${selected[@]}"; do
+            if [[ "$marked" == *"$newline$prefix$name$newline"* ]]; then
+                printf 'local %s\n' "$name"
+            else
+                printf 'remote %s\n' "$name"
+            fi
+        done
+    fi
+    if [ -n "$missing" ]; then
+        printf '%s\n' "$missing" >&2
+        return 1
+    fi
 }
 
 # e2e_github_build_commit <repo> <request-file> <run-id> [<commit>]: print the

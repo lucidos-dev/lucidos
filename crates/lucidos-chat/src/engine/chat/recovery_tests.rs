@@ -256,6 +256,8 @@ async fn a_turn_woken_by_a_child_completion_is_an_orphan_when_it_dies() {
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: Some("child".into()),
             status: ChildCompletionStatus::Success,

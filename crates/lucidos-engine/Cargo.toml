@@ -146,9 +146,6 @@ tokio-native-tls = "0.3"
 native-tls = "0.2"
 mail-parser = "0.9"
 aes-gcm = "0.10"
-# Seals backup archives to the workspace's backup recipient (age X25519).
-# Default features only: no plugins, no ssh keys, no armor.
-age = "0.12"
 tar = "0.4"
 zstd = "0.13"
 tokio-util = { version = "0.7", features = ["io"] }

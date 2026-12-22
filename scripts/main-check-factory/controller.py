@@ -7,7 +7,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import time
 from uuid import uuid4
 
@@ -22,6 +22,7 @@ COMPLETION_EVENT = PREFIX + "WorkflowCompleted"
 PAGE_SIZE = 1000
 LINK_DEADLINE_SECS = 15 * 60
 SETTLEMENT_DEADLINE_SECS = 24 * 60 * 60
+GITHUB_FAILURE_LIMIT = 3
 
 
 class OperationError(Exception):
@@ -33,21 +34,30 @@ class Controller:
         self.ops = ops
         self.auto_apply = auto_apply
         self.allow_dispatch = allow_dispatch
+        self.github_failure_path = ops.work_dir / "github-read-failure.json"
 
     def emit(self, name, **data):
         self.ops.emit(PREFIX + name, **data)
 
     def tick(self, state, now):
-        if state.running and self.settle(state, now):
-            state = self.ops.snapshot()
+        deadline_error = None
+        started_idle = state.running is None
+        if state.running:
+            settled, deadline_error = self.settle(state, now)
+            if settled:
+                state = self.ops.snapshot()
+        else:
+            self.github_failure_path.unlink(missing_ok=True)
         self.reconcile(state)
-        if not self.allow_dispatch:
-            return
-        try:
-            self.repair(state)
-        finally:
-            if not state.running and state.queued:
-                self.dispatch(state.queued)
+        if self.allow_dispatch:
+            try:
+                self.repair(state)
+            finally:
+                if started_idle and state.queued:
+                    self.dispatch(state.queued)
+        if deadline_error is not None:
+            self.github_failure_path.unlink(missing_ok=True)
+            raise deadline_error
 
     def dispatch(self, change):
         run = {**change, "check_id": str(uuid4()), "branch": self.ops.branch()}
@@ -71,31 +81,64 @@ class Controller:
         self.emit("RunLinked", check_id=run["check_id"], branch=run["branch"], run_url=url)
         run["run_url"] = url
 
+    def count_github_failure(self, check_id, operation):
+        path = self.github_failure_path
+        try:
+            previous = json.loads(path.read_text())
+            if (not isinstance(previous, dict)
+                    or not isinstance(previous.get("check_id"), str)
+                    or previous.get("operation") not in ("lookup", "read")
+                    or type(previous.get("count")) is not int
+                    or not 1 <= previous["count"] <= GITHUB_FAILURE_LIMIT):
+                raise ValueError
+        except FileNotFoundError:
+            previous = {}
+        except ValueError:
+            raise OperationError("Invalid GitHub retry state.") from None
+        count = 1
+        if previous.get("check_id") == check_id and previous.get("operation") == operation:
+            count = min(previous["count"] + 1, GITHUB_FAILURE_LIMIT)
+        pending = NamedTemporaryFile(mode="w", dir=path.parent, prefix=f".{path.name}.",
+                                     delete=False)
+        try:
+            with pending:
+                json.dump({"check_id": check_id, "operation": operation, "count": count}, pending)
+            os.replace(pending.name, path)
+        finally:
+            Path(pending.name).unlink(missing_ok=True)
+        return count
+
+    def poll_github(self, run, operation, expired, call, argument):
+        try:
+            result = call(argument)
+        except OperationError as error:
+            if expired:
+                return None, error
+            if self.count_github_failure(run["check_id"], operation) >= GITHUB_FAILURE_LIMIT:
+                raise
+            return None, None
+        self.github_failure_path.unlink(missing_ok=True)
+        return result, None
+
     def settle(self, state, now):
         run = state.running
         branch, url = run.get("branch"), run.get("run_url")
         created = run["created"].replace("Z", "+00:00")
         age = now - datetime.fromisoformat(created).timestamp()
+        link_expired = age >= LINK_DEADLINE_SECS
+        error = None
         if not url and branch:
-            try:
-                url = self.ops.lookup(branch)
-            except OperationError:
-                if age < LINK_DEADLINE_SECS:
-                    raise
+            url, error = self.poll_github(run, "lookup", link_expired, self.ops.lookup, branch)
             if url:
                 self.link(run, url)
-            elif age < LINK_DEADLINE_SECS:
-                return
+            elif not link_expired:
+                return False, None
         if url:
-            try:
-                report = self.ops.read(run)
-            except OperationError:
-                if age < SETTLEMENT_DEADLINE_SECS:
-                    raise
-                report = None
+            settlement_expired = age >= SETTLEMENT_DEADLINE_SECS
+            report, error = self.poll_github(run, "read", settlement_expired, self.ops.read, run)
             if report is None:
-                if age < SETTLEMENT_DEADLINE_SECS:
-                    return
+                if not settlement_expired:
+                    return False, None
                 report = {"verdict": "no-verdict", "summary": "GitHub settlement timed out."}
         else:
             report = {"verdict": "no-verdict", "summary": "The run never linked to GitHub."}
@@ -103,7 +146,8 @@ class Controller:
         current = self.ops.snapshot()
         if current.running and current.running["check_id"] == run["check_id"]:
             self.record_result(current, report)
-        return True
+            return True, error
+        return True, None
 
     def record_result(self, state, report):
         run = state.running

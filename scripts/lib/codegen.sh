@@ -81,6 +81,7 @@ CODEGEN_INPUT_ROOTS=(
     crates/lucidos-pg-url
     crates/lucidos-pi-tools
     crates/lucidos-secret-store
+    crates/lucidos-stray-signal
     crates/lucidos-tailscale
     crates/vendor
 )
@@ -118,39 +119,88 @@ CODEGEN_COMPILE_ONLY=(
     crates/lucidos-app/e2e/themes/
     crates/lucidos-app/src/components/settings/LocaleSection.tsx
     crates/lucidos-app/src/store/actions/entityReferences.ts
+    crates/lucidos-wire
 )
 
-# How many renderings the cache keeps, newest first.
+# Wire-step inputs: the reader crate and every Rust file it parses from disk,
+# plus the lockfile, toolchain and codegen scripts. Editing a wire-only input
+# misses only the wire step (sub-second), never the engine step.
+CODEGEN_WIRE_INPUT_ROOTS=(
+    .cargo/config.toml
+    Cargo.lock
+    Cargo.toml
+    rust-toolchain.toml
+    scripts/codegen.sh
+    scripts/lib/codegen.sh
+    crates/lucidos-wire
+    crates/lucidos-wire-codegen
+    crates/lucidos-events/src/engine/thread_events
+    crates/lucidos-events/src/core/apps.rs
+    crates/lucidos-events/src/core/codegen.rs
+    crates/lucidos-events/src/core/coding_agent.rs
+    crates/lucidos-events/src/core/event_hooks.rs
+    crates/lucidos-events/src/core/event_subscription/mod.rs
+    crates/lucidos-events/src/core/grants.rs
+    crates/lucidos-events/src/core/store/mod.rs
+    crates/lucidos-events/src/llm/api_usage.rs
+    crates/lucidos-events/src/llm/billing_provider.rs
+    crates/lucidos-events/src/llm/cache_lifetime.rs
+    crates/lucidos-events/src/llm/call_trace.rs
+    crates/lucidos-events/src/llm/intelligence_rungs.rs
+    crates/lucidos-events/src/llm/provider.rs
+    crates/lucidos-events/src/llm/spend_cap.rs
+    crates/lucidos-capabilities/src/provider.rs
+)
+
+# How many renderings each step cache keeps, newest first.
 CODEGEN_CACHE_KEEP=32
 
-# One file every rendering writes, so its presence means a checkout has its
+# One file each step writes, so their presence means a checkout has its
 # generated files. `codegen_sentinel_is_rendered` in the engine-boot crate
-# pins it to `render_all`.
-CODEGEN_SENTINEL=crates/lucidos-app/src/generated/thread-event-wire.ts
+# pins CODEGEN_SENTINEL to `render_all`.
+CODEGEN_WIRE_SENTINEL=crates/lucidos-app/src/generated/thread-event-wire.ts
+CODEGEN_SENTINEL=crates/lucidos-app/src/generated/thread-lifecycle.ts
 CODEGEN_BLOCKS=.codegen/knowhow-blocks.json
 
 codegen_log() { echo "codegen: $*" >&2; }
 
-# The fingerprint of <root>'s working tree, or of <rev> when given. Neither
-# needs a checkout: a commit is read from its tree, and the working tree from
-# the index plus the content of every changed or untracked file.
-codegen_fingerprint() { # <root> [rev]
-    local root=$1 rev=${2:-}
+# The fingerprint of one codegen step (`wire` or `engine`) for <root>'s working
+# tree, or of <rev> when given. Neither needs a checkout: a commit is read from
+# its tree, and the working tree from the index plus every changed or untracked
+# file.
+codegen_step_fingerprint() { # <root> <step> [rev]
+    local root=$1 step=$2 rev=${3:-}
+    local -a roots=()
+    case "$step" in
+        wire) roots=("${CODEGEN_WIRE_INPUT_ROOTS[@]}") ;;
+        engine) roots=("${CODEGEN_INPUT_ROOTS[@]}") ;;
+        *) codegen_log "unknown step: $step (expected wire or engine)"; return 2 ;;
+    esac
     {
         if [ -n "$rev" ]; then
-            git -C "$root" ls-tree -r "$rev" -- "${CODEGEN_INPUT_ROOTS[@]}" |
+            git -C "$root" ls-tree -r "$rev" -- "${roots[@]}" |
                 awk -F'\t' '{ split($1, f, " "); print f[3] " " $2 }'
         else
-            codegen_working_tree_blobs "$root"
+            codegen_working_tree_blobs_for "$root" "${roots[@]}"
         fi
     } | LC_ALL=C sort -k2 | git hash-object --stdin
 }
 
+# Combined fingerprint over both steps, so callers checking equality without
+# `--step` detect drift in either step.
+codegen_fingerprint() { # <root> [rev]
+    local root=$1 rev=${2:-} wfp efp
+    wfp=$(codegen_step_fingerprint "$root" wire "$rev") || return 1
+    efp=$(codegen_step_fingerprint "$root" engine "$rev") || return 1
+    printf 'wire %s\nengine %s\n' "$wfp" "$efp" | git hash-object --stdin
+}
+
 # "<blob> <path>" for each input in the working tree, unsorted.
-codegen_working_tree_blobs() { # <root>
+codegen_working_tree_blobs_for() { # <root> <roots...>
     local root=$1 changed path
-    changed=$(git -C "$root" ls-files -m -o -d --exclude-standard -- "${CODEGEN_INPUT_ROOTS[@]}" | LC_ALL=C sort -u)
-    git -C "$root" ls-files -s -- "${CODEGEN_INPUT_ROOTS[@]}" |
+    shift
+    changed=$(git -C "$root" ls-files -m -o -d --exclude-standard -- "$@" | LC_ALL=C sort -u)
+    git -C "$root" ls-files -s -- "$@" |
         awk -F'\t' '{ split($1, f, " "); print f[2] " " $2 }' |
         codegen_drop_paths "$changed"
     while IFS= read -r path; do
@@ -158,6 +208,10 @@ codegen_working_tree_blobs() { # <root>
         [ -f "$root/$path" ] || continue
         echo "$(git -C "$root" hash-object -- "$path") $path"
     done <<<"$changed"
+}
+
+codegen_working_tree_blobs() { # <root>
+    codegen_working_tree_blobs_for "$1" "${CODEGEN_INPUT_ROOTS[@]}"
 }
 
 # Drop the lines whose path is in the newline-separated <paths>.
@@ -171,6 +225,10 @@ codegen_cache_root() { # <root>
     common=$(git -C "$1" rev-parse --git-common-dir)
     case $common in /*) ;; *) common="$1/$common" ;; esac
     echo "$common/lucidos-codegen"
+}
+
+codegen_step_cache_root() { # <root> <step>
+    echo "$(codegen_cache_root "$1")/$2"
 }
 
 # Copy each file of a rendering into <root>, writing only bytes that changed,
@@ -189,27 +247,27 @@ codegen_sync() { # <rendering> <root>
             fi
         fi
     done < <(cd "$from" && find . -type f | LC_ALL=C sort)
-    python3 "$root/scripts/lib/codegen_blocks.py" sync "$from/$CODEGEN_BLOCKS" "$root"
+    if [ -f "$from/$CODEGEN_BLOCKS" ]; then
+        python3 "$root/scripts/lib/codegen_blocks.py" sync "$from/$CODEGEN_BLOCKS" "$root"
+    fi
 }
 
-# The rendering for <fingerprint>, if the cache holds one. A hit refreshes its
-# mtime, so the prune keeps what checkouts still read.
-codegen_cached() { # <root> <fingerprint>
+# The rendering for <step>/<fingerprint>, if the cache holds one. A hit
+# refreshes its mtime, so the prune keeps what checkouts still read.
+codegen_step_cached() { # <root> <step> <fingerprint>
     local dir
-    dir="$(codegen_cache_root "$1")/$2"
+    dir="$(codegen_step_cache_root "$1" "$2")/$3"
     [ -d "$dir" ] && touch "$dir" && echo "$dir"
 }
 
-# Render into the cache under <fingerprint>. With <bin>, run that freshly built
-# `lucidos-codegen`; without, run the engine's ignored writer test. <reused>
-# marks a <bin> from the e2e engine cache, whose engine input manifest already
-# matched this tree. Its age says nothing then, and its dep-info stayed behind
-# with the build that made it, so its inputs are not checked again here.
-# Codegen uses the sibling `lucidos` after validating its dep-info.
-# The CLI writer test handles a miss without a usable sibling.
+codegen_cached() { # <root> <fingerprint>
+    codegen_step_cached "$1" engine "$2"
+}
+
+# Render the engine step into the cache under engine/<fingerprint>.
 codegen_render() { # <root> <fingerprint> [bin] [reused]
     local root=$1 fp=$2 bin=${3:-} reused=${4:-} cache tmp
-    cache=$(codegen_cache_root "$root")
+    cache=$(codegen_step_cache_root "$root" engine)
     mkdir -p "$cache"
     tmp=$(mktemp -d "$cache/.rendering.XXXXXX")
     codegen_render_to "$root" "$tmp" "$bin" "$reused" || { rm -rf "$tmp"; return 1; }
@@ -223,6 +281,44 @@ codegen_render() { # <root> <fingerprint> [bin] [reused]
         rm -rf "${cache:?}/$fp/$(basename "$tmp")"
     fi
     codegen_prune "$cache"
+}
+
+# Render the wire step into the cache under wire/<fingerprint>.
+codegen_wire_render() { # <root> <fingerprint> [bin] [reused]
+    local root=$1 fp=$2 bin=${3:-} reused=${4:-} cache tmp
+    cache=$(codegen_step_cache_root "$root" wire)
+    mkdir -p "$cache"
+    tmp=$(mktemp -d "$cache/.rendering.XXXXXX")
+    codegen_wire_render_to "$root" "$tmp" "$bin" "$reused" || { rm -rf "$tmp"; return 1; }
+    if [ -d "$cache/$fp" ]; then
+        rm -rf "$tmp"
+    else
+        mv "$tmp" "$cache/$fp"
+        rm -rf "${cache:?}/$fp/$(basename "$tmp")"
+    fi
+    codegen_prune "$cache"
+}
+
+# Render wire outputs without consulting the cache. Uses the sibling
+# `lucidos-wire-codegen` beside <bin> when present and fresh; otherwise runs
+# `cargo run --locked -p lucidos-wire-codegen` under the build slot.
+codegen_wire_render_to() { # <root> <out> [bin] [reused]
+    local root=$1 tmp=$2 bin=${3:-} reused=${4:-} wire_bin=""
+    mkdir -p "$tmp"
+    if [ -n "$bin" ]; then
+        wire_bin="$(dirname "$bin")/lucidos-wire-codegen"
+    fi
+    if [ -n "$wire_bin" ] && [ -x "$wire_bin" ]; then
+        if [ -n "$reused" ] || codegen_check_inputs "$root" "$wire_bin.d" "$wire_bin"; then
+            codegen_log "rendering wire with $wire_bin"
+            "$wire_bin" --out "$tmp" --repo-root "$root" || { rm -rf "$tmp"; return 1; }
+            return 0
+        fi
+    fi
+    codegen_log "rendering wire with cargo run -p lucidos-wire-codegen"
+    (cd "$root" && "$root/scripts/with-build-slot.sh" --label "codegen lucidos-wire-codegen" -- \
+        cargo run --locked -p lucidos-wire-codegen -- --out "$tmp" --repo-root "$root") ||
+        { rm -rf "$tmp"; return 1; }
 }
 
 # Render without syncing or consulting the cache, for committed freshness.
@@ -436,7 +532,7 @@ codegen_undeclared_inputs() { # <root> <dep-info>
 # fingerprint). Paths are relative to cargo's `workspace_root`, since cargo
 # resolves symlinks in every path.
 codegen_uncovered_crates_in() { # metadata on stdin
-    CODEGEN_COVERED=$(printf '%s\n' "${CODEGEN_INPUT_ROOTS[@]}") \
+    CODEGEN_COVERED=$(printf '%s\n' "${CODEGEN_INPUT_ROOTS[@]}" "${CODEGEN_COMPILE_ONLY[@]}") \
         CODEGEN_RENDERERS=$(printf '%s\n' "${CODEGEN_RENDERER_PACKAGES[@]}") python3 -c '
 import json, os, sys
 meta = json.load(sys.stdin)
@@ -462,9 +558,15 @@ for d in sorted(dirs):
 '
 }
 
+# `cargo build` downloads only what the host target needs, so a lockfile entry
+# behind a `cfg` the host never sets can be absent from the cargo cache. The
+# offline read then refuses, so a miss fetches the lockfile once and retries.
 codegen_uncovered_crates() { # <root>
     local metadata
-    metadata=$(cd "$1" && cargo metadata --format-version 1 --locked --offline) || return 1
+    metadata=$(cd "$1" && {
+        cargo metadata --format-version 1 --locked --offline 2> /dev/null ||
+            { cargo fetch --locked >&2 && cargo metadata --format-version 1 --locked --offline; }
+    }) || return 1
     printf '%s' "$metadata" | codegen_uncovered_crates_in
 }
 
@@ -478,13 +580,14 @@ codegen_usage() {
     cat >&2 <<'EOF'
 Usage: scripts/codegen.sh [--bin <lucidos-codegen> | --reused-bin <lucidos-codegen>] [--cached-only]
        scripts/codegen.sh --fill-cache --bin <lucidos-codegen>
-       scripts/codegen.sh --fingerprint [<rev>]
-       scripts/codegen.sh --cache-dir [<rev>]
+       scripts/codegen.sh --fingerprint [--step wire|engine] [<rev>]
+       scripts/codegen.sh --cache-dir [--step wire|engine] [<rev>]
 
-Writes every generated file: the Rust-rendered TS, CSS and JSON, then the SDK
-bundles in packages/lucidos-sdk/dist/.
+Writes every generated file: the wire types (`wire` step), the engine-rendered
+TS, CSS and JSON (`engine` step), then the SDK bundles in packages/lucidos-sdk/dist/.
 
   --bin <path>     render a miss with this freshly built lucidos-codegen
+                   (and its sibling lucidos-wire-codegen for the wire step)
   --reused-bin <path>
                    render a miss with a lucidos-codegen the e2e engine cache
                    matched to this tree, without checking its inputs again
@@ -494,15 +597,47 @@ bundles in packages/lucidos-sdk/dist/.
                    it in its launch tree, so the live checkout syncs from it
   --fingerprint    print the codegen fingerprint of the working tree or <rev>
   --cache-dir      print the cached rendering for the working tree or <rev>
+  --step <step>    select the `wire` or `engine` step for --fingerprint/--cache-dir
 EOF
 }
 
+codegen_query_step() { # <mode: fingerprint|cache-dir> <root> [args...]
+    local mode=$1 root=$2 step="" rev="" wfp efp wdir edir
+    shift 2
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --step) step=${2:?--step needs wire or engine}; shift 2 ;;
+            -*) codegen_usage; return 2 ;;
+            *) [ -z "$rev" ] || { codegen_usage; return 2; }; rev=$1; shift ;;
+        esac
+    done
+    if [ "$mode" = fingerprint ]; then
+        if [ -n "$step" ]; then
+            codegen_step_fingerprint "$root" "$step" "$rev"
+        else
+            codegen_fingerprint "$root" "$rev"
+        fi
+        return
+    fi
+    if [ -n "$step" ]; then
+        efp=$(codegen_step_fingerprint "$root" "$step" "$rev") || return 1
+        codegen_step_cached "$root" "$step" "$efp"
+        return
+    fi
+    wfp=$(codegen_step_fingerprint "$root" wire "$rev") || return 1
+    efp=$(codegen_step_fingerprint "$root" engine "$rev") || return 1
+    wdir=$(codegen_step_cached "$root" wire "$wfp") || return 1
+    edir=$(codegen_step_cached "$root" engine "$efp") || return 1
+    [ -n "$wdir" ] && [ -n "$edir" ] || return 1
+    echo "$edir"
+}
+
 codegen_main() { # <root> [args...]
-    local root=$1 bin="" reused="" cached_only="" fill_cache="" fp dir
+    local root=$1 bin="" reused="" cached_only="" fill_cache="" wfp efp wdir edir
     shift
     case ${1:-} in
-        --fingerprint) codegen_fingerprint "$root" "${2:-}"; return ;;
-        --cache-dir) codegen_cached "$root" "$(codegen_fingerprint "$root" "${2:-}")"; return ;;
+        --fingerprint) shift; codegen_query_step fingerprint "$root" "$@"; return ;;
+        --cache-dir) shift; codegen_query_step cache-dir "$root" "$@"; return ;;
     esac
     while [ $# -gt 0 ]; do
         case $1 in
@@ -518,29 +653,56 @@ codegen_main() { # <root> [args...]
         codegen_usage
         return 2
     fi
-    fp=$(codegen_fingerprint "$root")
+    wfp=$(codegen_step_fingerprint "$root" wire) || return 1
+    efp=$(codegen_step_fingerprint "$root" engine) || return 1
     if [ -n "$fill_cache" ]; then
-        codegen_cached "$root" "$fp" >/dev/null && { codegen_log "cache hit"; return 0; }
-        codegen_log "cache miss"
-        codegen_render "$root" "$fp" "$bin" "$reused"
-        return
-    fi
-    if dir=$(codegen_cached "$root" "$fp"); then
-        codegen_log "cache hit"
-    elif [ -n "$cached_only" ]; then
-        if [ -f "$root/$CODEGEN_SENTINEL" ]; then
-            codegen_log "cache miss: keeping the generated files already here. Run ./scripts/codegen.sh to render them"
+        if codegen_step_cached "$root" wire "$wfp" >/dev/null; then
+            codegen_log "wire cache hit"
         else
-            codegen_log "cache miss and no generated files. Run: ./scripts/codegen.sh"
+            codegen_log "wire cache miss"
+            codegen_wire_render "$root" "$wfp" "$bin" "$reused" || return 1
+        fi
+        if codegen_step_cached "$root" engine "$efp" >/dev/null; then
+            codegen_log "engine cache hit"
+        else
+            codegen_log "engine cache miss"
+            codegen_render "$root" "$efp" "$bin" "$reused" || return 1
+        fi
+        return 0
+    fi
+    if wdir=$(codegen_step_cached "$root" wire "$wfp"); then
+        codegen_log "wire cache hit"
+    elif [ -n "$cached_only" ]; then
+        if [ -f "$root/$CODEGEN_WIRE_SENTINEL" ]; then
+            codegen_log "wire cache miss: keeping the generated files already here. Run ./scripts/codegen.sh to render them"
+        else
+            codegen_log "wire cache miss and no generated files. Run: ./scripts/codegen.sh"
             return 1
         fi
     else
-        codegen_log "cache miss"
-        codegen_render "$root" "$fp" "$bin" "$reused" || return 1
-        dir=$(codegen_cached "$root" "$fp")
+        codegen_log "wire cache miss"
+        codegen_wire_render "$root" "$wfp" "$bin" "$reused" || return 1
+        wdir=$(codegen_step_cached "$root" wire "$wfp")
     fi
-    if [ -n "${dir:-}" ]; then
-        codegen_sync "$dir" "$root" || return 1
+    if edir=$(codegen_step_cached "$root" engine "$efp"); then
+        codegen_log "engine cache hit"
+    elif [ -n "$cached_only" ]; then
+        if [ -f "$root/$CODEGEN_SENTINEL" ]; then
+            codegen_log "engine cache miss: keeping the generated files already here. Run ./scripts/codegen.sh to render them"
+        else
+            codegen_log "engine cache miss and no generated files. Run: ./scripts/codegen.sh"
+            return 1
+        fi
+    else
+        codegen_log "engine cache miss"
+        codegen_render "$root" "$efp" "$bin" "$reused" || return 1
+        edir=$(codegen_step_cached "$root" engine "$efp")
+    fi
+    if [ -n "${wdir:-}" ]; then
+        codegen_sync "$wdir" "$root" || return 1
+    fi
+    if [ -n "${edir:-}" ]; then
+        codegen_sync "$edir" "$root" || return 1
     fi
     codegen_build_sdk "$root"
 }

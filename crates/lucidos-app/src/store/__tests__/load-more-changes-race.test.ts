@@ -11,7 +11,7 @@ vi.mock('../../api/client', async () => {
   };
 });
 
-const { loadMoreChanges } = await import('../actions/chat-changes');
+const { loadMoreChanges } = await import('../actions/changeHistoryPagination');
 const { handleGlobalEvent } = await import('../actions/thread-sync');
 
 function applied(id: string, resolvedAt: string): Change {

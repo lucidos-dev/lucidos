@@ -52,6 +52,12 @@ const NO_UI_STATE: Record<string, string> = {
     'a durable rebuild result for event queries; EngineBuildStateChanged drives the live build state',
   EngineBootCompleted:
     'a durable boot timing report for event queries; the shell holds no timing state',
+  StraySignalReceived:
+    'a durable record of who sent a SIGTERM the engine ignored, for event queries; no UI shows it',
+  FrontendBuildWatchNoticeAcknowledged:
+    'the durable ack the tracker reads; FrontendBuildWatchStateChanged carries the hidden notice to every device',
+  FrontendBuildWatchRestartRequested:
+    'an audit record of who asked; FrontendBuildWatchStateChanged carries the restarting state to every device',
   EngineVersionActivated:
     'a boot record emitted before serving SSE; clients read the current version from the version status endpoint',
   ServedFrontendCommitChanged:

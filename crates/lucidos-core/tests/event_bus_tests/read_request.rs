@@ -428,6 +428,7 @@ async fn a_proposed_change_drops_the_request_and_blocks_a_new_one() {
 
 fn withheld(reason: crate::engine::thread_events::UnproposedReason) -> ThreadEvent {
     ThreadEvent::ProposalWithheld {
+        head_sha: None,
         hook_refusal: None,
         agent_returns: false,
         branch_name: "claude-code/test".into(),

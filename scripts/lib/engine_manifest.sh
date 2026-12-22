@@ -21,7 +21,7 @@
 # by scripts/lib/engine_manifest_test.sh.
 
 # The binaries a manifest covers, as cargo names them in its profile directory.
-ENGINE_MANIFEST_BINARIES=(lucidos-engine lucidos-gateway lucidos lucidos-codegen)
+ENGINE_MANIFEST_BINARIES=(lucidos-engine lucidos-gateway lucidos lucidos-codegen lucidos-wire-codegen)
 
 # How many builds the local engine cache keeps, newest first.
 ENGINE_CACHE_KEEP=4

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { releaseNoticeView } from '../../store/store';
 import { loadReleaseNotices } from '../../store/actions/releaseNotices';
+import { requireSliceRefresh } from '../../store/bootstrapSliceLoads';
 import { releaseNoticeAnswer } from '../../store/releaseNotices';
 import { Disclosure } from '../shared/Disclosure';
 import { ReleaseNoticeActions, ReleaseNoticeCard } from '../shared/ReleaseNoticeCard';
@@ -12,7 +13,7 @@ import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import { ChevronDownIcon, ChevronRightIcon } from '../shared/icons';
 
 export function ReleaseNoticesPage() {
-  usePanelRefresh('release notices', loadReleaseNotices);
+  usePanelRefresh('release notices', () => { return requireSliceRefresh('release_notices', loadReleaseNotices); });
   const loadable = releaseNoticeView.value;
   const showLoading = useDelayedLoading(loadable);
   const [showAnswered, setShowAnswered] = useState(false);

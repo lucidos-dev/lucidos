@@ -663,7 +663,7 @@ github_auth() { return 0; }
 e2e_github_preflight() { return 0; }
 e2e_github_split_specs() { echo 'remote fixture.spec.ts'; }
 e2e_github_build_commit() { echo 'stripped-source-commit'; }
-e2e_github_sweep() { :; }
+e2e_github_sweep() { echo 'sweep ran'; }
 e2e_github_push() { echo "push $2 $3" >&2; }
 e2e_github_find_run() {
     [[ "$1" == "e2e/20261007-120000-ab12" && "$2" == stripped-source-commit ]] || return 1
@@ -676,10 +676,16 @@ STUB
     rc=$?
     if [ "$rc" -eq 0 ] && [[ "$out" == *"push stripped-source-commit $branch"* ]] &&
         [[ "$out" == *"$E2E_GITHUB_LINKED_MARK$(e2e_github_run_url 4242) $branch"* ]] &&
-        [[ "$out" != *unexpected* ]]; then
+        [[ "$out" != *unexpected* && "$out" != *"sweep ran"* ]]; then
         pass "the linked run and its branch survive dispatch"
     else
         fail "rc=$rc: $out"
+    fi
+    out="$(bash "$box/scripts/e2e-github.sh" main-check --commit HEAD --attach "$(e2e_github_run_url 4242)" --branch "$branch" 2>&1)"
+    if [ "$(printf '%s\n' "$out" | grep -cx 'sweep ran')" -eq 1 ]; then
+        pass "an interactive invocation still sweeps once"
+    else
+        fail "interactive sweep: $out"
     fi
 }
 
@@ -1710,6 +1716,49 @@ test_a_named_commit_routes_the_specs_it_holds() {
         pass "a spec the commit lacks is refused, naming the commit"
     else
         fail "refusal: $out"
+    fi
+
+    out="$(e2e_github_split_specs "$repo" "$commit" resume.spec.ts chat.spec.ts resume.spec.ts)"
+    if [ "$out" = $'local resume.spec.ts\nremote chat.spec.ts\nlocal resume.spec.ts' ]; then
+        pass "explicit committed selections keep order and duplicates"
+    else
+        fail "explicit committed selections: $out"
+    fi
+    printf '%s\n' '// @Real-claude-code' >"$dir/[literal].spec.ts"
+    out="$(e2e_github_split_specs "$repo" "" later.spec.ts chat.spec.ts '[literal].spec.ts')"
+    if [ "$out" = $'remote later.spec.ts\nlocal chat.spec.ts\nremote [literal].spec.ts' ]; then
+        pass "explicit working-tree selections include untracked paths and match case exactly"
+    else
+        fail "explicit working-tree selections: $out"
+    fi
+    if out="$(e2e_github_split_specs "$repo" "" chat.spec.ts resume.spec.ts later.spec.ts 2>&1)"; then
+        fail "a spec the working tree lacks was routed: $out"
+    elif [ "$?" -eq 1 ] && [ "$out" = $'local chat.spec.ts\ne2e-github.sh: no spec named resume.spec.ts' ]; then
+        pass "a missing working-tree spec stops routing at the first error"
+    else
+        fail "working-tree refusal: $out"
+    fi
+    if out="$(
+        git() {
+            if [ "$3" = grep ] || [ "$3" = show ]; then return 128; fi
+            command git "$@"
+        }
+        e2e_github_split_specs "$repo" "$commit" resume.spec.ts 2>&1
+    )"; then
+        fail "failed committed-spec read was routed: $out"
+    elif [ "$?" -eq 1 ] && [[ "$out" == *"could not read"* ]]; then
+        pass "a committed-spec read failure is distinct from a clean no-match"
+    else
+        fail "committed-spec read failure: $out"
+    fi
+
+    git -C "$repo" add -- "$dir/[literal].spec.ts"
+    git -C "$repo" -c user.email=dev@example.com -c user.name=Dev commit -qm literal
+    out="$(e2e_github_split_specs "$repo" HEAD '[literal].spec.ts')"
+    if [ "$out" = "remote [literal].spec.ts" ]; then
+        pass "a committed literal path with no exact tag stays remote"
+    else
+        fail "committed literal path: $out"
     fi
 
     # The tag sits on line one of a spec far bigger than a pipe buffer. The

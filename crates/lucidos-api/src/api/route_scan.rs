@@ -316,4 +316,42 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, "/real");
     }
+
+    const CONVERTED_REST_FAMILIES: &[&str] = &["notifications.rs"];
+
+    #[test]
+    fn converted_rest_families_never_return_untyped_json_value() {
+        let api_roots = [
+            api_dir(),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../lucidos-api-threads/src/api"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../lucidos-api-diagnostics/src/api"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../lucidos-api-proxy/src/api"),
+        ];
+        for family in CONVERTED_REST_FAMILIES {
+            let path = api_roots
+                .iter()
+                .map(|root| root.join(family))
+                .find(|candidate| candidate.is_file())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "converted REST family `{family}` was not found under any API crate src/api/"
+                    )
+                });
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            let prod = strip_cfg_test_blocks(&src);
+            for forbidden in [
+                "Json<serde_json::Value>",
+                "Json<Value>",
+                "Json(serde_json::json!",
+                "Json(json!",
+            ] {
+                assert!(
+                    !prod.contains(forbidden),
+                    "converted REST family `{family}` regressed to `{forbidden}`; \
+                     return a typed `lucidos_wire::rest::*` struct instead"
+                );
+            }
+        }
+    }
 }

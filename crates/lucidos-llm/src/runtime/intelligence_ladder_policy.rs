@@ -505,6 +505,8 @@ pub struct IntelligenceLadder {
     pub(crate) frontier_intelligence_rungs: Vec<IntelligenceRung>,
     #[serde(rename = "default_rung")]
     pub default_intelligence_rung: Option<IntelligenceRung>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automatic_trigger_model: Option<String>,
     pub reference: Option<IntelligenceRung>,
     pub long_prompt_share: Option<LongPromptShare>,
     #[serde(rename = "rungs")]
@@ -740,6 +742,36 @@ impl IntelligenceLadder {
                 IntelligenceRung::new(&intelligence_rung.model, &intelligence_rung.effort)
             })
             .collect()
+    }
+
+    /// INVARIANT: The one model a failed trigger run's card offers: the nearest rung on
+    /// another model that `route` serves. A rung on the failing model's own provider
+    /// wins, so the run's text stays where the owner sent it (ADR 0247).
+    pub fn switch_suggestion(
+        &self,
+        failing: &IntelligenceRung,
+        route: impl Fn(&str) -> Option<model_registry::ProviderKind>,
+    ) -> Option<crate::engine::thread_events::permission::batch::TriggerModelPick> {
+        let failing_provider = route(&failing.model);
+        let served: Vec<_> = self
+            .swap_suggestions(failing, |_| false)
+            .into_iter()
+            .filter_map(|intelligence_rung| {
+                let provider = route(&intelligence_rung.model)?;
+                Some(
+                    crate::engine::thread_events::permission::batch::TriggerModelPick {
+                        model: intelligence_rung.model,
+                        provider,
+                        reasoning_effort: Some(intelligence_rung.effort),
+                    },
+                )
+            })
+            .collect();
+        served
+            .iter()
+            .find(|pick| Some(pick.provider) == failing_provider)
+            .or_else(|| served.first())
+            .cloned()
     }
 
     pub fn check_pick(&self, pick: &IntelligenceRung) -> Result<(), String> {
@@ -986,6 +1018,7 @@ pub fn assemble(
         shipped_intelligence_rungs: defaults,
         frontier_intelligence_rungs: frontier,
         default_intelligence_rung,
+        automatic_trigger_model: None,
         reference: reference.map(|base| base.pair),
         long_prompt_share,
         intelligence_rungs,

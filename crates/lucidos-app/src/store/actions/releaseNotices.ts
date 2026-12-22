@@ -1,7 +1,7 @@
 import { signal } from '@preact/signals';
 import { releaseNoticeView, showToast } from '../store';
 import { releaseNoticeDismissed } from '../releaseNotices';
-import { toFailed, setLoadingIfFresh } from '../types';
+import { failedIfFresh, setLoadingIfFresh } from '../types';
 import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 import { releaseNotices, resolveReleaseNotice } from '../../api/client';
 import type { ReleaseNoticeAnswer } from '../../api/client';
@@ -11,7 +11,7 @@ import { errorDetail } from '../../utils/errorDetail';
 export const releaseNoticesSlice: SliceOf<'release_notices'> = {
   begin: () => setLoadingIfFresh(releaseNoticeView),
   apply: (data) => { releaseNoticeView.value = { status: 'loaded', data }; },
-  fail: (error) => { releaseNoticeView.value = toFailed(error); },
+  fail: (error) => { releaseNoticeView.value = failedIfFresh(releaseNoticeView.value, error); },
 };
 
 export function loadReleaseNotices(): Promise<void> {

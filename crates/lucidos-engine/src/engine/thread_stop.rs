@@ -2,7 +2,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::core::store::thread_stop::{latest_stop_run, lifted_stop};
-pub use crate::core::store::thread_stop::{thread_is_stopped, transition};
+pub use crate::core::store::thread_stop::{
+    thread_is_stopped, transition, NOT_TAKEN_SQL, UNSETTLED_INPUT_SQL,
+};
 
 pub fn is_automatic_input(kind: crate::engine::AgentInputKind) -> bool {
     use crate::engine::{AgentInputKind as K, RedeliveredInput as R};
@@ -67,19 +69,21 @@ async fn read_through(pool: &PgPool, thread_id: Uuid, before: i64) -> Result<i64
     .await
 }
 
-/// INVARIANT: SQL for "input `m` on thread `$1` was neither read by the coding agent nor removed".
-pub const UNSETTLED_INPUT_SQL: &str = "NOT EXISTS (SELECT 1 FROM events r WHERE r.thread_id = $1 \
-     AND r.event_type = 'CodingAgentInputRead' AND r.payload->>'input_event_id' = m.id::text) \
-     AND NOT EXISTS (SELECT 1 FROM events t WHERE t.thread_id = $1 \
-     AND t.event_type = 'QueuedMessageRemoved' AND t.payload->>'removed_message_id' = m.id::text)";
+pub(crate) const OWED_ROW_COLUMNS: &str =
+    "m.id, m.event_type, m.payload, m.created, m.thread_id, m.sequence";
 
 /// INVARIANT: SQL for "the engine withdrew child report `m` on thread `$1` for a mid-turn take".
-pub const CHILD_REPORT_OFFERED_SQL: &str = "EXISTS (SELECT 1 FROM events o WHERE o.thread_id = $1 \
+pub(crate) const CHILD_REPORT_OFFERED_SQL: &str =
+    "EXISTS (SELECT 1 FROM events o WHERE o.thread_id = $1 \
      AND o.event_type = 'ChildReportTakeOffered' AND o.payload->>'input_event_id' = m.id::text)";
 
-/// INVARIANT: SQL for "the agent never acknowledged a take of input `m` on thread `$1`".
-pub const NOT_TAKEN_SQL: &str = "NOT EXISTS (SELECT 1 FROM events k WHERE k.thread_id = $1 \
-     AND k.event_type = 'ChildReportTaken' AND k.payload->>'input_event_id' = m.id::text)";
+/// INVARIANT: Accept only the canonical lowercase form matched by `events.id::text`.
+pub(crate) fn canonical_event_id_sql(reference: &str) -> String {
+    format!(
+        "CASE WHEN ({reference}) ~ '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$' \
+         THEN ({reference})::uuid END"
+    )
+}
 
 pub async fn child_report_was_taken(pool: &PgPool, thread_id: Uuid, card_id: Uuid) -> bool {
     let taken = sqlx::query_scalar(&format!(
@@ -132,13 +136,21 @@ pub async fn owed_offered_child_reports_since(
 ) -> Result<Vec<crate::engine::AgentUserInput>, sqlx::Error> {
     use crate::engine::{AgentInputKind, AgentUserInput};
     let rows: Vec<crate::core::EventRow> = sqlx::query_as(&format!(
-        "SELECT id, event_type, payload, created, thread_id, sequence FROM events m \
-         WHERE m.thread_id = $1 AND m.event_type = 'ChildThreadCompleted' \
-           AND m.sequence > $2 \
-           AND {CHILD_REPORT_OFFERED_SQL} \
-           AND {UNSETTLED_INPUT_SQL} \
-           AND {NOT_TAKEN_SQL} \
-         ORDER BY m.sequence ASC"
+        r#"
+WITH offered AS (
+    SELECT DISTINCT {input_id} AS input_id
+      FROM events o
+     WHERE o.thread_id = $1 AND o.event_type = 'ChildReportTakeOffered'
+       AND (o.payload->>'input_event_id') IS NOT NULL
+)
+SELECT {OWED_ROW_COLUMNS}
+  FROM offered o JOIN events m ON m.id = o.input_id
+ WHERE m.thread_id = $1 AND m.event_type = 'ChildThreadCompleted'
+   AND m.sequence > $2
+   AND {UNSETTLED_INPUT_SQL}
+   AND {NOT_TAKEN_SQL}
+ ORDER BY m.sequence ASC"#,
+        input_id = canonical_event_id_sql("o.payload->>'input_event_id'")
     ))
     .bind(thread_id)
     .bind(since_sequence)
@@ -211,7 +223,10 @@ pub fn queue_held_inputs(
         let id = input
             .origin_event_id
             .expect("a held delivery has an anchor");
-        if forwarded(id) || session.unforwarded_inputs.contains(&id) {
+        if forwarded(id)
+            || session.unforwarded_inputs.contains(&id)
+            || session.unforwarded_withdraws.is_withdrawn_or_pending(id)
+        {
             continue;
         }
         if session.msg_tx.send(input).is_ok() {

@@ -162,6 +162,7 @@ async fn the_reported_case_answers_the_queued_message() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: Some(turn),
             resumed_abort: None,
+            reason: None,
         },
         EventChannel::Chat,
     )
@@ -205,6 +206,7 @@ async fn two_queued_messages_are_ingested_in_order_after_the_note() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: Some(turn),
             resumed_abort: None,
+            reason: None,
         },
         EventChannel::Chat,
     )
@@ -255,6 +257,7 @@ async fn a_retracted_queued_message_stays_retracted_across_a_restart() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: Some(turn),
             resumed_abort: None,
+            reason: None,
         },
         EventChannel::Chat,
     )
@@ -303,6 +306,7 @@ async fn a_message_ingested_before_the_abort_is_not_recovered() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: Some(turn),
             resumed_abort: None,
+            reason: None,
         },
         EventChannel::Chat,
     )
@@ -333,6 +337,7 @@ async fn a_double_continue_ingests_the_queued_message_once() {
     let anchor = ChatResumeAnchor::NewBoundary {
         interrupted_turn: Some(turn),
         resumed_abort: None,
+        reason: None,
     };
     let (_, first) = resume(&bus, &pool, thread_id, anchor, EventChannel::Chat).await;
     let (_, second) = resume(&bus, &pool, thread_id, anchor, EventChannel::Chat).await;
@@ -369,6 +374,7 @@ async fn two_concurrent_resumes_of_one_abort_claim_it_once() {
     let anchor = ChatResumeAnchor::NewBoundary {
         interrupted_turn: Some(turn),
         resumed_abort: Some(abort_id),
+        reason: None,
     };
     let claim = || emit_resume_anchor(&bus, thread_id, anchor, NOTE, EventChannel::Chat, None);
 
@@ -407,6 +413,7 @@ async fn two_concurrent_resumes_of_one_abort_claim_it_once() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: Some(turn),
             resumed_abort: Some(next_abort),
+            reason: None,
         },
         NOTE,
         EventChannel::Chat,
@@ -447,6 +454,7 @@ async fn an_unclaimed_boundary_after_an_abort_counts_as_resuming_it() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: Some(turn),
             resumed_abort: None,
+            reason: None,
         },
         NOTE,
         EventChannel::Chat,
@@ -544,6 +552,7 @@ async fn a_trigger_thread_keeps_its_channel_through_the_recovery() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: Some(turn),
             resumed_abort: None,
+            reason: None,
         },
         EventChannel::Trigger,
     )
@@ -585,6 +594,7 @@ async fn an_anchor_without_an_interrupted_turn_recovers_nothing() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: None,
             resumed_abort: None,
+            reason: None,
         },
         EventChannel::Chat,
     )
@@ -640,6 +650,7 @@ async fn a_recovered_attachment_reaches_the_resumed_turn() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: Some(turn),
             resumed_abort: None,
+            reason: None,
         },
         EventChannel::Chat,
     )
@@ -683,6 +694,7 @@ async fn a_retraction_mid_batch_still_beats_the_recovery() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: Some(turn),
             resumed_abort: None,
+            reason: None,
         },
         EventChannel::Chat,
     )

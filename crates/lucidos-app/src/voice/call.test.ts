@@ -177,8 +177,12 @@ class FakeSocket {
     return this.texts.map((t) => JSON.parse(t).type as string);
   }
 
+  speechControls(): string[] {
+    return this.controls().filter(type => type !== 'capture_window');
+  }
+
   cuts(): string[] {
-    return this.controls().filter((type) => type !== 'caller_started_speaking' && type !== 'cut_quiet');
+    return this.speechControls().filter((type) => type !== 'caller_started_speaking' && type !== 'cut_quiet');
   }
 }
 
@@ -579,17 +583,174 @@ describe('audio in both directions', () => {
     expect(h.socket().audio[0].byteLength).toBe(CAPTURE_FRAME_SAMPLES * 2);
   });
 
-  it('sends nothing before the call is live', () => {
+  it('holds speech from the first frame during microphone setup until the call is live', async () => {
     const cold = harness();
+    cold.armSlowAudio();
     cold.runner.press(THREAD);
-    cold.capture(0.1);
+    cold.speak();
+    expect(cold.last().utterance).toBe('live');
     expect(cold.sockets).toHaveLength(0);
+    await cold.releaseAudio();
+    cold.socket().handlers.onOpen();
+    expect(cold.socket().audio).toHaveLength(0);
+    cold.socket().say(STARTED);
+    expect(cold.socket().audio).toHaveLength(SPEECH_GATE_DEFAULTS.framesToOpen);
   });
 
   it('plays what the talker says', () => {
     const pcm = floatToPcm16(new Float32Array(240));
     h.socket().handlers.onAudio(pcm);
     expect(h.device().played).toEqual([pcm]);
+  });
+});
+
+describe('speaker envelope over the microphone', () => {
+  const levels = [0.12, 0.3, 0.14, 0.24, 0.09, 0.2, 0.26, 0.1];
+  const frame = (level: number) => new Float32Array(CAPTURE_FRAME_SAMPLES).fill(level);
+  const pair = (h: Harness, mic: number, speaker: number) =>
+    h.pair(frame(mic), frame(speaker).map((x, i) => i % 2 ? x : -x));
+  const samples = (h: Harness) => h.socket().audio.map(pcm => new Int16Array(pcm)[0]);
+  const speech = 0.18;
+  const sent = new Int16Array(floatToPcm16(frame(speech)))[0];
+
+  async function playing() {
+    const h = await liveCall();
+    h.socket().say({ type: 'talker_transcript', text: 'Checking now.' });
+    h.device().playing = true;
+    return h;
+  }
+
+  it.each([0, 0.05])('keeps speech mixed with echo when frame two has voice level %f', async second => {
+    const h = await playing();
+    const voice = [0, second, 0.05, 0.09, 0.06, 0.08, 0.04, 0];
+    levels.forEach((level, i) => pair(h, Math.hypot(level / 2, voice[i]), level));
+    expect(h.socket().cuts()).toEqual(['barge_in']);
+    expect(samples(h)).toHaveLength(voice.filter(Boolean).length);
+  });
+
+  it('keeps sustained speech across a whole echo window', async () => {
+    const h = await playing();
+    for (const level of levels) pair(h, Math.hypot(level / 2, 0.05), level);
+    expect(h.socket().cuts()).toEqual(['barge_in']);
+    expect(samples(h)).toHaveLength(levels.length);
+  });
+
+  it.each([0, 2])('keeps the first card snapshot across windows after %i playback cycles', async cycles => {
+    const h = await playing();
+    for (let i = 0; i < cycles; i++) for (const level of levels) pair(h, 0, level);
+    levels.forEach((level, i) => pair(h, i < 6 ? 0.01 : speech, level));
+    for (const level of levels) pair(h, speech, level);
+    const events = h.socket().texts.map(s => JSON.parse(s));
+    expect(events[0]).toEqual({ type: 'capture_window', active: true });
+    expect(events[1].type).toBe('caller_started_speaking');
+    expect(events.filter(e => e.type === 'capture_window').map(e => e.active)).toEqual([true, false]);
+  });
+
+  it('bounds the card snapshot before releasing a delayed onset', async () => {
+    const h = await playing();
+    for (const level of levels.slice(0, 3)) pair(h, speech, level);
+    expect(h.socket().texts.map(s => JSON.parse(s))).toEqual([{ type: 'capture_window', active: true }]);
+    for (const level of levels.slice(3)) pair(h, speech, level);
+    const events = h.socket().texts.map(s => JSON.parse(s));
+    expect(events[1].type).toBe('caller_started_speaking');
+    expect(events[events.length - 1]).toEqual({ type: 'capture_window', active: false });
+  });
+
+  it.each([5, 7])('drains %i buffered speech frames before hang-up', async count => {
+    const h = await playing();
+    for (const level of levels.slice(0, count)) pair(h, speech, level);
+    h.runner.leave();
+    expect(samples(h)).toEqual(Array(count).fill(sent));
+    expect(h.socket().wire.slice(-1)[0]).toBe('hang_up');
+  });
+
+  it('discards matched echo on hang-up even in a partial window', async () => {
+    const h = await playing();
+    for (const level of levels.slice(0, 6)) pair(h, -level / 2, level);
+    h.runner.press(THREAD);
+    expect(samples(h)).toEqual([]);
+    expect(h.socket().cuts()).toEqual(['hang_up']);
+  });
+
+  it.each([0, 3, 9, 15])('rejects a distorted echo delayed %i frames even through a pause', async delay => {
+    const h = await playing();
+    for (let i = 0; i < levels.length + delay; i++) {
+      pair(h, -(levels[i - delay] ?? 0) / 2, levels[i] ?? 0);
+    }
+    expect(h.socket().speechControls()).toEqual([]);
+    expect(samples(h)).toEqual([]);
+    for (const level of levels) pair(h, speech, level);
+    expect(h.socket().cuts()).toEqual(['barge_in']);
+    expect(samples(h)).toEqual(levels.map(() => sent));
+  });
+
+  it.each([0.79, 0.81])('uses the 0.8 correlation boundary at %f', async r => {
+    const h = await playing();
+    for (let i = 0; i < 8; i++) {
+      const signal = i % 2 ? 1 : -1;
+      const noise = i % 4 < 2 ? 1 : -1;
+      pair(h, 0.2 + 0.05 * (signal * r + noise * Math.sqrt(1 - r * r)), 0.2 + 0.05 * signal);
+    }
+    expect(samples(h)).toHaveLength(r < 0.8 ? 8 : 0);
+  });
+
+  it('keeps an interruption that begins between echo windows', async () => {
+    const h = await playing();
+    for (const level of [...levels, ...levels.slice(0, 3)]) pair(h, -level / 2, level);
+    for (const level of levels) pair(h, speech, level);
+    expect(samples(h)).toEqual(levels.map(() => sent));
+  });
+
+  it('holds speech from the first playing frame until the eighth frame', async () => {
+    const h = await playing();
+    for (const level of levels.slice(0, -1)) pair(h, speech, level);
+    expect(h.socket().speechControls()).toEqual([]);
+    expect(samples(h)).toEqual([]);
+    pair(h, speech, levels[7]);
+    expect(h.socket().cuts()).toEqual(['barge_in']);
+    expect(samples(h)).toEqual(levels.map(() => sent));
+  });
+
+  it.each([4, 10])('waits for the fall of a %i-frame syllable before discarding its echo', async length => {
+    const h = await playing();
+    for (let i = 0; i < length; i++) pair(h, -0.1, 0.2);
+    expect(h.socket().speechControls()).toEqual([]);
+    for (let i = 0; i < 8; i++) pair(h, 0, 0);
+    expect(h.socket().speechControls()).toEqual([]);
+    for (const level of levels) pair(h, speech, level);
+    expect(samples(h).filter(x => x !== 0)).toEqual(levels.map(() => sent));
+  });
+
+  it('releases a headset voice when the reference falls and the voice continues', async () => {
+    const h = await playing();
+    for (let i = 0; i < 9; i++) pair(h, speech, 0.2);
+    expect(h.socket().speechControls()).toEqual([]);
+    pair(h, speech, 0);
+    expect(h.socket().cuts()).toEqual(['barge_in']);
+    expect(samples(h)).toEqual(Array(10).fill(sent));
+  });
+
+  it('favours a caller after 600 ms of indistinguishable sustained sound', async () => {
+    const h = await playing();
+    const limit = Math.ceil(600 / CAPTURE_FRAME_MS);
+    for (let i = 1; i < limit; i++) pair(h, speech, 0.2);
+    expect(h.socket().speechControls()).toEqual([]);
+    pair(h, speech, 0.2);
+    expect(h.socket().cuts()).toEqual(['barge_in']);
+    expect(samples(h)).toHaveLength(limit);
+  });
+
+  it('counts echo as quiet after speech and keeps it out of a pending cut', async () => {
+    const h = await playing();
+    h.speak(CUT_LOUD_FRAMES - 1);
+    for (let i = 0; i < 5; i++) {
+      for (const level of levels) pair(h, -level / 2, level);
+    }
+    expect(h.socket().cuts()).toEqual([]);
+    expect(samples(h)).toHaveLength(CUT_LOUD_FRAMES - 1);
+    for (const level of levels) pair(h, speech, level);
+    expect(h.socket().cuts()).toEqual(['barge_in']);
+    expect(samples(h).every(x => x > 0)).toBe(true);
   });
 });
 

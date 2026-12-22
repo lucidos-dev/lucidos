@@ -373,4 +373,39 @@ mod tests {
         );
         drop(inherited_fd);
     }
+
+    #[tokio::test]
+    async fn connection_close_request_ends_engine_socket_cleanly_without_error() {
+        let dir = scratch();
+        let (socket, listener) = bound(&dir);
+        let client_socket = socket.clone();
+        let accept = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let cred = lucidos_engine_socket::credential_for(&socket).expect("cred");
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let app = health_router();
+                let admitted = admit(req, &cred);
+                async move {
+                    let req = admitted.expect("admitted");
+                    match app.oneshot(req.map(Body::new)).await {
+                        Ok(response) => Ok::<_, std::io::Error>(response),
+                        Err(never) => match never {},
+                    }
+                }
+            });
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .with_upgrades()
+                .await
+        });
+
+        let resp = get_health(&client_socket).await;
+
+        let served = accept.await.expect("server task");
+        assert!(
+            served.is_ok(),
+            "Connection: close must end hyper serve_connection cleanly, got: {served:?}"
+        );
+        assert!(resp.starts_with("HTTP/1.1 200"));
+    }
 }

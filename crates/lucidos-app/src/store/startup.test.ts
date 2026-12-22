@@ -92,7 +92,7 @@ describe('startClient coalesces the iOS wake burst', () => {
 describe('startClient notifications cold start', () => {
   const src = stripComments(readFileSync(SOURCE, 'utf8'));
   const eagerAt = src.indexOf('void loadNotifications()');
-  const preferencesAt = src.indexOf('loadPreferences().then(');
+  const preferencesAt = src.indexOf('requestBootstrap().then(');
 
   it('asks for the inbox before the preferences round-trip, not inside it', () => {
     expect(eagerAt, 'the cold-start inbox load must exist').toBeGreaterThan(-1);
@@ -101,11 +101,14 @@ describe('startClient notifications cold start', () => {
       .toBeLessThan(preferencesAt);
   });
 
-  it('still corrects the tab when the served filter disagrees with the cache', () => {
+  it('only fetches the browse list if the served filter switches to all', () => {
     expect(src).toContain('const filterBeforePreferences = notificationsFilter.value');
-    expect(src).toContain('notificationsFilter.value !== filterBeforePreferences');
-    expect(src, 're-sourcing must cover whichever tab won, not just the browse list')
-      .toContain('refreshActiveNotificationsTab()');
+    const afterBootstrap = handlerBody(src, 'requestBootstrap().then(() =>');
+    expect(afterBootstrap).toContain("activeMenuItem.value === 'notifications'");
+    expect(afterBootstrap).toContain("notificationsFilter.value === 'all'");
+    expect(afterBootstrap).toContain("filterBeforePreferences !== 'all'");
+    expect(afterBootstrap).toContain('void loadNotifications()');
+    expect(afterBootstrap).not.toMatch(/loadUnreadNotifications|refreshActiveNotificationsTab/);
   });
 
   it('rests on a filter the store seeds before any effect runs', () => {
@@ -202,7 +205,9 @@ describe('startClient device lists', () => {
 
   it('loads the devices list whatever tab the app restores to', () => {
     const settingsBranch = src.indexOf("if (tab === 'settings')");
-    const load = src.indexOf('loadDevices();');
+    const load = src.indexOf('requestBootstrap()');
+    const bootstrap = readFileSync(resolve(here, 'bootstrapSlices.ts'), 'utf8');
+    expect(bootstrap).toContain('devices: sliceEntry(devicesSlice, loadDevices)');
     expect(load, 'startup must load the devices list').toBeGreaterThan(-1);
     expect(settingsBranch).toBeGreaterThan(-1);
     expect(load, 'the load must not sit inside the Settings-only branch').toBeLessThan(settingsBranch);
@@ -213,6 +218,21 @@ describe('startClient device lists', () => {
     const load = src.indexOf('void loadPairedDevices();');
     expect(load, 'startup must load the pairing list').toBeGreaterThan(-1);
     expect(load).toBeLessThan(settingsBranch);
+  });
+});
+
+describe('startClient keeps background reads off the URL landing path', () => {
+  const body = handlerBody(stripComments(readFileSync(SOURCE, 'utf8')), 'export function startClient()');
+
+  it('routes the URL before starting the thread list read', () => {
+    expect(body.indexOf('setupHashDeeplinkRouting()')).toBeGreaterThan(-1);
+    expect(body.indexOf('setupHashDeeplinkRouting()')).toBeLessThan(body.indexOf('loadAllThreads('));
+  });
+
+  it('reads artifacts on boot only for Files or a saved preview', () => {
+    expect(body).toMatch(/if \(tab === 'files' \|\| readWindowItem\(OPEN_FILE_PREVIEW_KEY\)\) \{\s*ensureArtifactsLoaded\(\);/);
+    expect(body).not.toContain('prefetchWhenIdle');
+    expect(body.match(/ensureArtifactsLoaded\(/g)).toHaveLength(1);
   });
 });
 

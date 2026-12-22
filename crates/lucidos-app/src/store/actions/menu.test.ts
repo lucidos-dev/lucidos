@@ -12,6 +12,11 @@ import {
 import type { App } from '../types';
 import { ladderAnchor } from '../../components/settings/intelligenceLadder';
 
+const ensureArtifactsLoaded = vi.fn();
+const ensureChangesHistoryLoaded = vi.fn();
+vi.mock('./artifacts', () => ({ ensureArtifactsLoaded }));
+vi.mock('./chat-changes', () => ({ ensureChangesHistoryLoaded }));
+
 const pushNavState = vi.fn();
 vi.mock('./navigation', () => ({ pushNavState }));
 
@@ -52,6 +57,22 @@ describe('switchMenuItem', () => {
     pushNavState.mockClear();
     revealContentPane.mockClear();
     navigateToPane.mockClear();
+    ensureArtifactsLoaded.mockClear();
+    ensureChangesHistoryLoaded.mockClear();
+  });
+
+  it('requests the list belonging to the selected tab', () => {
+    switchMenuItem('apps');
+    expect(ensureArtifactsLoaded).not.toHaveBeenCalled();
+    expect(ensureChangesHistoryLoaded).not.toHaveBeenCalled();
+
+    switchMenuItem('files');
+    expect(ensureArtifactsLoaded).toHaveBeenCalledOnce();
+    expect(ensureChangesHistoryLoaded).not.toHaveBeenCalled();
+
+    switchMenuItem('changes');
+    expect(ensureArtifactsLoaded).toHaveBeenCalledOnce();
+    expect(ensureChangesHistoryLoaded).toHaveBeenCalledOnce();
   });
 
   it('clears app UI overlay when switching to a different menu item', () => {

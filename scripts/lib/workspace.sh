@@ -1841,7 +1841,7 @@ run_engine_cargo_build() {
         feature_args=(--features "$ENGINE_BUILD_FEATURES")
     fi
     cargo_build_in_slot "engine build" \
-        -p lucidos-engine-bin ${feature_args[@]+"${feature_args[@]}"} -p lucidos-gateway -p lucidos-cli
+        -p lucidos-engine-bin ${feature_args[@]+"${feature_args[@]}"} -p lucidos-gateway -p lucidos-cli -p lucidos-wire-codegen
 }
 
 # `cargo build --locked <args>` under a build slot, in the profile
@@ -1920,7 +1920,7 @@ run_launch_cargo_builds() {
         profile="$(engine_build_profile)"
         [ "$profile" != debug ] || profile=dev
         cargo_in_slot "fresh engine build" \
-            clean --profile "$profile" -p lucidos-engine -p lucidos-engine-bin -p lucidos-gateway -p lucidos-cli || return 1
+            clean --profile "$profile" -p lucidos-engine -p lucidos-engine-bin -p lucidos-gateway -p lucidos-cli -p lucidos-wire-codegen || return 1
         ENGINE_BUILD_FRESH=""
     fi
     run_engine_cargo_build || return 1
@@ -2909,8 +2909,9 @@ start_gateway() {
 #
 #   watch.lock      the watcher's owner lock, held for its whole life. Taken
 #                   blocking (build_watch_exec.pl), so probing it is sound.
-#   start.lock      a launcher deciding whether to spawn one. It passes to the
-#                   wrapper, which releases it once it owns watch.lock.
+#   start.lock      build-watch-start.sh deciding whether to spawn one. It
+#                   passes to the wrapper, which releases it once it owns
+#                   watch.lock.
 #   consumers.lock  shared by every engine serving this dist/ (the engine takes
 #                   it itself), and by a launcher while it starts the watch.
 #                   Teardown takes it exclusively without waiting.
@@ -2921,13 +2922,14 @@ build_watch_dir()            { echo "$PROJECT_DIR/crates/lucidos-app/.build-watc
 build_watch_log()            { echo "$(build_watch_dir)/log"; }
 build_watch_lock()           { echo "$(build_watch_dir)/watch.lock"; }
 build_watch_pidfile()        { echo "$(build_watch_dir)/pid"; }
-build_watch_start_lock()     { echo "$(build_watch_dir)/start.lock"; }
 build_watch_consumers_lock() { echo "$(build_watch_dir)/consumers.lock"; }
 
-# The descriptors the build-watch steps hold their locks on. Teardown reuses the
-# start descriptor to wait on watch.lock, since nothing holds start.lock then.
+# The descriptor the launcher holds its consumer lock on.
 BUILD_WATCH_CONSUMERS_FD=8
-BUILD_WATCH_START_FD=9
+
+# How long a launch waits for its watch to build, and its wrapper for
+# watch.lock, so no wrapper holds start.lock past the launch's deadline.
+BUILD_WATCH_START_SECS=180
 
 # 0 while a watcher runs, 1 when none does, 2 when the probe failed.
 build_watch_running() { lock_is_held "$(build_watch_lock)"; }
@@ -2974,16 +2976,31 @@ teardown_shared_build_watch_if_idle() {
         echo "Keeping the shared frontend build-watch: could not read its consumer lock"
         return 0
     fi
-    local pid
-    pid="$(build_watch_live_pid)"
-    if [ -n "$pid" ]; then
-        echo "Stopping the shared frontend build-watch (PID $pid): nothing serves this checkout any more"
-        kill "$pid" 2>/dev/null || true
-        if flock_open "$BUILD_WATCH_START_FD" "$(build_watch_lock)" ex; then
-            flock_close "$BUILD_WATCH_START_FD"
-        fi
+    local state
+    state="$(build_watch_state)"
+    if [ "$state" != gone ]; then
+        echo "Stopping the shared frontend build-watch ($state): nothing serves this checkout any more"
+        build_watch_stop || true
     fi
     flock_close "$BUILD_WATCH_CONSUMERS_FD"
+}
+
+# The watcher's state by recorded identity: alive, orphaned, legacy,
+# held_outside, gone or unknown (build_watch_identity.sh).
+build_watch_state() {
+    bash "$WORKSPACE_LIB_DIR/build_watch_identity.sh" state "$(build_watch_dir)"
+}
+
+# Whether the live watcher has built: ready, ready_failed or waiting
+# (build_watch_identity.sh).
+build_watch_readiness_now() {
+    bash "$WORKSPACE_LIB_DIR/build_watch_identity.sh" ready "$(build_watch_dir)"
+}
+
+# Stop the build-watch through the one stop procedure, which waits until it is
+# gone. Pass a pid and its start token for a wrapper with no pid file yet.
+build_watch_stop() { # [<pid> <start-token>]
+    "$WORKSPACE_LIB_DIR/../build-watch-stop.sh" "$(build_watch_dir)" "$@"
 }
 
 # ── _resolve_npm_install_root ─────────────────────────────────────────
@@ -3231,73 +3248,54 @@ build_frontend_oneshot() {
 #
 # Holds consumers.lock shared until the watch it reused or started has
 # published dist/, so no teardown can stop that watch first. The engine took
-# its own consumer lock at boot. Holds start.lock while it decides, so two
-# launches never both spawn one.
+# its own consumer lock at boot. scripts/build-watch-start.sh decides under
+# start.lock, so two launches, or a launch and a Restart, never both spawn one.
 start_frontend_built() {
     local bw_log
     bw_log="$(build_watch_log)"
     mkdir -p "$(build_watch_dir)"
 
     flock_open "$BUILD_WATCH_CONSUMERS_FD" "$(build_watch_consumers_lock)" sh || exit 1
-    if ! flock_open "$BUILD_WATCH_START_FD" "$(build_watch_start_lock)" ex; then
-        flock_close "$BUILD_WATCH_CONSUMERS_FD"
-        exit 1
-    fi
-
     stop_pre_lock_build_watch
-    local watch_rc=0 spawned=""
-    build_watch_running || watch_rc=$?
-    case "$watch_rc" in
-        0)
-            BUILD_WATCH_PID="$(build_watch_live_pid)"
-            flock_close "$BUILD_WATCH_START_FD"
+
+    # The start script must not inherit this launch's consumer lock, or the
+    # watcher would count itself as a consumer for its whole life.
+    # LUCIDOS_CLI_BIN lets the watcher raise a notification when a build fails.
+    # Absolute, the convention `desktop.rs` `spawn_gateway` uses.
+    local started rc=0 spawned="" spawned_token=""
+    started="$(flock_close "$BUILD_WATCH_CONSUMERS_FD" \
+        && export LUCIDOS_CLI_BIN="${ENGINE_BIN:+${ENGINE_BIN%/*}/lucidos}" \
+            LUCIDOS_BUILD_WATCH_WAIT_SECS="$BUILD_WATCH_START_SECS" \
+        && unset "$AGENT_RUN_ENV" && exec "$WORKSPACE_LIB_DIR/../build-watch-start.sh" "$FRONTEND_DIR")" || rc=$?
+    case "$rc:$started" in
+        "0:reused "*)
+            BUILD_WATCH_PID="${started#reused }"
             echo "Reusing shared frontend build-watch (PID $BUILD_WATCH_PID) serving $FRONTEND_DIR/dist."
             ;;
-        1)
+        "0:spawned "*)
             echo "Building frontend (fresh vite build per change)..."
-            # The wrapper inherits start.lock and releases it once it owns
-            # watch.lock. It clears dist/ as the owner, publishes its pid, then
-            # execs the watcher, which LUCIDOS_ATOMIC_DIST-publishes each build.
-            # Output goes to a log (not /dev/null) so a build failure is one
-            # `tail` away. LUCIDOS_CLI_BIN lets the watcher raise a notification
-            # when a build fails. Absolute, the convention `desktop.rs`
-            # `spawn_gateway` uses. LUCIDOS_WORKSPACE is already exported by
-            # `resolve_workspace`, and the CLI needs both.
-            if [[ -f "$bw_log" ]] && ! mv -f "$bw_log" "$bw_log.prev"; then
-                flock_close "$BUILD_WATCH_START_FD"
-                flock_close "$BUILD_WATCH_CONSUMERS_FD"
-                exit 1
-            fi
-            local cli_bin="${ENGINE_BIN:+${ENGINE_BIN%/*}/lucidos}"
-            # The watcher must not inherit this launch's consumer lock, or it
-            # would count itself as a consumer for its whole life.
-            (flock_close "$BUILD_WATCH_CONSUMERS_FD" && cd "$FRONTEND_DIR" \
-                && unset "$AGENT_RUN_ENV" && LUCIDOS_CLI_BIN="$cli_bin" exec perl "$WORKSPACE_LIB_DIR/build_watch_exec.pl" \
-                "$FRONTEND_DIR" "$(build_watch_lock)" "$(build_watch_pidfile)" "$BUILD_WATCH_START_FD" \
-                node dev-build-watch.mjs) > "$bw_log" 2>&1 &
-            BUILD_WATCH_PID=$!
+            read -r _ BUILD_WATCH_PID spawned_token <<<"$started"
             spawned=1
-            flock_close "$BUILD_WATCH_START_FD"
             ;;
         *)
-            flock_close "$BUILD_WATCH_START_FD"
             flock_close "$BUILD_WATCH_CONSUMERS_FD"
-            echo "ERROR: could not read $(build_watch_lock), so this launch cannot tell whether a build-watch runs." >&2
+            echo "ERROR: could not start the shared frontend build-watch (build-watch-start.sh exit $rc). See above." >&2
             exit 1
             ;;
     esac
 
     echo -n "Waiting for the frontend build (log: $bw_log)"
-    local build_deadline=$((SECONDS + 180))
+    local build_deadline=$((SECONDS + BUILD_WATCH_START_SECS)) readiness=waiting
     while (( SECONDS < build_deadline )); do
-        # A spawned watcher counts only once it owns watch.lock: before that,
-        # dist/index.html may be the previous session's, which it is about to
-        # delete.
-        if [ -f "$FRONTEND_DIR/dist/index.html" ] \
-            && { [ -z "$spawned" ] || [ "$(build_watch_live_pid)" = "$BUILD_WATCH_PID" ]; }; then
+        # Ready means a build by the live watcher, never a dist/ an earlier
+        # watcher left behind. A spawned watcher must also be this launch's.
+        readiness="$(build_watch_readiness_now)"
+        if [ "$readiness" != waiting ] \
+            && { [ -z "$spawned" ] || [ "$(cat "$(build_watch_pidfile)" 2>/dev/null)" = "$BUILD_WATCH_PID" ]; }; then
             echo " done!"
             break
         fi
+        readiness=waiting
         if [ -n "$spawned" ] && ! kill -0 "$BUILD_WATCH_PID" 2>/dev/null; then
             echo ""
             echo "ERROR: frontend build-watch exited before producing dist/index.html. See $bw_log" >&2
@@ -3308,10 +3306,19 @@ start_frontend_built() {
         sleep 1
     done
     flock_close "$BUILD_WATCH_CONSUMERS_FD"
-    if (( SECONDS >= build_deadline )); then
+    if [ "$readiness" = ready_failed ]; then
+        echo "WARNING: the newest frontend build failed, so the last good dist/ is served. See $bw_log" >&2
+    fi
+    if [ "$readiness" = waiting ]; then
         echo ""
-        echo "ERROR: the frontend build did not complete within 180s. See $bw_log" >&2
-        if [ -n "$spawned" ]; then kill "$BUILD_WATCH_PID" 2>/dev/null || true; fi
+        echo "ERROR: the frontend build did not complete within ${BUILD_WATCH_START_SECS}s. See $bw_log" >&2
+        if [ -n "$spawned" ]; then
+            if [ -n "$spawned_token" ]; then
+                build_watch_stop "$BUILD_WATCH_PID" "$spawned_token" || true
+            else
+                build_watch_stop || true
+            fi
+        fi
         exit 1
     fi
 }

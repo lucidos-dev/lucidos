@@ -9,8 +9,8 @@ import {
   showToast,
   showConfirm,
 } from '../store';
-import { toFailed, setLoadingIfFresh } from '../types';
-import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
+import { failedIfFresh, setLoadingIfFresh } from '../types';
+import { hasOutstandingSliceRead, loadSlice, requireSliceRefresh, type SliceOf } from '../bootstrapSliceLoads';
 import type {
   EventSubscription,
   Loadable,
@@ -50,9 +50,9 @@ export const triggersSlice: SliceOf<'triggers'> = {
   begin: () => setLoadingIfFresh(triggers),
   apply: (data) => {
     triggers.value = { status: 'loaded', data: data.triggers || [] };
-    pruneStaleSelectedTriggerIds();
+    if (!hasOutstandingSliceRead('historical_triggers')) pruneStaleSelectedTriggerIds();
   },
-  fail: (error) => { triggers.value = toFailed(error); },
+  fail: (error) => { triggers.value = failedIfFresh(triggers.value, error); },
 };
 
 export function loadTriggers(): Promise<void> {
@@ -63,9 +63,9 @@ export const historicalTriggersSlice: SliceOf<'historical_triggers'> = {
   begin: () => setLoadingIfFresh(historicalTriggers),
   apply: (data) => {
     historicalTriggers.value = { status: 'loaded', data: data.triggers || [] };
-    pruneStaleSelectedTriggerIds();
+    if (!hasOutstandingSliceRead('triggers')) pruneStaleSelectedTriggerIds();
   },
-  fail: (error) => { historicalTriggers.value = toFailed(error); },
+  fail: (error) => { historicalTriggers.value = failedIfFresh(historicalTriggers.value, error); },
 };
 
 export function loadHistoricalTriggers(): Promise<void> {
@@ -96,9 +96,14 @@ export async function navigateToTrigger(triggerId: string, source?: string, sign
   if (signal?.aborted) return;
   if (loadedWithout(triggers.value, triggerId)) {
     const snapshot = triggers.value;
-    await loadTriggers();
-    if (triggers.value.status === 'failed') {
-      triggers.value = snapshot;
+    let loadErrored = false;
+    try {
+      await requireSliceRefresh('triggers', loadTriggers);
+    } catch {
+      loadErrored = true;
+    }
+    if (loadErrored || triggers.value.status === 'failed') {
+      if (triggers.value.status === 'failed') triggers.value = snapshot;
       if (!signal?.aborted) showToast(loadFailed, 'error');
       return;
     }

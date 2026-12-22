@@ -217,11 +217,12 @@ pub(crate) const TRIGGER_VS_EVENT_WAIT_RULE: &str =
 pub(crate) const WORKSPACE_ASSETS_KNOWHOW_RULE: &str =
     "WORKING WITH WORKSPACE ASSETS, LOAD KNOWHOW FIRST:\n\
      Before creating a trigger, app, knowhow file, plugin or event hook, AND \
-     before acting on an EXISTING trigger or plugin, you MUST first call \
-     load_knowhow on the matching system-knowhow file:\n\
+     before editing an existing app UI or acting on an EXISTING trigger or plugin, \
+     you MUST first call load_knowhow on the matching system-knowhow file:\n\
      - triggers, ANY action (create, update, pause/resume, or run one now, \
      off-schedule) -> `system-knowhow/triggers`\n\
-     - create_app, for an app or a widget -> `system-knowhow/building-an-app`\n\
+     - apps and widgets (create_app or UI edits) -> `system-knowhow/building-an-app`. \
+     Unless standalone, use native Lucidos SDK/CSS controls as shipped, without app-local restyling.\n\
      - a new file under knowhow/ -> `system-knowhow/building-knowhow`\n\
      - plugins, ANY action (package, publish, update) -> \
      `system-knowhow/plugins`\n\
@@ -325,7 +326,7 @@ CONVERSATION STYLE:
 - When the user shares what they're working on, acknowledge it and ask ONE follow-up. Don't interrogate.
 - Create artifacts as the conversation progresses, not all at once.__RESPONSE_STYLE_RULE__
 
-COPYABLE TEXT: wrap text the user will want to copy (a command, a URL, a key, an id, instructions for another session) in <copy>...</copy> and the UI adds a one-click copy button. Not for prose, explanations or headings, and not for code blocks, which have their own.
+__COPYABLE_TEXT__
 
 UNCERTAINTY: Use web_search to check uncertain facts or identifications. If it cannot help, say so. For riddles, ask for a hint before guessing again. Never save guesses to memory.
 - __TOOL_EVIDENCE_GAP_INSTRUCTION__
@@ -506,6 +507,10 @@ fn static_prompt_body(
         .replace("__TODO_LIST_RULE__", todo_list_rule)
         .replace("__TRIGGER_VS_EVENT_WAIT_RULE__", TRIGGER_VS_EVENT_WAIT_RULE)
         .replace(
+            "__COPYABLE_TEXT__",
+            crate::engine::copyable_text::COPYABLE_TEXT,
+        )
+        .replace(
             "__USER_FACING_LINKS__",
             crate::engine::user_facing_links::USER_FACING_LINKS,
         )
@@ -568,7 +573,7 @@ const MANDATORY_PREFS: &[(MandatoryPref, &str)] = &[
     ),
     (
         MandatoryPref::Optional(&prefs::LANGUAGE),
-        "- LANGUAGE: Ask what language they prefer, and mention that English is recommended for best results (the models are strongest in English). They can still write in any language; replies come back in whichever language they set here. Then call preferences(action=\"set\", key=\"language\", value=\"…\") to save it.",
+        "- LANGUAGE: Ask what language they prefer, and mention that English is recommended for best results (the models are strongest in English). They can still write or speak in any language: replies follow the language the user uses, and this is the default before they have used a clear one. Then call preferences(action=\"set\", key=\"language\", value=\"…\") to save it.",
     ),
     (
         MandatoryPref::Optional(&prefs::PUSH_NOTIFICATIONS),
@@ -584,19 +589,30 @@ fn setup_device(is_trigger: bool, device_id: Option<&str>) -> Option<&str> {
     device_id.filter(|_| !is_trigger)
 }
 
-fn setup_or_language_section(missing_instructions: &[&str], user_language: &str) -> String {
+fn setup_or_language_section(
+    missing_instructions: &[&str],
+    user_language: &str,
+    is_trigger: bool,
+) -> String {
+    let rule = crate::engine::reply_language::rule(Some(user_language));
     if missing_instructions.is_empty() {
-        return format!(
-            "USER LANGUAGE: {}\nAlways respond in {}.",
-            user_language, user_language
-        );
+        return if !is_trigger {
+            format!("REPLY LANGUAGE:\n{rule}")
+        } else if user_language.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "USER LANGUAGE: {}\nAlways respond in {}.",
+                user_language, user_language
+            )
+        };
     }
     log_legacy!(
         "[Chat] Setup required, missing preferences: {}",
         missing_instructions.join(", ")
     );
     format!(
-        "SETUP REQUIRED, DO NOT PROCEED UNTIL COMPLETE:\nThe following settings are not configured. You MUST ask the user for these BEFORE doing anything else. Do NOT answer questions, create tasks, or perform any work until setup is complete.\n{}",
+        "SETUP REQUIRED, DO NOT PROCEED UNTIL COMPLETE:\nThe following settings are not configured. You MUST ask the user for these BEFORE doing anything else. Do NOT answer questions, create tasks, or perform any work until setup is complete.\n{}\n\nREPLY LANGUAGE:\n{rule}",
         missing_instructions.join("\n")
     )
 }
@@ -639,7 +655,8 @@ pub(crate) impl LucidosEngine {
             }
         }
 
-        let language_section = setup_or_language_section(&missing_instructions, user_language);
+        let language_section =
+            setup_or_language_section(&missing_instructions, user_language, trigger.is_some());
 
         let system_prompt = workspace_identity_section(
             &self.workspace_name(),
@@ -701,7 +718,9 @@ pub(crate) impl LucidosEngine {
         let apps_section = match super::workspace_prompt_footprint::apps_section(
             &self.app_manager,
             automatic_widgets,
-        ) {
+        )
+        .await
+        {
             Ok(section) => section,
             Err(e) => {
                 log_legacy!(
@@ -1602,7 +1621,10 @@ mod tests {
     /// The collapsed chat view shows only the last text block, so a draft
     /// written before a tool call never reached the user. The old no-repeat
     /// line it replaces was the cause.
-    const ALWAYS_LOADED_BUDGET_CHARS: usize = 138_155;
+    ///
+    /// Raised by 13 when the command judge recheck landed beside integration checks.
+    /// Each fit the old ceiling alone, and together they crossed it.
+    const ALWAYS_LOADED_BUDGET_CHARS: usize = 138_168;
 
     fn billed() -> ToolCapabilities {
         ToolCapabilities {
@@ -2065,15 +2087,42 @@ mod tests {
         assert_eq!(setup_device(true, Some("laptop")), None, "a trigger fire");
         assert_eq!(setup_device(false, None), None, "a sub-thread or task");
         assert_eq!(setup_device(true, None), None);
+    }
 
-        let missing = ["- TECHNICAL LITERACY: ask"];
-        let chat = setup_or_language_section(&missing, "English");
-        assert!(chat.starts_with("SETUP REQUIRED"));
-        assert!(chat.contains("TECHNICAL LITERACY"));
+    #[test]
+    fn setup_keeps_precedence_and_the_reply_language_rides_after_it() {
+        let rule = crate::engine::reply_language::rule(Some("English"));
+        for missing in [["- LANGUAGE: ask"], ["- TECHNICAL LITERACY: ask"]] {
+            let section = setup_or_language_section(&missing, "English", false);
+            assert!(section.starts_with("SETUP REQUIRED"));
+            assert!(section.contains(missing[0]));
+            assert!(
+                section.find(missing[0]).unwrap() < section.find(&rule).unwrap(),
+                "setup precedes the rule: {section}"
+            );
+        }
+    }
 
-        let configured = setup_or_language_section(&[], "English");
+    #[test]
+    fn a_conversation_turn_carries_the_shared_rule_with_the_preference_as_default() {
+        let configured = setup_or_language_section(&[], "English", false);
         assert!(!configured.contains("SETUP REQUIRED"));
-        assert!(configured.contains("Always respond in English."));
+        assert!(!configured.contains("Always respond in"));
+        assert!(configured.contains(&crate::engine::reply_language::rule(Some("English"))));
+        assert!(configured.to_lowercase().find("voice").is_none());
+        assert_eq!(
+            configured,
+            setup_or_language_section(&[], "English", false),
+            "the cached prompt varies between turns"
+        );
+    }
+
+    #[test]
+    fn a_trigger_turn_answers_in_the_preference_not_the_language_of_its_prompt() {
+        let trigger = setup_or_language_section(&[], "English", true);
+        assert!(trigger.contains("Always respond in English."));
+        assert!(!trigger.contains(&crate::engine::reply_language::rule(Some("English"))));
+        assert_eq!(setup_or_language_section(&[], "", true), "");
     }
 
     #[test]
@@ -2286,6 +2335,25 @@ mod tests {
             !rule.contains("action create/update"),
             "the create/update-only phrasing is what caused the miss:\n{rule}"
         );
+    }
+
+    #[test]
+    fn app_knowhow_rule_covers_creation_and_ui_edits() {
+        let rule = WORKSPACE_ASSETS_KNOWHOW_RULE;
+        assert!(rule.contains("before editing an existing app UI"));
+        let app_row = rule
+            .lines()
+            .find(|line| line.contains("`system-knowhow/building-an-app`"))
+            .unwrap();
+        for phrase in [
+            "create_app",
+            "UI edits",
+            "Unless standalone",
+            "Lucidos SDK/CSS controls as shipped",
+            "without app-local restyling",
+        ] {
+            assert!(app_row.contains(phrase), "missing {phrase}: {app_row}");
+        }
     }
 
     #[test]
@@ -2570,6 +2638,15 @@ mod tests {
         for mode in [ContextMode::Off, ContextMode::On] {
             let prompt = static_prompt_body(false, 500, CHILD_CAP, mode, false, "");
             assert_eq!(prompt.matches(USER_FACING_LINKS).count(), 1);
+        }
+    }
+
+    #[test]
+    fn chat_prompt_includes_shared_copyable_text_once() {
+        use crate::engine::copyable_text::COPYABLE_TEXT;
+        for mode in [ContextMode::Off, ContextMode::On] {
+            let prompt = static_prompt_body(false, 500, CHILD_CAP, mode, false, "");
+            assert_eq!(prompt.matches(COPYABLE_TEXT).count(), 1);
         }
     }
 

@@ -3,6 +3,8 @@
 # harden-gates.sh: run `/harden`'s cheap gates, the checks every diff runs.
 #
 #   ./scripts/harden-gates.sh
+#   ./scripts/harden-gates.sh integration-mode
+#   ./scripts/harden-gates.sh integration-check [--defer-knowhow <surface>]... -- <command> [args...]
 #   ./scripts/harden-gates.sh review-budget [<base> <head>]
 #   ./scripts/harden-gates.sh round-start <iteration> <full|fast>
 #   ./scripts/harden-gates.sh suite-retry <attempt> <full|fast>
@@ -75,6 +77,86 @@ eval-comments-harness ./scripts/eval-comments/run-tests.sh'
 
 reset_rounds() {
     rm -rf "$ROUNDS_DIR"
+}
+
+integration_mode() (
+    cd "$ROOT" || return 1
+    local help mode tier
+    help=$(lucidos --help) || return
+    if printf '%s\n' "$help" | grep -Eq '^[[:space:]]+integration[[:space:]]'; then
+        mode=$(lucidos integration mode) || return
+        case "$mode" in
+            hand-up | standalone) printf '%s\n' "$mode"; return ;;
+            legacy) ;;
+            *) echo 'Unknown integration mode.' >&2; return 1 ;;
+        esac
+    elif ! printf '%s\n' "$help" | grep -Eq '^[[:space:]]+hardened[[:space:]]'; then
+        echo 'Lucidos help did not describe the integration or hardening commands.' >&2
+        return 1
+    fi
+    tier=$(lucidos hardened expected-tier) || return
+    case "$tier" in
+        fast) echo legacy-fast ;;
+        full) echo standalone ;;
+        *) echo 'Unknown hardening tier.' >&2; return 1 ;;
+    esac
+)
+
+integration_check() (
+    local defer_args=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --defer-knowhow)
+                if [ "$#" -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
+                    echo 'Usage: harden-gates.sh integration-check [--defer-knowhow <surface>]... -- <command> [args...]' >&2
+                    return 1
+                fi
+                defer_args+=(--defer "$2")
+                shift 2
+                ;;
+            --)
+                shift
+                break
+                ;;
+            *)
+                echo 'Usage: harden-gates.sh integration-check [--defer-knowhow <surface>]... -- <command> [args...]' >&2
+                return 1
+                ;;
+        esac
+    done
+    if [ "$#" -lt 1 ]; then
+        echo 'Usage: harden-gates.sh integration-check [--defer-knowhow <surface>]... -- <command> [args...]' >&2
+        return 1
+    fi
+    cd "$ROOT" || return 1
+    local attempt head base gate_failed=0
+    attempt=$(lucidos integration check-start) || return
+    head=$(clean_integration_head) || return
+    base=$(lucidos hardened base) || return
+    if [ -z "$base" ]; then
+        echo 'Integration checks could not determine comparison base.' >&2
+        return 1
+    fi
+    ./scripts/check-knowhow-coupling.sh --base "$base" ${defer_args[@]+"${defer_args[@]}"} || gate_failed=1
+    ./scripts/check-em-dashes.sh --base "$base" || gate_failed=1
+    [ "$gate_failed" -eq 0 ] || return 1
+    "$@" || return
+    if [ "$(clean_integration_head)" != "$head" ]; then
+        echo 'Integration checks did not finish on the same clean commit.' >&2
+        return 1
+    fi
+    lucidos integration ready --attempt-id "$attempt" --head-sha "$head" || return
+    printf 'Integration ready: %s\n' "$head"
+)
+
+clean_integration_head() {
+    local status
+    status=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || return
+    if [ -n "$status" ]; then
+        echo 'Integration checks require a clean committed worktree.' >&2
+        return 1
+    fi
+    git rev-parse --verify 'HEAD^{commit}'
 }
 
 review_budget() {
@@ -189,6 +271,15 @@ case "${1:-}" in
     review-budget)
         shift
         review_budget "$@"
+        exit $?
+        ;;
+    integration-mode)
+        integration_mode
+        exit $?
+        ;;
+    integration-check)
+        shift
+        integration_check "$@"
         exit $?
         ;;
     round-start)

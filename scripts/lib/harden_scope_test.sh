@@ -244,9 +244,10 @@ child_branch() { # <child name>
 echo "a child merge under its reviewed head"
 new_repo childmerge
 child_branch child
-g merge -q --no-ff --no-edit child
+g merge -q --no-ff --no-edit "$CH"
 M=$(git rev-parse HEAD)
-expect_has "unreviewed, the child's commits force FULL" "FULL a merge brought in commits no hardening reviewed" "$(scope "$H")"
+expect_eq "an exact hand-up SHA without a review certificate forces FULL" \
+    "FULL a merge brought in commits no hardening reviewed" "$(HARDEN_REVIEWED_HEADS='' scope "$H")"
 OUT=$(HARDEN_REVIEWED_HEADS="$CH" scope "$H")
 expect_eq "reviewed, only the merge is new" "MERGE_ONLY
 merge $M" "$OUT"

@@ -1,18 +1,22 @@
 //! INVARIANT: *Integrated sub-threads*: coding-agent sub-threads spawned to fold into
-//! their parent's branch. Each runs the fast tier of `/harden`, proposes
-//! nothing, and hands its branch up. The parent's agent merges it, and the
-//! parent's own `/harden` reviews only what no fast tier reviewed.
+//! their parent's branch. Each hands up an exact checked commit and proposes nothing.
+//! The thread landing the combined diff reviews and hardens it.
 //!
 //! `thread_summaries.coding_agent_integrated` holds the flag. The child's
 //! first `MessageReceived` writes it from the queued spawn request, before its
-//! first run can fail. `SessionStarted.integrated` asserts it again. Every read
-//! here starts at that column.
+//! first run can fail. `SessionStarted.integrated` asserts it again. Current
+//! integration also requires a parent, even when the historical flag stays set.
 
 use crate::engine::git_ops::{branch_head_sha, HardenTier};
 use std::path::Path;
 use uuid::Uuid;
 
-use crate::core::store::integrated::SESSION_BRANCH_JOIN;
+use crate::core::store::integrated::{HAND_UP_ALLOWED_SQL, SESSION_BRANCH_JOIN};
+
+pub const REPORT_DECISION_TO_PARENT: &str =
+    "An integrated sub-thread reports decisions to its parent. \
+    In a waking mode, run `lucidos wake-parent yes --decision`, then end your turn with the \
+    decision and options, not a checked commit. Your parent can answer by messaging this thread.";
 
 const BRANCH_THREAD: &str = "SELECT p.* FROM events e \
      JOIN thread_summaries p ON p.thread_id = e.thread_id \
@@ -35,8 +39,29 @@ pub async fn read_thread_is_integrated(
     thread_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT coding_agent_integrated FROM thread_summaries WHERE thread_id = $1",
+        "SELECT coding_agent_integrated FROM thread_summaries \
+          WHERE thread_id = $1 AND parent_thread_id IS NOT NULL",
     )
+    .bind(thread_id)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(false))
+}
+
+/// INVARIANT: Whether `thread_id` hands `branch_name` up to its parent now. It is
+/// the rule [`expected_harden_tier`] applies. It reads the thread, not the
+/// session that last named the branch, so a run can ask before it starts one.
+pub async fn read_thread_hands_up(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    branch_name: &str,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, bool>(&format!(
+        "SELECT {HAND_UP_ALLOWED_SQL} FROM thread_summaries p WHERE p.thread_id = $4"
+    ))
+    .bind(branch_name)
+    .bind(crate::core::changes::ChangeStatus::Pending)
+    .bind(crate::core::changes::ChangeStatus::SetAside)
     .bind(thread_id)
     .fetch_optional(pool)
     .await?
@@ -50,8 +75,7 @@ pub async fn read_thread_is_integrated(
 /// read, is full.
 pub async fn expected_harden_tier(pool: &sqlx::PgPool, branch_name: &str) -> HardenTier {
     let integrated: Option<bool> = sqlx::query_scalar(&format!(
-        "SELECT p.coding_agent_integrated AND NOT EXISTS (SELECT 1 FROM changes c \
-         WHERE c.branch_name = $1 AND c.status IN ($2, $3)) FROM ({BRANCH_THREAD}) p"
+        "SELECT {HAND_UP_ALLOWED_SQL} FROM ({BRANCH_THREAD}) p"
     ))
     .bind(branch_name)
     .bind(crate::core::changes::ChangeStatus::Pending)
@@ -77,9 +101,7 @@ pub async fn expected_harden_tier(pool: &sqlx::PgPool, branch_name: &str) -> Har
 pub async fn branch_fork_sha(pool: &sqlx::PgPool, branch_name: &str) -> Option<String> {
     sqlx::query_scalar::<_, Option<String>>(&format!(
         "SELECT NULLIF(p.coding_agent_fork_sha, '') FROM ({BRANCH_THREAD}) p \
-         WHERE p.coding_agent_integrated \
-           AND NOT EXISTS (SELECT 1 FROM changes c \
-                           WHERE c.branch_name = $1 AND c.status IN ($2, $3))"
+         WHERE {HAND_UP_ALLOWED_SQL}"
     ))
     .bind(branch_name)
     .bind(crate::core::changes::ChangeStatus::Pending)

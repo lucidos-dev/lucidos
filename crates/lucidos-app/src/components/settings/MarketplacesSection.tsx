@@ -16,6 +16,7 @@ import {
   removePluginMarketplaceAction,
   renamePluginMarketplaceAction,
 } from '../../store/actions/plugin-marketplaces';
+import { requireSliceRefresh } from '../../store/bootstrapSliceLoads';
 import { AddOfficialMarketplaceButton } from '../plugins/AddOfficialMarketplaceButton';
 import type { PluginMarketplace } from '../../store/types';
 
@@ -89,7 +90,7 @@ function MarketplaceRow({ marketplace }: { marketplace?: PluginMarketplace }) {
 }
 
 export function MarketplacesSection() {
-  usePanelRefresh('marketplaces', refreshPluginCatalog);
+  usePanelRefresh('marketplaces', () => { return requireSliceRefresh('plugin_catalog', refreshPluginCatalog); });
   const loadable = marketplaceCatalog.value;
   const showLoading = useDelayedLoading(loadable);
   const [source, setSource] = useState('');

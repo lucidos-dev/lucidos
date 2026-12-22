@@ -40,6 +40,13 @@ pub(crate) fn begin_withdraw(
     request: WithdrawInputRequest,
     pending: &mut PendingWithdraws,
 ) {
+    // INVARIANT: A caller that already timed out (or disconnected) before the
+    // driver was asked has already told the user the withdraw failed. Dropping
+    // the stale request here avoids retroactively deleting a message behind
+    // their back (especially on Edit, where compose was never restored).
+    if request.reply.is_closed() {
+        return;
+    }
     if inputs.awaits_tombstone(request.input_event_id) {
         let outcome = InputWithdrawal::Withdrawn;
         pending.push(Box::pin(std::future::ready(WithdrawAnswered {
@@ -158,45 +165,144 @@ pub(crate) async fn finish_withdraw(
     let _ = request.reply.send(outcome);
 }
 
+async fn emit_tombstone(
+    bus: &EventBus,
+    thread_id: Uuid,
+    input_event_id: Uuid,
+    actor: Option<MessageOrigin>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    bus.emit(BusEvent::Thread {
+        thread_id,
+        event: ThreadEvent::QueuedMessageRemoved {
+            removed_message_id: input_event_id,
+            restore_to_compose: false,
+            compose: None,
+        },
+        meta: EventMeta {
+            channel: Some(EventChannel::Chat),
+            actor,
+            ..EventMeta::NONE
+        },
+    })
+    .await
+    .map(|_| ())
+}
+
 async fn record_tombstone(
     bus: &EventBus,
     thread_id: Uuid,
     input_event_id: Uuid,
     actor: Option<MessageOrigin>,
 ) -> InputWithdrawal {
-    let recorded = bus
-        .emit(BusEvent::Thread {
-            thread_id,
-            event: ThreadEvent::QueuedMessageRemoved {
-                removed_message_id: input_event_id,
-                restore_to_compose: false,
-                compose: None,
-            },
-            meta: EventMeta {
-                channel: Some(EventChannel::Chat),
-                actor,
-                ..EventMeta::NONE
-            },
-        })
-        .await;
-    match recorded {
-        Ok(_) => InputWithdrawal::Withdrawn,
+    match emit_tombstone(bus, thread_id, input_event_id, actor).await {
+        Ok(()) => InputWithdrawal::Withdrawn,
         Err(e) => InputWithdrawal::Refused(format!(
             "The agent dropped the message, but its removal could not be recorded. Remove it again to retry: {e}"
         )),
     }
 }
 
+async fn record_unforwarded_tombstone(
+    bus: &EventBus,
+    thread_id: Uuid,
+    input_event_id: Uuid,
+    actor: Option<MessageOrigin>,
+) -> InputWithdrawal {
+    match emit_tombstone(bus, thread_id, input_event_id, actor).await {
+        Ok(()) => InputWithdrawal::Withdrawn,
+        Err(e) => {
+            if matches!(
+                crate::engine::consumption_claim::was_removed(
+                    bus.pool(),
+                    thread_id,
+                    input_event_id,
+                )
+                .await,
+                Ok(true)
+            ) {
+                return InputWithdrawal::Withdrawn;
+            }
+            InputWithdrawal::Refused(format!(
+                "Could not record the removal, so the message may still be delivered to the coding agent. Remove it again to retry: {e}"
+            ))
+        }
+    }
+}
+
 async fn withdraw_from_session(
-    sessions: &Mutex<HashMap<Uuid, AgentSession>>,
+    bus: &EventBus,
+    sessions: &std::sync::Arc<Mutex<HashMap<Uuid, AgentSession>>>,
     thread_id: Uuid,
     input_event_id: Uuid,
     actor: Option<MessageOrigin>,
     timeout: Duration,
 ) -> Option<InputWithdrawal> {
-    let sender = match sessions.lock().await.get(&thread_id) {
-        Some(session) if session.is_live() => session.withdraw_tx.clone(),
-        _ => return None,
+    enum SessionWithdraw {
+        AlreadyWithdrawn,
+        WaitPending(tokio::sync::watch::Receiver<()>),
+        Unforwarded {
+            withdraws: std::sync::Arc<crate::engine::types::UnforwardedWithdraws>,
+            guard: crate::engine::types::UnforwardedWithdrawGuard,
+        },
+        AskLoop(mpsc::UnboundedSender<WithdrawInputRequest>),
+    }
+    let sender = loop {
+        let target = match sessions.lock().await.get(&thread_id) {
+            Some(session) if session.is_live() => {
+                match session.unforwarded_withdraws.status(input_event_id) {
+                    crate::engine::types::UnforwardedWithdrawStatus::Withdrawn => {
+                        SessionWithdraw::AlreadyWithdrawn
+                    }
+                    crate::engine::types::UnforwardedWithdrawStatus::Pending(rx) => {
+                        SessionWithdraw::WaitPending(rx)
+                    }
+                    crate::engine::types::UnforwardedWithdrawStatus::None => {
+                        if session.unforwarded_inputs.contains(&input_event_id) {
+                            let withdraws = session.unforwarded_withdraws.clone();
+                            match withdraws.begin(input_event_id) {
+                                Some(guard) => SessionWithdraw::Unforwarded { withdraws, guard },
+                                None => continue,
+                            }
+                        } else {
+                            SessionWithdraw::AskLoop(session.withdraw_tx.clone())
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        };
+        match target {
+            SessionWithdraw::AlreadyWithdrawn => return Some(InputWithdrawal::Withdrawn),
+            SessionWithdraw::WaitPending(mut rx) => {
+                let _ = rx.changed().await;
+            }
+            SessionWithdraw::Unforwarded { withdraws, guard } => {
+                // INVARIANT: Detach persistence and settlement from the caller
+                // future so client disconnect cannot roll back a durable removal.
+                let bus = bus.clone();
+                let sessions = std::sync::Arc::clone(sessions);
+                let task = tokio::spawn(async move {
+                    let outcome =
+                        record_unforwarded_tombstone(&bus, thread_id, input_event_id, actor).await;
+                    if outcome == InputWithdrawal::Withdrawn {
+                        guard.commit();
+                        if let Some(session) = sessions.lock().await.get_mut(&thread_id) {
+                            if std::sync::Arc::ptr_eq(&session.unforwarded_withdraws, &withdraws) {
+                                session.unforwarded_inputs.remove(&input_event_id);
+                            }
+                        }
+                    }
+                    outcome
+                });
+                return match task.await {
+                    Ok(outcome) => Some(outcome),
+                    Err(e) => Some(InputWithdrawal::Refused(format!(
+                        "Could not record the removal, so the message may still be delivered to the coding agent. Remove it again to retry: {e}"
+                    ))),
+                };
+            }
+            SessionWithdraw::AskLoop(sender) => break sender,
+        }
     };
     let (reply, answer) = oneshot::channel();
     let request = WithdrawInputRequest {
@@ -323,6 +429,7 @@ pub(crate) impl LucidosEngine {
         }
         let ask_session = || {
             withdraw_from_session(
+                &self.event_bus,
                 &self.agent_sessions,
                 thread_id,
                 input_event_id,

@@ -272,18 +272,9 @@ pub(crate) impl LucidosEngine {
             drop(guard);
             if info.builtin_commands.is_empty() && info.skill_commands.is_empty() {
                 if let Some(repo_key) = repo_key {
-                    let cached = {
-                        let cache = self.cc_commands_cache.read().await;
-                        lookup_repo_commands_in_cache(&cache, &repo_key, agent_id)
-                    };
-                    if !cached.builtin_commands.is_empty() || !cached.skill_commands.is_empty() {
-                        info = cached;
-                    } else if let Some(discovered) = self
-                        .agent_registry
-                        .discover_repo_commands(agent_id, Path::new(&repo_key))
-                    {
-                        info = discovered;
-                    }
+                    info = self
+                        .cached_or_discovered_commands(Path::new(&repo_key), agent_id)
+                        .await;
                 }
             }
             let ((model, effort), (pending_model, pending_effort)) =
@@ -316,17 +307,8 @@ pub(crate) impl LucidosEngine {
         .ok()
         .flatten();
         let info = if let Some(repo_key) = repo_root {
-            let cached = {
-                let cache = self.cc_commands_cache.read().await;
-                lookup_repo_commands_in_cache(&cache, &repo_key, agent_id)
-            };
-            if !cached.builtin_commands.is_empty() || !cached.skill_commands.is_empty() {
-                cached
-            } else {
-                self.agent_registry
-                    .discover_repo_commands(agent_id, Path::new(&repo_key))
-                    .unwrap_or_default()
-            }
+            self.cached_or_discovered_commands(Path::new(&repo_key), agent_id)
+                .await
         } else {
             // INVARIANT: Thread has no recorded repo (no `changes` row yet) — return
             // empty rather than leaking another repo's skills.
@@ -349,24 +331,47 @@ pub(crate) impl LucidosEngine {
         repo_path: &Path,
         agent_id: &crate::runtime::AgentId,
     ) -> CcCommandsResult {
-        let cached = {
-            let cache = self.cc_commands_cache.read().await;
-            lookup_repo_commands_in_cache(&cache, &repo_path.to_string_lossy(), agent_id)
-        };
-        let info = if !cached.builtin_commands.is_empty() || !cached.skill_commands.is_empty() {
-            cached
-        } else {
-            self.agent_registry
-                .discover_repo_commands(agent_id, repo_path)
-                .unwrap_or_default()
-        };
         CcCommandsResult {
-            info,
+            info: self
+                .cached_or_discovered_commands(repo_path, agent_id)
+                .await,
             has_active_session: false,
             current_model: None,
             current_reasoning_effort: None,
             pending_model: None,
             pending_reasoning_effort: None,
+        }
+    }
+
+    async fn cached_or_discovered_commands(
+        &self,
+        repo_path: &Path,
+        agent_id: &crate::runtime::AgentId,
+    ) -> CcCommandsInfo {
+        let cached = {
+            let cache = self.cc_commands_cache.read().await;
+            lookup_repo_commands_in_cache(&cache, &repo_path.to_string_lossy(), agent_id)
+        };
+        if !cached.builtin_commands.is_empty() || !cached.skill_commands.is_empty() {
+            return cached;
+        }
+
+        let registry = self.agent_registry.clone();
+        let root = repo_path.to_path_buf();
+        let agent = agent_id.clone();
+        match tokio::task::spawn_blocking(move || registry.discover_repo_commands(&agent, &root))
+            .await
+        {
+            Ok(info) => info.unwrap_or_default(),
+            Err(e) => {
+                log_legacy!(
+                    "[CodingAgent] Failed to discover commands for {} in {}: {}",
+                    agent_id.as_str(),
+                    repo_path.display(),
+                    e
+                );
+                CcCommandsInfo::default()
+            }
         }
     }
 }
@@ -402,5 +407,50 @@ async fn resolve_commands_pair(
         (running, pending)
     } else {
         (snapshot.desired, (None, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cc_categorized_commands_offloads_repo_discovery_and_keeps_order() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (pool, db) = crate::test_support::setup_test_db().await;
+            let (engine, workspace) = lucidos_engine::test_support::boot_mock_engine(&db).await;
+            let repo = workspace.path();
+            for file in [
+                ".agents/commands/zebra.md",
+                ".agents/commands/alpha.md",
+                ".claude/commands/alpha.md",
+                ".claude/skills/example/SKILL.md",
+            ] {
+                let path = repo.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "# Example").unwrap();
+            }
+            let agent = crate::runtime::CodingAgent::Codex.agent_id();
+            let (release, hold) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || hold.blocking_recv());
+            let (queued, info) = {
+                let mut commands = std::pin::pin!(engine.cc_commands_for_repo(repo, &agent));
+                let queued = futures::poll!(&mut commands).is_pending();
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+                (queued, commands.await.info)
+            };
+            drop(engine);
+            pool.close().await;
+            crate::test_support::teardown_test_db(&db).await;
+            assert!(queued, "command discovery must wait for the blocking pool");
+            assert_eq!(info.builtin_commands, ["alpha", "zebra"]);
+            assert_eq!(info.skill_commands, ["example"]);
+        });
     }
 }

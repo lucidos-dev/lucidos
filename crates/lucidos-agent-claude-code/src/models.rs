@@ -418,6 +418,21 @@ mod tests {
     }
 
     #[test]
+    fn workspace_override_cannot_redirect_coding() {
+        let registry = migrated_test_registry();
+        let id = "claude-opus-5-6";
+        let window = context_window_for_cc_model(&registry, id).unwrap();
+        registry
+            .write()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .routes
+            .clear();
+        assert_eq!(context_window_for_cc_model(&registry, id), Some(window));
+    }
+
+    #[test]
     fn a_model_claude_code_offers_is_accepted_unchanged() {
         assert_eq!(
             validate(Some("claude-sonnet-5-5")),

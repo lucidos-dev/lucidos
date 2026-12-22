@@ -1,7 +1,8 @@
-import { useRef } from 'preact/hooks';
+import { useEffect, useRef } from 'preact/hooks';
 import type { ThreadHoldSummary } from '../../api/threads';
 import type { ThreadState } from '../../store/thread-events';
-import { focusedThreadId, setAsideChangeForThread, showToast, threadMap } from '../../store/store';
+import { focusedThreadId, setAsideChangeForThread, setAsideChanges, showToast, threadMap } from '../../store/store';
+import { ensureChangesHistoryLoaded } from '../../store/actions/chat-changes';
 import { resumeHeldThread } from '../../store/actions/threadHold';
 import { focusThread } from '../../store/actions/threads';
 import { countWords, formatNotificationDate } from '../../utils/formatTime';
@@ -21,22 +22,24 @@ export function holdPlacer(hold: ThreadHoldSummary, threads: ReadonlyMap<string,
 export function holdWaiting(
   rootId: string,
   threads: ReadonlyMap<string, ThreadState>,
-  hasSetAsideChange: (threadId: string) => boolean,
+  hasSetAsideChange?: (threadId: string) => boolean,
 ): string {
   let subThreads = 0;
-  let changes = hasSetAsideChange(rootId) ? 1 : 0;
+  let changes = hasSetAsideChange?.(rootId) ? 1 : 0;
   for (const thread of threads.values()) {
     if (thread.meta.id === rootId || thread.meta.hold?.root_thread_id !== rootId) continue;
     subThreads += 1;
-    if (hasSetAsideChange(thread.meta.id)) changes += 1;
+    if (hasSetAsideChange?.(thread.meta.id)) changes += 1;
   }
   const parts = [
     subThreads > 0 ? countWords(subThreads, 'sub-thread') : null,
     changes > 0 ? countWords(changes, 'change') : null,
   ].filter((part): part is string => part !== null);
-  if (parts.length === 0) return 'Nothing else waits with it.';
+  const unknown = 'Set-aside change counts are unavailable.';
+  if (parts.length === 0) return hasSetAsideChange ? 'Nothing else waits with it.' : unknown;
   const verb = subThreads + changes === 1 ? 'waits' : 'wait';
-  return `${parts.join(' and ')} ${verb} with it.`;
+  const known = `${parts.join(' and ')} ${verb} with it.`;
+  return hasSetAsideChange ? known : `${known} ${unknown}`;
 }
 
 type Shown = {
@@ -55,7 +58,8 @@ function shownFor(thread: ThreadState, hold: ThreadHoldSummary): Shown {
   const who = holdPlacer(hold, threads);
   const when = formatNotificationDate(new Date(hold.placed_at));
   const reach = isRoot
-    ? holdWaiting(thread.meta.id, threads, (id) => !!setAsideChangeForThread(id))
+    ? holdWaiting(thread.meta.id, threads, setAsideChanges.value.status === 'loaded'
+      ? (id) => !!setAsideChangeForThread(id) : undefined)
     : `It came with the hold on ${rootTitle}, and Resume lives there.`;
   return {
     threadId: thread.meta.id,
@@ -72,6 +76,10 @@ export function HoldStrip() {
   const threadId = focusedThreadId.value;
   const thread = threadId ? threadMap.value.get(threadId) : undefined;
   const hold = thread?.meta.hold ?? null;
+  const heldThreadId = hold ? threadId : null;
+  useEffect(() => {
+    if (heldThreadId) ensureChangesHistoryLoaded();
+  }, [heldThreadId]);
   const shown = useRef<Shown | null>(null);
   if (thread && hold) shown.current = shownFor(thread, hold);
   const last = shown.current;

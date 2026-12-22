@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render } from 'preact';
+import { startIdlePrefetch } from '../../../utils/idlePrefetch';
 import type { CodingAgentCommandsResponse } from '../../../api/client';
 
 function makePiResponse(efforts: string[]): CodingAgentCommandsResponse {
@@ -109,7 +110,10 @@ describe('Pi picker invalidation on configuredProviders change', () => {
 
     const warmPiPrefetchUnderVertexFromClaudeCode = async () => {
       render(<Probe agent="claude-code" onRows={() => {}} />, host);
-      await settle();
+      await vi.waitFor(() => expect(fetchCodingAgentCommands).toHaveBeenCalled());
+      expect(fetchCodingAgentCommands.mock.calls.map(([, , agent]) => agent)).toEqual(['claude-code']);
+      startIdlePrefetch();
+      await vi.waitFor(() => expect(fetchCodingAgentCommands.mock.calls.some(([, , agent]) => agent === 'pi')).toBe(true));
     };
     const switchToOpenRouterOnlyWhilePrefetchInFlight = async () => {
       configuredProviders.value = ['openrouter'];

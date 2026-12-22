@@ -133,7 +133,10 @@ impl NotServedReport for NotServedRecorder {
                 "[AuxPurpose] ModelNotServedObserved",
             )
             .await;
-        if moved_to.is_none() && self.source == ModelSource::Preference {
+        if moved_to.is_none()
+            && self.source == ModelSource::Preference
+            && super::notifies_when_not_served(self.purpose)
+        {
             self.notify(provider.as_str(), model, refusal).await;
         }
     }

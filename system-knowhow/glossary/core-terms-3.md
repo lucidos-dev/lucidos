@@ -69,16 +69,18 @@ Backup**, or paste an age public key you already own. That page shows it once
 it is set, so another workspace can use the same backup key.
 
 ### Backup key
-The private key that opens a workspace's backups, starting `AGE-SECRET-KEY-1`.
-Lucidos shows it once at setup and never stores it. Backups stay off until you
-paste it back, which proves you saved it. Keep it in a password manager: a lost
-backup key cannot be recovered, and neither can the backups.
+The private key that opens a workspace's backups, starting `AGE-SECRET-KEY-`.
+New keys are post-quantum hybrid (`AGE-SECRET-KEY-PQ-1…`), and classic X25519
+keys (`AGE-SECRET-KEY-1…`) remain supported. Lucidos shows it once at setup and
+never stores it. Backups stay off until you paste it back, which proves you
+saved it. Keep it in a password manager: a lost backup key cannot be recovered,
+and neither can the backups.
 
 Settings offers **Verify** (paste it to check it still matches, suggested
 yearly) and **Rotate** (a new pair; old backups still need the old key). A
-backup is an age file (`.age`), so the `age` command line tool opens it too.
-Backups made before age (`.enc`) need the older base64 key, which Settings
-showed before the switch.
+backup is an age file (`.age`), so the `age` command line tool opens it too
+(`age` v1.3.0 or newer for post-quantum archives). Backups made before age
+(`.enc`) need the older base64 key, which Settings showed before the switch.
 
 ### Backup origin
 The 12-character token after `-o` in a cloud backup filename. It identifies

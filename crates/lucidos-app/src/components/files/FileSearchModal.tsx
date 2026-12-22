@@ -3,7 +3,7 @@ import {
   artifacts, fileSearchOpen, fileSearchAnchor, activeMenuItem,
   repoFiles, repoSource, repoDiff, changes,
 } from '../../store/store';
-import { openFilePreview } from '../../store/actions/artifacts';
+import { ensureArtifactsLoaded, openFilePreview } from '../../store/actions/artifacts';
 import { openRepoFilePreview } from '../../store/actions/repositories';
 import { FileTypeIcon } from '../../utils/fileIcons';
 import {
@@ -95,6 +95,10 @@ function FileSearchPanel() {
   }, [selectedIndex]);
 
   const isRepo = repoSource.value !== null;
+  const open = fileSearchOpen.value;
+  useEffect(() => {
+    if (open && !isRepo) ensureArtifactsLoaded();
+  }, [open, isRepo]);
   const primarySource = isRepo ? repoFiles.value : artifacts.value;
   const ccChanges = openableChangeFiles(loadedOr(changes.value, []), isRepo);
   const ccChangesFailed = changes.value.status === 'failed';

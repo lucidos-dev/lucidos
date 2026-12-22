@@ -151,6 +151,10 @@ export const visibleCodingAgentUpdates = computed(() =>
 
 export const codingAgentUpdatesRunning = computed(() => visibleCodingAgentUpdates.value.some(agentInstalling));
 
+export const codingAgentProviderReadinessTimedOut = computed(() =>
+  loadedOr(codingAgentUpdates.value, []).some((row) => row.provider_missing && row.check_error !== null),
+);
+
 export function offerFrom(status: CodingAgentUpdateStatus): CodingAgentVersion[] {
   return status.update_pending && !status.skipped && status.latest_version
     ? [{ agent: status.agent, version: status.latest_version }]

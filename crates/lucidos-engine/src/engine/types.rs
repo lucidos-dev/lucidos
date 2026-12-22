@@ -119,8 +119,7 @@ pub enum RedeliveredInput {
 }
 
 impl RedeliveredInput {
-    /// INVARIANT: The kind of an owed input's event row. The kinds match
-    /// `stranded_follow_ups::OWED_KIND`, so a row it admits always has one.
+    /// INVARIANT: Every row admitted by `STRANDED_FOLLOW_UPS_SQL` maps to one of these kinds.
     pub fn of_row(event_type: &str, payload: &serde_json::Value) -> Option<Self> {
         use crate::engine::thread_events::ActorMode;
         match event_type {
@@ -351,10 +350,15 @@ pub struct AgentSession {
     pub child_reports: crate::engine::child_report_channel::ChildReportsHandle,
     /// INVARIANT: Follow-ups sent on `msg_tx` that the run loop has not forwarded yet,
     /// by origin event id. The chat fast path adds one before its send and the
-    /// run loop removes it on receipt, both under the `agent_sessions` lock. A
-    /// withdraw for an id still here waits until the message is forwarded, so
-    /// it can never reach the agent ahead of it.
+    /// run loop removes it on receipt, both under the `agent_sessions` lock.
+    /// A withdraw for an id still here claims it through
+    /// `unforwarded_withdraws` under that lock. It then succeeds immediately,
+    /// even while the session is still starting.
     pub unforwarded_inputs: std::collections::HashSet<Uuid>,
+    /// INVARIANT: Two-phase tracker for unforwarded follow-up withdrawals.
+    /// Pending entries block forwarding and orphan replay until the tombstone
+    /// commits or rolls back. Committed entries stay for the session lifetime.
+    pub unforwarded_withdraws: std::sync::Arc<UnforwardedWithdraws>,
     pub builtin_commands: Vec<String>,
     pub skill_commands: Vec<String>,
     pub current_model: Option<String>,
@@ -523,6 +527,7 @@ impl AgentSession {
             withdraw_tx: tokio::sync::mpsc::unbounded_channel().0,
             child_reports: crate::engine::child_report_channel::child_reports_channel().0,
             unforwarded_inputs: Default::default(),
+            unforwarded_withdraws: Default::default(),
             builtin_commands: vec![],
             skill_commands: vec![],
             current_model: None,
@@ -874,6 +879,149 @@ mod tests {
         session.coding_agent = CodingAgent::Codex;
         session.reasoning_effort_in_force = Some("high".to_string());
         assert!(!session.is_persistent_reasoning());
+    }
+}
+
+#[derive(Debug, Default)]
+struct UnforwardedWithdrawState {
+    pending: std::collections::HashMap<Uuid, tokio::sync::watch::Receiver<()>>,
+    withdrawn: std::collections::HashSet<Uuid>,
+}
+
+#[derive(Debug)]
+pub enum UnforwardedWithdrawStatus {
+    None,
+    Pending(tokio::sync::watch::Receiver<()>),
+    Withdrawn,
+}
+
+/// INVARIANT: Coordinates withdrawals of queued follow-ups before forwarding.
+/// Pending entries pause forwarding and orphan replay until the DB tombstone
+/// commits or rolls back. Failed writes roll back cleanly with no silent drop.
+#[derive(Debug, Default)]
+pub struct UnforwardedWithdraws {
+    state: std::sync::Mutex<UnforwardedWithdrawState>,
+}
+
+/// RAII guard for an in-flight unforwarded withdrawal.
+/// Rolls back the pending entry and wakes waiters if dropped before `commit`.
+pub struct UnforwardedWithdrawGuard {
+    tracker: std::sync::Arc<UnforwardedWithdraws>,
+    id: Uuid,
+    done_tx: Option<tokio::sync::watch::Sender<()>>,
+    committed: bool,
+}
+
+impl UnforwardedWithdrawGuard {
+    pub fn commit(mut self) {
+        self.tracker.commit(self.id);
+        self.committed = true;
+        drop(self.done_tx.take());
+    }
+}
+
+impl Drop for UnforwardedWithdrawGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.tracker.rollback(self.id);
+        }
+        drop(self.done_tx.take());
+    }
+}
+
+impl UnforwardedWithdraws {
+    pub fn begin(self: &std::sync::Arc<Self>, id: Uuid) -> Option<UnforwardedWithdrawGuard> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.withdrawn.contains(&id) || state.pending.contains_key(&id) {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::watch::channel(());
+        state.pending.insert(id, rx);
+        Some(UnforwardedWithdrawGuard {
+            tracker: std::sync::Arc::clone(self),
+            id,
+            done_tx: Some(tx),
+            committed: false,
+        })
+    }
+
+    fn commit(&self, id: Uuid) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.remove(&id);
+        state.withdrawn.insert(id);
+    }
+
+    fn rollback(&self, id: Uuid) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.remove(&id);
+    }
+
+    pub fn status(&self, id: Uuid) -> UnforwardedWithdrawStatus {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.withdrawn.contains(&id) {
+            UnforwardedWithdrawStatus::Withdrawn
+        } else if let Some(rx) = state.pending.get(&id) {
+            UnforwardedWithdrawStatus::Pending(rx.clone())
+        } else {
+            UnforwardedWithdrawStatus::None
+        }
+    }
+
+    pub fn is_withdrawn(&self, id: Uuid) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .withdrawn
+            .contains(&id)
+    }
+
+    pub fn is_withdrawn_or_pending(&self, id: Uuid) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.withdrawn.contains(&id) || state.pending.contains_key(&id)
+    }
+
+    pub fn all_ids(&self) -> Vec<Uuid> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .withdrawn
+            .iter()
+            .chain(state.pending.keys())
+            .copied()
+            .collect()
+    }
+
+    pub async fn wait_and_is_withdrawn(&self, id: Uuid) -> bool {
+        loop {
+            let waiter = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.withdrawn.contains(&id) {
+                    return true;
+                }
+                state.pending.get(&id).cloned()
+            };
+            match waiter {
+                Some(mut rx) => {
+                    let _ = rx.changed().await;
+                }
+                None => return false,
+            }
+        }
+    }
+
+    pub async fn filter_orphans(
+        &self,
+        orphans: Vec<crate::engine::InjectedPrompt>,
+    ) -> Vec<crate::engine::InjectedPrompt> {
+        let mut kept = Vec::with_capacity(orphans.len());
+        for orphan in orphans {
+            if let Some(id) = orphan.event_id {
+                if self.wait_and_is_withdrawn(id).await {
+                    continue;
+                }
+            }
+            kept.push(orphan);
+        }
+        kept
     }
 }
 

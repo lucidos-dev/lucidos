@@ -414,7 +414,7 @@ pub async fn seed_device(pool: &PgPool, id: &str, user_agent: Option<&str>, name
         .await
         .unwrap_or_else(|e| panic!("seed device {id}: {e}"));
     if name.is_some() {
-        crate::core::DeviceStore::rename(pool, &bus, id, name, None)
+        crate::core::DeviceStore::rename(pool, &bus, id, name, None, None)
             .await
             .unwrap_or_else(|e| panic!("name device {id}: {e}"));
     }

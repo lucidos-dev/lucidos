@@ -447,3 +447,28 @@ stop in general scripts and chat commands.
 proxy and mailbox operations to the engine broker. Browser libraries retain \
 separate app token approval cards. The audit changes nothing.
 """
+
+[[item]]
+id = "approvals-set-up-at-pairing"
+since = "0.70.0"
+title = "Pairing now sets up permission approvals"
+summary = "If a device says it can't approve yet, revoke it under Settings → Devices and pair it again."
+body = """
+A device now sets up permission approvals while it pairs. Show the QR from \
+Settings → Access → Pair a device on a device that can already approve, such \
+as Lucidos on your Mac. The new device then offers **Set up approvals on this \
+device**. One passkey later, it answers permission cards with Face ID or your \
+fingerprint. No code from another device is needed.
+
+A device paired before this release, with no passkey, says **This device \
+can't approve yet** when you tap Allow. To fix it:
+
+1. On a device that can approve, open Settings → Devices and revoke it.
+2. On the device itself, reload the page, or close and reopen the app.
+3. Scan a new QR from Settings → Access → Pair a device.
+
+No other device can approve yet? Tap **Use a code** in that dialog. It shows \
+a one-time code to confirm on the computer that runs Lucidos.
+
+A device that already has a passkey needs nothing.
+"""

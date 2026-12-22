@@ -227,10 +227,10 @@ describe('opening in place', () => {
     expect(setSessionItem).toHaveBeenCalledBefore(openWorkspace);
   });
 
-  it('leaves the splash flag alone on remote routes', async () => {
-    await openWorkspaceIn('in-place', 'work@peer');
+  it.each(['work@peer', 'a b/c'])('does not mark %s quiet without a successful remote preflight', async (id) => {
+    await openWorkspaceIn('in-place', id);
     expect(setSessionItem).not.toHaveBeenCalled();
-    expect(openWorkspace).toHaveBeenCalledWith('work@peer', undefined);
+    expect(openWorkspace).toHaveBeenCalledWith(id, undefined);
   });
 
   it('replaces this document, on every client', async () => {

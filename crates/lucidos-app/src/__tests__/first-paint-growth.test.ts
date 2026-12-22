@@ -439,7 +439,10 @@ describe('prepareGenerated', () => {
     const cases = Object.entries(renderings)
       .map(([rev, dir]) => `  "${rev}") echo "${dir}" ;;`)
       .join('\n');
-    writeDeep(join(root, 'scripts/codegen.sh'), `case "\${2:-tree}" in\n${cases}\n  *) exit 1 ;;\nesac\n`);
+    writeDeep(
+      join(root, 'scripts/codegen.sh'),
+      `shift\nif [ "\${1:-}" = "--step" ]; then shift 2; fi\ncase "\${1:-tree}" in\n${cases}\n  *) exit 1 ;;\nesac\n`,
+    );
     return root;
   }
 

@@ -307,6 +307,9 @@ Only their words end a call. Silence does not, because somebody who stops \
 talking is thinking. Never call this because you have run out of things to say.
 Work in flight keeps going. This ends the call and never the work.";
 
+const READ_WORD_FOR_WORD_AS_WRITTEN: &str =
+    "A question or choice you are told to read word for word is read as written.";
+
 /// INVARIANT: What this workspace's talker is told, language and technical literacy
 /// included.
 ///
@@ -319,6 +322,7 @@ Work in flight keeps going. This ends the call and never the work.";
 /// per-session may follow them in.
 pub fn instructions_for(
     language: Option<&SpokenLanguage>,
+    default_language: Option<&str>,
     literacy: Option<TechnicalLiteracy>,
 ) -> String {
     let mut instructions = TALKER_INSTRUCTIONS.to_string();
@@ -328,7 +332,11 @@ pub fn instructions_for(
             language.name
         ));
     } else {
-        instructions.push_str("\n\nFollow the caller's spoken language. Switch when they switch. For short or ambiguous replies, keep their last clear language. Ignore the language of notes and tool results.");
+        instructions.push_str(&format!(
+            "\n\n{} {}",
+            crate::engine::reply_language::rule(default_language),
+            READ_WORD_FOR_WORD_AS_WRITTEN
+        ));
     }
     if let Some(level) = literacy {
         instructions.push_str(&format!(
@@ -355,6 +363,7 @@ mod tests {
             transcriber: "gpt-transcribe".to_string(),
             audio: AudioFormat::default(),
             language: None,
+            transcription_prompt: None,
         }
     }
 
@@ -583,7 +592,7 @@ mod tests {
 
     #[test]
     fn the_talker_is_never_asked_about_the_doers_state() {
-        let assembled = instructions_for(SpokenLanguage::resolve("Norwegian").as_ref(), None);
+        let assembled = instructions_for(SpokenLanguage::resolve("Norwegian").as_ref(), None, None);
         let whole = format!(
             "{} {} {} {}",
             assembled, DELEGATE_TOOL_DESCRIPTION, ANSWER_TOOL_DESCRIPTION, HANGUP_TOOL_DESCRIPTION
@@ -629,7 +638,7 @@ mod tests {
     fn explaining_itself_still_names_no_second_agent() {
         let whole = format!(
             "{} {} {} {}",
-            instructions_for(SpokenLanguage::resolve("Norwegian").as_ref(), None),
+            instructions_for(SpokenLanguage::resolve("Norwegian").as_ref(), None, None),
             DELEGATE_TOOL_DESCRIPTION,
             ANSWER_TOOL_DESCRIPTION,
             HANGUP_TOOL_DESCRIPTION
@@ -657,29 +666,55 @@ mod tests {
     #[test]
     fn the_talker_is_told_which_language_to_speak() {
         let known = SpokenLanguage::resolve("Norwegian Bokmål");
-        let spoken = instructions_for(known.as_ref(), None);
+        let spoken = instructions_for(known.as_ref(), None, None);
         assert!(spoken.contains("Speak Norwegian Bokmål."), "{}", spoken);
         assert!(spoken.starts_with(TALKER_INSTRUCTIONS));
 
         let unmapped = SpokenLanguage::resolve("Klingon");
-        assert!(instructions_for(unmapped.as_ref(), None).contains("Speak Klingon."));
+        assert!(instructions_for(unmapped.as_ref(), None, None).contains("Speak Klingon."));
     }
 
     #[test]
-    fn automatic_follows_language_changes() {
-        let automatic = instructions_for(None, None);
-        assert!(automatic.contains("last clear language"));
+    fn automatic_follows_the_shared_rule_with_the_preference_as_default() {
+        let automatic = instructions_for(None, Some("English"), None);
+        let rule = crate::engine::reply_language::rule(Some("English"));
+        assert!(automatic.contains(&rule), "{automatic}");
+        assert!(automatic.contains("keeps the language already in use"));
+        assert!(!automatic.contains("Always respond in"));
         assert!(
-            !instructions_for(SpokenLanguage::resolve("Norwegian").as_ref(), None)
-                .contains("last clear language")
+            !instructions_for(
+                SpokenLanguage::resolve("Norwegian").as_ref(),
+                Some("English"),
+                None
+            )
+            .contains(&rule),
+            "a pinned language keeps its own rule"
         );
+    }
+
+    #[test]
+    fn the_talker_and_the_doer_get_the_same_rule_text() {
+        for preference in [Some("English"), Some("Norwegian"), None] {
+            assert!(instructions_for(None, preference, None)
+                .contains(&crate::engine::reply_language::rule(preference)));
+        }
+    }
+
+    #[test]
+    fn a_read_back_stays_word_for_word_and_the_exception_is_stated() {
+        let automatic = instructions_for(None, Some("English"), None);
+        assert!(automatic.contains(
+            "A question or choice you are told to read word for word is read as written."
+        ));
+        assert!(PERMISSION_REQUEST_READ_BACK.contains("every choice word for word"));
+        assert!(PERMISSION_REQUEST_NEEDS_A_TAP.contains("every choice word for word"));
     }
 
     #[test]
     fn the_talker_is_told_how_technical_to_be() {
         let language = SpokenLanguage::resolve("Norwegian");
         for level in TechnicalLiteracy::ALL {
-            let spoken = instructions_for(language.as_ref(), Some(level));
+            let spoken = instructions_for(language.as_ref(), None, Some(level));
             assert!(spoken.starts_with(TALKER_INSTRUCTIONS));
             assert!(spoken.contains("Speak Norwegian."));
             assert!(spoken.ends_with(&level.rules()), "{level:?} is missing");
@@ -690,8 +725,8 @@ mod tests {
     fn two_calls_on_one_workspace_open_with_the_same_prefix() {
         let language = SpokenLanguage::resolve("Norwegian");
         assert_eq!(
-            instructions_for(language.as_ref(), None),
-            instructions_for(language.as_ref(), None)
+            instructions_for(language.as_ref(), None, None),
+            instructions_for(language.as_ref(), None, None)
         );
     }
 

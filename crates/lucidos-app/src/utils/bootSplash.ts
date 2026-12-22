@@ -20,6 +20,7 @@ const VEIL_FADE_MS = 650;
 const FADE_REMOVE_SLACK_MS = 250;
 
 let dismissed = false;
+let finishFade: (() => void) | undefined;
 
 export function bootSplashPresent(): boolean {
   return !dismissed && document.querySelector(SPLASH_SELECTOR) !== null;
@@ -94,9 +95,13 @@ export function handOverBootOwnership(): void {
   (window as Window & { __lucidosBootLoaded?: () => void }).__lucidosBootLoaded?.();
 }
 
-export function dismissBootSplash(): void {
-  if (dismissed) return;
+export function dismissBootSplash({ immediate = false } = {}): void {
+  if (dismissed) {
+    if (immediate) finishFade?.();
+    return;
+  }
   dismissed = true;
+  window.clearTimeout(pendingSwap);
   const canvases = [document.documentElement, document.body].filter(Boolean);
   const lifted = () => {
     markBoot('splashLifted');
@@ -107,7 +112,8 @@ export function dismissBootSplash(): void {
     startIdlePrefetch();
   };
   const el = document.querySelector(SPLASH_SELECTOR);
-  if (!el) {
+  if (!el || immediate) {
+    el?.remove();
     lifted();
     return;
   }
@@ -117,18 +123,17 @@ export function dismissBootSplash(): void {
     canvas.style.transition = `background-color ${veil.animationDuration} ${veil.animationTimingFunction}`;
     canvas.style.background = 'var(--bg-primary)';
   }
-  let removed = false;
   const remove = () => {
-    if (removed) return;
-    removed = true;
+    finishFade = undefined;
+    clearTimeout(fadeTimeout);
+    el.removeEventListener('animationend', onAnimationEnd);
     el.remove();
     lifted();
   };
   const onAnimationEnd = (event: Event) => {
-    if (event.target !== el) return;
-    el.removeEventListener('animationend', onAnimationEnd);
-    remove();
+    if (event.target === el) remove();
   };
+  const fadeTimeout = window.setTimeout(remove, scaledDurationMs(VEIL_FADE_MS) + FADE_REMOVE_SLACK_MS);
+  finishFade = remove;
   el.addEventListener('animationend', onAnimationEnd);
-  window.setTimeout(remove, scaledDurationMs(VEIL_FADE_MS) + FADE_REMOVE_SLACK_MS);
 }

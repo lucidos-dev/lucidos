@@ -1,10 +1,12 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useRef } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { showToast } from '../../store/store';
+import { ApprovalAttestationCancelled } from '../../store/approvalPrompt';
 import { openCodingAgentAutoAnswerSettings, openCommandJudgeModelSettings } from '../../store/actions/menu';
 import { useBackgroundModels } from '../settings/useBackgroundModels';
 import { PREF_MODEL_COMMAND_JUDGE } from '@lucidos/preference-catalog';
-import { currentCodingAgentAutoAnswer } from '../../store/actions/preferences';
+import { currentCodingAgentAutoAnswer, switchCommandJudge } from '../../store/actions/preferences';
+import { providerLabel } from '../../store/modelProviders';
 import { ChevronDownIcon, SettingsIcon, WarningIcon } from '../shared/icons';
 import { OverflowMenu } from '../shared/OverflowMenu';
 import { resolveCodingAgentPermission, resolveCommandPermission, resolveMcpPermission } from '../../store/actions/permissions';
@@ -14,7 +16,7 @@ import { CHOICE_CARD_ROLE, handAnsweredCardFocusToPrompt, handleChoiceCardKeyDow
 import { pendingAnswers, pendingDecisions } from '../../store/pendingDecisions';
 import { usePickMark, type PickMark } from '../../hooks/usePickMark';
 import { followConfirmedCard, followResolvedPermission } from './scrollState';
-import type { GrantOffer, JudgeFailureInfo, PermissionChoice, PermissionRequest } from '../../generated/thread-event-wire';
+import type { GrantOffer, JudgeFailureInfo, JudgeSuggestion, PermissionChoice, PermissionRequest } from '../../generated/thread-event-wire';
 import { CHANGE_JUDGE_MODEL_LABEL } from '../../utils/commandJudgeSettings';
 import { UNPROVEN_WORKSPACE_DESTRUCTION_NOTE } from '../../generated/permission-notes';
 import type { AnswerKind, QuestionOption, TypedAnswer } from '../../store/thread-events';
@@ -28,6 +30,7 @@ interface PermissionEvent {
   input: Record<string, unknown>;
   summary: string;
   grant_offer?: GrantOffer;
+  judge_failure?: JudgeFailureInfo;
 }
 
 interface PermissionBodyProps {
@@ -250,7 +253,10 @@ export const PLAIN_RESOLUTION_NOTES: [string, string][] = [
   ['Coding agent session ended before answering', 'Closed because the agent finished its turn before anyone answered.'],
   ['Auto-allowed: file write inside', 'Allowed by Lucidos: the agent was writing a file in its own working copy.'],
   ['Auto-allowed: the command guard', 'Allowed by Lucidos: its command check judged this safe to run.'],
+  ['Allowed by an Always allow on another card', 'Allowed by Lucidos: your Always allow on another card covers this.'],
 ];
+
+export const JUDGE_CLEARED_OPENING = 'Checked by ';
 
 export const LEGACY_RESOLUTION_NOTES: [string, string][] = [
   ['Coding agent terminated before answering', 'Closed when Lucidos restarted. Nobody denied it.'],
@@ -268,6 +274,9 @@ export function engineResolutionNote(
 ): string | null {
   const reason = resolved?.reason?.trim();
   if (!reason || reason === USER_DENIAL_REASON) return null;
+  if (reason.startsWith(JUDGE_CLEARED_OPENING)) {
+    return `Allowed by Lucidos: ${reason.slice(JUDGE_CLEARED_OPENING.length)} judged this safe to run.`;
+  }
   const plain = [...PLAIN_RESOLUTION_NOTES, ...LEGACY_RESOLUTION_NOTES]
     .find(([opening]) => reason.startsWith(opening));
   if (plain) return plain[1];
@@ -394,7 +403,16 @@ function JudgeModelLink() {
 
 export const JUDGE_FAILURE_NOTICE_TITLE = 'Command judge failed — asking you instead';
 
-function JudgeFailureNotice({ failure }: { failure: JudgeFailureInfo }) {
+export function switchJudgeLabel(offer: JudgeSuggestion): string {
+  return `Switch judge to ${offer.model} (${providerLabel(offer.provider)})`;
+}
+
+function JudgeFailureNotice({ failure, live }: { failure: JudgeFailureInfo; live: boolean }) {
+  const [offer, setOffer] = useState<JudgeSuggestion | null>(failure.suggestion ?? null);
+  async function switchJudge(to: JudgeSuggestion): Promise<void> {
+    const outcome = await switchCommandJudge({ model: to.model, provider: to.provider });
+    if (outcome?.kind === 'stale') setOffer(outcome.offer);
+  }
   return (
     <div class="judge-fail-notice">
       <div class="judge-fail-notice-copy">
@@ -402,14 +420,26 @@ function JudgeFailureNotice({ failure }: { failure: JudgeFailureInfo }) {
         <strong>{JUDGE_FAILURE_NOTICE_TITLE}</strong>
         <p>{failure.reason}</p>
       </div>
-      <button
-        type="button"
-        class={failure.permanent ? 'action-btn' : 'action-btn action-btn-secondary'}
-        data-not-choice="true"
-        onClick={openCommandJudgeModelSettings}
-      >
-        {CHANGE_JUDGE_MODEL_LABEL}
-      </button>
+      <div class="judge-fail-notice-actions">
+        <button
+          type="button"
+          class={failure.permanent && !(live && offer) ? 'action-btn' : 'action-btn action-btn-secondary'}
+          data-not-choice="true"
+          onClick={openCommandJudgeModelSettings}
+        >
+          {CHANGE_JUDGE_MODEL_LABEL}
+        </button>
+        {live && offer && (
+          <button
+            type="button"
+            class="action-btn judge-switch-btn"
+            data-not-choice="true"
+            onClick={() => void switchJudge(offer)}
+          >
+            {switchJudgeLabel(offer)}
+          </button>
+        )}
+      </div>
     </div>
   );
 }
@@ -460,7 +490,7 @@ function PermissionBodyShell({
       onKeyDown={live ? (e) => handleChoiceCardKeyDown(e, ref.current) : undefined}
     >
       <div class="permission-text">{question}</div>
-      {judgeFailure && <JudgeFailureNotice failure={judgeFailure} />}
+      {judgeFailure && <JudgeFailureNotice failure={judgeFailure} live={live} />}
       <div class="permission-actions">
         {settingsLink === 'auto-answer' && live && (
           <button
@@ -521,7 +551,7 @@ function usePermissionDecide(
       }
     } catch (e) {
       pendingVerdicts.clear(requestId);
-      showToast(`Could not send decision: ${errorDetail(e)}`, 'error');
+      if (!(e instanceof ApprovalAttestationCancelled)) showToast(`Could not send decision: ${errorDetail(e)}`, 'error');
     }
   };
   return { effective: resolved ?? pending, mark, decide };
@@ -630,9 +660,10 @@ export function PermissionBody({ threadId, event, resolved, terminated }: Permis
       answered={answered}
       mark={mark}
       terminated={!!terminated}
+      judgeFailure={event.judge_failure}
       note={engineResolutionNote(resolved) ?? withheldNote(offer)}
       settingsLink={
-        !isCommandTool(event.tool_name) ? null
+        !isCommandTool(event.tool_name) || event.judge_failure ? null
           : currentCodingAgentAutoAnswer() ? 'judge-model'
           : 'auto-answer'
       }
@@ -874,6 +905,9 @@ export function engineAnswerNote(
 ): string | null {
   if (answer?.kind === 'Canceled') return 'Canceled';
   if (answer?.kind === 'Superseded') return QUESTION_SUPERSEDED_NOTE;
+  if (answer?.kind === 'JudgeCleared') return `Checked by ${answer.judge}`;
+  if (answer?.kind === 'ModelRetried') return `Tried ${answer.model} again`;
+  if (answer?.kind === 'GrantCovered') return 'Allowed by an Always allow';
   if (answer?.kind !== 'Selected') return null;
 
   if (request.action === 'grant-trigger-folders' || request.action === 'grant-trigger-programs') {

@@ -1,5 +1,3 @@
-
-
 import { useCallback, useState } from 'preact/hooks';
 import type { ComponentChildren } from 'preact';
 import { mintPairingCode } from '../../api/client/pairing';
@@ -7,18 +5,22 @@ import { LoadableError } from '../shared/LoadableError';
 import { Explainer } from '../shared/Explainer';
 import { copyToClipboard } from '../../utils/clipboard';
 import { clipboardAbilities } from '../../utils/platform';
+import { errorDetail } from '../../utils/errorDetail';
 import { toFailed } from '../../store/types';
 import type { Loadable } from '../../store/types';
 import { useCodeCountdown } from './useCodeCountdown';
 import { Dropdown } from '../shared/Dropdown';
 import { openSettingsSubview } from '../../store/actions/menu';
 import { isTeamGateway, gatewayUserRows, gatewayUsers } from '../../store/actions/gatewayUsers';
+import { ApprovalAttestationCancelled } from '../../store/approvalPrompt';
+import { showToast } from '../../store/store';
 
 export interface MintedCode {
   code: string;
   pairUrl: string | null;
   qrSvg: string | null;
   expiresAt: number;
+  unsigned: boolean;
 }
 
 export type PairTarget =
@@ -82,10 +84,18 @@ export function PairDeviceSection({
             pairUrl: body.pair_url ?? null,
             qrSvg: body.qr_svg ?? null,
             expiresAt: landed + body.expires_in_secs * 1000,
+            unsigned: body.unsigned,
           },
         });
       },
-      (e) => setMinted(toFailed(e)),
+      (err) => {
+        if (err instanceof ApprovalAttestationCancelled) {
+          setMinted({ status: 'not-loaded' });
+          return;
+        }
+        setMinted(toFailed(err));
+        showToast(`Couldn't create a pairing code: ${errorDetail(err)}`, 'error');
+      },
     );
   }, [origin, forUser]);
 
@@ -245,6 +255,11 @@ function MintedBody({
               )}
             </div>
           </div>
+          {scanCard && minted.unsigned && (
+            <div class="add-device-note">
+              This QR pairs the device, but it can't set up approvals. Pair from the Lucidos app, or verify this browser first.
+            </div>
+          )}
           {!minted.pairUrl && (
             <div class="add-device-note">
               Open Lucidos on the other device and enter the code there.

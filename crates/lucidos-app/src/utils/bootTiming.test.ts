@@ -8,6 +8,7 @@ import {
   _resetBootTimingForTesting,
   bootDeepLinkLanded,
   markBoot,
+  markBootTargetPainted,
   noteBootPreloadHit,
   urlCarriesDeepLink,
 } from './bootTiming';
@@ -75,6 +76,34 @@ describe('boot timing', () => {
       splashLiftedMs: 560,
       landedMs: 640,
     });
+  });
+
+  it.each(['painted', 'aborted', 'replaced'])('marks two distinct frames only when still active: %s', (outcome) => {
+    boot('https://host/myws/?notification=n1');
+    const marks = vi.spyOn(performance, 'mark');
+    const frames = new Map<number, FrameRequestCallback>();
+    let frameId = 0;
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frames.set(++frameId, callback); return frameId; });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => { frames.delete(id); });
+    const paint = () => {
+      const batch = [...frames.values()];
+      frames.clear();
+      for (const callback of batch) callback(now);
+    };
+    const controller = new AbortController();
+    let current = true;
+    markBootTargetPainted(() => current, controller.signal);
+    expect(marks).not.toHaveBeenCalled();
+    paint();
+    expect(marks).toHaveBeenCalledExactlyOnceWith('lucidos:boot:targetRendered');
+    expect(bootDeepLinkLanded.value).toBe(false);
+    if (outcome === 'aborted') {
+      controller.abort();
+      expect(frames.size).toBe(0);
+    }
+    if (outcome === 'replaced') current = false;
+    paint();
+    expect(bootDeepLinkLanded.value).toBe(outcome === 'painted');
   });
 
   it('keeps the first time a milestone was reached', () => {

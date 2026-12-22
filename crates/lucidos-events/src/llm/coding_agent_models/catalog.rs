@@ -24,7 +24,7 @@ impl CcMenuOption {
 }
 
 pub fn current_builtin(row: &ModelRouting) -> bool {
-    row.is_builtin && row.successor.is_none()
+    row.is_builtin && row.current()
 }
 
 pub fn default_model_option(description: &str) -> CcMenuOption {
@@ -104,10 +104,11 @@ impl CuratedMenuPolicy {
         &self,
         registry: &ModelRegistry,
         id: &str,
+        view: fn(&ModelRouting) -> &ModelRouting,
         resolve: impl Fn(&str, &ModelRouting) -> Option<(ProviderKind, String)>,
     ) -> Option<CcMenuOption> {
         let rows = registry.read().unwrap_or_else(|err| err.into_inner());
-        let row = rows.get(id)?;
+        let row = view(rows.get(id)?);
         row.is_builtin
             .then(|| {
                 let (provider, wire_id) = resolve(id, row)?;
@@ -117,7 +118,7 @@ impl CuratedMenuPolicy {
     }
 
     pub fn pinned_option(&self, registry: &ModelRegistry, id: &str) -> Option<CcMenuOption> {
-        self.pinned_option_with(registry, id, |id, row| {
+        self.pinned_option_with(registry, id, ModelRouting::native, |id, row| {
             (self.route_provider)(id, row).map(|provider| (provider, id.to_string()))
         })
     }
@@ -125,6 +126,7 @@ impl CuratedMenuPolicy {
     pub fn curated_options_with(
         &self,
         registry: &ModelRegistry,
+        view: fn(&ModelRouting) -> &ModelRouting,
         resolve: impl Fn(&str, &ModelRouting) -> Option<(ProviderKind, String)>,
     ) -> Vec<CcMenuOption> {
         let mut options = Vec::new();
@@ -135,6 +137,7 @@ impl CuratedMenuPolicy {
         let mut current: Vec<_> = rows
             .iter()
             .filter(|(_, row)| current_builtin(row))
+            .map(|(id, row)| (id, view(row)))
             .collect();
         current.sort_unstable_by_key(|(id, row)| (row.sort_order, *id));
         for (id, row) in current {
@@ -156,7 +159,7 @@ impl CuratedMenuPolicy {
     }
 
     pub fn curated_options(&self, registry: &ModelRegistry) -> Vec<CcMenuOption> {
-        self.curated_options_with(registry, |id, row| {
+        self.curated_options_with(registry, ModelRouting::native, |id, row| {
             (self.route_provider)(id, row).map(|provider| (provider, id.to_string()))
         })
     }

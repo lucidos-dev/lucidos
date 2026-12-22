@@ -12,6 +12,7 @@ pub mod engine;
 pub mod engine_runtime;
 pub mod internal_faults;
 pub mod llm;
+pub mod stray_signal;
 
 /// INVARIANT: The Providers page as copy names it: the one definition for engine strings.
 /// A macro, not a `const`, so `concat!` can take it in `const` strings and

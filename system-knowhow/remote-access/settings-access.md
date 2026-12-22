@@ -176,6 +176,25 @@ page is served under `/<slug>/`. Served straight off an engine port, that path
 gets a 404 from the engine, so the section says to run `lucidos pair` instead.
 It never hides, because its heading is a Search Everywhere destination.
 
+**A signed QR also sets up permission approvals (ADR 0911).** The desktop app
+signs the code silently. A browser first asks for its passkey (**Verify**), or
+sets one up. The new device then shows **Set up approvals on this device**
+before it opens the workspace. One passkey later, it answers permission cards
+with no code from another device.
+
+Some pairings pair but set up nothing:
+
+- the user cancelled the browser's passkey prompt, so the section notes "This
+  QR pairs the device, but it can't set up approvals";
+- the new device typed the eight digits instead of scanning or pasting;
+- `lucidos pair` minted the code, or a remote gateway's admin hop did;
+- the new device tapped **Later**, or waited more than 15 minutes.
+
+Such a device says **This device can't approve yet** when it taps Allow. Revoke
+it under Settings → Devices, reload it, and pair it again from a signed QR. With
+no device that can approve, **Use a code** in that dialog falls back to a
+one-time code the host confirms with `lucidos approvals confirm <code>`.
+
 ### A phone installs before it pairs
 
 **On iOS the home-screen app is a different device from Safari.** It has its
@@ -218,8 +237,10 @@ launch URL is fixed. Use the pairing screen inside the app:
 credential lives only in the container's cookie jar, and an iOS home-screen app
 can drop that while keeping everything else. So Lucidos hands the app a fresh
 copy on every page load. If one is lost anyway, the device still shows under
-Settings → Devices. Pairing again adds a second row rather than repairing the
-first, so revoke the older one.
+Settings → Devices. Pairing that browser or home-screen app again adds a
+second row, so revoke the older pairing. The Lucidos desktop app can instead
+renew its existing pairing when it still has its renewal credential. That
+keeps the row, its name and its user.
 
 On the local network or tailnet, you can also type the eight digits.
 
@@ -230,44 +251,42 @@ The workspace owner can also manage standing denies in **Settings → Permission
 
 When another device paired to this gateway waits for an approval code, **Confirm another device's approval session** appears above the device list. The section names the waiting device and shows how long its code remains valid. Enter the code shown on that device. The waiting device offers separate **Copy** buttons for the code and the host command.
 
-Access adds a device. **Settings → Devices** lists every device and holds
-**Revoke**. One row per device carries both actions:
+The pill for the gateway serving this workspace shows **This device** first,
+then **Devices with access**. One row per device joins its pairing with its
+workspace record. It shows where the device is paired, when it was seen, and
+whether it can approve with a desktop key or a passkey.
 
-| Action | Reach | What it does |
-|---|---|---|
-| **Revoke** | the whole machine | Stops this device reaching Lucidos, on every workspace. |
-| **Remove** | this workspace | Forgets its push subscription and its preferences here, and leaves it paired. |
+**No saved approval key** means it has neither. A confirmation code can still enable approval for one session.
+Use **Set up** on this device to try again. A missing approval line means the page
+has no approval information.
 
-Raw credential grants belong to **Settings → Accounts**, under the credential or OAuth account.
-Their **Revoke** stops an app from receiving a provider token; it does not revoke a paired device.
+Push belongs to this workspace. If the directory has a pairing but no
+workspace record, the row says **Not opened in this workspace yet**. Push is
+disabled until you open Lucidos in this workspace on that device. A direct
+engine browser has no pairing to revoke. A row without confirmed pairing
+information does not establish that the device is unpaired.
 
-Device preferences include **Agent icon colors** in **Settings → Appearance & Behavior**.
-Removing a device forgets that choice here along with its other preferences.
+Open a row's **⋯** menu to **Rename** or **Revoke access**. **Manage on
+&lt;gateway&gt;** opens that gateway's pill when it owns the pairing. If the
+page can't revoke the device, it tells you where it was paired. Revocation
+ends the pairing, not just push in this workspace. The home gateway refuses
+the device immediately. A disconnected serving gateway stops push once it
+receives the revocation.
 
-Both halves key on the id the gateway minted at pairing, so each device has one
-row. (There used to be separate **Paired devices** and **Devices** lists.)
+**Not seen for 30 days** folds stale pairings. They still grant access until
+revoked. **Revoke all** counts only the pairings you can revoke from this
+page. The gateway rechecks each one and leaves devices that became active
+again alone. An older gateway without that check won't revoke them in bulk.
 
-An unused device folds into a collapsed **Unused devices** group at the end.
-Unused means not this device, no push and not paired. Expand the group to
-**Remove** one.
+**Old records** folds workspace records with evidence that they no longer
+have access. **Forget all** removes only the listed records that are still
+old, along with their push and device preferences for this workspace. It
+does not revoke pairings. When the directory is unknown, Lucidos won't offer
+to forget records. See *old record* and *one-off device* in the glossary.
 
-A row can lack either half, and neither is an error. A device paired from
-another workspace holds nothing here yet, and its row says **Not set up in this
-workspace**. It keeps a push toggle, off and disabled, because push hangs off
-the engine row it lacks. A browser on a direct engine port never went through
-the gateway, so it has nothing to revoke. With no gateway at all the pairing
-column is dropped, and Search withholds the **Revoke** hit on that page.
-
-The row states the present, never a history it cannot see. Nothing there claims
-a device has never opened this workspace, because a missing engine row does not
-prove that. **Remove** deletes the row of a device sitting right in front of
-you. A device that paired before its two ids were unified keeps them apart
-until it next loads the page.
-
-A device used on one day and never again drops off the list by itself after a
-week. Most are automated browser runs, since every fresh browser profile
-arrives as a new device. A device someone named, paired, or turned push on for
-never drops off this way. See *one-off device* in the glossary.
+Raw credential grants belong to **Settings → Accounts**, under the
+credential or OAuth account. Their **Revoke** stops an app from receiving a
+provider token. It does not revoke a paired device.
 
 ### Users: whose device is which
 

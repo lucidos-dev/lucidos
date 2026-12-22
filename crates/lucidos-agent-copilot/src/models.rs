@@ -142,7 +142,9 @@ pub(crate) fn sdk_id(registry: &ModelRegistry, model: &str) -> Option<String> {
     registry
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .get(model)?
+        .get(model)
+        .filter(|row| row.is_builtin)?
+        .native()
         .routes
         .iter()
         .find(|r| r.provider == ProviderKind::GitHubCopilot)
@@ -151,15 +153,19 @@ pub(crate) fn sdk_id(registry: &ModelRegistry, model: &str) -> Option<String> {
 
 pub(crate) fn canonical_id(registry: &ModelRegistry, model: &str) -> String {
     let rows = registry.read().unwrap_or_else(|e| e.into_inner());
-    if rows.contains_key(model) {
+    if rows.get(model).is_some_and(|row| row.is_builtin) {
         return model.to_string();
     }
-    let mut matches = rows.iter().filter_map(|(id, row)| {
-        row.routes
-            .iter()
-            .any(|r| r.provider == ProviderKind::GitHubCopilot && r.wire_id == model)
-            .then_some(id)
-    });
+    let mut matches = rows
+        .iter()
+        .filter(|(_, row)| row.is_builtin)
+        .filter_map(|(id, row)| {
+            row.native()
+                .routes
+                .iter()
+                .any(|r| r.provider == ProviderKind::GitHubCopilot && r.wire_id == model)
+                .then_some(id)
+        });
     matches
         .next()
         .filter(|_| matches.next().is_none())
@@ -263,6 +269,7 @@ pub fn context_window_for_copilot_model(registry: &ModelRegistry, model: &str) -
             // A recorded pin can outlive its Copilot route. Use the smallest
             // surviving declared window for display without making the model selectable.
             routing_for(registry, &id)?
+                .native()
                 .routes
                 .iter()
                 .filter_map(|route| route.context_window)
@@ -275,6 +282,24 @@ mod tests {
     use super::*;
     use crate::llm::model_registry_db::migrated_test_registry;
     use crate::model_discovery::{CopilotModelCache, DiscoveredCopilotModel};
+
+    #[test]
+    fn workspace_override_cannot_redirect_coding() {
+        let registry = migrated_test_registry();
+        let id = "gpt-6.3-astra";
+        registry
+            .write()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .routes
+            .iter_mut()
+            .find(|r| r.provider == ProviderKind::GitHubCopilot)
+            .unwrap()
+            .wire_id = "other".into();
+        assert_eq!(sdk_id(&registry, id).as_deref(), Some(id));
+        assert_eq!(canonical_id(&registry, "other"), "other");
+    }
 
     #[test]
     fn an_entitled_retired_model_stays_playable_but_is_not_selectable() {

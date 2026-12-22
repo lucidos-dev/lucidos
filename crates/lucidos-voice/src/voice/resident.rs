@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::core::prefs;
 use crate::engine::LucidosEngine;
 
-use super::sections::{ResidentSection, SECTIONS};
+use super::sections::{ResidentContent, ResidentSection, SECTIONS};
 
 const BLOCK_HEADING: &str = "[WHAT YOU ALREADY KNOW]";
 
@@ -63,13 +63,17 @@ pub async fn enabled_sections(engine: &LucidosEngine) -> Vec<&'static ResidentSe
     }
 }
 
-pub async fn build_block(engine: &LucidosEngine, thread_id: uuid::Uuid) -> String {
+pub async fn build_block(engine: &LucidosEngine, thread_id: uuid::Uuid) -> ResidentContent {
+    let mut transcription_prompt = None;
     let mut built: Vec<(&'static str, String)> = Vec::new();
 
     for section in enabled_sections(engine).await {
         match (section.build)(engine, thread_id).await {
-            Ok(body) if body.trim().is_empty() => {}
-            Ok(body) => built.push((section.title, body)),
+            Ok(content) if content.body.trim().is_empty() => {}
+            Ok(content) => {
+                transcription_prompt = content.transcription_prompt.or(transcription_prompt);
+                built.push((section.title, content.body));
+            }
             Err(e) => {
                 log_legacy!("[Voice] Section '{}' failed: {}", section.id, e);
                 built.push((
@@ -79,7 +83,10 @@ pub async fn build_block(engine: &LucidosEngine, thread_id: uuid::Uuid) -> Strin
             }
         }
     }
-    assemble_block(&built)
+    ResidentContent {
+        body: assemble_block(&built),
+        transcription_prompt,
+    }
 }
 
 /// INVARIANT: Lay the built sections out under the heading.

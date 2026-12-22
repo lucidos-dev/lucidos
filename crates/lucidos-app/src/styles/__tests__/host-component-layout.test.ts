@@ -6,13 +6,14 @@ import { cssRules, REPO_ROOT } from './css-rule-helpers';
 
 const read = (path: string): string => readFileSync(`${REPO_ROOT}/crates/lucidos-app/src/${path}`, 'utf8');
 const hostCss = read('styles/global/host-components.css');
+const sharedCss = read('styles/global/shared-components.css');
 const host = cssRules(hostCss);
 const props = (selector: string) => host.find(rule => rule.selector === selector)?.props;
 
 describe('host component layout', () => {
   it('registers the animated disclosure length outside conditional rules', () => {
     const registrations: string[] = [];
-    postcss.parse(hostCss).walkAtRules('property', rule => {
+    postcss.parse(sharedCss).walkAtRules('property', rule => {
       if (rule.params === '--disclosure-fade-reach') registrations.push(rule.parent?.type ?? '');
     });
     expect(registrations).toEqual(['root']);
@@ -48,9 +49,9 @@ describe('host component layout', () => {
   });
 
   it('keeps the search outline in forced colors and aligns the results with the shared field inset', () => {
-    expect(props('.search-field')?.get('border')).toMatch(/solid transparent$/);
-    expect(props(':root')?.get('--search-field-pad-x')).toBeDefined();
-    expect(props('.search-field')?.get('padding')).toContain('var(--search-field-pad-x)');
+    const field = cssRules(sharedCss).find(rule => rule.selector === '.search-field');
+    expect(field?.props.get('border')).toMatch(/solid transparent$/);
+    expect(field?.props.get('padding')).toContain('var(--search-field-pad-x)');
     const tabs = cssRules(read('components/search/SearchEverywhere.css')).find(rule => rule.selector === '.search-everywhere-tabs');
     expect(tabs?.props.get('padding-left')).toContain('var(--search-field-pad-x)');
   });

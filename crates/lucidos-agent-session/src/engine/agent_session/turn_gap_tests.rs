@@ -451,6 +451,8 @@ async fn child_completion_origin_advances_boundary() {
         &bus,
         thread_id,
         ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: Some("child".into()),
             status: ChildCompletionStatus::Success,
@@ -771,6 +773,7 @@ async fn a_stopped_child_reaches_the_resumed_parent_as_alive() {
 
 fn filed(child_thread_id: Uuid, summary: &str) -> ThreadEvent {
     ThreadEvent::ChildReportFiled {
+        never_started: false,
         child_thread_id,
         child_thread_title: Some("Check the venue".into()),
         status: crate::engine::thread_events::ChildCompletionStatus::Success,

@@ -256,6 +256,7 @@ async fn the_reader_finds_each_open_card_newest_first() {
         thread_id,
         ThreadEvent::CommandPermissionResolved {
             standing_deny: None,
+            covered_by: None,
             request_id: "req-done".into(),
             allowed: true,
             reason: None,
@@ -287,6 +288,7 @@ fn auto_resolved_coding_agent_requests_are_not_live_cards() {
         summary: "Bash curl https://example.com".into(),
         auto_resolved: true,
         grant_offer: None,
+        judge_failure: None,
     };
     assert_eq!(LegacyCard::from_event(thread_id, 1, &denied), None);
     assert_eq!(
@@ -312,6 +314,7 @@ fn auto_resolved_coding_agent_requests_are_not_live_cards() {
         summary: "Bash git push".into(),
         auto_resolved: false,
         grant_offer: None,
+        judge_failure: None,
     };
     let card = LegacyCard::from_event(thread_id, 2, &live).expect("live request builds a card");
     assert_eq!(card.request_id, "req-live");

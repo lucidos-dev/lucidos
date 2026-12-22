@@ -5,18 +5,12 @@ import type { HealthInfo } from '../../api/client';
 import type { ConnectionStatus } from '../types';
 import { connectThreadEvents, reviveThreadEvents } from './thread-stream';
 import { repairGapState } from '../eventGap';
+import { requestBootstrap, reportBootstrapError } from '../bootstrap';
 import { engineVersionStatusVersion } from '../engineVersionStatus';
 import { loadAllThreads, loadThreadEvents, refreshThreadEvents, retryStaleOpenThreadEvents, clearThreadFetchGuards, markLoadedThreadsStale } from './thread-loading';
 import { refreshThreadList } from './thread-list-refresh';
 import { runWithConcurrency } from '../../utils/concurrentPool';
-import { refreshChangesState, clearRestartInFlight, RESTART_LS_KEY, RESTART_FAILURE_TOAST_KEY } from './chat-changes';
-import { loadUnreadNotifications } from './notifications';
-import { loadThreadQueue } from './threadQueue';
-import { resyncPluginCatalog } from './plugin-marketplaces';
-import { loadPreferences } from './preferences';
-import { loadReleaseNotices } from './releaseNotices';
-import { loadReaderDevices } from './reader-devices';
-import { loadUsers } from './users';
+import { clearRestartInFlight, RESTART_LS_KEY, RESTART_FAILURE_TOAST_KEY } from './chat-changes';
 import { reloadChangelogIfRead } from './whatsNew';
 import { releaseNoticeDismissed } from '../releaseNotices';
 import { flushUndeliveredComposeDrafts } from './compose';
@@ -145,19 +139,11 @@ const MAX_EMPTY_REFRESHES = 3;
 function runResumeSync(): void {
   clearThreadFetchGuards();
   markLoadedThreadsStale();
-  repairGapState();
+  void requestBootstrap({ gapRepair: repairGapState }).catch(reportBootstrapError);
 
-  void loadUnreadNotifications();
-  void loadPreferences();
-  void loadReleaseNotices();
-  void loadReaderDevices();
-  void loadUsers();
   void reloadChangelogIfRead();
   flushUndeliveredComposeDrafts();
   reviveThreadEvents();
-  refreshChangesState();
-  void loadThreadQueue();
-  resyncPluginCatalog();
 
   const focused = focusedThreadId.value;
   const map = threadMap.value;
@@ -175,7 +161,7 @@ function runResumeSync(): void {
     : failedIds;
   void runWithConcurrency(retryIds, THREAD_EVENTS_FETCH_CONCURRENCY, loadThreadEvents);
 
-  void refreshThreadList();
+  void refreshThreadList({ skipFilterFacets: true });
 }
 
 let resumeInFlight = false;
@@ -361,7 +347,7 @@ async function runConnectionCheck(): Promise<boolean> {
   if (connected && healthOk && !engineRestarting.value) {
     connectThreadEvents();
     if (!threadsLoaded.value) {
-      loadAllThreads().catch(() => {});
+      loadAllThreads({ skipFilterFacets: true, ifIdle: true }).catch(() => {});
     }
     const focusedId = focusedThreadId.value;
     if (focusedId) {
@@ -379,21 +365,19 @@ async function runConnectionCheck(): Promise<boolean> {
     }
   }
 
-  if (reconnected || engineRestarted) {
-    if (engineRestarted) {
-      localStorage.removeItem(RESTART_LS_KEY);
-      clearRestartInFlight();
-      restartRequired.value = false;
-      engineVersionReady.value = false;
-      dismissToast(RESTART_FAILURE_TOAST_KEY);
-      showToast('Engine restarted', 'success', {
-        autoDismissMs: TOAST_AUTO_DISMISS_MS,
-      });
-      void syncClientUpdateFromBuild();
-      releaseNoticeDismissed.value = false;
-    }
-    runResumeSync();
-  } else if (connected && resumePending) {
+  if (engineRestarted) {
+    localStorage.removeItem(RESTART_LS_KEY);
+    clearRestartInFlight();
+    restartRequired.value = false;
+    engineVersionReady.value = false;
+    dismissToast(RESTART_FAILURE_TOAST_KEY);
+    showToast('Engine restarted', 'success', {
+      autoDismissMs: TOAST_AUTO_DISMISS_MS,
+    });
+    void syncClientUpdateFromBuild();
+    releaseNoticeDismissed.value = false;
+  }
+  if (!resumeInFlight && connected && (reconnected || engineRestarted || resumePending)) {
     resumePending = false;
     runResumeSync();
   }

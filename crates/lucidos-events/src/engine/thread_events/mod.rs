@@ -55,7 +55,9 @@ pub use context_ceiling::{
     CeilingCrossing, CeilingSource, ContextCeiling, SessionReading, HANDOFF_FLOOR_TOKENS,
 };
 pub use handoff_request::HandoffRequest;
-pub use tool_grant::{AllowScope, GrantOffer, OfferWithheld, UNPROVEN_WORKSPACE_DESTRUCTION_NOTE};
+pub use tool_grant::{
+    AllowScope, CoveringGrant, GrantOffer, OfferWithheld, UNPROVEN_WORKSPACE_DESTRUCTION_NOTE,
+};
 pub use {turn_origin::CC_ORIGINATING_EVENT_TYPES, turn_origin::CHAT_ORIGINATING_EVENT_TYPES};
 
 pub use actor::{

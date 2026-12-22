@@ -114,6 +114,14 @@ describe('ChildCompletionRow', () => {
     expect((link!.props as Record<string, unknown>)['data-thread-id']).toBe('child-uuid-1');
   });
 
+  it.each([true, false])('uses a plain title for never-started work (filed %s)', (filed) => {
+    const tree = ChildCompletionRow({ ...baseProps, status: 'canceled', neverStarted: true, filed });
+    expect(vnodeText(tree)).toContain('Canceled before start');
+    expect(vnodeText(tree)).toContain(baseProps.childThreadTitle);
+    expect(findByClass(tree, 'accent-link')).toBeNull();
+    expect(findByClass(ChildCompletionRow({ ...baseProps, status: 'canceled', filed }), 'accent-link')).not.toBeNull();
+  });
+
   it('title-link click routes through focusThreadOrBootstrap so an out-of-window child still opens', () => {
     const tree = ChildCompletionRow(baseProps);
     const link = findByClass(tree, 'accent-link');

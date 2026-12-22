@@ -100,6 +100,14 @@ pub struct PairedDevice {
 
 pub const LAST_SEEN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+pub fn is_stale(stamp: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(stamp).is_ok_and(|seen| {
+        now.signed_duration_since(seen.with_timezone(&chrono::Utc))
+            .to_std()
+            .is_ok_and(|elapsed| elapsed > Duration::from_secs(30 * 86400) + LAST_SEEN_INTERVAL * 2)
+    })
+}
+
 pub fn last_seen_is_due(last_seen_at: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
     let Some(raw) = last_seen_at else {
         return true;

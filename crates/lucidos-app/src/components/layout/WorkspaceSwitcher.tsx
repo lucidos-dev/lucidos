@@ -7,8 +7,10 @@ import { LoadingFade } from '../shared/LoadingFade';
 import { Disclosure } from '../shared/Disclosure';
 import { SkeletonProvider, SkText, SkBlock } from '../shared/Skeleton';
 import { useDelayedFlag } from '../../hooks/useDelayedLoading';
-import { useWorkspaceOpening } from '../../hooks/useWorkspaceOpening';
+import type { WorkspaceOpening, WorkspaceOpenings } from '../../hooks/useWorkspaceOpening';
 import { abortWarmRemoteWorkspaces } from '../../utils/remoteWarmAbort';
+import { openRemoteInPlace, warmRemoteWorkspaces } from '../../utils/remoteWorkspaceOpen';
+import { lazyModule } from '../../utils/lazyComponent';
 import type { WorkspaceClientMismatch } from '../../utils/workspaceClientMismatch';
 import { CheckIcon, ChevronDownIcon } from '../shared/icons';
 import { listRemoteWorkspaces, listWorkspacesWithOrder, type WorkspaceStatus } from '../../api/client/control';
@@ -45,15 +47,10 @@ import { REMOTE_GATEWAY } from '../../utils/basePath';
 import { workspaceState, workspaceStateLabel } from '../../utils/workspaceState';
 
 const DEFAULT_SKELETON_ROWS = 2;
-let remoteOpenModule: typeof import('../../utils/remoteWorkspaceOpen') | null = null;
 
-function loadRemoteWorkspaceOpen(): Promise<typeof import('../../utils/remoteWorkspaceOpen')> {
-  if (remoteOpenModule !== null) return Promise.resolve(remoteOpenModule);
-  return import('../../utils/remoteWorkspaceOpen').then((mod) => {
-    remoteOpenModule = mod;
-    return mod;
-  });
-}
+export const workspaceClientMismatchDialog = lazyModule(
+  () => import('../shared/WorkspaceClientMismatchDialog'),
+);
 
 const SWITCHER_ACTION_INDENT = 'brand-menu-ws-action-under-dot';
 
@@ -172,7 +169,7 @@ function remoteShutReason(view: RemoteGatewayView): string {
   return `${view.unreachable}${lastSeen}`;
 }
 
-function OpeningLabel() {
+export function OpeningLabel() {
   return <span class="brand-menu-ws-opening running-shimmer" role="status">Opening</span>;
 }
 
@@ -395,7 +392,7 @@ function WorkspaceSwitcherSkeleton({ rows, manage }: { rows: number; manage: boo
   );
 }
 
-export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
+export function WorkspacesMenuRow({ onClose, opening }: { onClose: () => void; opening: WorkspaceOpenings }) {
   const manageHref = gatewayPickerHref();
   const canList = WORKSPACE_ID !== null;
   const expanded = useSignal(initiallyExpanded(canList, recallWorkspaceSwitcherExpanded()));
@@ -411,7 +408,9 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
     manageHref,
   );
   const contextId = useSignal<string | null>(null);
-  const opening = useWorkspaceOpening();
+  // INVARIANT: collapsing cancels only a switch this section started; the
+  // shared opening may hold a Notifications switch that must keep going.
+  const ownAttempt = useRef<WorkspaceOpening | null>(null);
 
   useEffect(() => {
     if (!expanded.value) return;
@@ -427,9 +426,7 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
       rememberRemoteListings(data);
       remote.value = { status: 'loaded', data };
       if (!data.some((view) => view.workspaces.length > 0)) return;
-      void loadRemoteWorkspaceOpen().then(({ warmRemoteWorkspaces }) => {
-        if (live && expanded.value && !opening.blocked()) warmRemoteWorkspaces(data, WORKSPACE_ID);
-      }).catch(() => {});
+      if (expanded.value && !opening.blocked()) warmRemoteWorkspaces(data, WORKSPACE_ID);
     }).catch((e) => {
       if (!live) return;
       const failure = { status: 'failed' as const, error: errorDetail(e) };
@@ -450,7 +447,7 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
       });
     return () => {
       live = false;
-      opening.clear();
+      opening.cancel(ownAttempt.current);
     };
   }, [expanded.value]);
 
@@ -469,14 +466,9 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
     }
     const attempt = opening.begin(route);
     if (!attempt) return;
+    ownAttempt.current = attempt;
     const navigate = (): Promise<WorkspaceClientMismatch | null | void> => {
-      if (preflight) {
-        if (remoteOpenModule !== null) return remoteOpenModule.openRemoteInPlace(route, attempt);
-        return loadRemoteWorkspaceOpen().then(({ openRemoteInPlace }) => {
-          if (attempt.signal.aborted) return null;
-          return openRemoteInPlace(route, attempt);
-        });
-      }
+      if (preflight) return openRemoteInPlace(route, attempt);
       return openWorkspaceIn(mode, route);
     };
     void navigate().then(async (mismatch) => {
@@ -485,11 +477,14 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
         attempt.releaseAfterNavigation();
         return;
       }
-      const { showWorkspaceClientMismatch } = await import('../shared/WorkspaceClientMismatchDialog');
+      if (!await workspaceClientMismatchDialog.preload()) {
+        if (!attempt.signal.aborted) opening.clear();
+        return;
+      }
       if (attempt.signal.aborted) return;
       opening.clear();
       onClose();
-      void showWorkspaceClientMismatch(mismatch).catch(report);
+      void workspaceClientMismatchDialog.get().showWorkspaceClientMismatch(mismatch).catch(report);
     }).catch((e: unknown) => {
       if (attempt.signal.aborted) return;
       opening.clear();
@@ -507,7 +502,7 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
         onToggle: () => {
           expanded.value = !expanded.value;
           if (!expanded.value) {
-            opening.clear();
+            opening.cancel(ownAttempt.current);
             abortWarmRemoteWorkspaces();
           }
           rememberWorkspaceSwitcherExpanded(expanded.value);

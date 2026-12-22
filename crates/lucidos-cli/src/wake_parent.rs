@@ -11,12 +11,21 @@ pub(crate) enum WakeAnswer {
 }
 
 impl WakeAnswer {
-    fn body(self) -> serde_json::Value {
-        serde_json::json!({ "wake": self == Self::Yes })
+    fn body(self, decision: bool) -> Result<serde_json::Value, BoxError> {
+        match (self, decision) {
+            (Self::Yes, true) => Ok(serde_json::json!({ "wake": true, "decision": true })),
+            (Self::No, true) => Err("`--decision` requires `wake-parent yes`.".into()),
+            (_, false) => Ok(serde_json::json!({ "wake": self == Self::Yes })),
+        }
     }
 }
 
-pub(crate) fn cmd_wake_parent(ws: &Workspace, answer: WakeAnswer) -> Result<(), BoxError> {
+pub(crate) fn cmd_wake_parent(
+    ws: &Workspace,
+    answer: WakeAnswer,
+    decision: bool,
+) -> Result<(), BoxError> {
+    let body = answer.body(decision)?;
     let thread_id = std::env::var("LUCIDOS_THREAD_ID").map_err(|_| -> BoxError {
         "LUCIDOS_THREAD_ID is not set, so there is no thread whose report to decide on. \
          This subcommand only works from inside a Lucidos coding-agent session."
@@ -27,7 +36,7 @@ pub(crate) fn cmd_wake_parent(ws: &Workspace, answer: WakeAnswer) -> Result<(), 
         ws.base_url(),
         thread_id
     );
-    send_and_print("POST", &url, http_client()?.post(&url).json(&answer.body()))
+    send_and_print("POST", &url, http_client()?.post(&url).json(&body))
 }
 
 #[cfg(test)]
@@ -42,8 +51,19 @@ mod tests {
 
     #[test]
     fn each_answer_posts_its_boolean() {
-        assert_eq!(WakeAnswer::Yes.body(), serde_json::json!({ "wake": true }));
-        assert_eq!(WakeAnswer::No.body(), serde_json::json!({ "wake": false }));
+        assert_eq!(
+            WakeAnswer::Yes.body(false).unwrap(),
+            serde_json::json!({ "wake": true })
+        );
+        assert_eq!(
+            WakeAnswer::No.body(false).unwrap(),
+            serde_json::json!({ "wake": false })
+        );
+        assert_eq!(
+            WakeAnswer::Yes.body(true).unwrap(),
+            serde_json::json!({ "wake": true, "decision": true })
+        );
+        assert!(WakeAnswer::No.body(true).is_err());
     }
 
     #[test]

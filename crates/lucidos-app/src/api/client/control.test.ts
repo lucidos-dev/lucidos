@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   listWorkspaces,
   listWorkspacesWithOrder,
+  listRemoteWorkspaces,
   setWorkspaceOrder,
   locateWorkspace,
   createWorkspace,
@@ -136,6 +137,45 @@ describe('control client', () => {
     await listWorkspaces();
     expect(mock).toHaveBeenCalledTimes(1);
     expect(String(mock.mock.calls[0][0])).toBe('/~/api/v1/control/workspaces');
+  });
+
+  it('shares concurrent workspace reads, but never reuses a snapshot on a fresh read', async () => {
+    let releaseBefore!: (response: Response) => void;
+    let releaseAfter!: (response: Response) => void;
+    const mock = withFetch(() => Promise.resolve(Response.json({ workspaces: [] })));
+    mock.mockReturnValueOnce(new Promise<Response>(resolve => { releaseBefore = resolve; }))
+      .mockReturnValueOnce(new Promise<Response>(resolve => { releaseAfter = resolve; }));
+    const list = listWorkspaces({ fresh: false });
+    const listWithOrder = listWorkspacesWithOrder({ fresh: false });
+    expect(mock).toHaveBeenCalledTimes(1);
+
+    const fresh = listWorkspaces({ fresh: true });
+    expect(mock).toHaveBeenCalledTimes(2);
+    releaseBefore(Response.json({ workspaces: [], order: ['old'] }));
+    await expect(list).resolves.toEqual([]);
+    await expect(listWithOrder).resolves.toEqual({ workspaces: [], order: ['old'] });
+    const shared = listWorkspacesWithOrder({ fresh: false });
+    releaseAfter(Response.json({ workspaces: [], order: ['new'] }));
+    await expect(shared).resolves.toEqual({ workspaces: [], order: ['new'] });
+    await fresh;
+    expect(mock).toHaveBeenCalledTimes(2);
+
+    await listWorkspaces();
+    expect(mock).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not use a startup remote snapshot for a normal reload', async () => {
+    let finishStartup!: (response: Response) => void;
+    const reachable = [{ gateway: 'cloud', state: 'ok', workspaces: [] }];
+    const unreachable = [{ gateway: 'cloud', state: 'unreachable' }];
+    const mock = withFetch(() => Promise.resolve(Response.json(reachable)));
+    mock.mockReturnValueOnce(new Promise<Response>(resolve => { finishStartup = resolve; }));
+    const startup = listRemoteWorkspaces({ fresh: false });
+    const reload = listRemoteWorkspaces();
+    finishStartup(Response.json(unreachable));
+    await expect(startup).resolves.toEqual(unreachable);
+    await expect(reload).resolves.toEqual(reachable);
+    expect(mock).toHaveBeenCalledTimes(2);
   });
 
   it('reads the workspace order beside the list, empty when the gateway sends none', async () => {

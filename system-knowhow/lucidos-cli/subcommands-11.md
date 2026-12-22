@@ -104,7 +104,7 @@ T requires a paying card and must differ from R.
 Name a fork without a slot as a typed reply.
 At repository checkpoints A reads `Continue here` and P is absent.
 
-With an unreadable engine or no handoff available, offer no fresh-session pick.
+When the engine reports handoff unavailable, offer no fresh-session pick.
 
 Picking an `Implement in a fresh session` option approves the plan. The agent runs `lucidos planned approve`, then hands the build to a *successor session* in the same thread with `lucidos successor start` (below). The narrative names the plan path and says the user approved it. The thread keeps its branch, so the plan and the approved marker stay in place.
 
@@ -136,7 +136,7 @@ Run a *handoff checkpoint* and print what to do. A repository names its checkpoi
 
 It posts `POST /api/v1/threads/:id/handoff-checkpoints` for `$LUCIDOS_THREAD_ID`. The engine records the run as `HandoffCheckpointReached` and answers with its *handoff estimate*. The CLI compares no number itself.
 
-A refusal reads as an unknown reading, so the thread carries on. A 404 with an empty body means the engine has no such route, so it is older than the CLI. The CLI says so and asks for a rerun after the next switch to the new version. A spawned process normally runs the CLI its engine pinned at startup, so the two match.
+Transport, timeout, refusal, decode, missing-verdict and ladder-fetch errors exit non-zero with the error on stderr. A 404 with an empty body means the engine has no such route, so it is older than the CLI. The CLI says so and asks for a rerun after the next switch to the new version. A spawned process normally runs the CLI its engine pinned at startup, so the two match.
 
 - **`--at <name>`**: lowercase letters, digits and hyphens, up to 64. Runs of the same name in the same repository, on the same model and effort, are the history the estimate reads.
 - **`--progress <done>/<total>`**: the flow's units of work done. The estimate reads `total - done` units left, else one. A plan flow counts phases.
@@ -155,7 +155,7 @@ An **automatic** checkpoint prints one of these:
 - **The risk rung**: when the engine names one, the output adds two tests, and the agent hands off on it instead when the change passes either. Say why in one line. With no other handoff due, carry on unless the change passes a test.
   - **Security work**: a security or authority boundary, secrets, credentials, pairing, sandboxing, or what an agent may do.
   - **A costly one-way door**: a migration or new stored format, a published contract, a release or install format, or destroyed work.
-- **Carry on**: the estimate does not pay, or Lucidos could not make a reading.
+- **Carry on**: the estimate does not pay, or the engine returned no paying reading.
 
 An **offered** checkpoint prints the card's slot rules and eligible shapes.
 It repeats the verdict at the end. Read the whole output without `head` or `tail`:
@@ -166,7 +166,7 @@ It repeats the verdict at the end. Read the whole output without `head` or `tail
 - Follow the flow's backend policy in the repository's instructions. Without a policy, keep the current backend. A user request or flow policy may permit comparison or prefer another backend. Intelligence fit takes priority over backend preference. At plan approval, a readable other backend always gets X, merged into R when R names it. Elsewhere alternatives remain optional.
 - Plan approval reserves `Commit plan for later`; repository checkpoints never offer it.
 - Fill A, P, X, R, F, T and display the recommended option first, at most four, as described under `planned` above. A typed reply requests changes.
-- If handoff is unavailable or the ladder cannot be read, offer no fresh session.
+- If the engine reports handoff unavailable, offer no fresh session.
 
 Automatic output prints each other backend's floor and eligible risk rung with
 full flags. Take one only when the user, plan or approval pick named that backend;

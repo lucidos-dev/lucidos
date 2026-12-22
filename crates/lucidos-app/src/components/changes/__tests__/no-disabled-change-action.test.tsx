@@ -12,7 +12,7 @@ vi.mock('../../../store/actions/repositories', () => ({
 }));
 
 const { armSection, disarmSection } = vi.hoisted(() => ({ armSection: vi.fn(), disarmSection: vi.fn() }));
-vi.mock('../../../store/actions/chat-changes', async (importOriginal) => ({
+vi.mock('../../../store/actions/changesViewBulkActions', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   armStandingApplies: armSection,
   disarmStandingApplies: disarmSection,

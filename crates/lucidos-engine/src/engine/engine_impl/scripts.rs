@@ -438,8 +438,27 @@ pub async fn mask_stored_events(
         return Ok(());
     }
     let secrets = stored_secret_values(pool).await?;
-    for event in events {
-        crate::core::redact_subprocess_output_in_json(&mut event.payload, &secrets);
+    mask_event_payloads(events, secrets).await
+}
+
+async fn mask_event_payloads(
+    events: &mut [crate::core::EventRow],
+    secrets: Vec<String>,
+) -> Result<(), String> {
+    let mut payloads: Vec<_> = events
+        .iter_mut()
+        .map(|event| std::mem::take(&mut event.payload))
+        .collect();
+    let payloads = tokio::task::spawn_blocking(move || {
+        for payload in &mut payloads {
+            crate::core::redact_subprocess_output_in_json(payload, &secrets);
+        }
+        payloads
+    })
+    .await
+    .map_err(|e| format!("failed to redact stored event payloads: {e}"))?;
+    for (event, payload) in events.iter_mut().zip(payloads) {
+        event.payload = payload;
     }
     Ok(())
 }
@@ -566,5 +585,67 @@ pub async fn run_shell_script_with_timeout(
         }
         Ok(Err(e)) => Err(format!("Error executing shell script: {}", e).into()),
         Err(_) => Err(format!("Shell script timed out after {}s", timeout.as_secs()).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{AuthType, EventRow};
+    use serde_json::json;
+
+    #[test]
+    fn mask_stored_events_runs_payload_redaction_on_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let secret = "example-redaction-canary";
+            let mut events = [EventRow::new("Example", json!(secret))];
+            let (release, hold) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || hold.blocking_recv());
+            {
+                let mut mask =
+                    std::pin::pin!(mask_event_payloads(&mut events, vec![secret.into()]));
+                let queued = futures::poll!(&mut mask).is_pending();
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+                assert!(queued);
+                mask.await.unwrap();
+            }
+            assert_eq!(events[0].payload, json!("[REDACTED]"));
+        });
+    }
+
+    #[tokio::test]
+    async fn mask_stored_events_keeps_row_order_and_redacts_nested_keys_and_values() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let secret = "example-redaction-canary";
+        crate::test_support::seed_credential(
+            &pool,
+            "example",
+            "https://api.example.com",
+            AuthType::Bearer,
+            secret,
+        )
+        .await;
+        let mut events = [
+            EventRow::new("First", json!({ (secret): [secret, { "keep": 42 }] })),
+            EventRow::new("Second", json!({ "keep": true })),
+        ];
+        let mut expected = events.clone();
+        expected[0].payload = json!({ "[REDACTED]": ["[REDACTED]", { "keep": 42 }] });
+        mask_stored_events(&pool, &mut events).await.unwrap();
+        assert_eq!(json!(events), json!(expected));
+
+        pool.close().await;
+        assert!(mask_stored_events(&pool, &mut []).await.is_ok());
+        assert!(mask_stored_events(&pool, &mut events)
+            .await
+            .unwrap_err()
+            .starts_with("failed to load environment variables:"));
+        assert_eq!(json!(events), json!(expected));
+        crate::test_support::teardown_test_db(&db).await;
     }
 }

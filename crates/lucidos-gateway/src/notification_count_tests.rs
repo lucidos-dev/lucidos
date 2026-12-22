@@ -92,7 +92,7 @@ pub(crate) fn seed_device(state: &GatewayState, id: &str, credential: &str) {
 }
 
 #[tokio::test]
-async fn local_listing_uses_each_authenticated_inbox_without_changing_the_shared_cache() {
+async fn device_unread_uses_each_authenticated_inbox_without_changing_the_shared_cache() {
     let root = tempfile::tempdir().unwrap();
     let state = GatewayState::for_tests_with_static_dir(Some(root.path().to_path_buf()));
     seed_device(&state, "first", "first-secret");
@@ -105,6 +105,78 @@ async fn local_listing_uses_each_authenticated_inbox_without_changing_the_shared
     assert_eq!(first["workspaces"][0]["unread_count"], 0);
     assert_eq!(second["workspaces"][0]["unread_count"], 3);
     assert_eq!(state.list_status().await[0].unread_count, Some(12));
+}
+
+#[tokio::test]
+async fn device_unread_coalesces_only_held_reads_in_the_same_epoch() {
+    use std::pin::pin;
+    use std::time::Duration;
+    use tokio::sync::{mpsc, oneshot};
+
+    let root = tempfile::tempdir().unwrap();
+    let state = GatewayState::for_tests_with_static_dir(Some(root.path().to_path_buf()));
+    let credential = "first-secret";
+    seed_device(&state, "first", credential);
+    state.set_stamp_key_for_test("dev", lucidos_gateway_stamp::StampKey::generate().unwrap());
+    let engine = test_engine::scratch();
+    let (started, mut requests) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/api/v1/notifications",
+        get(move |uri: axum::http::Uri, headers: HeaderMap| {
+            let started = started.clone();
+            async move {
+                assert_eq!(uri.query(), Some("limit=0"));
+                assert_eq!(headers[auth::HEADER_DEVICE_ID], "first");
+                let (send, receive) = oneshot::channel::<u64>();
+                started.send(send).unwrap();
+                Json(json!({"unread_count": receive.await.unwrap()}))
+            }
+        }),
+    );
+    state.set_route_for_test("dev", test_engine::serve(&engine, app));
+    state
+        .install_notification_stack_for_test(engine.path())
+        .await;
+
+    let mut old = pin!(listing(&state, credential));
+    let old_reply = tokio::select! {
+        reply = requests.recv() => reply.unwrap(),
+        _ = &mut old => panic!("the first read never reached the engine"),
+    };
+    let mut same = pin!(listing(&state, credential));
+    assert!(futures::poll!(&mut same).is_pending());
+
+    state.forget_device_unread_for_test("dev").await;
+    let mut fresh = pin!(listing(&state, credential));
+    let fresh_reply = tokio::select! {
+        reply = requests.recv() => reply.unwrap(),
+        _ = &mut fresh => panic!("the new epoch did not start a fresh read"),
+    };
+    let mut unheld = pin!(total(&state, "?recipient-device-id=first", None, true));
+    let unheld_reply = tokio::select! {
+        reply = requests.recv() => reply.unwrap(),
+        _ = &mut unheld => panic!("the unheld read did not reach the engine"),
+    };
+    unheld_reply.send(30).unwrap();
+    assert_eq!(unheld.await.1["total"], 30);
+    fresh_reply.send(20).unwrap();
+    assert_eq!(fresh.await["workspaces"][0]["unread_count"], 20);
+    old_reply.send(10).unwrap();
+
+    let (first, coalesced) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            result = async { tokio::join!(old, same) } => result,
+            _ = requests.recv() => panic!("same-epoch reads sent a duplicate engine request"),
+        }
+    })
+    .await
+    .expect("both held reads should finish from the first response");
+    assert_eq!(first["workspaces"][0]["unread_count"], 10);
+    assert_eq!(coalesced["workspaces"][0]["unread_count"], 10);
+    assert_eq!(
+        listing(&state, credential).await["workspaces"][0]["unread_count"],
+        20
+    );
 }
 
 #[tokio::test]

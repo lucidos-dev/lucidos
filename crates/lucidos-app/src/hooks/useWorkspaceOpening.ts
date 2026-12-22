@@ -55,6 +55,10 @@ export function useWorkspaceOpening() {
     state.value = null;
   }
 
+  function cancel(attempt: WorkspaceOpening | null) {
+    if (attempt !== null && state.peek()?.attempt === attempt) clear();
+  }
+
   useEffect(() => {
     inactive.current = false;
     const hide = () => {
@@ -90,13 +94,13 @@ export function useWorkspaceOpening() {
       () => {
         if (state.peek()?.attempt === attempt) state.value = { route, shown: true, attempt };
       },
-      () => {
-        if (state.peek()?.attempt === attempt) clear();
-      },
+      () => cancel(attempt),
     );
     state.value = { route, shown: false, attempt };
     return attempt;
   }
 
-  return { state, blocked, begin, clear };
+  return { state, blocked, begin, clear, cancel };
 }
+
+export type WorkspaceOpenings = ReturnType<typeof useWorkspaceOpening>;

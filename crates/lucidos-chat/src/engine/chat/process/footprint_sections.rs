@@ -570,7 +570,7 @@ pub(crate) impl LucidosEngine {
         intents: Vec<Intent>,
         unused_days: u32,
     ) -> Result<FootprintInputs, BoxError> {
-        let (apps, widgets) = self.app_manager.apps_and_reusable_widgets()?;
+        let (apps, widgets) = self.app_manager.apps_and_reusable_widgets_async().await?;
         let (built_in_widgets, reusable_widgets) = widgets.into_iter().partition(|w| w.built_in);
         let (knowhow, app_knowhow) = self.workspace_knowhow_summaries();
         let open_app_knowhow = apps

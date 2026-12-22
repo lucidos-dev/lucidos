@@ -10,7 +10,8 @@ import {
   listen,
 } from '../../utils/tauri';
 import { dispatchDeepLink, presentInAppNotification } from './in-app-notification-toast';
-import { parseDeepLinkFromSwMessage, type DeepLinkTarget } from './notification-deeplink';
+import { isAppDeepLink, parseDeepLinkFromSwMessage, type DeepLinkTarget } from './notification-deeplink';
+import { suppressPersistedPanelRestore, waitToRestorePanelsUntil } from '../persistedPanelRestore';
 import { postClientLog } from '../../utils/liveness';
 import { sourceGeneration } from '../../utils/restoreSourceGeneration';
 import { isInAudience } from './push-audience';
@@ -140,37 +141,44 @@ export async function setupNativePushTapRouting(): Promise<() => void> {
         count: taps.length,
         dispatched: targets.length,
       });
-      for (const target of targets) dispatchDeepLink(target);
+      for (const target of targets) {
+        if (source === 'startup') suppressPersistedPanelRestore(isAppDeepLink(target) ? 'app' : 'other');
+        dispatchDeepLink(target);
+      }
     } catch (err) {
       console.warn('[NativePush] Failed to drain pending taps:', err);
     }
   };
 
-  const cleanups: Array<() => void> = [];
+  let stopped = false;
+  async function registerListener(): Promise<() => void> {
+    try {
+      return await listen('native-notification-tapped', () => { resumeDrain('signal'); });
+    } catch (err) {
+      console.warn('[NativePush] Failed to register native tap listener:', err);
+      return () => {};
+    }
+  }
 
-  const onFocus = (): void => {
-    void drainAndDispatch('focus');
-  };
-  const onVisibility = (): void => {
-    if (document.visibilityState === 'visible') void drainAndDispatch('visibility');
+  const listener = Promise.resolve().then(registerListener);
+  const startupDrain = listener.then(() => drainAndDispatch('startup'));
+  waitToRestorePanelsUntil(startupDrain);
+
+  function resumeDrain(source: 'signal' | 'focus' | 'visibility'): void {
+    void startupDrain.then(() => { if (!stopped) return drainAndDispatch(source); });
+  }
+  const onFocus = () => resumeDrain('focus');
+  const onVisibility = () => {
+    if (document.visibilityState === 'visible') resumeDrain('visibility');
   };
   window.addEventListener('focus', onFocus);
   document.addEventListener('visibilitychange', onVisibility);
-  cleanups.push(() => window.removeEventListener('focus', onFocus));
-  cleanups.push(() => document.removeEventListener('visibilitychange', onVisibility));
 
-  try {
-    const unlisten = await listen('native-notification-tapped', () => {
-      void drainAndDispatch('signal');
-    });
-    cleanups.push(unlisten);
-  } catch (err) {
-    console.warn('[NativePush] Failed to register native tap listener:', err);
-  }
-
-  void drainAndDispatch('startup');
-
+  const unlisten = await listener;
   return () => {
-    for (const cleanup of cleanups) cleanup();
+    stopped = true;
+    unlisten();
+    window.removeEventListener('focus', onFocus);
+    document.removeEventListener('visibilitychange', onVisibility);
   };
 }

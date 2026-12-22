@@ -44,7 +44,7 @@ The ack prints as raw JSON on stdout, like every other `lucidos threads` subcomm
 
 ### `lucidos threads detach --thread <child-uuid>`
 
-Move a child thread to **top level**, so its parent stops waiting for it. Wraps `POST /api/v1/threads/<child>/detach`, the same move the thread menu's **Move to top level** makes.
+Move an independent child thread to **top level**, so its parent stops waiting for it. Wraps `POST /api/v1/threads/<child>/detach`, the same move the thread menu's **Move to top level** makes.
 
 ```bash
 $ lucidos threads detach --thread 9c1f2b40-...
@@ -52,7 +52,8 @@ $ lucidos threads detach --thread 9c1f2b40-...
  "former_parent_thread_id":"4b7e0c11-..."}
 ```
 
-- **From inside a thread you can move only your own DIRECT children.** The engine reads the calling thread off the origin token, exactly as for `follow-up`. Anything else is a 403. Outside a thread, with no origin token, it moves any thread that has a parent.
+- **An agent can move only its own direct children.** The engine reads the caller from its origin token, as for `follow-up`. A device caller can also move an independent child from deeper in the tree.
+- **An integrated sub-thread stays with its parent.** The move returns HTTP 409 for either caller, without changing the thread.
 - **It needs nothing else.** Moving your own child out creates a top-thread, and any thread may create one (ADR 0475).
 - **Nothing is stopped.** The child keeps running, finishes on its own and proposes any change. Its result goes to its own timeline only.
 - **The former parent gets nothing more.** No completion card, no follow-up, and it leaves `--my-children`. A card the child earned before the move still arrives.

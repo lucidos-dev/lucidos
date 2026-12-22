@@ -3,13 +3,13 @@ import { rungSizerNames, shownRung, stepTargets } from '../rungControlParts';
 import { LADDER_LINK_VALUE } from '../rungRows';
 
 const rungs = [
-  { model: 'claude-opus-5-6', effort: 'medium', label: 'Opus 5.6', intelligence: null, cost: null, time: null, estimated: true },
-  { model: 'claude-opus-5-6', effort: 'high', label: 'Opus 5.6', intelligence: { multiple: 1.08, label: '1.08×' }, cost: null, time: null, estimated: true },
+  { model: 'claude-opus-5-5', effort: 'medium', label: 'Opus 5.5', intelligence: null, cost: null, time: null, estimated: true },
+  { model: 'claude-opus-5-5', effort: 'high', label: 'Opus 5.5', intelligence: { multiple: 1.08, label: '1.08×' }, cost: null, time: null, estimated: true },
 ];
 
 const options = [
-  { value: 'default', label: 'Default (recommended)', description: '', resolved_model: 'claude-opus-5-6[1m]' },
-  { value: 'opus', label: 'Opus', description: '', resolved_model: 'claude-opus-5-6[1m]' },
+  { value: 'default', label: 'Default (recommended)', description: '', resolved_model: 'claude-opus-5-5[1m]' },
+  { value: 'opus', label: 'Opus', description: '', resolved_model: 'claude-opus-5-5[1m]' },
 ];
 
 const base = {
@@ -17,7 +17,7 @@ const base = {
   options,
   model: null as string | null,
   effort: null as string | null,
-  defaultPair: { model: 'claude-opus-5-6', effort: 'medium' as string | null },
+  defaultPair: { model: 'claude-opus-5-5', effort: 'medium' as string | null },
   agentName: 'Codex',
   modelLabel: (m: string) => `label:${m}`,
 };
@@ -28,7 +28,7 @@ describe('shownRung', () => {
   });
 
   it('names the default implementer while nothing is picked', () => {
-    expect(shownRung({ ...base, loaded: true })).toEqual({ name: 'Opus 5.6', effort: 'medium', position: { at: 1, of: 2 }, intelligence: null });
+    expect(shownRung({ ...base, loaded: true })).toEqual({ name: 'Opus 5.5', effort: 'medium', position: { at: 1, of: 2 }, intelligence: null });
   });
 
   it('names the backend, with no effort, when nothing is picked and no default is set', () => {
@@ -37,7 +37,7 @@ describe('shownRung', () => {
 
   it('names a picked rung by its ladder label and band, through an alias', () => {
     expect(shownRung({ ...base, loaded: true, model: 'opus', effort: 'high' }))
-      .toEqual({ name: 'Opus 5.6', effort: 'high', position: { at: 2, of: 2 }, intelligence: '1.08×' });
+      .toEqual({ name: 'Opus 5.5', effort: 'high', position: { at: 2, of: 2 }, intelligence: '1.08×' });
   });
 
   it('names an off-ladder pair by its model label', () => {
@@ -47,7 +47,7 @@ describe('shownRung', () => {
 
   it('treats the default sentinel as nothing picked', () => {
     expect(shownRung({ ...base, loaded: true, model: 'default' }))
-      .toEqual({ name: 'Opus 5.6', effort: 'medium', position: { at: 1, of: 2 }, intelligence: null });
+      .toEqual({ name: 'Opus 5.5', effort: 'medium', position: { at: 1, of: 2 }, intelligence: null });
   });
 });
 

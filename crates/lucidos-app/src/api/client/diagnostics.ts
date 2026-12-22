@@ -1,4 +1,4 @@
-import { API, fetchWithDeadline, json, throwIfNotOk } from './_core';
+import { API, ApiError, fetchWithDeadline, json, throwIfNotOk } from './_core';
 import { fetchWithOwnerApproval } from '../../store/approvalKey';
 import { WORKSPACE_ID, parseWorkspaceRoute } from '../../utils/basePath';
 import { sha256Bytes } from '../../utils/hmacSha256';
@@ -10,6 +10,11 @@ const LOCAL_OPTIONS_TIMEOUT_MS = 12_000;
 const REMOTE_OPTIONS_TIMEOUT_MS = 25_000;
 const LOCAL_SUBMIT_TIMEOUT_MS = 120_000;
 const REMOTE_SUBMIT_TIMEOUT_MS = 140_000;
+const SEND_PROGRESS_MEDIA = 'application/x-ndjson';
+
+export const DIAGNOSTIC_SEND_STAGES = ['collecting', 'encrypting', 'uploading', 'recording'] as const;
+export type DiagnosticSendStage = typeof DIAGNOSTIC_SEND_STAGES[number];
+type OnStage = (stage: DiagnosticSendStage) => void;
 
 export type DiagnosticDestination =
   | { kind: 'maintainer' }
@@ -117,7 +122,11 @@ async function submit(
         `${base}/${path}`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...approvalHeaders },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(path === 'send' ? { Accept: SEND_PROGRESS_MEDIA } : {}),
+            ...approvalHeaders,
+          },
           body,
         },
         timeoutMs,
@@ -127,11 +136,84 @@ async function submit(
   return response;
 }
 
+class DiagnosticStreamError extends ApiError {}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+export function diagnosticSendCanRetry(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  const changed = record(error.body)?.changed;
+  const refusedBeforeDelivery = !(error instanceof DiagnosticStreamError) && error.httpCode < 500;
+  return changed === false || (changed !== true && refusedBeforeDelivery);
+}
+
+function isDiagnosticSent(value: unknown): value is DiagnosticSent {
+  const result = record(value);
+  return !!result && typeof result.destination === 'string'
+    && (result.report_code === null || typeof result.report_code === 'string')
+    && (result.recording === 'recorded' || result.recording === 'pending' || result.recording === 'unavailable');
+}
+
+function parseFrame(line: string): Record<string, unknown> | undefined {
+  try {
+    return record(JSON.parse(line));
+  } catch {
+    return undefined;
+  }
+}
+
+async function readSendProgress(body: ReadableStream<Uint8Array> | null, onStage?: OnStage): Promise<DiagnosticSent> {
+  if (!body) throw new Error('The diagnostic send progress response was empty.');
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let pending = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error('The diagnostic send progress stream ended before the outcome arrived.');
+      pending += decoder.decode(value, { stream: true });
+      let end: number;
+      while ((end = pending.indexOf('\n')) !== -1) {
+        const frame = parseFrame(pending.slice(0, end));
+        pending = pending.slice(end + 1);
+        if (frame?.type === 'stage') {
+          const stage = DIAGNOSTIC_SEND_STAGES.find(stage => stage === frame.stage);
+          if (stage) {
+            onStage?.(stage);
+            continue;
+          }
+        }
+        if (frame?.type === 'done' && isDiagnosticSent(frame.result)) return frame.result;
+        if (frame?.type === 'error') {
+          const { status, error, changed } = frame;
+          if (typeof status === 'number' && Number.isInteger(status) && status >= 400 && status < 600
+            && typeof error === 'string' && (changed === undefined || typeof changed === 'boolean')) {
+            throw new DiagnosticStreamError(status, error.trim(), frame);
+          }
+        }
+        throw new Error('The diagnostic send progress response contained an invalid frame.');
+      }
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 export async function sendDiagnostics(
   draft: DiagnosticDraft,
   sourcePairingId?: string,
+  onStage?: OnStage,
 ): Promise<DiagnosticSent> {
-  return (await submit('send', draft, sourcePairingId)).json();
+  const response = await submit('send', draft, sourcePairingId);
+  const media = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
+  if (media === SEND_PROGRESS_MEDIA) return readSendProgress(response.body, onStage);
+  const result: unknown = await response.json();
+  if (!isDiagnosticSent(result)) throw new Error('The diagnostic send response did not include a valid outcome.');
+  return result;
 }
 
 export async function downloadDiagnostics(

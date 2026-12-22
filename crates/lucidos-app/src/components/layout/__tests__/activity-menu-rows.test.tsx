@@ -14,7 +14,7 @@ import {
   engineVersionPending,
   toasts,
 } from '../../../store/store';
-import { engineBuildLogOpen } from '../../../store/engineBuildLog';
+import { openBuildLog } from '../../../store/engineBuildLog';
 import type { PendingCommits } from '../../../api/client';
 
 const cancelApplyAllBatch = vi.fn(async () => {});
@@ -425,11 +425,11 @@ describe('ActivityMenuGroup', () => {
     await act(async () => { el.querySelector<HTMLButtonElement>('.brand-menu-activity-row')!.click(); });
     const order: string[] = [];
     onClose.mockImplementation(() => { order.push('menu closed'); });
-    const stop = engineBuildLogOpen.subscribe((open) => { if (open) order.push('log opened'); });
+    const stop = openBuildLog.subscribe((source) => { if (source) order.push('log opened'); });
     [...el.querySelectorAll('button')].find((b) => b.textContent === 'Show build log')!.click();
     stop();
     expect(order).toEqual(['menu closed', 'log opened']);
-    engineBuildLogOpen.value = false;
+    openBuildLog.value = null;
   });
 
   it('closes the menu and re-opens the pending version toast from its row', () => {

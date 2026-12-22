@@ -86,6 +86,10 @@ hand-rolled-ui hit <button title="Close">
 hand-rolled-ui hit .spinner {
 hand-rolled-ui miss lucidos.ui.alert("Saved")
 hand-rolled-ui miss <p subtitle="x">
+search-field hit <input type="search" aria-label="Filter">
+search-field hit .app-toolbar .search-field-input { background: red; }
+search-field miss .search-field-wrapper { margin-inline: auto; }
+search-field miss <input type="text" aria-label="Name">
 attr-escape hit html += `<a title="${escapeHtml(name)}">`
 ready-signal hit "reveal": "ready",
 ready-signal hit lucidos.ui.ready()

@@ -52,12 +52,36 @@ fn parse_attested_approval_key(body: &str) -> Option<AttestedApprovalKey> {
     })
 }
 
+#[path = "desktop_renewal.rs"]
+mod renewal;
+
+#[tauri::command]
+pub fn remember_desktop_pairing(device_id: String, renewal_token: String) -> Result<(), String> {
+    let path = renewal::path(crate::desktop::engine_port())?
+        .ok_or("the local gateway does not support desktop renewal")?;
+    let record = renewal::Record {
+        device_id,
+        renewal_token: crate::client_log::secret(renewal_token),
+    };
+    renewal::store(&path, &record).map_err(|e| format!("could not save desktop pairing: {e}"))
+}
+
 #[tauri::command]
 pub fn mint_pairing_code() -> Result<MintedCode, String> {
     let port = crate::desktop::engine_port();
-    let body = crate::desktop::gateway_body(port, "POST", PAIRING_CODE_PATH, None)
-        .ok_or_else(|| format!("the gateway on port {port} did not mint a pairing code"))?;
-    parse_minted_code(&body).ok_or_else(|| "the gateway returned no pairing code".to_string())
+    renewal::mint(renewal::path(port)?.as_deref(), |record| {
+        let mut request = crate::desktop::gateway_request(port, "POST", PAIRING_CODE_PATH)?;
+        if let Some(record) = record {
+            let token = crate::client_log::secret(record.renewal_token.clone());
+            let mut header = reqwest::header::HeaderValue::from_str(&token).ok()?;
+            header.set_sensitive(true);
+            request = request
+                .query(&[("replaces", &record.device_id)])
+                .header("x-lucidos-renewal-token", header);
+        }
+        let response = request.body("").send().ok()?;
+        Some((response.status().as_u16(), response.text().ok()?))
+    })
 }
 
 fn parse_minted_code(body: &str) -> Option<MintedCode> {

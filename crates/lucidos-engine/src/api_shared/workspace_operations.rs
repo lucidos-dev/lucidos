@@ -115,14 +115,15 @@ pub struct SpawnReservation<'a> {
     _admission: tokio::sync::MutexGuard<'static, ()>,
 }
 
+const HAS_SPAWN_RECORD_SQL: &str = "SELECT EXISTS(SELECT 1 FROM events WHERE event_type = 'ThreadQueued' AND payload->'data'->>'thread_id' = $1)";
+const RESERVE_SPAWN_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM thread_summaries WHERE thread_id = $1) OR EXISTS(SELECT 1 FROM events WHERE thread_id = $1) OR EXISTS(SELECT 1 FROM events WHERE event_type = 'ThreadQueued' AND payload->'data'->>'thread_id' = $2)";
+
 pub async fn has_spawn_record(pool: &sqlx::PgPool, thread: uuid::Uuid) -> Result<bool, ApiError> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE event_type = 'ThreadQueued' AND payload->'data'->>'thread_id' = $1)",
-    )
-    .bind(thread.to_string())
-    .fetch_one(pool)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))
+    sqlx::query_scalar(HAS_SPAWN_RECORD_SQL)
+        .bind(thread.to_string())
+        .fetch_one(pool)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))
 }
 
 pub async fn reserve_spawn(
@@ -140,14 +141,12 @@ pub async fn reserve_spawn(
         .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM thread_summaries WHERE thread_id = $1) OR EXISTS(SELECT 1 FROM events WHERE thread_id = $1) OR EXISTS(SELECT 1 FROM events WHERE event_type = 'ThreadQueued' AND payload->'data'->>'thread_id' = $2)",
-    )
-    .bind(thread)
-    .bind(thread.to_string())
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let exists: bool = sqlx::query_scalar(RESERVE_SPAWN_EXISTS_SQL)
+        .bind(thread)
+        .bind(thread.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     if exists {
         return Err(existing_routed_spawn());
     }
@@ -162,4 +161,212 @@ pub fn existing_routed_spawn() -> ApiError {
         StatusCode::FORBIDDEN,
         "A routed spawn can only start a new thread.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{setup_test_db, teardown_test_db};
+    use uuid::Uuid;
+
+    fn assert_uses_thread_queued_partial_index(plan: &str, label: &str) {
+        assert!(
+            plan.contains("idx_events_thread_queued_thread_id"),
+            "{label}: expected idx_events_thread_queued_thread_id in plan:\n{plan}"
+        );
+        assert!(
+            plan.lines().any(|line| {
+                line.contains("Index Cond:")
+                    && line.contains("payload")
+                    && line.contains("thread_id")
+                    && line.contains('=')
+            }),
+            "{label}: expected equality Index Cond on payload thread_id:\n{plan}"
+        );
+        assert!(
+            !plan.contains("idx_events_type_sequence"),
+            "{label}: must not scan idx_events_type_sequence:\n{plan}"
+        );
+        assert!(
+            !plan.contains("Seq Scan on events"),
+            "{label}: must not sequentially scan events:\n{plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn routed_spawn_queries_use_thread_queued_partial_index() {
+        let (pool, db) = setup_test_db().await;
+        let known_thread = Uuid::new_v4();
+        let missing_thread = Uuid::new_v4();
+
+        // Populate ThreadQueued rows without thread_id, with JSON null, with real thread_ids,
+        // and unrelated event types so the planner sees a realistic mix.
+        sqlx::query(
+            "INSERT INTO events (id, event_type, payload, aggregate)
+             SELECT gen_random_uuid(), 'ThreadQueued',
+                    '{\"type\":\"ThreadQueued\",\"data\":{\"kind\":\"cron\"}}'::jsonb, 'system'
+             FROM generate_series(1, 500)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO events (id, event_type, payload, aggregate)
+             SELECT gen_random_uuid(), 'ThreadQueued',
+                    '{\"type\":\"ThreadQueued\",\"data\":{\"thread_id\":null}}'::jsonb, 'system'
+             FROM generate_series(1, 50)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO events (id, event_type, payload, aggregate)
+             SELECT gen_random_uuid(), 'ThreadQueued',
+                    jsonb_build_object('type', 'ThreadQueued',
+                                       'data', jsonb_build_object('thread_id', gen_random_uuid()::text)),
+                    'system'
+             FROM generate_series(1, 50)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO events (id, event_type, payload, aggregate)
+             VALUES (gen_random_uuid(), 'ThreadQueued',
+                     jsonb_build_object('type', 'ThreadQueued',
+                                        'data', jsonb_build_object('thread_id', $1::text)),
+                     'system')",
+        )
+        .bind(known_thread.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO events (id, event_type, payload, aggregate)
+             SELECT gen_random_uuid(), 'OtherEvent',
+                    jsonb_build_object('data', jsonb_build_object('thread_id', gen_random_uuid()::text)),
+                    'system'
+             FROM generate_series(1, 50)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Exercise index creation over populated rows (mirrors upgrading an existing workspace).
+        sqlx::query("DROP INDEX idx_events_thread_queued_thread_id")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(include_str!(
+            "../../../lucidos-store/migrations/20261218081647_index_thread_queued_thread_id.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let indexdef: String = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes
+             WHERE schemaname = 'public' AND indexname = 'idx_events_thread_queued_thread_id'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            indexdef.contains("ThreadQueued") && indexdef.contains("IS NOT NULL"),
+            "unexpected partial index definition: {indexdef}"
+        );
+
+        sqlx::query("ANALYZE events").execute(&pool).await.unwrap();
+
+        for (label, target) in [("hit", known_thread), ("miss", missing_thread)] {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL enable_seqscan = off")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+
+            let has_plan: Vec<String> =
+                sqlx::query_scalar(&format!("EXPLAIN {HAS_SPAWN_RECORD_SQL}"))
+                    .bind(target.to_string())
+                    .fetch_all(&mut *tx)
+                    .await
+                    .unwrap();
+            assert_uses_thread_queued_partial_index(
+                &has_plan.join("\n"),
+                &format!("has_spawn_record ({label})"),
+            );
+
+            let reserve_plan: Vec<String> =
+                sqlx::query_scalar(&format!("EXPLAIN {RESERVE_SPAWN_EXISTS_SQL}"))
+                    .bind(target)
+                    .bind(target.to_string())
+                    .fetch_all(&mut *tx)
+                    .await
+                    .unwrap();
+            assert_uses_thread_queued_partial_index(
+                &reserve_plan.join("\n"),
+                &format!("reserve_spawn ({label})"),
+            );
+
+            tx.rollback().await.unwrap();
+        }
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn reserve_spawn_and_has_spawn_record_preserve_admission_semantics() {
+        let (pool, db) = setup_test_db().await;
+        let fresh_thread = Uuid::new_v4();
+        let queued_thread = Uuid::new_v4();
+        let existing_event_thread = Uuid::new_v4();
+
+        sqlx::query(
+            "INSERT INTO events (id, event_type, payload, aggregate)
+             VALUES
+               (gen_random_uuid(), 'ThreadQueued', '{\"type\":\"ThreadQueued\",\"data\":{}}'::jsonb, 'system'),
+               (gen_random_uuid(), 'ThreadQueued', '{\"type\":\"ThreadQueued\",\"data\":{\"thread_id\":null}}'::jsonb, 'system'),
+               (gen_random_uuid(), 'ThreadQueued',
+                jsonb_build_object('type', 'ThreadQueued',
+                                   'data', jsonb_build_object('thread_id', $1::text)),
+                'system')",
+        )
+        .bind(queued_thread.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO events (id, event_type, thread_id, payload, aggregate)
+             VALUES (gen_random_uuid(), 'MessageReceived', $1, '{}'::jsonb, 'thread')",
+        )
+        .bind(existing_event_thread)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(!has_spawn_record(&pool, fresh_thread).await.unwrap());
+        assert!(has_spawn_record(&pool, queued_thread).await.unwrap());
+        assert!(!has_spawn_record(&pool, existing_event_thread)
+            .await
+            .unwrap());
+
+        let reservation = reserve_spawn(&pool, fresh_thread).await;
+        assert!(reservation.is_ok(), "fresh thread should be reserved");
+        drop(reservation);
+
+        let queued_err = reserve_spawn(&pool, queued_thread)
+            .await
+            .err()
+            .expect("queued thread should be refused");
+        assert_eq!(queued_err.status, StatusCode::FORBIDDEN);
+
+        let existing_err = reserve_spawn(&pool, existing_event_thread)
+            .await
+            .err()
+            .expect("existing event thread should be refused");
+        assert_eq!(existing_err.status, StatusCode::FORBIDDEN);
+
+        teardown_test_db(&db).await;
+    }
 }

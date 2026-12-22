@@ -19,8 +19,8 @@ pub use endpoint::{SystemOneEndpoint, TYPESAFE_API_KEY_ENV, TYPESAFE_CREDENTIAL_
 pub use fallback::for_site;
 pub use openai_decisions::{OpenAiDecisionsProvider, OPENAI_DECISIONS_MODEL};
 pub use select::{
-    jev_for_agent, judgment_available, system_one_for, system_one_or_default_for, JudgmentSite,
-    WAKE_DECISION_DEFAULT,
+    jev_for_agent, judgment_available, system_one_for, system_one_or_default_for,
+    system_one_pick_for, JudgmentSite, SystemOnePick, WAKE_DECISION_DEFAULT,
 };
 pub use system_one::{SystemOneProvider, JEV_DEFAULT_MODEL, TYPESAFE_API_BASE_URL};
 

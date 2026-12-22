@@ -806,7 +806,10 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supersedes_request: bool,
     },
-    ParentWakeRequested,
+    ParentWakeRequested {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        decision: bool,
+    },
     ParentWakeNotRequested,
     /// INVARIANT: The user saw the reply a read request pointed at: its end stayed on
     /// screen for the seen dwell. Clears `read_requested`, or with `personal`
@@ -912,6 +915,13 @@ pub enum ThreadEvent {
     QuestionCardPrepared {
         card_id: String,
         questions: serde_json::Value,
+    },
+    /// INVARIANT: The engine asked the command judge again about the command a trigger
+    /// run parked on. `tool_use_id` names the card. Each one counts as one scheduled
+    /// attempt, so a restart neither repeats nor skips one.
+    CommandJudgeRechecked {
+        tool_use_id: String,
+        outcome: crate::engine::thread_events::permission::RecheckOutcome,
     },
     BatchItemRan {
         permission_id: uuid::Uuid,
@@ -1138,10 +1148,19 @@ pub enum ThreadEvent {
     ChangeWithdrawn {
         change_id: String,
     },
+    IntegrationCheckStarted {
+        branch_name: String,
+    },
+    IntegrationReadyRecorded {
+        attempt_id: uuid::Uuid,
+        head_sha: String,
+    },
     ProposalWithheld {
         branch_name: String,
         files: Vec<String>,
         reason: UnproposedReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hook_refusal: Option<crate::core::event_hooks::ProposalHookRefusal>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1513,6 +1532,9 @@ pub enum ThreadEvent {
         auto_resolved: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grant_offer: Option<crate::engine::thread_events::GrantOffer>,
+        /// Why auto-answer could not answer: the command judge failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        judge_failure: Option<crate::engine::thread_events::permission::JudgeFailureInfo>,
     },
     CodingAgentPermissionResolved {
         request_id: String,
@@ -1523,6 +1545,9 @@ pub enum ThreadEvent {
         persist_scope: Option<crate::engine::thread_events::AllowScope>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standing_deny: Option<String>,
+        /// The card whose standing grant allowed this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        covered_by: Option<crate::engine::thread_events::CoveringGrant>,
     },
 
     CommandPermissionRequested {
@@ -1552,6 +1577,9 @@ pub enum ThreadEvent {
         persist_scope: Option<crate::engine::thread_events::AllowScope>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standing_deny: Option<String>,
+        /// The card whose standing grant allowed this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        covered_by: Option<crate::engine::thread_events::CoveringGrant>,
     },
 
     McpPermissionRequested {
@@ -1621,6 +1649,10 @@ pub enum ThreadEvent {
     /// rather than a prebuilt string.
     ChildThreadCompleted {
         child_thread_id: uuid::Uuid,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        never_started: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_terminal_event_id: Option<uuid::Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         child_thread_title: Option<String>,
         status: ChildCompletionStatus,
@@ -1635,6 +1667,8 @@ pub enum ThreadEvent {
 
     ChildReportFiled {
         child_thread_id: uuid::Uuid,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        never_started: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         child_thread_title: Option<String>,
         status: ChildCompletionStatus,

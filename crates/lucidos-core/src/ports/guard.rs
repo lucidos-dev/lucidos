@@ -142,6 +142,53 @@ impl<'a> CommandSite<'a> {
     }
 }
 
+/// A [`CommandSite`] that owns its root, for a check kept past the call.
+#[derive(Debug, Clone)]
+pub enum OwnedCommandSite {
+    TextOnly {
+        root: Option<std::path::PathBuf>,
+    },
+    Workspace(std::path::PathBuf),
+    BashTool {
+        root: std::path::PathBuf,
+        directory_resolution: lucidos_events::core::shell::BashDirectoryResolution,
+    },
+}
+
+impl OwnedCommandSite {
+    pub fn of(site: CommandSite<'_>) -> Self {
+        match site {
+            CommandSite::TextOnly { root } => Self::TextOnly {
+                root: root.map(Path::to_path_buf),
+            },
+            CommandSite::Workspace(root) => Self::Workspace(root.to_path_buf()),
+            CommandSite::BashTool {
+                root,
+                directory_resolution,
+            } => Self::BashTool {
+                root: root.to_path_buf(),
+                directory_resolution,
+            },
+        }
+    }
+
+    pub fn site(&self) -> CommandSite<'_> {
+        match self {
+            Self::TextOnly { root } => CommandSite::TextOnly {
+                root: root.as_deref(),
+            },
+            Self::Workspace(root) => CommandSite::Workspace(root),
+            Self::BashTool {
+                root,
+                directory_resolution,
+            } => CommandSite::BashTool {
+                root,
+                directory_resolution: *directory_resolution,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustedHeads(BTreeMap<String, String>);
 
@@ -218,7 +265,7 @@ pub enum GuardDecision {
     Proceed,
     ProceedCheckpointed(PendingCheckpoint),
     Refuse(String),
-    FailTrigger(TriggerCommandBlocked),
+    FailTrigger(Box<TriggerCommandBlocked>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,6 +357,14 @@ pub const SESSION_ALLOW_REASON: &str = "Allowed for this thread";
 
 pub const PERSISTED_ALLOW_REASON: &str = "Allowed by this workspace's coding-agent allowlist";
 
+/// A waiting card that another card's standing grant covers.
+pub const COVERED_ALLOW_REASON: &str = "Allowed by an Always allow on another card";
+
+/// A waiting card the judge cleared after the owner changed it.
+pub fn judge_cleared_reason(judge: &str) -> String {
+    format!("Checked by {judge}")
+}
+
 pub const WORKTREE_WRITE_ALLOW_REASON: &str =
     "Auto-allowed: file write inside this session's own worktree";
 
@@ -342,12 +397,34 @@ impl PermissionAnswer {
 
 pub type DedupKey = (Uuid, String, String);
 
+/// A waiting card's own grant check, captured when it parked. A standing grant
+/// on another card runs it again over the card's current grant lines.
+pub type GrantRecheck = Arc<
+    dyn Fn(&crate::engine::permission::tool_grants::GrantedLines, &dyn GuardToolRegistry) -> bool
+        + Send
+        + Sync,
+>;
+
+/// A waiting card's own judge call, captured when the judge failed on it. A judge
+/// change runs it again. It yields the judge that cleared the command, or None
+/// when the card stays with the owner.
+pub type JudgeRecheck = Arc<
+    dyn for<'a> Fn(
+            &'a dyn GuardHost,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>,
+        > + Send
+        + Sync,
+>;
+
 pub struct PermissionEntry {
     pub thread_id: Uuid,
     pub request_id: String,
     pub tool_name: String,
     pub input: Value,
     pub grant_offer: GrantOffer,
+    /// None for a card no grant can cover.
+    pub recheck: Option<GrantRecheck>,
     pub tx: tokio::sync::broadcast::Sender<PermissionAnswer>,
 }
 
@@ -355,17 +432,54 @@ pub struct PermissionEntry {
 pub struct PermissionState {
     pub by_dedup_key: HashMap<DedupKey, PermissionEntry>,
     pub by_request_id: HashMap<String, DedupKey>,
+    judge_rechecks: HashMap<String, JudgeRecheck>,
 }
 
 impl PermissionState {
     pub fn take(&mut self, request_id: &str) -> Option<PermissionEntry> {
+        self.judge_rechecks.remove(request_id);
         let key = self.by_request_id.remove(request_id)?;
         self.by_dedup_key.remove(&key)
+    }
+
+    /// Keep the judge call of a card the judge failed on, for a judge change.
+    pub fn set_judge_recheck(&mut self, request_id: &str, recheck: JudgeRecheck) {
+        if self.by_request_id.contains_key(request_id) {
+            self.judge_rechecks.insert(request_id.to_string(), recheck);
+        }
+    }
+
+    /// Each waiting card a new judge may answer: its request id, thread and call.
+    pub fn judge_rechecks(&self) -> Vec<(String, Uuid, JudgeRecheck)> {
+        self.judge_rechecks
+            .iter()
+            .filter_map(|(request_id, recheck)| {
+                let thread_id = self.thread_of(request_id)?;
+                Some((request_id.clone(), thread_id, recheck.clone()))
+            })
+            .collect()
     }
 
     pub fn thread_of(&self, request_id: &str) -> Option<Uuid> {
         let key = self.by_request_id.get(request_id)?;
         self.by_dedup_key.get(key).map(|entry| entry.thread_id)
+    }
+
+    /// The tool name and input a waiting card asks about.
+    pub fn tool_call(&self, request_id: &str) -> Option<(String, Value)> {
+        let entry = self.by_dedup_key.get(self.by_request_id.get(request_id)?)?;
+        Some((entry.tool_name.clone(), entry.input.clone()))
+    }
+
+    /// Each waiting card a grant can cover: its request id, thread and check.
+    pub fn rechecks(&self) -> Vec<(String, Uuid, GrantRecheck)> {
+        self.by_dedup_key
+            .values()
+            .filter_map(|entry| {
+                let recheck = entry.recheck.clone()?;
+                Some((entry.request_id.clone(), entry.thread_id, recheck))
+            })
+            .collect()
     }
 
     pub fn register_or_attach(
@@ -375,6 +489,7 @@ impl PermissionState {
         tool_name: String,
         input: Value,
         grant_offer: GrantOffer,
+        recheck: Option<GrantRecheck>,
     ) -> (
         String,
         tokio::sync::broadcast::Receiver<PermissionAnswer>,
@@ -394,6 +509,7 @@ impl PermissionState {
                 tool_name,
                 input,
                 grant_offer,
+                recheck,
                 tx,
             },
         );
@@ -411,6 +527,7 @@ impl PermissionState {
         for key in dead {
             if let Some(entry) = self.by_dedup_key.remove(&key) {
                 self.by_request_id.remove(&entry.request_id);
+                self.judge_rechecks.remove(&entry.request_id);
             }
         }
     }
@@ -1220,6 +1337,12 @@ pub trait GuardService: Send + Sync {
 
     async fn trigger_of_thread(&self, thread_id: Uuid) -> Option<TriggerConfig>;
 
+    /// Ask the judge again about each parked trigger command whose next attempt is due.
+    async fn recheck_parked_commands(&self);
+
+    /// Ask the new judge about every waiting gate it may answer.
+    async fn recheck_after_judge_change(&self);
+
     async fn notify_unlisted_trigger_mcp_call(
         &self,
         thread_id: Uuid,
@@ -1385,6 +1508,7 @@ pub fn coding_agent_permission_resolved(
         reason,
         persist_scope,
         standing_deny,
+        covered_by: None,
     }
 }
 
@@ -1528,6 +1652,7 @@ pub async fn emit_command_permission_resolved(
                     reason,
                     persist_scope,
                     standing_deny,
+                    covered_by: None,
                 },
                 meta,
             },

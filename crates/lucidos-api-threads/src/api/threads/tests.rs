@@ -845,6 +845,69 @@ async fn a_token_for_one_thread_cannot_write_or_discard_another_thread_s_draft()
 }
 
 #[tokio::test]
+async fn only_the_owning_integrated_agent_can_record_a_decision_report_in_waking_modes() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+    let bus = &engine.event_bus;
+    let parent = crate::test_support::seed_coding_thread(bus, None).await;
+    let state = crate::test_support::test_state(engine.clone(), workspace.path().into()).await;
+    let router = super::router().with_state(state);
+    for (mode, expected) in [
+        ("wake", StatusCode::OK),
+        ("wake-when-all-done", StatusCode::OK),
+        ("no-wake", StatusCode::CONFLICT),
+    ] {
+        let child = crate::test_support::seed_coding_thread(bus, Some(parent)).await;
+        sqlx::query("UPDATE thread_summaries SET wake_mode = $2, coding_agent_integrated = TRUE, parent_callback_pending = TRUE WHERE thread_id = $1")
+            .bind(child).bind(mode).execute(&pool).await.unwrap();
+        let decide = |caller, decision| {
+            let mut request = Request::post(format!("/threads/{child}/wake-decision"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"wake": true, "decision": decision}).to_string(),
+                ))
+                .unwrap();
+            request.headers_mut().extend(agent_headers(Some(caller)));
+            router.clone().oneshot(request)
+        };
+        let plain = decide(child, false).await.unwrap();
+        assert_eq!(plain.status(), StatusCode::OK);
+        let plain: serde_json::Value =
+            serde_json::from_slice(&to_bytes(plain.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(plain["status"], "declared");
+        assert_eq!(
+            decide(parent, true).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let response = decide(child, true).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            status,
+            expected,
+            "{mode}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let events: Vec<serde_json::Value> = sqlx::query_scalar("SELECT payload FROM events WHERE thread_id = $1 AND event_type = 'ParentWakeRequested'")
+            .bind(child).fetch_all(&pool).await.unwrap();
+        if expected == StatusCode::OK {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["decision"], true);
+            assert_eq!(events[0]["actor"]["source_thread_id"], child.to_string());
+        } else {
+            assert!(events.is_empty());
+        }
+    }
+    engine.pool().close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn create_draft_route_saves_the_draft_under_its_token_caller() {
     use axum::body::{to_bytes, Body};
     use axum::http::{Request, StatusCode};

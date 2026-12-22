@@ -1216,7 +1216,7 @@ pub(crate) impl LucidosEngine {
                     result_action,
                     path,
                     sha_short,
-                    app_lint_note(path, content).unwrap_or_default(),
+                    app_lint_note(path, content, Some(&data_dir)).unwrap_or_default(),
                     knowhow_size_note(&data_dir, path),
                     fit,
                     self.handshake_approval_note(&full_path)

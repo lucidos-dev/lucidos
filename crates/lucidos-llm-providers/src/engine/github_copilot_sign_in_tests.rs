@@ -345,8 +345,16 @@ async fn account_without_copilot_seat_fails_cleanly_and_stays_signed_out() {
     match status.sign_in {
         SignInState::Failed { error, .. } => {
             assert!(
-                error.contains("no active Copilot subscription"),
-                "unexpected error: {error}"
+                error.contains("@octocat"),
+                "expected @login in error: {error}"
+            );
+            assert!(
+                error.contains("403 Forbidden"),
+                "expected HTTP status in error: {error}"
+            );
+            assert!(
+                error.contains("no copilot subscription"),
+                "expected GitHub message in error: {error}"
             );
         }
         other => panic!("expected Failed, got {other:?}"),

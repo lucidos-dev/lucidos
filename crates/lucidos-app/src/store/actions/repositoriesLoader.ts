@@ -1,6 +1,6 @@
 import { repositories } from '../store';
 import type { Repository } from '../store';
-import { setLoadingIfFresh, toFailed } from '../types';
+import { setLoadingIfFresh, failedIfFresh } from '../types';
 import { sharedSliceLoader, type SliceOf } from '../bootstrapSliceLoads';
 import { API, json as apiJson, retryTransient } from '../../api/client';
 
@@ -17,7 +17,7 @@ export async function refreshRepositories(): Promise<void> {
 export const repositoriesSlice: SliceOf<'repositories'> = {
   begin: () => setLoadingIfFresh(repositories),
   apply: (data) => { repositories.value = { status: 'loaded', data }; },
-  fail: (e) => { repositories.value = toFailed(e); },
+  fail: (e) => { repositories.value = failedIfFresh(repositories.value, e); },
 };
 
 const repositoriesLoader = sharedSliceLoader(

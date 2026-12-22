@@ -20,6 +20,10 @@ pub const COMPACTOR_DEFAULTS: &[CompactorDefault] = &[
         effort: "low",
     },
     CompactorDefault {
+        model: "claude-sonnet-5-6",
+        effort: "low",
+    },
+    CompactorDefault {
         model: "claude-sonnet-5-5",
         effort: "low",
     },

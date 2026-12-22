@@ -23,7 +23,7 @@ pub(crate) impl LucidosEngine {
     ) -> Result<String, BoxError> {
         let action = args["action"].as_str().map(str::trim).unwrap_or("");
         match action {
-            "list" => self.widgets_list(),
+            "list" => self.widgets_list().await,
             "size" => self.widgets_card_size(args, thread_id).await,
             "fit" => {
                 let app_id = app_id(args)?;
@@ -60,8 +60,8 @@ pub(crate) impl LucidosEngine {
         }
     }
 
-    fn widgets_list(&self) -> Result<String, BoxError> {
-        let widgets = self.app_manager.list_reusable_widgets()?;
+    async fn widgets_list(&self) -> Result<String, BoxError> {
+        let widgets = self.app_manager.list_reusable_widgets_async().await?;
         if widgets.is_empty() {
             return Ok("No reusable widgets.".to_string());
         }

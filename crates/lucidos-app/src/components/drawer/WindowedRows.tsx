@@ -4,6 +4,7 @@ import { effect, signal, type ReadonlySignal } from '@preact/signals';
 import { planRowWindow, RowHeights, needsNewSpan, renderSpanFor, segmentsKey, type RowSegment, type Span } from './rowWindow';
 import { getRemPx } from '../../utils/dom';
 import { FLIP_GAP_END_ATTR } from '../../hooks/useFlipAnimation';
+import { flushContextChipWidths } from './ContextChip';
 
 const heights = new RowHeights();
 
@@ -339,6 +340,8 @@ export function WindowedRows({ name, ids, layoutKeys, renderRow }: {
             resize.unobserve(el);
             observed.current.delete(el);
         }
+        // INVARIANT: Section and reveal geometry must see fitted chips in this commit.
+        flushContextChipWidths();
         if (!controller.frozen && list.clientHeight > 0) {
             const top = body.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
             sectionTops.set(name, top);

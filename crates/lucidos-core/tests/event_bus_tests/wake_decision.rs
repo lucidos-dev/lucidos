@@ -27,7 +27,12 @@ async fn each_decision_projects_onto_the_child_and_a_new_turn_starts_undecided()
 
     emit(&bus, child_id, ThreadEvent::ParentWakeNotRequested).await;
     assert_eq!(parent_wake_requested(&pool, child_id).await, Some(false));
-    emit(&bus, child_id, ThreadEvent::ParentWakeRequested).await;
+    emit(
+        &bus,
+        child_id,
+        ThreadEvent::ParentWakeRequested { decision: false },
+    )
+    .await;
     assert_eq!(parent_wake_requested(&pool, child_id).await, Some(true));
 
     emit(&bus, child_id, ThreadEvent::ParentWakeNotRequested).await;

@@ -271,6 +271,7 @@ pub const CLIENT_BUNDLE_DIRS: &[&str] = &[
 pub const CLIENT_BUNDLE_FILES: &[&str] = &[
     "crates/lucidos-app/index.html",
     "crates/lucidos-app/vite.config.ts",
+    "crates/lucidos-app/atomic-dist.mjs",
     "crates/lucidos-app/package.json",
     "package.json",
     "package-lock.json",

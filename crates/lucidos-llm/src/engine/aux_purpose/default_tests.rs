@@ -93,7 +93,7 @@ async fn the_default_follows_the_configured_providers() {
     let luna = "gpt-6-luna";
     let sol = "gpt-6.2-sol";
     let hydrogen = "gemini-4-hydrogen";
-    let sonnet = "claude-sonnet-5-5";
+    let sonnet = "claude-sonnet-5-6";
     type Row<'a> = (
         &'a [ProviderKind],
         Served,

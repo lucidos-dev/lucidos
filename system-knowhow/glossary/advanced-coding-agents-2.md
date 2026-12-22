@@ -65,7 +65,7 @@ The model and effort a coding-agent thread runs on when nobody picked one. The o
 
 | Coding agent | Shipped default | Preferences |
 |---|---|---|
-| Claude Code | Opus 5.5 at medium | `model_claude_code`, `reasoning_claude_code` |
+| Claude Code | Opus 5.6 at medium | `model_claude_code`, `reasoning_claude_code` |
 | Codex | GPT-6.2 Sol at medium | `model_codex`, `reasoning_codex` |
 | Pi | Gemini 4 Neon at medium | `model_pi`, `reasoning_pi` |
 | Copilot | Copilot Fusion at Standard | `model_copilot`, `reasoning_copilot` |

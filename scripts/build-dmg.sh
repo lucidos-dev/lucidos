@@ -2579,7 +2579,7 @@ begin_step build "Compiling engine + gateway + app, fetching PostgreSQL $PG_VERS
 # sibling `lucidos` binary (find_lucidos_cli_dir), so a build that omits it breaks
 # every coding-agent thread in the packaged app on its first tool call.
 step "Building gateway + engine + cli (release)"
-stage_runtime_build_binaries "$REPO_ROOT" lucidos-engine-bin lucidos-gateway lucidos-cli \
+stage_runtime_build_binaries "$REPO_ROOT" lucidos-engine-bin lucidos-gateway lucidos-cli lucidos-wire-codegen \
     || die "gateway + engine + cli build failed"
 ENGINE_BIN="$REPO_ROOT/target/release/lucidos-engine"
 GATEWAY_BIN="$REPO_ROOT/target/release/lucidos-gateway"

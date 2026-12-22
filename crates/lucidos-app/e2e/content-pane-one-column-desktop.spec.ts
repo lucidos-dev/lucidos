@@ -1,5 +1,5 @@
 import { test, expect, type Page } from './fixtures';
-import { addTriggerCard, apiRequest, assertHealthy, navigateToApp, openSettingsView, waitForEventStream } from './helpers';
+import { addTriggerCard, apiRequest, assertHealthy, navigateToApp, openSettingsView, patchBootstrap, waitForEventStream } from './helpers';
 
 test.use({ serviceWorkers: 'block', viewport: { width: 2560, height: 900 } });
 
@@ -51,18 +51,12 @@ const PLUGIN = {
 };
 
 test('every content-pane view shares the Apps column', async ({ page }) => {
-  await page.route('**/api/v1/plugins/catalog', (route) => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({
-      marketplaces: [{ id: 'mkt-e2e', name: 'E2E Marketplace', source: PLUGIN.source }],
-      plugins: [PLUGIN],
-      errors: [],
-      scanned_at: null,
-      scanning: false,
-      scan_error: null,
-    }),
-  }));
+  const catalog = {
+    marketplaces: [{ id: 'mkt-e2e', name: 'E2E Marketplace', source: PLUGIN.source }],
+    plugins: [PLUGIN], errors: [], scanned_at: null, scanning: false, scan_error: null,
+  };
+  await page.route('**/api/v1/plugins/catalog', route => route.fulfill({ json: catalog }));
+  await patchBootstrap(page, () => ({ plugin_catalog: { data: catalog } }));
   await assertHealthy(page);
   await navigateToApp(page);
   await waitForEventStream(page);

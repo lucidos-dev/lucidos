@@ -694,6 +694,8 @@ async fn finish_child(pool: &sqlx::PgPool, child: Uuid) {
 
 fn child_completed(child_thread_id: Uuid) -> ThreadEvent {
     ThreadEvent::ChildThreadCompleted {
+        never_started: false,
+        child_terminal_event_id: None,
         child_thread_id,
         child_thread_title: None,
         status: ChildCompletionStatus::Success,
@@ -706,6 +708,7 @@ fn child_completed(child_thread_id: Uuid) -> ThreadEvent {
 
 fn child_report_filed(child_thread_id: Uuid) -> ThreadEvent {
     ThreadEvent::ChildReportFiled {
+        never_started: false,
         child_thread_id,
         child_thread_title: None,
         status: ChildCompletionStatus::Success,

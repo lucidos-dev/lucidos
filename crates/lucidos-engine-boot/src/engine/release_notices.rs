@@ -163,10 +163,9 @@ fn ungranted_trigger_ids(trigger_configs: &RwLock<HashMap<String, TriggerConfig>
         .unwrap_or_default()
 }
 
-/// INVARIANT: Whether a fire of one of `trigger_ids` has a coding-agent thread below it
-/// in the callback tree. The spawn gate also traces top spawns, but that walk
-/// reads every origin event, too slow for each page load. A trigger whose only
-/// coding agents are top spawns hears from the gate's refusal notification.
+/// INVARIANT: Whether a fire of one of `trigger_ids` is or has a coding-agent thread.
+/// This follows callback links only. The spawn gate notifies triggers whose coding
+/// agents are top spawns without callback links.
 async fn any_started_a_coding_agent(
     pool: &PgPool,
     trigger_ids: &[String],
@@ -176,15 +175,16 @@ async fn any_started_a_coding_agent(
     }
     sqlx::query_scalar(
         "WITH RECURSIVE tree AS ( \
-           SELECT thread_id FROM thread_summaries WHERE trigger_id = ANY($1) \
+           SELECT s.thread_id, s.is_coding_agent FROM thread_summaries s \
+           WHERE s.trigger_id = ANY($1) \
+             AND (s.is_coding_agent OR EXISTS ( \
+               SELECT 1 FROM thread_summaries c WHERE c.parent_thread_id = s.thread_id \
+             )) \
            UNION \
-           SELECT c.thread_id FROM thread_summaries c \
+           SELECT c.thread_id, c.is_coding_agent FROM thread_summaries c \
              JOIN tree t ON c.parent_thread_id = t.thread_id \
          ) \
-         SELECT EXISTS ( \
-           SELECT 1 FROM tree JOIN thread_summaries s USING (thread_id) \
-           WHERE s.is_coding_agent \
-         )",
+         SELECT EXISTS (SELECT 1 FROM tree WHERE is_coding_agent)",
     )
     .bind(trigger_ids)
     .fetch_one(pool)
@@ -1529,6 +1529,51 @@ mod tests {
         let chat = add_thread_in_tree(&pool, Some(fire), None, false).await;
         add_thread_in_tree(&pool, Some(chat), None, true).await;
         assert!(ungranted_fact(&pool, &[("nightly", false)]).await);
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn trigger_coding_agents_preserve_owed_notices_and_resolved_history() {
+        let (pool, db_name) = setup_test_db().await;
+        let fire = add_thread_in_tree(&pool, None, Some("nested"), false).await;
+        let chat = add_thread_in_tree(&pool, Some(fire), None, false).await;
+        add_thread_in_tree(&pool, Some(chat), None, true).await;
+        add_thread_in_tree(&pool, None, Some("root-agent"), true).await;
+        add_thread_in_tree(&pool, None, Some("no-agent"), false).await;
+
+        let child_count: i32 = sqlx::query_scalar(
+            "SELECT total_children_count FROM thread_summaries WHERE thread_id = $1",
+        )
+        .bind(fire)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(child_count, 0);
+
+        let running = v("2.0.0");
+        let mut grant = notice("grant", "1.0.0");
+        grant.only_when = Some(NoticeCondition::HasUngrantedCodingAgentTrigger);
+        grant.action = Some("Review trigger grants.".into());
+        let notices = [notice("earlier", "1.0.0"), grant, notice("later", "2.0.0")];
+        for (grants, expected) in [
+            (&[("nested", false)][..], true),
+            (&[("root-agent", false)][..], true),
+            (&[("nested", true), ("no-agent", false)][..], false),
+        ] {
+            let actual = facts(&pool, grants, GuardExposure::default()).await;
+            let expected = NoticeFacts {
+                has_ungranted_coding_agent_trigger: expected,
+                ..actual.clone()
+            };
+            assert_eq!(actual, expected, "{grants:?}");
+            for cursor in [None, Some("earlier"), Some("later")] {
+                assert_eq!(
+                    view(&notices, &running, &actual, cursor),
+                    view(&notices, &running, &expected, cursor),
+                    "{grants:?}, {cursor:?}"
+                );
+            }
+        }
         teardown_test_db(&db_name).await;
     }
 

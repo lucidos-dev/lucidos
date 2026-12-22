@@ -1,5 +1,8 @@
 use super::*;
-use lucidos_diagnostic_log::{line, private, writer::Record};
+use lucidos_diagnostic_log::{
+    line, private,
+    writer::{rotated_name, Record, FILE_NAME, LEGACY_ROTATED_FILE_NAME},
+};
 
 const TEST_BUILD: &str = "test-build";
 
@@ -12,14 +15,18 @@ fn record(ts: &str, text: &str) -> Record {
         line: Some(line!("failure {}", private(text))),
     }
 }
+fn fixture_now() -> DateTime<Utc> {
+    "2026-11-16T12:00:00Z".parse().unwrap()
+}
 fn roots() -> (tempfile::TempDir, Sources) {
     let dir = tempfile::tempdir().unwrap();
-    let sources = Sources::new(
+    let mut sources = Sources::new(
         &dir.path().join("workspace"),
         &dir.path().join("gateway"),
         Some(dir.path().join("client")),
         TEST_BUILD,
     );
+    sources.clock = fixture_now;
     (dir, sources)
 }
 fn write(sources: &Sources, source: Source, name: &str, records: &[Record]) {
@@ -105,7 +112,12 @@ fn rotation_legacy_invalid_and_offset_timestamps_are_explicit() {
     let (_dir, sources) = roots();
     let mut legacy = record("2026-11-16T01:00:00+01:00", "unused");
     legacy.line = None;
-    write(&sources, Source::Engine, ROTATED_FILE_NAME, &[legacy]);
+    write(
+        &sources,
+        Source::Engine,
+        LEGACY_ROTATED_FILE_NAME,
+        &[legacy],
+    );
     write(
         &sources,
         Source::Engine,
@@ -394,4 +406,107 @@ fn note_masking_failure_explains_each_snapshot_outcome() {
         .note_masking_failure()
         .user_message
         .contains("masked note"));
+}
+
+const FILLER_LINES: usize = 160;
+
+fn raw_record(ts: DateTime<Utc>, msg: String) -> Record {
+    Record {
+        ts: ts.to_rfc3339(),
+        pid: 4,
+        label: "Test".into(),
+        msg,
+        line: None,
+    }
+}
+
+/// About 16 MB of records, one second apart, ending with `last_text`. Raw
+/// messages, because a structured line bounds its values.
+fn busy_segment(from: DateTime<Utc>, last_text: &str) -> Vec<Record> {
+    let padding = "f".repeat(100 * 1024);
+    let mut records: Vec<Record> = (0..FILLER_LINES)
+        .map(|i| {
+            let ts = from + chrono::Duration::seconds(i as i64);
+            raw_record(ts, format!("filler {i} {padding}"))
+        })
+        .collect();
+    let end = from + chrono::Duration::seconds(FILLER_LINES as i64);
+    records.push(raw_record(end, last_text.into()));
+    records
+}
+
+fn span_of(records: &[Record]) -> (DateTime<Utc>, DateTime<Utc>) {
+    let ts = |r: &Record| r.ts.parse::<DateTime<Utc>>().unwrap();
+    (ts(&records[0]), ts(records.last().unwrap()))
+}
+
+#[test]
+fn a_bundle_scans_the_newest_history_within_its_budget_and_names_what_it_skipped() {
+    let (_dir, sources) = roots();
+    let hour = |h: i64| fixture_now() - chrono::Duration::hours(h);
+    let oldest = busy_segment(hour(6), "crash outside the budget");
+    let middle = busy_segment(hour(4), "middle end");
+    let active = busy_segment(hour(2), "crash at the end");
+    let (first, last) = span_of(&oldest);
+    write(
+        &sources,
+        Source::Engine,
+        &rotated_name(1, first, last),
+        &oldest,
+    );
+    let (first, middle_last) = span_of(&middle);
+    write(
+        &sources,
+        Source::Engine,
+        &rotated_name(2, first, middle_last),
+        &middle,
+    );
+    write(&sources, Source::Engine, FILE_NAME, &active);
+
+    let full_bytes = build(&sources, None, Destination::Owner, MAX_COMPRESSED_BYTES).unwrap();
+    let full = unpack(&full_bytes);
+    let engine = &full.manifest.sources[&Source::Engine];
+    assert_eq!(engine.scan_covered_from, Some(last));
+    assert_eq!(engine.missing, None);
+    let messages = |bundle: &Bundle| -> Vec<String> {
+        bundle
+            .timeline
+            .iter()
+            .map(|line| line.message.clone())
+            .collect()
+    };
+    let all = messages(&full);
+    assert!(!all.iter().any(|m| m.contains("crash outside the budget")));
+    assert!(all.iter().any(|m| m.contains("middle end")));
+    let held: usize = full.timeline.iter().map(|line| line.message.len()).sum();
+    assert!(held as u64 <= SCAN_BUDGET_BYTES, "{held}");
+
+    let cap = full_bytes.len() / 4;
+    let capped = unpack(&build(&sources, None, Destination::Owner, cap).unwrap());
+    assert!(capped.manifest.trimmed_lines > 0);
+    assert!(capped
+        .timeline
+        .last()
+        .unwrap()
+        .message
+        .contains("crash at the end"));
+}
+
+#[test]
+fn the_newest_records_buffer_drops_the_oldest_first() {
+    let mut newest = NewestRecords::default();
+    let line = |text: &str| TimelineLine {
+        ts: String::new(),
+        source: Source::Engine,
+        pid: 1,
+        message: text.into(),
+    };
+    let ts = fixture_now();
+    newest.push((ts, 2, 0), line("newer segment"), 30);
+    newest.push((ts, 1, 0), line("older segment, line 0"), 30);
+    newest.push((ts, 1, 1), line("older segment, line 1"), 30);
+    let kept: Vec<&str> = newest.kept.values().map(|l| l.message.as_str()).collect();
+    assert_eq!(kept, ["newer segment"]);
+    assert_eq!(newest.dropped, 2);
+    assert!(newest.bytes <= 30);
 }

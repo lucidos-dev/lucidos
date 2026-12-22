@@ -1,13 +1,44 @@
 use chrono::Utc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, Weak},
+};
 use uuid::Uuid;
 
 use super::{turn_ended_as_redirect_sql, BusEvent, EmittedEvent, EventBus, ParentCallback};
+use crate::core::store::thread_stop::{NOT_TAKEN_SQL, UNSETTLED_INPUT_SQL};
 use crate::engine::continuation_reason::ENGINE_RESTART_INTERRUPT_REASON;
 use crate::engine::thread_events::{
-    CancelCause, ChildCompletionStatus, EventMeta, EventWaitCancelCause, ProviderError,
-    ThreadEvent, UnproposedReason, WakeMode,
+    CancelCause, ChildCompletionStatus, EventMeta, EventWaitCancelCause, IntegratedBranch,
+    ProviderError, SessionEndReason, ThreadEvent, UnproposedReason, WakeMode,
 };
 use crate::engine::thread_lifecycle::{ArchiveState, ChangeStateKind, ThreadStatus};
+
+mod queued;
+pub use queued::QueuedParentSettlement;
+
+type FanInLockMap = Mutex<HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>>;
+
+#[derive(Clone, Default)]
+pub(super) struct FanInLocks(Arc<FanInLockMap>);
+
+impl FanInLocks {
+    async fn lock(&self, parent: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            locks.retain(|_, lock| lock.strong_count() != 0);
+            locks
+                .get(&parent)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(parent, Arc::downgrade(&lock));
+                    lock
+                })
+        };
+        lock.lock_owned().await
+    }
+}
 
 #[derive(sqlx::FromRow)]
 struct ChildRow {
@@ -18,6 +49,7 @@ struct ChildRow {
     parent_callback_pending: bool,
     is_stopped_child: bool,
     holds_live_wait: bool,
+    awaits_child_report: bool,
     status: ThreadStatus,
     coding_agent_change_state: ChangeStateKind,
     coding_agent_integrated: bool,
@@ -45,6 +77,7 @@ fn child_row_sql() -> String {
         "SELECT c.parent_thread_id, c.is_coding_agent, c.title, \
             c.first_message, c.parent_callback_pending, c.is_stopped_child, \
             c.live_event_wait_count > 0 AS holds_live_wait, c.status, \
+            {} AS awaits_child_report, \
             c.coding_agent_change_state, c.coding_agent_integrated, c.parent_wake_requested, c.wake_mode, \
             c.keep_alive_turn, \
             COALESCE(c.coding_agent_unproposed_reason = $4, FALSE) AS hardening_hold, \
@@ -54,8 +87,63 @@ fn child_row_sql() -> String {
      FROM thread_summaries c \
      LEFT JOIN thread_summaries p ON p.thread_id = c.parent_thread_id \
      WHERE c.thread_id = $1",
+        integrated_awaits_child_report_sql("c"),
         crate::engine::handoff_sql::unprompted_handoff_sql("c.thread_id"),
         batch_still_working_sql("c", "$2", "$3")
+    )
+}
+
+/// SQL for "wait delivery `d` on the parent carried completion card `m`, or
+/// the child terminal `m` reports". Boot replay gives such a card to the wait.
+pub fn wait_delivered_report_sql(d: &str, m: &str) -> String {
+    format!(
+        "{d}.thread_id = {m}.thread_id AND {d}.event_type = 'EventWaitDelivered' \
+          AND {d}.payload->>'event_id' IN ({m}.id::text, {m}.payload->>'child_terminal_event_id')"
+    )
+}
+
+fn undelivered_report_sql() -> String {
+    let floor = lucidos_store::core::restore_boundary::restore_floor_sql!();
+    format!(
+        "m.sequence > {floor} \
+         AND NOT EXISTS (SELECT 1 FROM events r WHERE r.thread_id = m.thread_id \
+           AND r.event_type IN ('ResponseGenerated', 'ResponseFailed', 'ResponseCanceled', 'ResponseAborted') \
+           AND r.payload->>'request_event_id' = m.id::text) \
+         AND NOT EXISTS (SELECT 1 FROM events d \
+           JOIN events i ON i.thread_id = d.thread_id AND i.event_type = 'PromptInjected' \
+             AND i.payload->>'delivered_event_id' = d.id::text \
+           JOIN events r ON r.thread_id = i.thread_id AND r.sequence > i.sequence \
+             AND ((r.event_type = 'CodingAgentInputRead' AND r.payload->>'input_event_id' = i.id::text) \
+               OR (r.event_type = 'QueuedMessageRemoved' AND r.payload->>'removed_message_id' = i.id::text) \
+               OR (r.event_type IN ('ResponseGenerated', 'ResponseFailed', 'ResponseCanceled', 'ResponseAborted') \
+                   AND r.payload->>'request_event_id' = i.id::text)) \
+           WHERE {delivered} AND d.sequence > {floor})",
+        delivered = wait_delivered_report_sql("d", "m"),
+    )
+}
+
+/// INVARIANT: The callback can be owed on either side of the card's commit.
+/// Before the commit the descendant still owes delivery. Afterward the card
+/// itself is an unread input until the integrated thread receives it.
+pub fn integrated_awaits_child_report_sql(thread: &str) -> String {
+    let no_wake = WakeMode::NoWake.as_str();
+    let awaited = crate::core::store::awaits_children_sql(
+        thread,
+        &format!("{thread}.thread_id"),
+        &format!("'{no_wake}'"),
+    );
+    format!(
+        "({thread}.coding_agent_integrated AND ({awaited} \
+          OR EXISTS (SELECT 1 FROM thread_summaries d \
+                     WHERE d.parent_thread_id = {thread}.thread_id \
+                       AND d.wake_mode IS DISTINCT FROM '{no_wake}' \
+                       AND d.parent_callback_pending AND NOT d.is_stopped_child \
+                       AND d.archive_state = '{inbox}' AND d.successor_thread_id IS NULL) \
+          OR EXISTS (SELECT 1 FROM events m \
+                     WHERE m.thread_id = {thread}.thread_id AND m.event_type = 'ChildThreadCompleted' \
+                       AND {undelivered} AND {UNSETTLED_INPUT_SQL} AND {NOT_TAKEN_SQL})))",
+        inbox = ArchiveState::Inbox.as_str(),
+        undelivered = undelivered_report_sql(),
     )
 }
 
@@ -64,22 +152,56 @@ fn child_row_sql() -> String {
 /// `active_thread_statuses` to `statuses_param` and the batch mode's name to
 /// `mode_param`. The fan-in and the turn-end gate both read it, so the read
 /// decision's forecast matches the delivery. An unprompted handoff holds the
-/// batch open. A handoff that waits for input does not. A queued sibling also
-/// holds the batch open until its thread exists.
+/// batch open. A handoff that waits for input does not. Count a queued sibling
+/// until its thread exists and an idle sibling until its callback settles.
+/// Two already-projected terminals then cannot both decide they are last.
 pub fn batch_still_working_sql(child: &str, statuses_param: &str, mode_param: &str) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM thread_summaries s \
                    WHERE s.parent_thread_id = {child}.parent_thread_id \
                      AND s.thread_id <> {child}.thread_id AND s.wake_mode = {mode_param} \
-                     AND {}) \
+                     AND ({} OR (s.status = {idle} AND s.archive_state = '{inbox}' \
+                                 AND s.parent_callback_pending AND NOT s.is_stopped_child \
+                                 AND s.successor_thread_id IS NULL))) \
           OR EXISTS (SELECT 1 FROM thread_queue q \
-                      WHERE q.thread_id IS DISTINCT FROM {child}.thread_id \
+                      WHERE q.thread_id <> {child}.thread_id \
                         AND q.request->>'parent_thread_id' = {child}.parent_thread_id::text \
                         AND q.request->>'wake_mode' = {mode_param} \
-                        AND (q.thread_id IS NULL \
-                             OR NOT EXISTS (SELECT 1 FROM thread_summaries s2 \
-                                            WHERE s2.thread_id = q.thread_id))))",
-        crate::engine::pending_handoff::child_still_working_sql("s", statuses_param)
+                        AND NOT EXISTS (SELECT 1 FROM thread_summaries s2 \
+                                        WHERE s2.thread_id = q.thread_id)))",
+        crate::engine::pending_handoff::child_still_working_sql("s", statuses_param),
+        idle = ThreadStatus::Idle.sql_literal(),
+        inbox = ArchiveState::Inbox.as_str()
+    )
+}
+
+pub fn explicit_decision_report_sql(child: &str, before: &str) -> String {
+    let starts = super::quoted_list(
+        super::TURN_START_EVENT_TYPES
+            .iter()
+            .chain(super::PROCESS_TURN_START_EVENT_TYPES)
+            .copied(),
+    );
+    format!(
+        "({child}.coding_agent_integrated AND {child}.wake_mode IN ('{wake}', '{batch}') \
+          AND COALESCE((SELECT w.event_type = 'ParentWakeRequested' \
+                         AND w.payload->>'decision' = 'true' \
+                         AND w.payload->'actor'->>'kind' = 'api' \
+                         AND w.payload->'actor'->>'mode' = 'agent' \
+                         AND w.payload->'actor'->>'source_thread_id' = {child}.thread_id::text \
+                        FROM events w WHERE w.thread_id = {child}.thread_id \
+                         AND w.event_type IN ('ParentWakeRequested', 'ParentWakeNotRequested') \
+                         AND w.sequence < {before} AND w.sequence > GREATEST({floor}, \
+                             (SELECT MAX(e.sequence) FROM events e WHERE e.thread_id = w.thread_id \
+                              AND e.sequence < {before} AND e.event_type IN ({starts}) AND {started}), \
+                             (SELECT MAX(r.sequence) FROM events r WHERE r.thread_id = {child}.parent_thread_id \
+                              AND r.sequence < {before} AND r.event_type IN ('ChildThreadCompleted','ChildReportFiled') \
+                              AND r.payload->>'child_thread_id' = w.thread_id::text)) \
+                        ORDER BY w.sequence DESC LIMIT 1), FALSE))",
+        wake = WakeMode::Wake.as_str(),
+        batch = WakeMode::WakeWhenAllDone.as_str(),
+        floor = lucidos_store::core::restore_boundary::restore_floor_sql!(),
+        started = super::STARTED_INPUT_SQL,
     )
 }
 
@@ -234,6 +356,7 @@ struct ChildCompletion {
     summary: String,
     terminal_event_id: Option<Uuid>,
     delivery: Delivery,
+    integrated_branch: Option<IntegratedBranch>,
 }
 
 /// INVARIANT: What a wake changed on the parent's row, so a caller that then fails to
@@ -318,6 +441,15 @@ impl EventBus {
         if let ThreadEvent::EventWaitCanceled { cause, .. } = event {
             self.announce_when_last_wait_ends(child_thread_id, *cause)
                 .await;
+            return;
+        }
+        if matches!(
+            event,
+            ThreadEvent::ChildThreadDetached { .. }
+                | ThreadEvent::QueuedMessageRemoved { .. }
+                | ThreadEvent::ChildReportTaken { .. }
+        ) {
+            self.settle_idle_integrated_ancestors(child_thread_id).await;
             return;
         }
 
@@ -408,13 +540,39 @@ impl EventBus {
             return;
         }
 
-        let Some(row) = self.load_child_row(child_thread_id).await else {
+        let Some(parent_id) = self.callback_parent(child_thread_id).await else {
             return;
         };
-        if row.keep_alive_turn || row.successor_still_owed {
-            return;
+        let lock = self.fan_in_locks.lock(parent_id).await;
+        if let Some(row) = self.load_child_row(child_thread_id).await {
+            if row.parent_thread_id == Some(parent_id)
+                && !row.keep_alive_turn
+                && !row.successor_still_owed
+            {
+                self.report_child_terminal(
+                    child_thread_id,
+                    terminal_event_id,
+                    event,
+                    cut_without_resume,
+                    row,
+                )
+                .await;
+            }
         }
+        drop(lock);
+        self.settle_idle_integrated_ancestors(parent_id).await;
+    }
+
+    async fn report_child_terminal(
+        &self,
+        child_thread_id: Uuid,
+        terminal_event_id: Option<Uuid>,
+        event: &ThreadEvent,
+        cut_without_resume: bool,
+        row: ChildRow,
+    ) {
         let wake_mode = row.wake_mode();
+        let held_work = row.holds_unproposed_work();
         let ChildRow {
             parent_thread_id: Some(parent_id),
             is_coding_agent,
@@ -423,6 +581,7 @@ impl EventBus {
             parent_callback_pending,
             is_stopped_child,
             holds_live_wait,
+            awaits_child_report,
             parent_is_coding_agent,
             parent_wake_requested,
             batch_still_working,
@@ -455,19 +614,27 @@ impl EventBus {
             return;
         }
 
-        if holds_live_wait
-            && matches!(
+        let clean_yield = matches!(event,
+            ThreadEvent::CodingAgentIdled { reason, .. }
+                if reason.as_deref() != Some(ENGINE_RESTART_INTERRUPT_REASON))
+            || matches!(
                 event,
-                ThreadEvent::CodingAgentIdled { .. }
-                    | ThreadEvent::ResponseGenerated { .. }
-                    | ThreadEvent::SessionEnded { .. }
-            )
-        {
-            crate::log_legacy!(
-                "[FanOut] Child {} ended a turn holding an event wait: no card until the \
-                 turn the wait wakes ends",
-                child_thread_id
+                ThreadEvent::ResponseGenerated { .. }
+                    | ThreadEvent::SessionEnded {
+                        reason: SessionEndReason::LegacyNonTerminal
+                    }
             );
+        let decision = if clean_yield && coding_agent_integrated && !holds_live_wait {
+            match (terminal_event_id, event) {
+                (Some(idle_id), ThreadEvent::CodingAgentIdled { .. }) => {
+                    self.decision_report_at_idle(child_thread_id, idle_id).await
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if clean_yield && (holds_live_wait || (awaits_child_report && !decision)) {
             return;
         }
 
@@ -497,41 +664,8 @@ impl EventBus {
             return;
         }
 
-        // INVARIANT: Coding-agent sessions can terminate without ever emitting CodingAgentIdled or
-        // SessionEnded — e.g. the user cancels and the session sits archived,
-        // leaving only ResponseCanceled (or a terminal-cause ResponseAborted
-        // from a SafetyNet / ProcessKilled crash) as the signal. The
-        // `parent_callback_pending` guard collapses multiple terminal events
-        // for the same child to a single decrement. ResponseFailed sits in
-        // the gated set too: a failing coding-agent turn typically emits ResponseFailed
-        // immediately followed by CodingAgentIdled, and ResponseFailed's
-        // `should_callback` branch clears the pending marker, so the follow-up
-        // Idled early-returns via the dedup guard and never decrements. Add
-        // ResponseFailed here so the decrement happens on the ResponseFailed
-        // itself; otherwise the parent's count leaks by 1 per failed turn
-        // and the parent pulses as "waiting for children" forever. A switch
-        // abort, which promises a resume, already early-returned via
-        // `is_terminal`.
-        let should_decrement = if is_coding_agent {
-            matches!(event, ThreadEvent::CodingAgentIdled { .. })
-                || (parent_callback_pending
-                    && matches!(
-                        event,
-                        ThreadEvent::SessionEnded { .. }
-                            | ThreadEvent::ResponseCanceled { .. }
-                            | ThreadEvent::ResponseAborted { .. }
-                            | ThreadEvent::ResponseFailed { .. }
-                    ))
-        } else {
-            matches!(
-                event,
-                ThreadEvent::ResponseGenerated { .. }
-                    | ThreadEvent::ResponseFailed { .. }
-                    | ThreadEvent::ResponseCanceled { .. }
-                    | ThreadEvent::ResponseAborted { .. }
-                    | ThreadEvent::SessionEnded { .. }
-            )
-        };
+        // A coding agent can fail or be canceled without ever writing an idle.
+        // If it does write one after reporting, the pending guard above swallows it.
         let should_callback = matches!(
             (is_coding_agent, event),
             (true, ThreadEvent::CodingAgentIdled { .. })
@@ -544,17 +678,10 @@ impl EventBus {
                 && parent_callback_pending
                 && matches!(event, ThreadEvent::SessionEnded { .. }));
 
-        let clear_callback_for_terminal_abort = should_decrement
-            && is_coding_agent
-            && matches!(event, ThreadEvent::ResponseAborted { .. });
-
-        if clear_callback_for_terminal_abort {
-            self.clear_pending_parent_callback(child_thread_id).await;
-        }
-
         if !should_callback {
-            if should_decrement
-                && matches!(event, ThreadEvent::ResponseAborted { .. })
+            let cardless_abort = matches!(event, ThreadEvent::ResponseAborted { .. });
+            if cardless_abort
+                && (parent_callback_pending || !is_coding_agent)
                 && wake_mode == Some(WakeMode::WakeWhenAllDone)
                 && !batch_still_working
             {
@@ -568,10 +695,17 @@ impl EventBus {
                         summary: BATCH_ABORT_SUMMARY.to_string(),
                         terminal_event_id,
                         delivery: Delivery::Wake,
+                        integrated_branch: None,
                     },
                     None,
                 )
                 .await;
+            } else if parent_callback_pending
+                && (cardless_abort || matches!(event, ThreadEvent::SessionEnded { .. }))
+            {
+                // No turn will come back to spend this callback. Clear it so
+                // a waiting integrated ancestor can settle its own report.
+                self.clear_pending_parent_callback(child_thread_id).await;
             }
             return;
         }
@@ -580,7 +714,25 @@ impl EventBus {
 
         let last_response = self.last_response_text(child_thread_id).await;
 
+        let integrated_branch = match (terminal_event_id, event) {
+            (
+                Some(idle_id),
+                ThreadEvent::CodingAgentIdled {
+                    has_changes: true,
+                    reason,
+                    ..
+                },
+            ) if coding_agent_integrated
+                && !decision
+                && reason.as_deref() != Some(ENGINE_RESTART_INTERRUPT_REASON) =>
+            {
+                self.reported_integrated_branch(child_thread_id, idle_id)
+                    .await
+            }
+            _ => None,
+        };
         let reports_integrated_hardening_hold = coding_agent_integrated
+            && integrated_branch.is_none()
             && hardening_hold
             && matches!(event, ThreadEvent::CodingAgentIdled { .. });
         let reports_ordinary_hardening_hold = !coding_agent_integrated
@@ -600,9 +752,24 @@ impl EventBus {
                 INTERRUPTED_SUMMARY.to_string(),
                 SUCCESS_SUMMARY_CAP,
             ),
+            ThreadEvent::CodingAgentIdled { .. } if decision => (
+                ChildCompletionStatus::Success,
+                last_response.clone().unwrap_or_default(),
+                SUCCESS_SUMMARY_CAP,
+            ),
             ThreadEvent::CodingAgentIdled { .. } if reports_integrated_hardening_hold => (
                 ChildCompletionStatus::Failure,
                 integrated_hardening_hold_summary(last_response.as_deref()),
+                SUCCESS_SUMMARY_CAP,
+            ),
+            ThreadEvent::CodingAgentIdled {
+                has_changes: true, ..
+            } if coding_agent_integrated && held_work && integrated_branch.is_none() => (
+                ChildCompletionStatus::Failure,
+                format!(
+                    "This turn did not hand up an eligible checked commit.\n\n{}",
+                    last_response.as_deref().unwrap_or_default()
+                ),
                 SUCCESS_SUMMARY_CAP,
             ),
             ThreadEvent::CodingAgentIdled {
@@ -675,13 +842,18 @@ impl EventBus {
                 status,
                 summary: cap_summary(summary, cap),
                 terminal_event_id,
-                delivery: if reports_integrated_hardening_hold {
+                integrated_branch,
+                delivery: if decision || reports_integrated_hardening_hold {
                     Delivery::Wake
                 } else {
                     Delivery::for_report(
                         status,
                         wake_mode,
-                        parent_wake_requested,
+                        if coding_agent_integrated && wake_mode.is_some() {
+                            None
+                        } else {
+                            parent_wake_requested
+                        },
                         batch_still_working,
                     )
                 },
@@ -689,6 +861,38 @@ impl EventBus {
             repeat_head,
         )
         .await;
+    }
+
+    async fn decision_report_at_idle(&self, thread_id: Uuid, idle_id: Uuid) -> bool {
+        let decision = explicit_decision_report_sql("c", "t.sequence");
+        sqlx::query_scalar(&format!(
+            "SELECT {decision} FROM thread_summaries c JOIN events t ON t.thread_id = c.thread_id \
+             WHERE c.thread_id = $1 AND t.id = $2"
+        ))
+        .bind(thread_id)
+        .bind(idle_id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or_else(|error| {
+            crate::log_legacy!(
+                "[FanOut] Could not read parent decision report for {thread_id}: {error}"
+            );
+            false
+        })
+    }
+
+    async fn callback_parent(&self, thread_id: Uuid) -> Option<Uuid> {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT parent_thread_id FROM thread_summaries WHERE thread_id = $1",
+        )
+        .bind(thread_id)
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap_or_else(|error| {
+            crate::log_legacy!("[FanOut] Cannot find the owner of {thread_id}'s report: {error}");
+            None
+        })
+        .flatten()
     }
 
     async fn load_child_row(&self, child_thread_id: Uuid) -> Option<ChildRow> {
@@ -750,7 +954,10 @@ impl EventBus {
         cause: EventWaitCancelCause,
     ) {
         if cause.leaves_thread_open() {
-            self.send_held_card(child_thread_id, true).await;
+            self.send_held_card(child_thread_id, true, false).await;
+        }
+        if let Some(parent) = self.callback_parent(child_thread_id).await {
+            self.settle_idle_integrated_ancestors(parent).await;
         }
     }
 
@@ -764,15 +971,54 @@ impl EventBus {
     }
 
     pub async fn send_held_card_after_proposal(&self, child_thread_id: Uuid) {
-        self.send_held_card(child_thread_id, false).await;
+        if let Some(parent) = self.send_held_card(child_thread_id, false, false).await {
+            self.settle_idle_integrated_ancestors(parent).await;
+        }
     }
 
-    async fn send_held_card(&self, child_thread_id: Uuid, defer_unproposed_work: bool) {
-        let Some(row) = self.load_child_row(child_thread_id).await else {
-            return;
-        };
-        if defer_unproposed_work && row.holds_unproposed_work() {
-            return;
+    /// INVARIANT: Visit every ancestor, not only those a card climbs through. An
+    /// awaited descendant holds every ancestor's report back, so when it
+    /// settles, an idle integrated slice above a quiet independent child owes
+    /// its report too.
+    async fn settle_idle_integrated_ancestors(&self, thread_id: Uuid) {
+        let mut visited = HashSet::new();
+        let mut next = Some(thread_id);
+        while let Some(id) = next.filter(|id| visited.insert(*id)) {
+            self.send_held_card(id, false, true).await;
+            next = self.callback_parent(id).await;
+        }
+    }
+
+    async fn send_held_card(
+        &self,
+        child_thread_id: Uuid,
+        defer_unproposed_work: bool,
+        integrated_only: bool,
+    ) -> Option<Uuid> {
+        let owner = self.callback_parent(child_thread_id).await?;
+        let _lock = self.fan_in_locks.lock(owner).await;
+        let row = self.load_child_row(child_thread_id).await?;
+        if row.parent_thread_id != Some(owner)
+            || row.keep_alive_turn
+            || row.successor_still_owed
+            || !row.parent_callback_pending
+            || row.is_stopped_child
+            || row.holds_live_wait
+            || row.status != ThreadStatus::Idle
+            || self.auto_resume_holds.is_held(child_thread_id)
+            || (defer_unproposed_work && row.holds_unproposed_work())
+            || (integrated_only && !row.coding_agent_integrated)
+        {
+            return None;
+        }
+        if row.coding_agent_integrated {
+            let (id, event, _) = self.latest_fan_in_event(child_thread_id).await?;
+            if !matches!(event, ThreadEvent::CodingAgentIdled { .. }) {
+                return None;
+            }
+            self.report_child_terminal(child_thread_id, Some(id), &event, false, row)
+                .await;
+            return Some(owner);
         }
         let delivery = Delivery::for_owed_card(row.wake_mode());
         let ChildRow {
@@ -780,55 +1026,34 @@ impl EventBus {
             is_coding_agent,
             title,
             first_message: first_msg,
-            parent_callback_pending: true,
-            is_stopped_child: false,
-            holds_live_wait: false,
-            status,
             coding_agent_change_state,
             parent_is_coding_agent,
-            coding_agent_integrated,
             hardening_hold,
             ..
         } = row
         else {
-            return;
+            return None;
         };
-        if status != ThreadStatus::Idle {
-            return;
-        }
         crate::log_legacy!(
-            "[FanOut] Child {}'s last event wait ended without waking it: sending its \
-             parent {} the card it held back",
+            "[FanOut] Child {}'s wait ended without waking it: reporting to {}",
             child_thread_id,
             parent_id
         );
         let last_response = self.last_response_text(child_thread_id).await;
         let has_changes = !(is_coding_agent && coding_agent_change_state == ChangeStateKind::None);
-        let reports_integrated_hardening_hold =
-            is_coding_agent && coding_agent_integrated && hardening_hold;
-        let reports_ordinary_hardening_hold =
-            is_coding_agent && !coding_agent_integrated && hardening_hold && has_changes;
-        let (completion_status, summary, delivery) = if reports_integrated_hardening_hold {
-            (
-                ChildCompletionStatus::Failure,
-                integrated_hardening_hold_summary(last_response.as_deref()),
-                Delivery::Wake,
-            )
-        } else if !has_changes {
+        let (completion_status, summary) = if !has_changes {
             (
                 ChildCompletionStatus::NoChanges,
                 last_response.unwrap_or_default(),
-                delivery,
             )
         } else {
             (
                 ChildCompletionStatus::Success,
-                if reports_ordinary_hardening_hold {
+                if is_coding_agent && hardening_hold {
                     prefix_ordinary_hardening_hold(last_response.as_deref())
                 } else {
                     last_response.unwrap_or_default()
                 },
-                delivery,
             )
         };
         self.deliver_child_completion(
@@ -841,10 +1066,55 @@ impl EventBus {
                 summary: cap_summary(summary, SUCCESS_SUMMARY_CAP),
                 terminal_event_id: None,
                 delivery,
+                integrated_branch: None,
             },
             None,
         )
         .await;
+        Some(parent_id)
+    }
+
+    async fn latest_fan_in_event(
+        &self,
+        thread_id: Uuid,
+    ) -> Option<(
+        Uuid,
+        ThreadEvent,
+        Option<crate::engine::thread_events::MessageOrigin>,
+    )> {
+        // ResponseGenerated can project Idle before the coding agent records
+        // its proposal verdict. Only CodingAgentIdled closes that clean turn.
+        let boundaries = super::quoted_list(
+            super::turn_boundary_event_types()
+                .chain(super::PROCESS_TURN_START_EVENT_TYPES.iter().copied())
+                .chain(["CodingAgentIdled", "SessionEnded"]),
+        );
+        let sql = format!(
+            "SELECT e.id, e.event_type, e.payload FROM events e WHERE e.thread_id = $1 \
+             AND e.event_type IN ({boundaries}) AND {started_input} AND e.sequence > {floor} \
+             AND NOT (e.event_type = 'SessionEnded' AND e.payload->>'reason' = 'stale_resume') \
+             ORDER BY e.sequence DESC LIMIT 1",
+            started_input = super::STARTED_INPUT_SQL,
+            floor = lucidos_store::core::restore_boundary::restore_floor_sql!(),
+        );
+        let (id, kind, payload): (Uuid, String, serde_json::Value) = sqlx::query_as(&sql)
+            .bind(thread_id)
+            .fetch_optional(&self.pool)
+            .await
+            .unwrap_or_else(|error| {
+                crate::log_legacy!(
+                    "[FanOut] Cannot read the latest turn event of {thread_id}: {error}"
+                );
+                None
+            })?;
+        let actor = EventMeta::from_payload(&payload).actor;
+        match ThreadEvent::from_stored(&kind, payload) {
+            Ok(event) => Some((id, event, actor)),
+            Err(error) => {
+                crate::log_legacy!("[FanOut] Cannot decode event {id} of {thread_id}: {error}");
+                None
+            }
+        }
     }
 
     async fn announce_stopped_child(&self, parent_id: Uuid, child_thread_id: Uuid, label: String) {
@@ -863,9 +1133,17 @@ impl EventBus {
     }
 
     pub async fn settle_child(&self, child_thread_id: Uuid, settled_by: ChildSettle) {
+        let Some(parent) = self.callback_parent(child_thread_id).await else {
+            return;
+        };
+        let lock = self.fan_in_locks.lock(parent).await;
         if let Some(card) = self.owed_child_card(child_thread_id, settled_by).await {
-            self.deliver_owed_child_card(card).await;
+            if card.0.parent_id == parent {
+                self.deliver_settlement(card).await;
+            }
         }
+        drop(lock);
+        self.settle_idle_integrated_ancestors(parent).await;
     }
 
     pub async fn owed_child_card(
@@ -900,10 +1178,19 @@ impl EventBus {
             summary: settled_by.summary().to_string(),
             terminal_event_id: None,
             delivery,
+            integrated_branch: None,
         }))
     }
 
     pub async fn deliver_owed_child_card(&self, card: OwedChildCard) {
+        let parent = card.0.parent_id;
+        let lock = self.fan_in_locks.lock(parent).await;
+        self.deliver_settlement(card).await;
+        drop(lock);
+        self.settle_idle_integrated_ancestors(parent).await;
+    }
+
+    async fn deliver_settlement(&self, card: OwedChildCard) {
         crate::log_legacy!(
             "[FanOut] Child {} settled by the user: sending its parent {} the canceled card",
             card.0.child_thread_id,
@@ -947,6 +1234,7 @@ impl EventBus {
                 summary,
                 terminal_event_id: None,
                 delivery: Delivery::for_report(status, wake_mode, None, false),
+                integrated_branch: None,
             },
             None,
         )
@@ -963,14 +1251,13 @@ impl EventBus {
             summary,
             terminal_event_id,
             delivery,
+            integrated_branch,
         } = card;
         let (pending_change_ids, sub_thread_pending_changes, changes_read) =
             self.reported_changes(child_thread_id, status).await;
-        let integrated_branch = self
-            .reported_integrated_branch(child_thread_id, status)
-            .await;
         let filed_event = || ThreadEvent::ChildReportFiled {
             child_thread_id,
+            never_started: false,
             child_thread_title: Some(label.clone()),
             status,
             summary: summary.clone(),
@@ -993,12 +1280,9 @@ impl EventBus {
         };
         let held_parent = repeat.is_none()
             && delivery == Delivery::Wake
-            && if parent_is_coding_agent == Some(true) {
-                !crate::core::store::thread_hold::may_start_turn(&self.pool, parent_id).await
-            } else {
-                crate::core::store::thread_stop::thread_is_stopped(&self.pool, parent_id).await
-                    || crate::core::store::thread_hold::thread_is_held(&self.pool, parent_id).await
-            };
+            && self
+                .parent_holds_wake(parent_id, parent_is_coding_agent)
+                .await;
         if let Some(report) =
             repeat.or_else(|| (delivery == Delivery::File || held_parent).then(filed_event))
         {
@@ -1022,6 +1306,8 @@ impl EventBus {
         // fan-in is engine orchestration, not user/agent actor.
         let typed_event = ThreadEvent::ChildThreadCompleted {
             child_thread_id,
+            never_started: false,
+            child_terminal_event_id: terminal_event_id,
             child_thread_title: Some(label),
             status,
             summary,
@@ -1129,6 +1415,19 @@ impl EventBus {
         }
     }
 
+    async fn parent_holds_wake(
+        &self,
+        parent_id: Uuid,
+        parent_is_coding_agent: Option<bool>,
+    ) -> bool {
+        if parent_is_coding_agent == Some(true) {
+            !crate::core::store::thread_hold::may_start_turn(&self.pool, parent_id).await
+        } else {
+            crate::core::store::thread_stop::thread_is_stopped(&self.pool, parent_id).await
+                || crate::core::store::thread_hold::thread_is_held(&self.pool, parent_id).await
+        }
+    }
+
     async fn file_child_report(&self, parent_id: Uuid, child_thread_id: Uuid, event: ThreadEvent) {
         crate::log_legacy!(
             "[FanOut] Child {}'s report does not wake its parent {}: filing it",
@@ -1154,7 +1453,7 @@ impl EventBus {
         report: &ThreadEvent,
     ) -> bool {
         sqlx::query_scalar::<_, bool>(
-            "SELECT payload = $3 AND COALESCE($3->>'summary' = ( \
+            "SELECT payload - 'child_terminal_event_id' = $3 AND COALESCE($3->>'summary' = ( \
                  SELECT CASE WHEN event_type = 'ResponseGenerated' THEN payload->>'text' END \
                    FROM events WHERE aggregate = 'thread' AND aggregate_id = $2 \
                     AND event_type IN ('ResponseGenerated', 'CodingAgentIdled') \
@@ -1183,12 +1482,16 @@ impl EventBus {
     async fn reported_integrated_branch(
         &self,
         child_thread_id: Uuid,
-        status: ChildCompletionStatus,
-    ) -> Option<crate::engine::thread_events::IntegratedBranch> {
-        if status != ChildCompletionStatus::Success {
-            return None;
-        }
-        crate::core::store::integrated::handed_up_branch(&self.pool, child_thread_id).await
+        idle_id: Uuid,
+    ) -> Option<IntegratedBranch> {
+        crate::core::store::integrated::handed_up_branch(&self.pool, child_thread_id, idle_id)
+            .await
+            .unwrap_or_else(|error| {
+                crate::log_legacy!(
+                    "[FanOut] Could not read hand-up for {child_thread_id} at {idle_id}: {error}"
+                );
+                None
+            })
     }
 
     async fn reported_changes(
@@ -1462,37 +1765,54 @@ impl EventBus {
                 return 0;
             }
         };
-        // INVARIANT: A later completion on the same parent is itself a
-        // non-excluded event, so only each parent's newest one can qualify.
-        let rows: Vec<(Uuid, String, Option<String>, bool)> = match sqlx::query_as(
-            "SELECT e.id, e.aggregate_id, e.payload->>'child_thread_id', p.is_coding_agent \
+        // Ordinary parents recover their newest card only if no turn began
+        // after it. An integrated slice can have yielded after several cards
+        // landed; replay the inputs it is still waiting to receive.
+        let sql = format!(
+            "SELECT m.id, p.thread_id AS parent_id, m.payload->>'child_thread_id' AS child_id, \
+                    p.is_coding_agent, m.payload->>'child_terminal_event_id' AS terminal_id \
              FROM ( \
-               SELECT DISTINCT ON (aggregate_id) id, aggregate_id, sequence, payload \
+               SELECT id, thread_id, aggregate_id, sequence, payload, \
+                      row_number() OVER (PARTITION BY aggregate_id ORDER BY sequence DESC) AS rank \
                FROM events \
                WHERE aggregate = 'thread' \
                  AND event_type = 'ChildThreadCompleted' AND sequence > $4 \
-               ORDER BY aggregate_id, sequence DESC \
-             ) e \
-             JOIN thread_summaries p ON p.thread_id = e.aggregate_id::uuid \
+             ) m \
+             JOIN thread_summaries p ON p.thread_id = m.aggregate_id::uuid \
              LEFT JOIN thread_summaries c \
-               ON c.thread_id::text = e.payload->>'child_thread_id' \
+               ON c.thread_id::text = m.payload->>'child_thread_id' \
              WHERE p.state IS DISTINCT FROM 'discarded' \
                AND c.wake_mode IS DISTINCT FROM $3 \
-               AND NOT EXISTS ( \
+               AND NOT EXISTS (SELECT 1 FROM events d WHERE {delivered} AND d.sequence > $4) \
+               AND ((m.rank = 1 AND NOT EXISTS ( \
                  SELECT 1 FROM events later \
                  WHERE later.aggregate = 'thread' \
-                   AND later.aggregate_id = e.aggregate_id \
-                   AND later.sequence > e.sequence \
+                   AND later.aggregate_id = m.aggregate_id \
+                   AND later.sequence > m.sequence \
                    AND later.event_type <> ALL($1) \
                    AND later.event_type <> ALL($2) \
-               )",
-        )
-        .bind(crate::engine::thread_events::ThreadEvent::PARENT_NOTE_EVENT_TYPES)
-        .bind(crate::engine::thread_events::ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES)
-        .bind(WakeMode::NoWake.as_str())
-        .bind(floor)
-        .fetch_all(&self.pool)
-        .await
+               )) OR (p.coding_agent_integrated AND p.parent_callback_pending \
+                     AND NOT p.is_stopped_child AND p.successor_thread_id IS NULL \
+                     AND {undelivered} AND {UNSETTLED_INPUT_SQL} AND {NOT_TAKEN_SQL})) \
+             ORDER BY m.sequence",
+            undelivered = undelivered_report_sql(),
+            delivered = wait_delivered_report_sql("d", "m"),
+        );
+        #[derive(sqlx::FromRow)]
+        struct ReplayRow {
+            id: Uuid,
+            parent_id: Uuid,
+            child_id: Option<String>,
+            is_coding_agent: bool,
+            terminal_id: Option<String>,
+        }
+        let rows: Vec<ReplayRow> = match sqlx::query_as(&sql)
+            .bind(crate::engine::thread_events::ThreadEvent::PARENT_NOTE_EVENT_TYPES)
+            .bind(crate::engine::thread_events::ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES)
+            .bind(WakeMode::NoWake.as_str())
+            .bind(floor)
+            .fetch_all(&self.pool)
+            .await
         {
             Ok(rows) => rows,
             Err(e) => {
@@ -1506,18 +1826,16 @@ impl EventBus {
         };
 
         let mut refired = 0usize;
-        for (event_id, parent_str, child_str, parent_is_coding_agent) in rows {
-            let (Ok(parent_id), Some(Ok(child_id))) = (
-                parent_str.parse::<Uuid>(),
-                child_str.as_deref().map(str::parse::<Uuid>),
-            ) else {
-                crate::log_legacy!(
-                    "[FanOut] Skipping unprocessed ChildThreadCompleted {} — \
-                     malformed parent ({:?}) or child ({:?}) id",
-                    event_id,
-                    parent_str,
-                    child_str
-                );
+        for ReplayRow {
+            id: event_id,
+            parent_id,
+            child_id,
+            is_coding_agent: parent_is_coding_agent,
+            terminal_id,
+        } in rows
+        {
+            let Some(Ok(child_id)) = child_id.as_deref().map(str::parse::<Uuid>) else {
+                crate::log_legacy!("[FanOut] Skipping unprocessed completion {event_id} with malformed child ID {child_id:?}");
                 continue;
             };
             crate::log_legacy!(
@@ -1531,7 +1849,7 @@ impl EventBus {
                 parent_id,
                 child_id,
                 event_id,
-                None,
+                terminal_id.and_then(|id| id.parse().ok()),
                 parent_is_coding_agent,
             ) {
                 self.roll_back_parent_wake(parent_id, wake.as_ref()).await;
@@ -1545,7 +1863,48 @@ impl EventBus {
                 refired
             );
         }
+        self.recover_pending_reports().await;
         refired
+    }
+
+    async fn recover_pending_reports(&self) {
+        // The process can stop after a descendant projects a terminal, or
+        // after it settles but before the now-unblocked slice reports. Recover
+        // bottom-up. New cards from this sweep already dispatch normally.
+        // An idle child with a pending callback holds its batch open, so
+        // every such child reports here, whatever its parent.
+        let pending: Vec<(Uuid, bool)> = match sqlx::query_as(&format!(
+            "SELECT c.thread_id, c.coding_agent_integrated FROM thread_summaries c \
+             JOIN thread_summaries p ON p.thread_id = c.parent_thread_id \
+             WHERE (c.coding_agent_integrated OR p.coding_agent_integrated \
+                    OR (c.status = {idle} AND c.successor_thread_id IS NULL)) \
+               AND c.parent_callback_pending AND NOT c.is_stopped_child \
+               AND c.archive_state = $1 AND c.status <> ALL($2) \
+             ORDER BY c.depth DESC",
+            idle = ThreadStatus::Idle.sql_literal(),
+        ))
+        .bind(ArchiveState::Inbox.as_str())
+        .bind(crate::core::store::active_thread_statuses())
+        .fetch_all(&self.pool)
+        .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                crate::log_legacy!("[FanOut] Cannot recover pending child reports: {error}");
+                return;
+            }
+        };
+        for (thread_id, integrated) in pending {
+            let Some((id, event, actor)) = self.latest_fan_in_event(thread_id).await else {
+                continue;
+            };
+            if integrated && matches!(event, ThreadEvent::CodingAgentIdled { .. }) {
+                self.settle_idle_integrated_ancestors(thread_id).await;
+            } else {
+                self.notify_parent_if_child(thread_id, Some(id), &event, actor.as_ref())
+                    .await;
+            }
+        }
     }
 
     fn send_parent_callback(

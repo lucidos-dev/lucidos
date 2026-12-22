@@ -44,9 +44,9 @@ const LOCAL_MODEL: ModelInfo = {
 
 const OPUS_55: ModelInfo = {
   ...LOCAL_MODEL,
-  id: 'claude-opus-5-6',
-  label: 'Opus 5.6',
-  routes: [{ provider: 'vertex', id: 'claude-opus-5-6', reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }],
+  id: 'claude-opus-5-5',
+  label: 'Opus 5.5',
+  routes: [{ provider: 'vertex', id: 'claude-opus-5-5', reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }],
   default_effort: 'medium',
   source: 'builtin',
 };
@@ -63,12 +63,12 @@ describe('Trigger model and its tier', () => {
   });
 
   it('setTriggerModelSelection writes trigger_model and leaves the chat model alone', async () => {
-    await setTriggerModelSelection({ model: 'claude-opus-5-6', reasoningEffort: 'high' });
+    await setTriggerModelSelection({ model: 'claude-opus-5-5', reasoningEffort: 'high' });
 
-    expect(currentTriggerModel()).toBe('claude-opus-5-6');
+    expect(currentTriggerModel()).toBe('claude-opus-5-5');
     expect(currentModel.value).toBe(DEFAULT_CHAT_MODEL);
-    expect(setPreferenceMock).toHaveBeenCalledWith('trigger_model', 'claude-opus-5-6', undefined);
-    expect(setPreferenceMock).toHaveBeenCalledWith('chat_reasoning_efforts', 'claude-opus-5-6=high', undefined);
+    expect(setPreferenceMock).toHaveBeenCalledWith('trigger_model', 'claude-opus-5-5', undefined);
+    expect(setPreferenceMock).toHaveBeenCalledWith('chat_reasoning_efforts', 'claude-opus-5-5=high', undefined);
     expect(setPreferenceMock).not.toHaveBeenCalledWith('chat_model', expect.anything(), expect.anything());
   });
 });
@@ -132,12 +132,12 @@ describe('A model with no stored tier runs at its default effort', () => {
   });
 
   it('reads the default effort from the registry row', () => {
-    expect(accountChatEffort('claude-opus-5-6')).toBe('medium');
+    expect(accountChatEffort('claude-opus-5-5')).toBe('medium');
   });
 
   it('a stored tier wins, for that model only', () => {
-    preferences.value = { status: 'loaded', data: { chat_reasoning_efforts: 'claude-opus-5-6=xhigh' } };
-    expect(accountChatEffort('claude-opus-5-6')).toBe('xhigh');
+    preferences.value = { status: 'loaded', data: { chat_reasoning_efforts: 'claude-opus-5-5=xhigh' } };
+    expect(accountChatEffort('claude-opus-5-5')).toBe('xhigh');
     expect(accountChatEffort('muse-glimmer:30b-mlx')).toBeNull();
   });
 
@@ -154,7 +154,7 @@ describe('A model with no stored tier runs at its default effort', () => {
 describe('The chat model selection is written whole', () => {
   beforeEach(() => {
     setPreferenceMock.mockClear();
-    preferences.value = { status: 'loaded', data: { chat_reasoning_efforts: 'claude-opus-5-6=low' } };
+    preferences.value = { status: 'loaded', data: { chat_reasoning_efforts: 'claude-opus-5-5=low' } };
     chatModels.value = { status: 'loaded', data: [OPUS_55, LOCAL_MODEL] };
     currentModel.value = DEFAULT_CHAT_MODEL;
   });
@@ -164,9 +164,9 @@ describe('The chat model selection is written whole', () => {
 
     expect(currentModel.value).toBe('muse-glimmer:30b-mlx');
     expect(setPreferenceMock).toHaveBeenCalledWith(
-      'chat_reasoning_efforts', 'claude-opus-5-6=low, muse-glimmer:30b-mlx=high', undefined,
+      'chat_reasoning_efforts', 'claude-opus-5-5=low, muse-glimmer:30b-mlx=high', undefined,
     );
-    expect(accountChatEffort('claude-opus-5-6')).toBe('low');
+    expect(accountChatEffort('claude-opus-5-5')).toBe('low');
   });
 
   it('refuses to write the list before preferences load, keeping the stored tiers', async () => {
@@ -182,15 +182,15 @@ describe('The chat model selection is written whole', () => {
   it('the Default row removes that model\'s stored tier alone', async () => {
     preferences.value = {
       status: 'loaded',
-      data: { chat_reasoning_efforts: 'claude-opus-5-6=low, muse-glimmer:30b-mlx=high' },
+      data: { chat_reasoning_efforts: 'claude-opus-5-5=low, muse-glimmer:30b-mlx=high' },
     };
 
-    await setChatModelSelection({ model: 'claude-opus-5-6', reasoningEffort: null });
+    await setChatModelSelection({ model: 'claude-opus-5-5', reasoningEffort: null });
 
     expect(setPreferenceMock).toHaveBeenCalledWith(
       'chat_reasoning_efforts', 'muse-glimmer:30b-mlx=high', undefined,
     );
-    expect(accountChatEffort('claude-opus-5-6')).toBe('medium');
+    expect(accountChatEffort('claude-opus-5-5')).toBe('medium');
   });
 
   it('stores nothing for a model with no tiers', async () => {
@@ -204,12 +204,12 @@ describe('The chat model selection is written whole', () => {
   it('the registry arriving supplies the default effort', async () => {
     chatModels.value = { status: 'not-loaded' };
     preferences.value = { status: 'loaded', data: {} };
-    expect(accountChatEffort('claude-opus-5-6')).toBeNull();
+    expect(accountChatEffort('claude-opus-5-5')).toBeNull();
 
     listModelsMock.mockResolvedValueOnce({ models: [OPUS_55] });
     await loadChatModels();
 
-    expect(accountChatEffort('claude-opus-5-6')).toBe('medium');
+    expect(accountChatEffort('claude-opus-5-5')).toBe('medium');
     expect(setPreferenceMock).not.toHaveBeenCalled();
   });
 });

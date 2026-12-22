@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useState } from 'preact/hooks';
 import type { ComponentChildren } from 'preact';
 import {
   isPairingSecret,
@@ -10,7 +10,6 @@ import {
 } from '../../utils/pairingCodeSeed';
 import { pairingCodeFromText } from '../../utils/pairingCodeText';
 import { suggestDeviceLabelHere } from '../../utils/deviceLabel';
-import { pairDesktopWindow, redeemPairingCode } from '../../api/client/pairing';
 import {
   cameraIsAvailable,
   clipboardAbilities,
@@ -21,11 +20,19 @@ import {
   thisDeviceIsMobile,
 } from '../../utils/platform';
 import { useDelayedFlag } from '../../hooks/useDelayedLoading';
-import { dismissBootSplash, handOverBootOwnership } from '../../utils/bootSplash';
+import { handOverBootOwnership } from '../../utils/bootSplash';
 import { lazyComponent } from '../../utils/lazyComponent';
+import type { SessionApprovalKey } from '../../store/approvalKey';
+import { useUncoverOnPaint } from './useUncoverOnPaint';
+
+const loadPairing = () => import('../../api/client/pairing');
 
 const PairingScanner = lazyComponent<{ onCode: (code: string) => void }>(
   () => import('./PairingScanner'),
+);
+
+const PairingApprovalSetup = lazyComponent<{ approvalKey: SessionApprovalKey; onPaired: () => void }>(
+  () => import('./PairingApprovalSetup').then((m) => m.PairingApprovalSetup),
 );
 
 const SESSION_URL = '/~/api/v1/auth/session';
@@ -36,14 +43,15 @@ interface SessionBody {
   paired: boolean;
 }
 
-function useUncoverOnPaint(painting: boolean) {
-  useEffect(() => {
-    if (painting) dismissBootSplash();
-  }, [painting]);
-}
+const reloadPage = () => window.location.reload();
 
-export function PairingGate({ children }: { children: ComponentChildren }) {
+export function PairingGate({ children, reload = reloadPage }: { children: ComponentChildren; reload?: () => void }) {
   const [state, setState] = useState<SessionState>('checking');
+  const onPaired = useCallback(() => {
+    releasePairingLaunch();
+    setState('paired');
+    reload();
+  }, [reload]);
 
   useEffect(() => {
     let live = true;
@@ -68,12 +76,7 @@ export function PairingGate({ children }: { children: ComponentChildren }) {
   }, [state]);
 
   if (state === 'checking') return null;
-  if (state === 'unpaired') {
-    return <DesktopPairing onPaired={() => {
-      releasePairingLaunch();
-      setState('paired');
-    }} />;
-  }
+  if (state === 'unpaired') return <DesktopPairing onPaired={onPaired} />;
   return <>{children}</>;
 }
 
@@ -107,11 +110,11 @@ function DesktopPairing({ onPaired }: { onPaired: () => void }) {
   useEffect(() => {
     if (auto !== 'running') return;
     let live = true;
-    pairDesktopWindow(() => live && setAuto('waiting'))
+    loadPairing()
+      .then((pairing) => pairing.pairDesktopWindow(() => live && setAuto('waiting')))
       .then(() => {
         if (!live) return;
         onPaired();
-        window.location.reload();
       })
       .catch((e: unknown) => {
         if (!live) return;
@@ -315,7 +318,8 @@ function PairingForm({ onPaired, notice }: { onPaired: () => void; notice?: stri
   const [canScan] = useState(() => thisDeviceIsMobile() && cameraIsAvailable());
   const [scanning, setScanning] = useState(false);
   const [autoPair, setAutoPair] = useState<'running' | 'done'>(scanned ? 'running' : 'done');
-  const showAutoPair = useDelayedFlag(autoPair === 'running');
+  const [approvalKey, setApprovalKey] = useState<SessionApprovalKey | null>(null);
+  const showAutoPair = useDelayedFlag(autoPair === 'running' && !approvalKey);
   useUncoverOnPaint(autoPair === 'done' || showAutoPair);
 
   const paste = async () => {
@@ -340,9 +344,10 @@ function PairingForm({ onPaired, notice }: { onPaired: () => void; notice?: stri
     setBusy(true);
     setError(null);
     try {
-      await redeemPairingCode(value, label.trim() || undefined, () => setAwaitingOwner(true));
-      onPaired();
-      window.location.reload();
+      const { redeemPairingCode } = await loadPairing();
+      const redeemed = await redeemPairingCode(value, label.trim() || undefined, () => setAwaitingOwner(true));
+      if (redeemed.kind === 'approval-setup') setApprovalKey(redeemed.key);
+      else onPaired();
       return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : 'That code was not accepted.');
@@ -385,6 +390,7 @@ function PairingForm({ onPaired, notice }: { onPaired: () => void; notice?: stri
     }
   }, []);
 
+  if (approvalKey) return <PairingApprovalSetup approvalKey={approvalKey} onPaired={onPaired} />;
   if (awaitingOwner) return <AwaitingOwnerScreen />;
 
   if (autoPair === 'running') {

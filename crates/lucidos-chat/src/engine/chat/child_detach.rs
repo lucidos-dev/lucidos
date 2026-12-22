@@ -1,6 +1,6 @@
 use uuid::Uuid;
 
-use crate::engine::event_bus::{BusEvent, EventBus};
+use crate::engine::event_bus::{BusEvent, EventBus, IntegratedChildMoveRefused};
 pub(crate) use crate::engine::ports::chat::{ChildDetachError, DetachAck, DetachCaller};
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
 
@@ -77,7 +77,12 @@ pub(crate) impl crate::engine::LucidosEngine {
             meta,
         }))
         .await
-        .map_err(|e| ChildDetachError::Internal(e.to_string()))?;
+        .map_err(
+            |error| match error.downcast::<IntegratedChildMoveRefused>() {
+                Ok(refusal) => ChildDetachError::Integrated(*refusal),
+                Err(error) => ChildDetachError::Internal(error.to_string()),
+            },
+        )?;
         if emitted.is_none() {
             return Err(ChildDetachError::NotAChild(target));
         }

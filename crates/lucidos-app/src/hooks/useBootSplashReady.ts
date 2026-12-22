@@ -37,8 +37,8 @@ export function bootSplashShouldRelease(
   databaseIsReachable: boolean,
   notificationLanded = false,
 ): boolean {
-  if (isWorkspaceReady(connection, threads)) return true;
-  return connection === 'connected' && (!databaseIsReachable || notificationLanded);
+  return notificationLanded || isWorkspaceReady(connection, threads)
+    || (connection === 'connected' && !databaseIsReachable);
 }
 
 export function delayedBootStatus(connection: ConnectionStatus, isDirect: boolean): string {
@@ -74,32 +74,36 @@ export function useBootSplashReady(): void {
     let dismissArmed = false;
     let revealTimer: ReturnType<typeof setTimeout> | undefined;
 
-    function finish() {
+    function stopTimers() {
       clearTimeout(cap);
+      clearTimeout(revealTimer);
       stopStatus();
-      dismissBootSplash();
     }
 
-    const cap = window.setTimeout(finish, BOOT_SPLASH_SAFETY_MS);
+    function finish(immediate = false) {
+      dismissArmed = true;
+      stopTimers();
+      dismissBootSplash({ immediate });
+    }
+
+    const cap = window.setTimeout(() => finish(), BOOT_SPLASH_SAFETY_MS);
 
     const stop = effect(() => {
-      if (dismissArmed) return;
-      if (!bootSplashShouldRelease(
-        connectionStatus.value,
-        threadsLoaded.value,
-        databaseReachable.value,
-        bootDeepLinkLanded.value,
+      if (bootDeepLinkLanded.value) {
+        finish(true);
+        return;
+      }
+      if (dismissArmed || !bootSplashShouldRelease(
+        connectionStatus.value, threadsLoaded.value, databaseReachable.value,
       )) return;
       dismissArmed = true;
       const remaining = remainingRevealMs(msSinceLoad(), bootSplashPlaysNoReveal());
       if (remaining === 0) finish();
-      else revealTimer = window.setTimeout(finish, remaining);
+      else revealTimer = window.setTimeout(() => finish(), remaining);
     });
 
     return () => {
-      clearTimeout(cap);
-      if (revealTimer !== undefined) clearTimeout(revealTimer);
-      stopStatus();
+      stopTimers();
       stop();
     };
   }, []);

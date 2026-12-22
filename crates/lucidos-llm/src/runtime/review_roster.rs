@@ -41,23 +41,22 @@ pub enum ReviewScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReviewTier {
-    /// 1 cross-family reviewer targeting `coding_band` 24.
+    /// 1 cross-family reviewer.
     Light,
-    /// 2 cross-family reviewers (excluding the author) targeting `coding_band` 25.
+    /// 2 cross-family reviewers, excluding the author's family where possible.
     Standard,
-    /// All servable families targeting `coding_band` 26.
+    /// All servable families.
     Deep,
 }
 
 impl ReviewTier {
     /// Target `coding_band` from `rung_estimates.json` for this tier.
     ///
-    /// Keeps every family in band parity. Standard and Deep land Claude at 25
-    /// to 26, Codex at 25 to 26, and Pi at 27 rather than Pi's band-30 `high`.
+    /// Preserves the Sol effort progression and keeps Neon Medium in range.
     pub const fn target_coding_band(self) -> i32 {
         match self {
-            Self::Light => 24,
-            Self::Standard => 25,
+            Self::Light => 23,
+            Self::Standard => 24,
             Self::Deep => 26,
         }
     }
@@ -1083,6 +1082,7 @@ mod tests {
             shipped_intelligence_rungs: Vec::new(),
             frontier_intelligence_rungs: Vec::new(),
             default_intelligence_rung: default,
+            automatic_trigger_model: None,
             reference: None,
             long_prompt_share: None,
             intelligence_rungs: rungs
@@ -1106,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_stays_on_medium_band_27_across_all_tiers_instead_of_band_30_high() {
+    fn vertex_pi_stays_on_neon_medium_across_all_tiers() {
         let pi = make_ladder(
             CodingAgent::Pi,
             &[
@@ -1120,43 +1120,45 @@ mod tests {
             assert_eq!(
                 review_rung_for_tier(&pi, tier, |_, _| false),
                 Some(IntelligenceRung::new("gemini-4-neon", "medium")),
-                "tier {tier:?} should keep Pi at band 27 medium"
+                "tier {tier:?} should keep Pi at Neon Medium"
             );
         }
     }
 
     #[test]
-    fn claude_targets_band_24_25_26_and_skips_refused_models() {
+    fn claude_targets_opus_medium_and_fable_medium_and_skips_refusals() {
         let claude = make_ladder(
             CodingAgent::ClaudeCode,
             &[
                 ("claude-sonnet-5-5", "high", true, false),
                 ("claude-opus-5-5", "medium", true, true),
                 ("claude-fable-5-2", "low", true, false),
-                ("claude-opus-5-5", "high", true, false),
-                ("claude-opus-5-5", "xhigh", true, false),
+                ("claude-fable-5-2", "medium", true, false),
+                ("claude-fable-5-2", "high", true, false),
             ],
         );
         assert_eq!(
             review_rung_for_tier(&claude, ReviewTier::Light, |_, _| false),
             Some(IntelligenceRung::new("claude-opus-5-5", "medium"))
         );
-        // With fable refused, Standard advances to opus=high (band 26).
+        assert_eq!(
+            review_rung_for_tier(&claude, ReviewTier::Standard, |_, _| false),
+            Some(IntelligenceRung::new("claude-opus-5-5", "medium"))
+        );
         assert_eq!(
             review_rung_for_tier(&claude, ReviewTier::Standard, |_, m| {
-                m == "claude-fable-5-2"
+                m == "claude-opus-5-5"
             }),
-            Some(IntelligenceRung::new("claude-opus-5-5", "high"))
+            Some(IntelligenceRung::new("claude-fable-5-2", "low"))
         );
-        // Deep targets band 26 directly (opus=high), even if fable=low (25) is servable.
         assert_eq!(
             review_rung_for_tier(&claude, ReviewTier::Deep, |_, _| false),
-            Some(IntelligenceRung::new("claude-opus-5-5", "high"))
+            Some(IntelligenceRung::new("claude-fable-5-2", "medium"))
         );
     }
 
     #[test]
-    fn codex_targets_band_24_25_26_across_tiers() {
+    fn openai_keeps_the_sol_effort_progression_across_tiers() {
         let codex = make_ladder(
             CodingAgent::Codex,
             &[
@@ -1469,7 +1471,7 @@ mod tests {
         assert_eq!(entries[0].effort, "high");
         assert_eq!(entries[1].model, "gpt-6.2-sol");
         assert_eq!(entries[1].effort, "xhigh");
-        // Pi skips claude-opus-5-5=high (band 26) and gpt-6.2-sol=high (band 25)
+        // Pi skips Opus and Sol
         // because Anthropic and OpenAI are already claimed by Claude Code and Codex.
         assert_eq!(entries[2].model, "gemini-4-neon");
         assert_eq!(entries[2].effort, "medium");
@@ -1560,7 +1562,7 @@ mod tests {
         let pi_same_family = make_ladder(
             CodingAgent::Pi,
             &[
-                ("claude-sonnet-5-5", "xhigh", true, false),
+                ("claude-sonnet-5-5", "max", true, false),
                 ("claude-opus-5-5", "high", true, true),
             ],
         );

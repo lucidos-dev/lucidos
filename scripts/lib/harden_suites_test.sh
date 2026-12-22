@@ -246,9 +246,20 @@ git -C "$DRIFT_REPO" -c user.email=t@example.com -c user.name=t commit -q --allo
 cat > "$TMP/codegen-stub" <<'STUB'
 #!/bin/bash
 case "${1:-}" in
-    --fingerprint) if [ -n "${2:-}" ]; then echo "$STUB_BASE_FP"; else echo "$STUB_HEAD_FP"; fi ;;
+    --fingerprint)
+        shift
+        step=""
+        if [ "${1:-}" = "--step" ]; then step=$2; shift 2; fi
+        if [ -n "${1:-}" ]; then echo "$STUB_BASE_FP"; else echo "$STUB_HEAD_FP"; fi ;;
     --cache-dir)
-        if [ -n "${2:-}" ]; then dir=$STUB_BASE_DIR; else dir=$STUB_HEAD_DIR; fi
+        shift
+        step=""
+        if [ "${1:-}" = "--step" ]; then step=$2; shift 2; fi
+        if [ "$step" = "wire" ] && [ -n "${STUB_WIRE_BASE_DIR:-}" ]; then
+            if [ -n "${1:-}" ]; then dir=$STUB_WIRE_BASE_DIR; else dir=$STUB_WIRE_HEAD_DIR; fi
+        else
+            if [ -n "${1:-}" ]; then dir=$STUB_BASE_DIR; else dir=$STUB_HEAD_DIR; fi
+        fi
         [ -d "$dir" ] && echo "$dir" ;;
     "") echo rendered >> "$STUB_LOG" ;;
 esac
@@ -269,6 +280,8 @@ expect_eq "a new fingerprint with the same output is no drift" "" \
     "$(drift_for f1 f2 "$TMP/render-base" "$TMP/render-same")"
 expect_eq "a new fingerprint renders the branch" "rendered" "$(cat "$TMP/render-log")"
 expect_eq "a changed output is drift" "drift" "$(drift_for f1 f2 "$TMP/render-base" "$TMP/render-other")"
+expect_eq "wire-only changed output is drift" "drift" \
+    "$(STUB_WIRE_BASE_DIR="$TMP/render-base" STUB_WIRE_HEAD_DIR="$TMP/render-other" drift_for f1 f2 "$TMP/render-base" "$TMP/render-same")"
 expect_eq "no rendering for the base is drift" "drift" "$(drift_for f1 f2 "$TMP/absent" "$TMP/render-same")"
 expect_eq "shell" "lint-static" "$(select_for scripts/foo.sh)"
 expect_eq "Makefile" "$ALL_SUITES" "$(select_for Makefile)"
@@ -1325,7 +1338,11 @@ chmod +x "$STUB_DIR/lucidos.sh"
 export HS_LUCIDOS_CMD="$STUB_DIR/lucidos.sh"
 cat > "$STUB_DIR/coverage.sh" << 'EOF'
 #!/bin/bash
-cat "$(dirname "$0")/coverage.answer"
+d=$(dirname "$0")
+printf '%s\n' "${2:-}" >> "$d/coverage.calls"
+[ -f "$d/coverage.answer" ] && cat "$d/coverage.answer"
+printf '%s\n' 'probe-private-fixture' >&2
+exit "$(cat "$d/coverage.rc" 2>/dev/null || echo 0)"
 EOF
 chmod +x "$STUB_DIR/coverage.sh"
 export HS_MAIN_CHECK_COVERAGE_CMD="$STUB_DIR/coverage.sh"
@@ -1671,9 +1688,72 @@ expect_eq "the codegen step ran once" "1" "$(grep -c -x 'start codegen-step' "$S
 expect_eq "no lane entry overlaps another, and readers start after codegen" "" "$(lane_overlaps "$STUB_DIR/events")"
 expect_eq "the codegen step leads the lane" "start codegen-step" "$(grep -E '^start (codegen-step|engine)$' "$STUB_DIR/events" | head -1)"
 
+echo "main check coverage fails closed and records the round's decision"
+coverage_state="$REPO/.lucidos/harden-suites"
+coverage_here='{"mode":"here","reason":"verified"}'
+coverage_off='{"mode":"off","reason":"probe-unreadable"}'
+timed_coverage() { hs timings | jq -c '.main_check_coverage'; }
+for bad_answer in '' 'here' '{broken' \
+    '{"mode":"here","reason":"probe-private-fixture"}' \
+    '{"mode":"here","reason":"git-push-refused"}' \
+    '{"mode":"here","reason":"verified","extra":"probe-private-fixture"}' \
+    '{"mode":"off","mode":"here","reason":"verified"}' \
+    "$coverage_here$coverage_here" nonzero missing; do
+    reset_stub
+    probe_cmd="$HS_MAIN_CHECK_COVERAGE_CMD"
+    case "$bad_answer" in
+        nonzero) echo "$coverage_here" > "$STUB_DIR/coverage.answer"; echo 1 > "$STUB_DIR/coverage.rc" ;;
+        missing) probe_cmd="$STUB_DIR/no-python" ;;
+        *) printf '%s\n' "$bad_answer" > "$STUB_DIR/coverage.answer" ;;
+    esac
+    HS_MAIN_CHECK_COVERAGE_CMD="$probe_cmd" hs start > "$TMP/coverage.out" 2>&1
+    expect_eq "unreadable probe still starts ($bad_answer)" 0 "$?"
+    out="$(cat "$TMP/coverage.out")"
+    expect_has "unreadable probe explains the fallback" 'Main check coverage: off (probe-unreadable): full local suites run' "$out"
+    expect_lacks "probe details stay private" 'probe-private-fixture' "$out"
+    expect_has "unreadable probe keeps the full suite selection" 'Suites (normal): lint-static lint-rust engine ts' "$out"
+    expect_eq "timings carry only the fallback decision" "$coverage_off" "$(timed_coverage)"
+done
+
+reset_stub
+printf '%s\n' "$coverage_here" > "$STUB_DIR/coverage.answer"
+: > "$STUB_DIR/coverage.calls"
+printf 'running 1 test\ntest guard_tests::example ... ok\n' > "$STUB_DIR/engine-touched.say"
+hs start --include-suite agents > "$TMP/coverage.out" 2>&1
+expect_eq "verified start accepts an explicit agents request" 0 "$?"
+expect_has "start prints the verified decision" 'Main check coverage: here (verified)' "$(cat "$TMP/coverage.out")"
+expect_eq "start records the reason" verified "$(cat "$coverage_state/main-check-reason" 2>/dev/null)"
+printf '%s\n' '{"mode":"off","reason":"git-push-refused"}' > "$STUB_DIR/coverage.answer"
+out="$(hs wait --budget 20)"
+expect_eq "verdict still selects with the recorded mode" 0 "$?"
+expect_has "verified coverage selects the narrower engine suite" 'engine-touched PASS' "$out"
+expect_has "verified coverage still runs the explicit agents suite" 'agents PASS' "$out"
+expect_eq "timings export the exact start decision" "$coverage_here" "$(timed_coverage)"
+expect_eq "only start calls the probe, in JSON mode" '--json' "$(cat "$STUB_DIR/coverage.calls")"
+rm -f "$coverage_state/main-check-reason"
+out="$(hs verdict)"
+expect_eq "an older covered round still selects using the recorded mode" 0 "$?"
+expect_eq "timings omit coverage for an older round" false "$(hs timings | jq 'has("main_check_coverage")')"
+
+reset_stub
+coverage_delegated='{"mode":"another-host","reason":"landing-another-host"}'
+printf '%s\n' "$coverage_delegated" > "$STUB_DIR/coverage.answer"
+printf 'running 1 test\ntest guard_tests::example ... ok\n' > "$STUB_DIR/engine-touched.say"
+hs start > "$TMP/coverage.out" 2>&1
+expect_eq "delegated coverage still starts" 0 "$?"
+expect_has "delegation prints its reason" 'Main check coverage: another-host (landing-another-host)' "$(cat "$TMP/coverage.out")"
+expect_has "delegation keeps the covered suite selection" 'engine-touched' "$(cat "$coverage_state/suites")"
+expect_eq "timings report delegated coverage" "$coverage_delegated" "$(timed_coverage)"
+
+printf '%s\n' '{"mode":"off","reason":"git-push-refused"}' > "$STUB_DIR/coverage.answer"
+hs start > "$TMP/coverage.out" 2>&1
+expect_eq "a valid off decision still starts" 0 "$?"
+expect_has "off prints its specific reason" 'Main check coverage: off (git-push-refused): full local suites run' "$(cat "$TMP/coverage.out")"
+expect_eq "timings report the specific reason for fallback" '{"mode":"off","reason":"git-push-refused"}' "$(timed_coverage)"
+
 echo "explicit suites add coverage and survive retry and full rounds"
 reset_stub
-echo here > "$STUB_DIR/coverage.answer"
+printf '%s\n' "$coverage_here" > "$STUB_DIR/coverage.answer"
 printf '%s\n' 'running 1 test' 'test guard_tests::fixture ... ok' > "$STUB_DIR/engine-touched.say"
 echo 1 > "$STUB_DIR/gateway.rc"
 hs start --include-suite gateway --include-suite gateway > "$TMP/out" 2>&1
@@ -1856,7 +1936,7 @@ expect_has "names ts" "ts FAIL" "$out"
 
 echo "a failing suite is reported while a slow one still runs"
 reset_stub
-echo here > "$STUB_DIR/coverage.answer"
+printf '%s\n' "$coverage_here" > "$STUB_DIR/coverage.answer"
 printf 'running 1 test\ntest guard_tests::example ... ok\n' > "$STUB_DIR/engine-touched.say"
 echo 1 > "$STUB_DIR/ts.rc"
 echo 30 > "$STUB_DIR/engine-touched.sleep"

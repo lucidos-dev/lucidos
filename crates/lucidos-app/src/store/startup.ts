@@ -5,69 +5,48 @@ import { provideReleaseCheck, refreshReleaseCheckIfShown } from './releaseCheckH
 import { startAppUpdateProgress, stopAppUpdateProgress } from './actions/appUpdateProgressEvents';
 import { startDeferredBackgroundChecks } from './deferredBackgroundChecks';
 import { installDeferredInteractiveDelivery } from './interactiveDeliveryStartup';
-import { loadSpendCapHolds } from './actions/spendCapHolds';
-import { hasOwnWindowItem, pruneClosedWindows, readWindowItem } from '../utils/windowStorage';
+import { requestBootstrap, reportBootstrapError } from './bootstrap';
+import { hasOwnWindowItem, OPEN_FILE_PREVIEW_KEY, pruneClosedWindows, readWindowItem } from '../utils/windowStorage';
 import { pruneSavedScrolls } from './savedScroll';
 import { installRestoreRuntime } from './restoreRuntime';
 import { checkConnection, handleResume, bounceToPickerIfStranded, startRestartProbe } from './actions/connection';
-import { loadArtifacts } from './actions/artifacts';
-import {
-  loadUnreadNotifications,
-  loadNotifications,
-  refreshActiveNotificationsTab,
-} from './actions/notifications';
+import { ensureArtifactsLoaded } from './actions/artifacts';
+import { loadNotifications } from './actions/notifications';
 import {
   syncWorkspaceAppBadge,
   refreshOtherWorkspacesUnread,
   startCrossWorkspaceBadgeEvents,
 } from './actions/app-badge';
 import { startRelocationCards } from './actions/workspace-relocation';
-import { loadApps } from './actions/apps';
-import { loadInstalledPlugins } from './actions/plugins';
-import { loadPluginCatalog } from './actions/plugin-marketplaces';
 import { loadCredentials } from './actions/credentials';
 import { loadLastSuccessfulBackup } from './actions/backup';
-import { loadChatLadder, loadChatModels } from './actions/models';
-import { loadDevices, registerCurrentDevice } from './actions/devices';
+import { loadChatLadder } from './actions/models';
+import { registerCurrentDevice } from './actions/devices';
 import { loadPairedDevices } from './actions/pairedDevices';
 import { loadGatewayUsers } from './actions/gatewayUsers';
-import { loadTriggers, loadHistoricalTriggers } from './actions/triggers';
-import { loadTriggerGroups } from './actions/triggerGroups';
-import { loadThreadQueue } from './actions/threadQueue';
-import { loadRepositories } from './actions/repositoriesLoader';
 import { reopenDashboardPanelFromHistory } from './actions/thread-navigation';
-import { loadPreferences, preferencesSettled, flushPendingPreferenceWrites } from './actions/preferences';
-import { loadPinnedApps } from './actions/pinnedApps';
-import { loadReleaseNotices } from './actions/releaseNotices';
-import { loadReaderDevices } from './actions/reader-devices';
-import { loadUsers } from './actions/users';
-import { loadWebhookIngress } from './actions/webhookIngress';
-import { loadWebhookRefusals } from './actions/webhookRefusals';
+import { preferencesSettled, flushPendingPreferenceWrites } from './actions/preferences';
 import { loadWorkspaceDisplayName } from './actions/workspace-label';
 import { connectThreadEvents, disconnectThreadEvents } from './actions/thread-stream';
-import { loadAllThreads, loadFilterFacets } from './actions/thread-loading';
+import { loadAllThreads } from './actions/thread-loading';
 import { refreshPushSubscription, recoverServiceWorker, unregisterServiceWorker } from './actions/push';
 import { createSwLivenessProbe } from '../utils/swLivenessProbe';
 import { createSwFetchPathProbe } from '../utils/swFetchPathProbe';
 import { setupNativePushTapRouting } from './actions/native-push';
 import { startDevicePresenceTracking } from './actions/device-presence';
 import {
-  loadEmbeddingModelStatus,
   subscribeToTailscaleServeProgress,
   unsubscribeFromTailscaleServeProgress,
 } from './actions/backgroundActivity';
 import { isTauri } from '../utils/platform';
 import { startPageHeartbeat } from '../utils/heartbeat';
-import { refreshChangesState, restoreRestartState } from './actions/chat-changes';
+import { restoreRestartState } from './actions/chat-changes';
 import { offerWithheldThread, openHomeOnColdStart, releaseWithheldToLiveWindow, windowHadStoredFocus } from './actions/coldStartHome';
 import { announceWindow, installWindowPeers } from './windowPeers';
 import { oauthAuthFlow } from './actions/oauth';
 import { installRestoreGuard, takeWithheldThread } from './restoreGuard';
 import { installDevWindowFollow } from './actions/dev-window';
 import { restoreRepoSelectionFromStorage } from './actions/repoSelectionRestore';
-import { installMarkdownImageRetry } from '../utils/markdownImageRetry';
-import { installMarkdownImageFallback } from '../utils/markdownImageFallback';
-import { installMarkdownImageLoading } from '../utils/markdownImageLoading';
 import { effect, untracked } from '@preact/signals';
 import { markBoot } from '../utils/bootTiming';
 import { activeMenuItem, backupStatusVersion, connectionStatus, intelligenceLadderVersion, notificationsFilter, settingsSubview, serviceWorkerBuildId, threadsLoaded, showToast, CONNECTION_POLL_INTERVAL_MS, FOCUSED_THREAD_KEY, focusedThreadId, setFocusedThread, currentApp } from './store';
@@ -110,7 +89,18 @@ function visibleOnlyInterval(tick: () => void, everyMs: number): { start: () => 
   };
 }
 
+function watchShellVersion(version: { readonly value: number; peek(): number }, load: () => Promise<void>): () => void {
+  let observed = version.peek();
+  return effect(() => {
+    const current = version.value;
+    if (current === observed) return;
+    observed = current;
+    untracked(() => { void load(); });
+  });
+}
+
 export function startClient(): () => void {
+  let stopped = false;
   installRestoreRuntime();
   startAppUpdateProgress();
   const backgroundChecks = startDeferredBackgroundChecks();
@@ -164,78 +154,47 @@ export function startClient(): () => void {
 
   restoreRestartState();
 
+  let stopNativeTap: (() => void) | null = null;
+  setupNativePushTapRouting()
+    .then((un) => {
+      if (stopped) un();
+      else stopNativeTap = un;
+    })
+    .catch(() => {  });
+
+  connectThreadEvents();
   checkConnection().then((connected) => {
     if (connected) {
       connectThreadEvents();
     }
   }).catch(() => {  });
-  void loadUnreadNotifications();
-  void loadReaderDevices();
-  void loadUsers();
   const stopBadgeEvents = startCrossWorkspaceBadgeEvents();
   const stopRelocationCards = startRelocationCards();
   const filterBeforePreferences = notificationsFilter.value;
   if (activeMenuItem.value === 'notifications' && filterBeforePreferences === 'all') {
     void loadNotifications();
   }
-  loadPreferences().then(() => {
+  void requestBootstrap().then(() => {
     if (
       activeMenuItem.value === 'notifications' &&
-      notificationsFilter.value !== filterBeforePreferences
+      notificationsFilter.value === 'all' &&
+      filterBeforePreferences !== 'all'
     ) {
-      void refreshActiveNotificationsTab();
+      void loadNotifications();
     }
-    void syncClientUpdateFromBuild();
-  }).catch(() => {  });
-  void loadPinnedApps();
-  void loadChatModels();
-  const stopChatLadderReads = effect(() => {
-    void intelligenceLadderVersion.value;
-    untracked(() => { void loadChatLadder(); });
-  });
-  const stopLastBackupReads = effect(() => {
-    void backupStatusVersion.value;
-    untracked(() => { void loadLastSuccessfulBackup(); });
-  });
-  void loadReleaseNotices();
+    return syncClientUpdateFromBuild();
+  }).catch(reportBootstrapError);
+  const stopChatLadderReads = watchShellVersion(intelligenceLadderVersion, loadChatLadder);
+  const stopLastBackupReads = watchShellVersion(backupStatusVersion, loadLastSuccessfulBackup);
   void loadWorkspaceDisplayName();
-  void loadEmbeddingModelStatus();
   void subscribeToTailscaleServeProgress();
-  void loadWebhookIngress();
-  void loadWebhookRefusals();
-  loadAllThreads().catch(() => {
-    setTimeout(() => loadAllThreads().catch(() => {}), 3000);
+  const stopHashRouting = setupHashDeeplinkRouting();
+  loadAllThreads({ skipFilterFacets: true }).catch(() => {
+    setTimeout(() => loadAllThreads({ skipFilterFacets: true }).catch(() => {}), 3000);
   });
   registerCurrentDevice();
   const stopDevicePresence = startDevicePresenceTracking();
-  let stopNativeTap: (() => void) | null = null;
-  let nativeTapCanceled = false;
-  setupNativePushTapRouting()
-    .then((un) => {
-      if (nativeTapCanceled) un();
-      else stopNativeTap = un;
-    })
-    .catch(() => {  });
-  refreshChangesState();
 
-  const stopMarkdownImageRetry = installMarkdownImageRetry();
-  const stopMarkdownImageFallback = installMarkdownImageFallback();
-  const stopMarkdownImageLoading = installMarkdownImageLoading();
-
-  const stopHashRouting = setupHashDeeplinkRouting();
-
-  loadArtifacts();
-  loadApps();
-  void loadPluginCatalog();
-  void loadInstalledPlugins();
-  loadTriggers();
-  loadHistoricalTriggers();
-  loadThreadQueue();
-  loadTriggerGroups();
-  loadRepositories();
-  void loadFilterFacets();
-  void loadSpendCapHolds();
-  loadDevices();
   void loadPairedDevices();
   void loadGatewayUsers();
 
@@ -243,9 +202,10 @@ export function startClient(): () => void {
   if (tab === 'settings') {
     if (settingsSubview.value === 'accounts') loadCredentials();
   }
-  if (tab === 'files') {
-    restoreRepoSelectionFromStorage();
+  if (tab === 'files' || readWindowItem(OPEN_FILE_PREVIEW_KEY)) {
+    ensureArtifactsLoaded();
   }
+  if (tab === 'files') restoreRepoSelectionFromStorage();
   let updateFoundReg: ServiceWorkerRegistration | null = null;
   let updateFoundHandler: ((this: ServiceWorkerRegistration) => void) | null = null;
   if (!window.isSecureContext && !isTauri()) {
@@ -286,7 +246,6 @@ export function startClient(): () => void {
 
   if (!isDevServerBundle()) void syncClientUpdateFromBuild();
 
-  let stopped = false;
   const swLiveness = createSwLivenessProbe({
     ping: () => {
       const controller = navigator.serviceWorker?.controller;
@@ -361,8 +320,7 @@ export function startClient(): () => void {
     if (!threadsLoaded.value) return;
     handleResume();
     syncWorkspaceAppBadge();
-    void loadUnreadNotifications();
-    void refreshOtherWorkspacesUnread();
+    void refreshOtherWorkspacesUnread({ fresh: true });
     void flushPendingPreferenceWrites();
     void syncClientUpdateFromBuild().then(async stale => {
       if (!stale) return;
@@ -373,9 +331,6 @@ export function startClient(): () => void {
       }
     }).catch(() => {});
     refreshReleaseCheckIfShown();
-    void loadEmbeddingModelStatus();
-    void loadWebhookIngress();
-    void loadWebhookRefusals();
     backgroundChecks.refreshSlowness();
     void loadWorkspaceDisplayName();
     flushUndeliveredComposeDrafts();
@@ -457,11 +412,7 @@ export function startClient(): () => void {
     }
     disconnectThreadEvents();
     stopDevicePresence();
-    nativeTapCanceled = true;
     stopNativeTap?.();
-    stopMarkdownImageRetry();
-    stopMarkdownImageFallback();
-    stopMarkdownImageLoading();
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     window.removeEventListener('focus', onResumeCoalesced);
     window.removeEventListener('pageshow', onResumeCoalesced);

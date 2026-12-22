@@ -6,6 +6,7 @@ import {
   CONTINUATION_EFFORT_RESTART_REASON,
   CONTINUATION_HANDOFF_REQUESTED_REASON,
   CONTINUATION_HARDEN_REQUESTED_REASON,
+  CONTINUATION_PERMISSION_CARD_ANSWERED_REASON,
   CONTINUATION_PLAN_REQUESTED_REASON,
   CONTINUATION_REPORTS_REQUESTED_REASON,
   CONTINUATION_USER_CLICKED_REASON,
@@ -82,6 +83,8 @@ export function describeContinuationReason(reason: string | undefined): string |
       return 'You picked a new reasoning effort. This agent takes effort only when it starts, so Lucidos restarted it at the new effort and it carried on where it stopped.';
     case CONTINUATION_AUTO_RESUME_AFTER_API_ERROR_REASON:
       return 'The connection to the model dropped part-way through the reply above, so it stopped unfinished. Nothing restarted: Lucidos picked the reply back up. It does this a few times in a row at most, then leaves the failure standing.';
+    case CONTINUATION_PERMISSION_CARD_ANSWERED_REASON:
+      return 'You answered the permission card above, and Lucidos started a follow-up turn with your choice.';
     default:
       return null;
   }

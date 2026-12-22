@@ -38,6 +38,8 @@ async fn seed_offered_child_report(bus: &EventBus, thread_id: Uuid, summary: &st
         bus,
         thread_id,
         ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: Some("child".into()),
             status: ChildCompletionStatus::Success,

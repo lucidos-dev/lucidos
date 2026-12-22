@@ -30,6 +30,9 @@ const REALTIME_URL: &str = "wss://api.openai.com/v1/realtime";
 /// `VoiceSection.tsx` offers them. That function says what the branch does.
 const LANGUAGES_ARRAY_TRANSCRIBERS: &[&str] = &["gpt-live-transcribe", "gpt-transcribe"];
 
+// https://developers.openai.com/api/reference/resources/realtime/client-events
+const PROMPT_TRANSCRIBERS: &[&str] = &["gpt-live-transcribe", "gpt-transcribe"];
+
 const EVENT_QUEUE: usize = 64;
 const AUDIO_QUEUE: usize = 256;
 
@@ -934,16 +937,23 @@ pub fn session_update(opening: &SessionOpening) -> Value {
     })
 }
 
+const RETRY_CUT_REQUEST: &str = "retry_cut_request";
+
 fn tools() -> Vec<Value> {
+    let mut delegate = function(
+        DELEGATE_TOOL,
+        DELEGATE_TOOL_DESCRIPTION,
+        Some((
+            DELEGATE_REASON_ARG,
+            "A few words on what the user asked for.",
+        )),
+    );
+    delegate["parameters"]["properties"][RETRY_CUT_REQUEST] = json!({
+        "type": "boolean",
+        "description": "Set true only to retry the same request after an interruption refused it. Omit for replacements and new requests."
+    });
     vec![
-        function(
-            DELEGATE_TOOL,
-            DELEGATE_TOOL_DESCRIPTION,
-            Some((
-                DELEGATE_REASON_ARG,
-                "A few words on what the user asked for.",
-            )),
-        ),
+        delegate,
         function(
             ANSWER_TOOL,
             ANSWER_TOOL_DESCRIPTION,
@@ -992,6 +1002,10 @@ fn transcription(opening: &SessionOpening) -> Value {
             config["languages"] = json!([code]);
         } else {
             config["language"] = json!(code);
+        }
+    } else if PROMPT_TRANSCRIBERS.contains(&model) {
+        if let Some(prompt) = &opening.transcription_prompt {
+            config["prompt"] = json!(prompt);
         }
     }
     config
@@ -1096,17 +1110,23 @@ fn tool_call(value: &Value) -> Vec<VoiceEvent> {
         return vec![];
     };
     let tool_call_id = tool_call_id.to_string();
+    let args = value
+        .get("arguments")
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or(Value::Null);
     let Some(name) = value.get("name").and_then(Value::as_str) else {
-        return unnamed_tool_call(value, tool_call_id);
+        return unnamed_tool_call(args, tool_call_id);
     };
     match name {
         DELEGATE_TOOL => vec![VoiceEvent::DelegationRequested {
             tool_call_id,
-            reason: argument(value, DELEGATE_REASON_ARG)
+            reason: argument(&args, DELEGATE_REASON_ARG)
                 .unwrap_or_else(|| "the talker gave no reason".to_string()),
+            retry_cut_request: Some(args[RETRY_CUT_REQUEST] == true),
             finalized_timed_caller_turn: false,
         }],
-        ANSWER_TOOL => match argument(value, ANSWER_CHOICE_ARG) {
+        ANSWER_TOOL => match argument(&args, ANSWER_CHOICE_ARG) {
             Some(choice_id) => vec![VoiceEvent::AnswerRequested {
                 tool_call_id,
                 choice_id,
@@ -1133,15 +1153,16 @@ fn tool_call(value: &Value) -> Vec<VoiceEvent> {
 /// and each is recovered by the presence of its own. Hanging up is NOT: it
 /// takes no argument, so an empty or unreadable payload looks exactly like one.
 /// Guessing there would end a call the caller never asked to end.
-fn unnamed_tool_call(value: &Value, tool_call_id: String) -> Vec<VoiceEvent> {
-    if let Some(reason) = argument(value, DELEGATE_REASON_ARG) {
+fn unnamed_tool_call(args: Value, tool_call_id: String) -> Vec<VoiceEvent> {
+    if let Some(reason) = argument(&args, DELEGATE_REASON_ARG) {
         return vec![VoiceEvent::DelegationRequested {
             tool_call_id,
             reason,
+            retry_cut_request: Some(args[RETRY_CUT_REQUEST] == true),
             finalized_timed_caller_turn: false,
         }];
     }
-    if let Some(choice_id) = argument(value, ANSWER_CHOICE_ARG) {
+    if let Some(choice_id) = argument(&args, ANSWER_CHOICE_ARG) {
         return vec![VoiceEvent::AnswerRequested {
             tool_call_id,
             choice_id,
@@ -1151,10 +1172,8 @@ fn unnamed_tool_call(value: &Value, tool_call_id: String) -> Vec<VoiceEvent> {
     vec![]
 }
 
-fn argument(value: &Value, key: &str) -> Option<String> {
-    let arguments = value.get("arguments").and_then(Value::as_str)?;
-    let parsed = serde_json::from_str::<Value>(arguments).ok()?;
-    let text = parsed.get(key)?.as_str()?.trim();
+fn argument(args: &Value, key: &str) -> Option<String> {
+    let text = args.get(key)?.as_str()?.trim();
     (!text.is_empty()).then(|| text.to_string())
 }
 

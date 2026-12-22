@@ -16,6 +16,11 @@ pub const APPROVAL_SIGNATURE_WINDOW_SECS: u64 = 60;
 
 const CLIENT_SIGNATURE_DOMAIN: &str = "lucidos/owner-approval/v1";
 const BINDING_DIGEST_DOMAIN: &str = "lucidos/owner-approval-binding/v1";
+const PAIRING_SETUP_DOMAIN: &str = "lucidos/pairing-setup/v1";
+
+/// The decision a signed pairing mint binds. The card or request id is the
+/// SHA-256 of the mint's raw query string.
+pub const PAIRING_MINT_DECISION: &str = "mint";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerApprovalCardKind {
@@ -25,6 +30,7 @@ pub enum OwnerApprovalCardKind {
     CodingAgentPermission,
     DiagnosticSend,
     DiagnosticDownload,
+    PairingMint,
 }
 
 impl OwnerApprovalCardKind {
@@ -36,6 +42,7 @@ impl OwnerApprovalCardKind {
             Self::CodingAgentPermission => "coding-agent-permission",
             Self::DiagnosticSend => "diagnostic-send",
             Self::DiagnosticDownload => "diagnostic-download",
+            Self::PairingMint => "pairing-mint",
         }
     }
 }
@@ -81,6 +88,13 @@ impl<'a> OwnerApprovalBinding<'a> {
         let hash = Sha256::digest(encoded);
         hex_lower(&hash)
     }
+}
+
+/// What a newly paired shell signs with its bound session key to spend its
+/// pairing grant: the enrollment challenge and the new credential id, both
+/// base64url without padding, exactly as the gateway sent and received them.
+pub fn canonical_pairing_setup_payload(challenge_b64: &str, credential_id_b64: &str) -> Vec<u8> {
+    encode_length_prefixed(&[PAIRING_SETUP_DOMAIN, challenge_b64, credential_id_b64])
 }
 
 pub fn is_valid_approval_key_id(key_id: &str) -> bool {
@@ -178,6 +192,24 @@ mod tests {
         let p3 = base.canonical_client_payload("nonce-aaaaaaaaaaaaaaaa", 1_700_000_001);
         assert_ne!(p1, p2);
         assert_ne!(p1, p3);
+    }
+
+    #[test]
+    fn pairing_setup_payload_binds_challenge_and_credential() {
+        let base = canonical_pairing_setup_payload("challenge-a", "cred-a");
+        assert_ne!(
+            base,
+            canonical_pairing_setup_payload("challenge-b", "cred-a")
+        );
+        assert_ne!(
+            base,
+            canonical_pairing_setup_payload("challenge-a", "cred-b")
+        );
+        assert_ne!(
+            base,
+            sample_binding().canonical_client_payload("challenge-a", 0),
+            "a pairing-setup proof never doubles as an approval signature"
+        );
     }
 
     #[test]

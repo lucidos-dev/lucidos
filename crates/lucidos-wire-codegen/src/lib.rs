@@ -152,11 +152,18 @@ const TYPE_SOURCES: &[(&str, &str)] = &[
         "engine/thread_events/permission/mod.rs",
     ),
     ("JudgeFailureInfo", "engine/thread_events/permission/mod.rs"),
+    ("JudgeSuggestion", "engine/thread_events/permission/mod.rs"),
+    ("JudgedCommand", "engine/thread_events/permission/mod.rs"),
+    ("RecheckOutcome", "engine/thread_events/permission/mod.rs"),
     ("GrantLines", "engine/thread_events/permission/mod.rs"),
     ("GrantFile", "core/grants.rs"),
     ("PickedBy", "engine/thread_events/permission/mod.rs"),
     ("Batch", "engine/thread_events/permission/batch.rs"),
     ("BatchItem", "engine/thread_events/permission/batch.rs"),
+    (
+        "TriggerModelPick",
+        "engine/thread_events/permission/batch.rs",
+    ),
     (
         "BatchItemOutcome",
         "engine/thread_events/permission/batch.rs",
@@ -210,6 +217,7 @@ const TYPE_SOURCES: &[(&str, &str)] = &[
         "engine/thread_events/coding_agent_kind.rs",
     ),
     ("AllowScope", "engine/thread_events/tool_grant.rs"),
+    ("CoveringGrant", "engine/thread_events/tool_grant.rs"),
     ("GrantOffer", "engine/thread_events/tool_grant.rs"),
     ("OfferWithheld", "engine/thread_events/tool_grant.rs"),
     ("EventSubscription", "core/event_subscription/mod.rs"),
@@ -513,6 +521,7 @@ struct SerdeAttrs {
     skip_serializing_if: bool,
     skip: bool,
     flatten: bool,
+    with_attr: bool,
 }
 
 fn serde_attrs(attrs: &[syn::Attribute]) -> SerdeAttrs {
@@ -553,6 +562,10 @@ fn serde_attrs(attrs: &[syn::Attribute]) -> SerdeAttrs {
                 }
                 "skip" => out.skip = true,
                 "flatten" => out.flatten = true,
+                "with" | "serialize_with" | "deserialize_with" => {
+                    out.with_attr = true;
+                    value();
+                }
                 _ => {
                     value();
                 }
@@ -593,12 +606,31 @@ fn to_snake(name: &str) -> String {
     out
 }
 
+fn to_camel(name: &str) -> String {
+    let mut out = String::new();
+    let mut upper_next = false;
+    for ch in name.chars() {
+        if ch == '_' {
+            upper_next = true;
+            continue;
+        }
+        if upper_next {
+            out.extend(ch.to_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn apply_rename_all(name: &str, rule: Option<&str>) -> Result<String, String> {
     let Some(rule) = rule else {
         return Ok(name.to_string());
     };
     match rule {
         "PascalCase" => Ok(name.to_string()),
+        "camelCase" => Ok(to_camel(name)),
         "lowercase" => Ok(name.to_lowercase()),
         "UPPERCASE" => Ok(name.to_uppercase()),
         "snake_case" => Ok(to_snake(name)),
@@ -1259,6 +1291,19 @@ pub fn render(repo_root: &Path) -> String {
     generate_typescript(&load_ir(repo_root))
 }
 
+/// Every wire output file (thread-event wire plus REST/control modules under
+/// `crates/lucidos-wire/src`), keyed by repo-relative path.
+pub fn render_all(repo_root: &Path) -> BTreeMap<String, String> {
+    let ir = load_ir(repo_root);
+    let regenerate = ir.regenerate.clone();
+    let mut files = BTreeMap::new();
+    files.insert(WIRE_FILE.to_string(), generate_typescript(&ir));
+    let rest_files = rest::render_wire_crate(repo_root, &regenerate)
+        .unwrap_or_else(|e| panic!("wire codegen failed: {e}"));
+    files.extend(rest_files);
+    files
+}
+
 /// The wire name of every `ThreadEvent` variant the database keeps.
 pub fn persisted_event_type_names(repo_root: &Path) -> BTreeSet<String> {
     let ir = load_ir(repo_root);
@@ -1268,6 +1313,8 @@ pub fn persisted_event_type_names(repo_root: &Path) -> BTreeSet<String> {
         .filter(|name| !ir.transient.contains(name))
         .collect()
 }
+
+mod rest;
 
 #[cfg(test)]
 mod tests;

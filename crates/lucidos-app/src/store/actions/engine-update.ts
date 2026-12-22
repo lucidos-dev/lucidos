@@ -1,17 +1,21 @@
 import { engineVersionStatusVersion } from '../engineVersionStatus';
 import { showToast, dismissToast, removeToast, toasts, engineVersionReady, engineVersionPending, engineBuildDeferred, engineUnbuiltHead, engineBuilding, engineBuildDetail, frontendRefreshDetail, enginePendingCommits, engineRestarting, NEW_VERSION_TOAST_KEY, BUILD_FAILED_TOAST_KEY, FRONTEND_UPDATE_DEFERRED_TOAST_KEY, FRONTEND_UPDATE_STRANDED_TOAST_KEY } from '../store';
 import { preferencesSettled } from './preferences';
-import { engineVersionStatus, rebuildEngine } from '../../api/client';
+import { acknowledgeBuildWatchNotice, engineVersionStatus, rebuildEngine, restartBuildWatch } from '../../api/client';
 import { beginSliceLoad, releaseSliceRead, settleSliceRead, sliceLoadStarts, type SliceOf } from '../bootstrapSliceLoads';
-import type { EngineVersionStatus, PendingCommits } from '../../api/client';
+import type { EngineVersionStatus, FrontendBuildWatch, PendingCommits } from '../../api/client';
 import { confirmAndRestartEngine } from './chat-changes';
 import { noteAnnouncedBuildFailure, noteAnnouncedEngineVersion, wasBuildFailureDismissed, wasEngineVersionDismissed } from '../../hooks/sw-update';
-import { engineBuildLogOpen, engineBuildLogVersion } from '../engineBuildLog';
+import { openBuildLog, engineBuildLogVersion } from '../engineBuildLog';
 import { errorDetail } from '../../utils/errorDetail';
 import { createFailureCounter } from '../../utils/failureCounter';
 
 export function showEngineBuildLog(): void {
-  engineBuildLogOpen.value = true;
+  openBuildLog.value = 'engine';
+}
+
+export function showBuildWatchLog(): void {
+  openBuildLog.value = 'build-watch';
 }
 
 export async function triggerRebuild(mode: 'join' | 'restart' = 'restart'): Promise<void> {
@@ -107,27 +111,77 @@ function renderBuildFailedToast(status: EngineVersionStatus): void {
   });
 }
 
-const BUILD_WATCH_STOPPED_TOAST_KEY = 'engine-frontend-build-watch-stopped';
-let dismissedBuildWatchStop: number | undefined;
+export const BUILD_WATCH_TOAST_KEY = 'engine-frontend-build-watch';
 
-function renderBuildWatchStoppedToast(stopped: EngineVersionStatus['frontend_build_watch_stopped']): void {
-  if (!stopped || stopped.since_ms === dismissedBuildWatchStop) {
-    removeToast(BUILD_WATCH_STOPPED_TOAST_KEY);
+const RESTART_FAILURE_REASONS: Record<string, string> = {
+  watcher_exited: 'the new watcher exited before its first build',
+  held_outside: 'a process outside the build-watch record holds its lock',
+  timed_out: 'no first build within 3 minutes',
+  lock_still_held: 'the stuck watcher still holds its lock, so no fresh watcher could start',
+};
+
+function acknowledgeBuildWatch(noticeId: string): void {
+  dismissToast(BUILD_WATCH_TOAST_KEY);
+  acknowledgeBuildWatchNotice(noticeId).catch((e: unknown) => {
+    showToast(`Could not dismiss the build-watch notice: ${errorDetail(e)}`, 'error');
+  });
+}
+
+export async function requestBuildWatchRestart(): Promise<void> {
+  try {
+    const restart = await restartBuildWatch();
+    renderBuildWatchToast({ state: 'restarting', ...restart });
+  } catch (e) {
+    showToast(`Could not restart the build-watch: ${errorDetail(e)}`, 'error');
+  }
+}
+
+function renderBuildWatchToast(buildWatch: FrontendBuildWatch | undefined): void {
+  if (!buildWatch || ('acknowledged' in buildWatch && buildWatch.acknowledged)) {
+    removeToast(BUILD_WATCH_TOAST_KEY);
     return;
   }
-  const cause = stopped.cause ?? 'cause unknown';
-  showToast(`Run ./scripts/web-dev.sh -w <workspace> to start the build-watch again. Exit: ${cause}`, 'warning', {
-    key: BUILD_WATCH_STOPPED_TOAST_KEY,
-    title: 'Frontend build-watch stopped',
-    dismissable: false,
-    action: {
-      label: 'OK',
-      onClick: () => {
-        dismissedBuildWatchStop = stopped.since_ms;
-        dismissToast(BUILD_WATCH_STOPPED_TOAST_KEY);
-      },
-    },
-  });
+  const restart = { label: 'Restart build-watch', onClick: () => { void requestBuildWatchRestart(); } };
+  switch (buildWatch.state) {
+    case 'stopped': {
+      const ok = { label: 'OK', onClick: () => { acknowledgeBuildWatch(buildWatch.notice_id); } };
+      showToast(`New frontend changes are not being published. Exit: ${buildWatch.cause ?? 'cause unknown'}.`, 'warning', {
+        key: BUILD_WATCH_TOAST_KEY,
+        title: 'Frontend build-watch stopped',
+        dismissable: false,
+        action: restart,
+        secondaryAction: ok,
+      });
+      return;
+    }
+    case 'restarting':
+      showToast('Restarting the build-watch…', 'info', {
+        key: BUILD_WATCH_TOAST_KEY,
+        spinning: true,
+        dismissable: false,
+      });
+      return;
+    case 'first_build_failed': {
+      const ok = { label: 'OK', onClick: () => { acknowledgeBuildWatch(buildWatch.notice_id); } };
+      showToast('The build-watch restarted, but its first build failed. Fix the error and save: it rebuilds on the next change.', 'error', {
+        key: BUILD_WATCH_TOAST_KEY,
+        dismissable: false,
+        action: { label: 'Show log', onClick: showBuildWatchLog },
+        secondaryAction: ok,
+      });
+      return;
+    }
+    case 'restart_failed': {
+      const ok = { label: 'OK', onClick: () => { acknowledgeBuildWatch(buildWatch.notice_id); } };
+      const reason = RESTART_FAILURE_REASONS[buildWatch.reason] ?? buildWatch.reason;
+      showToast(`Could not restart the build-watch: ${reason}`, 'error', {
+        key: BUILD_WATCH_TOAST_KEY,
+        dismissable: false,
+        action: { ...restart, label: 'Retry' },
+        secondaryAction: ok,
+      });
+    }
+  }
 }
 
 let lastAnnouncedId: string | undefined;
@@ -135,7 +189,6 @@ let lastAnnouncedId: string | undefined;
 let reopenedVersionId: string | undefined;
 
 export function resetEngineVersionToastForTest(): void {
-  dismissedBuildWatchStop = undefined;
   lastAnnouncedId = undefined;
   reopenedVersionId = undefined;
 }
@@ -230,7 +283,7 @@ const narrowVersionSlice: SliceOf<'engine_version_status'> = {
 };
 
 function applyEngineVersionStatus(status: EngineVersionStatus): void {
-  renderBuildWatchStoppedToast(status.packaged ? undefined : status.frontend_build_watch_stopped);
+  renderBuildWatchToast(status.packaged ? undefined : status.frontend_build_watch);
   const pendingCommits = groupedCommits(status.pending_commits);
   enginePendingCommits.value = pendingCommits;
   engineBuildDeferred.value = !status.packaged && status.build_deferred
@@ -295,10 +348,6 @@ export function handleEngineBuildStateChanged(): void {
 }
 
 export function handleFrontendRefreshStateChanged(): void {
-  void checkEngineVersion();
-}
-
-export function startEngineUpdateChecks(): void {
   void checkEngineVersion();
 }
 

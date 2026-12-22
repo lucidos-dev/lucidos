@@ -182,6 +182,27 @@ pub fn valid_pairing_secret(raw: &str, kind: PairingKind) -> Option<&str> {
     well_formed.then_some(secret)
 }
 
+/// How a redemption presented its pairing. Only a secret proves the redeemer
+/// saw the minting device's screen; a short code can be read over a shoulder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presented<'a> {
+    Secret(&'a str),
+    ShortCode(&'a str),
+    Malformed,
+}
+
+impl<'a> Presented<'a> {
+    pub fn of(raw: &'a str, kind: PairingKind) -> Self {
+        if let Some(secret) = valid_pairing_secret(raw, kind) {
+            return Presented::Secret(secret);
+        }
+        match valid_pairing_code(raw).filter(|_| kind.has_short_code()) {
+            Some(code) => Presented::ShortCode(code),
+            None => Presented::Malformed,
+        }
+    }
+}
+
 /// What a device pairing link may carry: a device secret, or the short code an
 /// older gateway put in its QR.
 pub fn valid_device_pairing_token(raw: &str) -> Option<&str> {
@@ -206,6 +227,14 @@ pub struct PairingIntent {
     pub grants: crate::gateway_protocol::HopGrants,
     pub remote_starts: lucidos_gateway_stamp::remote_start::RemoteStartSetting,
     pub minter: Minter,
+    pub renewal: Option<Renewal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renewal {
+    pub device_id: String,
+    pub digest: String,
+    pub name: String,
 }
 
 /// Who minted a pairing. A local process's pairing needs a paired device's
@@ -213,6 +242,9 @@ pub struct PairingIntent {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Minter {
     PairedDevice,
+    /// A paired device that signed the mint with a live attested approval
+    /// key (ADR 0883). Only its secret redemption grants approval setup.
+    AttestedDevice,
     /// A device on a paired gateway, through its admin hop. It needs no
     /// Allow, like a device paired here (design decision 3).
     RemoteDevice,
@@ -369,15 +401,15 @@ impl PendingPairings {
         if self.pending.is_empty() {
             return Redemption::Rejected;
         }
-        if let Some(secret) = valid_pairing_secret(presented, self.kind) {
-            return match self.find(|p| ct_eq(&p.secret, secret)) {
-                Some(index) => self.settle(index, gate, now),
-                None => Redemption::Rejected,
-            };
-        }
-        let Some(code) = valid_pairing_code(presented).filter(|_| self.kind.has_short_code())
-        else {
-            return Redemption::Rejected;
+        let code = match Presented::of(presented, self.kind) {
+            Presented::Secret(secret) => {
+                return match self.find(|p| ct_eq(&p.secret, secret)) {
+                    Some(index) => self.settle(index, gate, now),
+                    None => Redemption::Rejected,
+                };
+            }
+            Presented::ShortCode(code) => code,
+            Presented::Malformed => return Redemption::Rejected,
         };
         let PairingChannel::Local { source } = channel else {
             return Redemption::LocalOnly;
@@ -427,7 +459,10 @@ impl PendingPairings {
                     entry.opened = now;
                     entry.approval = Approval::Awaiting {
                         id,
-                        label: asking_as.to_string(),
+                        label: entry.intent.renewal.as_ref().map_or_else(
+                            || asking_as.to_string(),
+                            |renewal| format!("Renews {}", renewal.name),
+                        ),
                     };
                     Redemption::AwaitingOwner { started: true }
                 }

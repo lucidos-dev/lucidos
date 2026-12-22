@@ -5,14 +5,16 @@ import { toFailed, type Loadable } from './types';
 import { errorDetail } from '../utils/errorDetail';
 import { isTauri } from '../utils/platform';
 import { invoke } from '../utils/tauri';
-import { pairingSession, type PairingSession } from '../api/client/pairing';
+import { pairingSession, type PairingSession } from '../api/client/pairingSession';
 import { generateP256KeyPair, signP256 } from '../utils/p256Fallback';
 import {
+  ApprovalAttestationCancelled,
   ApprovalAttestationError,
   approvalPrompt,
   type ApprovalOobPrompt,
   type ApprovalPrompt,
   type ApprovalWebAuthnPrompt,
+  type PairingApprovalPrompt,
 } from './approvalPrompt';
 
 export {
@@ -32,10 +34,10 @@ export const HEADER_APPROVAL_THREAD_ID = 'x-lucidos-approval-thread-id';
 export const REASON_APPROVAL_ATTESTATION_REQUIRED = 'approval_attestation_required';
 
 const CLIENT_SIGNATURE_DOMAIN = 'lucidos/owner-approval/v1';
+const PAIRING_SETUP_DOMAIN = 'lucidos/pairing-setup/v1';
 const AUTH_APPROVAL_KEYS_BASE = '/~/api/v1/auth/approval-keys';
 const EXPIRY_MARGIN_SECS = 60;
 const OOB_POLL_INTERVAL_MS = 1500;
-const OOB_CANCELLED = 'Approval session confirmation was cancelled';
 const PENDING_OOB_SNAPSHOT_TIMEOUT_MS = 10_000;
 const GATEWAY_SESSION_TIMEOUT_MS = 5000;
 const WEBAUTHN_CEREMONY_TIMEOUT_MS = 120_000;
@@ -48,7 +50,8 @@ export type OwnerApprovalCardKind =
   | 'mcp-permission'
   | 'coding-agent-permission'
   | 'diagnostic-send'
-  | 'diagnostic-download';
+  | 'diagnostic-download'
+  | 'pairing-mint';
 
 export interface OwnerApprovalBindingInput {
   cardKind: OwnerApprovalCardKind;
@@ -108,6 +111,12 @@ export function canonicalAnswerDecision(answer: AnswerKind): string {
       return 'canceled';
     case 'Superseded':
       return 'superseded';
+    case 'JudgeCleared':
+      return `judge-cleared:${answer.judge}`;
+    case 'ModelRetried':
+      return `model-retried:${answer.model}`;
+    case 'GrantCovered':
+      return `grant-covered:${answer.by.thread_id}:${answer.by.card_id}`;
   }
 }
 
@@ -116,8 +125,7 @@ export function encodeCanonicalApprovalPayload(
   nonce: string,
   timestamp: number,
 ): Uint8Array {
-  const encoder = new TextEncoder();
-  const fields = [
+  return encodeLengthPrefixed([
     CLIENT_SIGNATURE_DOMAIN,
     binding.cardKind,
     binding.threadId,
@@ -127,7 +135,11 @@ export function encodeCanonicalApprovalPayload(
     binding.alwaysDeny ? 'true' : 'false',
     nonce,
     String(timestamp),
-  ];
+  ]);
+}
+
+function encodeLengthPrefixed(fields: string[]): Uint8Array {
+  const encoder = new TextEncoder();
   const chunks: Uint8Array[] = [];
   let total = 0;
   for (const field of fields) {
@@ -183,7 +195,7 @@ function isKeyValidNow(key: SessionApprovalKey | null): key is SessionApprovalKe
   return key.expiresAt - EXPIRY_MARGIN_SECS > nowSecs;
 }
 
-async function generateEphemeralKey(): Promise<SessionApprovalKey> {
+export async function generateEphemeralKey(): Promise<SessionApprovalKey> {
   if (typeof crypto !== 'undefined' && crypto.subtle) {
     const keyPair = await crypto.subtle.generateKey(
       { name: 'ECDSA', namedCurve: 'P-256' },
@@ -238,19 +250,16 @@ export async function signOwnerApprovalHeaders(
   binding: OwnerApprovalBindingInput,
 ): Promise<Record<string, string>> {
   const base = threadHeaderFor(binding);
-  if (!isKeyValidNow(sessionKey)) {
-    return base;
-  }
+  const key = sessionKey;
+  if (!isKeyValidNow(key)) return base;
   const nonce = randomBase64Url(16);
   const timestamp = Math.floor(Date.now() / 1000);
   const payload = encodeCanonicalApprovalPayload(binding, nonce, timestamp);
-  const signatureB64 = await signPayloadBytes(sessionKey, payload);
-  if (!signatureB64) {
-    return base;
-  }
+  const signatureB64 = await signPayloadBytes(key, payload);
+  if (!signatureB64) return base;
   return {
     ...base,
-    [HEADER_APPROVAL_KEY_ID]: sessionKey.id,
+    [HEADER_APPROVAL_KEY_ID]: key.id,
     [HEADER_APPROVAL_NONCE]: nonce,
     [HEADER_APPROVAL_TIMESTAMP]: String(timestamp),
     [HEADER_APPROVAL_SIGNATURE]: signatureB64,
@@ -314,7 +323,7 @@ async function authFetchJsonWithTimeout<T>(
   }
 }
 
-function canUseWebAuthn(): boolean {
+export function canUseWebAuthn(): boolean {
   return (
     typeof window !== 'undefined' &&
     Boolean(window.isSecureContext) &&
@@ -410,6 +419,7 @@ type PreparedWebAuthn =
   | {
       mode: 'enroll';
       challengeId: string;
+      challengeB64: string;
       publicKey: PublicKeyCredentialCreationOptions;
       fetchedAt: number;
     };
@@ -485,6 +495,7 @@ async function fetchPreparedWebAuthn(
   return {
     mode: 'enroll',
     challengeId: enrollOpts.challenge_id,
+    challengeB64: enrollOpts.challenge,
     publicKey: {
       challenge: fromBase64Url(enrollOpts.challenge),
       rp: { id: enrollOpts.rp_id, name: 'Lucidos' },
@@ -529,6 +540,7 @@ async function finishPreparedWebAuthn(
   prepared: PreparedWebAuthn,
   credential: PublicKeyCredential,
   signal?: AbortSignal,
+  pairingSetup = false,
 ): Promise<WebAuthnFinishOutcome> {
   if (prepared.mode === 'assert') {
     const response = credential.response as AuthenticatorAssertionResponse;
@@ -554,17 +566,25 @@ async function finishPreparedWebAuthn(
   }
 
   const attResp = credential.response as AuthenticatorAttestationResponse;
+  const credentialId = toBase64Url(credential.rawId);
+  let grantSignature: string | undefined;
+  if (pairingSetup) {
+    const payload = encodeLengthPrefixed([PAIRING_SETUP_DOMAIN, prepared.challengeB64, credentialId]);
+    grantSignature = await signPayloadBytes(key, payload) ?? undefined;
+    if (!grantSignature) throw new Error('Approval key signing is unavailable');
+  }
   const enrolled = await authFetchJsonWithTimeout<WebAuthnEnrollFinishResponse>(
     '/webauthn/enroll/finish',
     {
       method: 'POST',
       body: JSON.stringify({
         challenge_id: prepared.challengeId,
-        credential_id: toBase64Url(credential.rawId),
+        credential_id: credentialId,
         client_data_json: toBase64Url(attResp.clientDataJSON),
         attestation_object: toBase64Url(attResp.attestationObject),
         approval_key_id: key.id,
         approval_public_key_spki: key.publicKeySpki,
+        pairing_grant_signature: grantSignature,
         defer_listing: true,
       }),
     },
@@ -575,12 +595,98 @@ async function finishPreparedWebAuthn(
   if (enrolled.pending_oob) {
     return { kind: 'pending-oob', pendingOob: enrolled.pending_oob };
   }
-  if (!enrolled.enrolled) {
+  if (!enrolled.enrolled || (pairingSetup && enrolled.approval_key?.approval_key_id !== key.id)) {
     throw new Error('WebAuthn enrollment was not confirmed');
   }
   key.attested = true;
   key.expiresAt = enrolled.approval_key?.expires_at;
   return { kind: 'attested', key };
+}
+
+function webAuthnChallengeStale(prepared: PreparedWebAuthn): boolean {
+  return Date.now() - prepared.fetchedAt >= WEBAUTHN_CHALLENGE_REFRESH_MS;
+}
+
+function webAuthnWasAborted(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
+}
+
+export function startPairingApprovalSetup(
+  key: SessionApprovalKey,
+  publish: (prompt: PairingApprovalPrompt) => void,
+  onDone: () => void,
+): () => void {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const dispose = () => controller.abort();
+  const failureCopy = 'The passkey was not created. Try again, or tap Later to use a code from the workspace.';
+  let prepared: PreparedWebAuthn | null = null;
+  let working: 'preparing' | 'creating' | null = null;
+
+  const continueToWorkspace = () => {
+    if (signal.aborted) return;
+    dispose();
+    onDone();
+  };
+  const later = () => working === 'creating' ? false : continueToWorkspace();
+  const showSetup = (errorMessage: string | null = null) => {
+    if (signal.aborted) return;
+    publish({ kind: 'pairing-setup', errorMessage, state: working ?? 'ready', createPasskey, later });
+  };
+  const prepare = async (readyMessage: string | null = null) => {
+    working = 'preparing';
+    showSetup(readyMessage);
+    let message = readyMessage;
+    try {
+      prepared = await fetchPreparedWebAuthn(key, 'enroll', signal);
+    } catch (err) {
+      message = `${failureCopy} ${errorDetail(err)}`;
+    }
+    working = null;
+    showSetup(message);
+  };
+  const createPasskey = async () => {
+    if (working || signal.aborted) return;
+    if (!prepared || webAuthnChallengeStale(prepared)) {
+      await prepare('Tap Create passkey to continue.');
+      return;
+    }
+    const attempt = prepared;
+    working = 'creating';
+    showSetup();
+    try {
+      const credential = await invokePreparedWebAuthn(attempt, signal);
+      if (signal.aborted) return;
+      if (!credential) {
+        working = null;
+        showSetup();
+        return;
+      }
+      prepared = null;
+      const outcome = await finishPreparedWebAuthn(key, attempt, credential, signal, true);
+      let errorMessage: string | null = null;
+      if (outcome.kind === 'pending-oob') {
+        try {
+          await cancelOobRequest(oobRequestPath(outcome.pendingOob));
+        } catch (err) {
+          errorMessage = errorDetail(err);
+        }
+      }
+      if (!signal.aborted) publish({
+        kind: 'pairing-result',
+        result: outcome.kind === 'attested' ? 'enrolled' : 'timed-out',
+        errorMessage,
+        continueToWorkspace,
+      });
+    } catch (err) {
+      working = null;
+      if (signal.aborted) return;
+      if (!prepared) await prepare(`${failureCopy} ${errorDetail(err)}`);
+      else showSetup(webAuthnWasAborted(err) ? null : failureCopy);
+    }
+  };
+  void prepare();
+  return dispose;
 }
 
 function promptWebAuthnOrOob(
@@ -596,6 +702,7 @@ function promptWebAuthnOrOob(
     let replaceEnrollment = false;
     let current: PreparedWebAuthn | null = initialPrepared;
     let errorMessage: string | null = initialError;
+    let offerSessionCode = Boolean(initialError);
     let activeAbort: AbortController | null = null;
     let refreshAbort: AbortController | null = null;
     let refreshPromise: Promise<PreparedWebAuthn> | null = null;
@@ -645,55 +752,23 @@ function promptWebAuthnOrOob(
       activeAbort = null;
       abortRefresh();
       clearIfOurs();
-      reject(new Error(OOB_CANCELLED));
+      reject(new ApprovalAttestationCancelled());
     };
 
     const publish = () => {
       if (settled) return;
-      approvalPrompt.value = {
-        kind: 'webauthn',
-        mode: activeMode,
-        errorMessage,
-        busy,
-        retryWebAuthn,
-        useOobCode,
-        reEnrollPasskey: activeMode === 'assert' ? reEnrollPasskey : undefined,
-        cancel,
-      };
+      approvalPrompt.value = activeMode === 'enroll'
+        ? { kind: 'pair-again', errorMessage, busy, useCode: retryWebAuthn, useSessionCode: offerSessionCode ? useOobCode : undefined, cancel }
+        : { kind: 'webauthn', errorMessage, busy, retryWebAuthn, useOobCode, reEnrollPasskey, cancel };
     };
 
     const reEnrollPasskey = () => {
       if (settled || busy || activeMode !== 'assert') return;
       abortRefresh();
-      busy = true;
-      errorMessage = null;
-      publish();
-      const controller = new AbortController();
-      activeAbort = controller;
-      void (async () => {
-        try {
-          const prepared = await fetchPreparedWebAuthn(
-            key,
-            'enroll',
-            controller.signal,
-            { replace: true },
-          );
-          if (settled) return;
-          activeMode = 'enroll';
-          replaceEnrollment = true;
-          current = prepared;
-          busy = false;
-          errorMessage = null;
-          publish();
-        } catch (err) {
-          if (settled) return;
-          busy = false;
-          errorMessage = describeWebAuthnFailure(err, 'enroll');
-          publish();
-        } finally {
-          if (activeAbort === controller) activeAbort = null;
-        }
-      })();
+      activeMode = 'enroll';
+      replaceEnrollment = true;
+      offerSessionCode = false;
+      prepareForClick('enroll', null);
     };
 
     const useOobCode = () => {
@@ -723,50 +798,37 @@ function promptWebAuthnOrOob(
       })();
     };
 
+    const prepareForClick = (nextMode: WebAuthnMode, readyMessage: string | null) => {
+      busy = true;
+      errorMessage = null;
+      publish();
+      void startChallengeRefresh(nextMode).then(
+        () => {
+          if (settled) return;
+          busy = false;
+          errorMessage = readyMessage;
+          publish();
+        },
+        (err) => {
+          if (settled) return;
+          busy = false;
+          offerSessionCode = true;
+          errorMessage = describeWebAuthnFailure(err, nextMode);
+          publish();
+        },
+      );
+    };
+
     const retryWebAuthn = () => {
       if (settled || busy) return;
-      if (
-        !current
-        || current.mode !== activeMode
-        || Date.now() - current.fetchedAt >= WEBAUTHN_CHALLENGE_REFRESH_MS
-      ) {
-        busy = true;
-        errorMessage = null;
-        publish();
-        void startChallengeRefresh(activeMode).then(
-          () => {
-            if (settled) return;
-            busy = false;
-            errorMessage = 'Verification challenge refreshed. Tap again to continue.';
-            publish();
-          },
-          (err) => {
-            if (settled) return;
-            busy = false;
-            errorMessage = describeWebAuthnFailure(err, activeMode);
-            publish();
-          },
-        );
+      if (!current || current.mode !== activeMode || webAuthnChallengeStale(current)) {
+        prepareForClick(activeMode, 'Verification challenge refreshed. Tap again to continue.');
         return;
       }
 
       const attempt = current;
       const controller = new AbortController();
       activeAbort = controller;
-      let credPromise: Promise<PublicKeyCredential | null>;
-      try {
-        credPromise = invokePreparedWebAuthn(attempt, controller.signal);
-      } catch (err) {
-        if (activeAbort === controller) activeAbort = null;
-        if (err instanceof DOMException && err.name === 'NotSupportedError') {
-          useOobCode();
-          return;
-        }
-        errorMessage = describeWebAuthnFailure(err, attempt.mode);
-        publish();
-        return;
-      }
-
       busy = true;
       errorMessage = null;
       publish();
@@ -774,16 +836,14 @@ function promptWebAuthnOrOob(
       void (async () => {
         let finishCalled = false;
         try {
-          const credential = await credPromise;
+          const credential = await invokePreparedWebAuthn(attempt, controller.signal);
           if (settled) return;
-          if (!credential) {
-            throw new DOMException(
-              attempt.mode === 'assert'
-                ? 'WebAuthn assertion was cancelled'
-                : 'WebAuthn enrollment was cancelled',
-              'NotAllowedError',
-            );
+          if (!credential && attempt.mode === 'enroll') {
+            busy = false;
+            publish();
+            return;
           }
+          if (!credential) throw new DOMException('WebAuthn assertion was cancelled', 'NotAllowedError');
           finishCalled = true;
           const outcome = await finishPreparedWebAuthn(key, attempt, credential, controller.signal);
           if (settled) return;
@@ -797,16 +857,20 @@ function promptWebAuthnOrOob(
           resolve(outcome.key);
         } catch (err) {
           if (settled) return;
-          if (err instanceof DOMException && err.name === 'NotSupportedError') {
-            busy = false;
+          busy = false;
+          if (attempt.mode === 'assert' && err instanceof DOMException && err.name === 'NotSupportedError') {
             useOobCode();
             return;
           }
+          if (attempt.mode === 'enroll' && !finishCalled && webAuthnWasAborted(err)) {
+            publish();
+            return;
+          }
+          offerSessionCode = true;
           if (finishCalled) {
             current = { ...attempt, fetchedAt: 0 };
             void startChallengeRefresh(attempt.mode).catch(() => {});
           }
-          busy = false;
           errorMessage = describeWebAuthnFailure(err, attempt.mode);
           publish();
         } finally {
@@ -935,6 +999,10 @@ export function subscribePendingOob(update: (value: Loadable<PendingOobRow[]>) =
   return { refresh, dispose: () => { stop(); close?.(); } };
 }
 
+function oobRequestPath(req: OobRequestResponse): string {
+  return `/oob/request/${encodeURIComponent(req.confirmation_id)}`;
+}
+
 async function cancelOobRequest(path: string): Promise<'cancelled' | 'confirmed'> {
   try {
     await authFetch(path, {
@@ -958,7 +1026,7 @@ function awaitOobConfirmation(
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const confirmationId = encodeURIComponent(req.confirmation_id);
-    const path = `/oob/request/${confirmationId}`;
+    const path = oobRequestPath(req);
     const readStatus = () => authFetchJsonWithTimeout<OobStatusResponse>(
       `/oob/status/${confirmationId}`,
       { method: 'GET' },
@@ -1007,9 +1075,9 @@ function awaitOobConfirmation(
         if (settled) return;
         settled = true;
         cleanup();
-        void cancelPending().then((outcome) => reject(new Error(outcome === 'confirmed'
-          ? 'The approval session was already confirmed. Your original action was not sent.'
-          : OOB_CANCELLED)), reject);
+        void cancelPending().then((outcome) => reject(outcome === 'confirmed'
+          ? new Error('The approval session was already confirmed. Your original action was not sent.')
+          : new ApprovalAttestationCancelled()), reject);
       },
     };
 

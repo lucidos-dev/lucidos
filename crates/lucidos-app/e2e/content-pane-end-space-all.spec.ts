@@ -15,8 +15,9 @@ interface EndSpace {
   overflows: boolean;
 }
 
-async function measure(page: Page): Promise<EndSpace> {
-  return page.locator('.content-pane-body:visible').first().evaluate((pane) => {
+async function measure(page: Page, ready: string): Promise<EndSpace> {
+  const readyPane = page.locator('.content-pane-body:visible').filter({ has: page.locator(ready) }).first();
+  return readyPane.evaluate((pane) => {
     const view = pane.firstElementChild!;
     const viewRect = view.getBoundingClientRect();
     const spacer = parseFloat(getComputedStyle(view, '::after').height) || 0;
@@ -48,7 +49,7 @@ async function expectEndSpace(page: Page, ready: string): Promise<EndSpace> {
     && m.contentPastSpacer <= 1
     && m.spacerPastPaneEnd <= 1;
   await expect.poll(async () => {
-    last = await measure(page);
+    last = await measure(page, ready);
     return holds(last) ? 'holds' : JSON.stringify(last);
   }, { timeout: 5_000, message: 'the view ends without its end space' }).toBe('holds');
   return last!;

@@ -406,7 +406,7 @@ pub async fn parse_claude_stream(
 
     let chunk_timeout = Duration::from_secs(CLAUDE_STREAM_CHUNK_TIMEOUT_SECS);
 
-    loop {
+    let ended_with_done = 'stream: loop {
         let chunk = match tokio::time::timeout(chunk_timeout, stream.next()).await {
             Ok(Some(Ok(bytes))) => bytes,
             Ok(Some(Err(e))) => {
@@ -416,7 +416,7 @@ pub async fn parse_claude_stream(
                     provider_tag,
                 ))
             }
-            Ok(None) => break,
+            Ok(None) => break false,
             Err(_) => {
                 return Err(crate::llm::stream_failure(
                     format!(
@@ -435,7 +435,13 @@ pub async fn parse_claude_stream(
             let line = buffer[..newline_pos].trim_end_matches('\r').to_string();
             buffer = buffer[newline_pos + 1..].to_string();
 
-            if let Some(data_str) = line.strip_prefix("data: ") {
+            if let Some(data_str) = line.strip_prefix("data:").map(str::trim) {
+                match data_str {
+                    "" => continue,
+                    "[DONE]" => break 'stream true,
+                    _ => {}
+                }
+
                 let prev_text_len: usize = blocks
                     .iter()
                     .map(|b| match b {
@@ -494,9 +500,23 @@ pub async fn parse_claude_stream(
                 }
             }
         }
-    }
+    };
 
     crate::llm::cache_probe::log_response(&turn_meta, provider_tag);
+
+    if ended_with_done
+        && blocks
+            .iter()
+            .any(|block| matches!(block, AccumulatedBlock::ToolUse { stopped: false, .. }))
+    {
+        return Err(crate::llm::stream_failure(
+            format!(
+                "Claude stream truncated: {provider_tag} sent [DONE] before closing a tool block"
+            ),
+            rendered_any,
+            provider_tag,
+        ));
+    }
 
     if turn_meta.stop_reason.is_none() && !blocks.iter().any(carries_output) {
         return Err(format!(
@@ -550,6 +570,7 @@ pub async fn parse_claude_stream(
                 id,
                 name,
                 json_parts,
+                ..
             } => {
                 let arguments: serde_json::Value = if json_parts.is_empty() {
                     serde_json::json!({})
@@ -707,13 +728,42 @@ fn carries_output(block: &AccumulatedBlock) -> bool {
 
 const MAX_CONTENT_BLOCKS: usize = 1024;
 
+fn malformed_sse_diagnostic(
+    provider_tag: &str,
+    error: &serde_json::Error,
+    data: &str,
+) -> lucidos_diagnostic_log::Line {
+    use lucidos_diagnostic_log::{line, private};
+
+    let preview: String = data
+        .chars()
+        .take(200)
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '{' | '}' | '[' | ']' | '"' | ':' | ',' | ' ' => c,
+            _ => '*',
+        })
+        .collect();
+    line!(
+        "[{}] WARNING: malformed Claude SSE JSON: {} (data shape: {})",
+        private(provider_tag),
+        private(error),
+        private(preview),
+    )
+}
+
 fn process_sse_data(
     data_str: &str,
     blocks: &mut Vec<AccumulatedBlock>,
     meta: &mut TurnMeta,
     provider_tag: &str,
 ) -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
-    let data: serde_json::Value = serde_json::from_str(data_str)?;
+    let data: serde_json::Value = serde_json::from_str(data_str).inspect_err(|error| {
+        crate::typed_log_line(
+            crate::module_label(module_path!()),
+            malformed_sse_diagnostic(provider_tag, error, data_str),
+        );
+    })?;
     let event_type = data["type"].as_str().unwrap_or("");
 
     match event_type {
@@ -738,6 +788,7 @@ fn process_sse_data(
                     id: block["id"].as_str().unwrap_or("").to_string(),
                     name: block["name"].as_str().unwrap_or("").to_string(),
                     json_parts: String::new(),
+                    stopped: false,
                 },
                 "thinking" => {
                     AccumulatedBlock::Thinking(block["thinking"].as_str().unwrap_or("").to_string())
@@ -758,7 +809,13 @@ fn process_sse_data(
             };
         }
         "content_block_stop" => {
-            return Ok(data["index"].as_u64().map(|index| index as usize));
+            let index = data["index"].as_u64().map(|index| index as usize);
+            if let Some(AccumulatedBlock::ToolUse { stopped, .. }) =
+                index.and_then(|index| blocks.get_mut(index))
+            {
+                *stopped = true;
+            }
+            return Ok(index);
         }
         "content_block_delta" => {
             crate::llm::call_trace::content_arrived();
@@ -1060,6 +1117,7 @@ pub(crate) enum AccumulatedBlock {
         id: String,
         name: String,
         json_parts: String,
+        stopped: bool,
     },
     Thinking(String),
     ProgressNote(String),
@@ -1284,6 +1342,10 @@ mod tests {
             "claude-opus-5-5",
             "claude-opus-5-5[1m]",
             "claude-opus-5.5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-5.6",
+            "claude-sonnet-5.6",
             "claude-sonnet-5-5",
             "claude-sonnet-5-5[1m]",
             "claude-sonnet-5.5",
@@ -2439,6 +2501,124 @@ mod tests {
             sink.lock().expect("callback mutex").push_str(t);
         });
         (cb, seen)
+    }
+
+    #[tokio::test]
+    async fn claude_sse_accepts_proxy_framing() {
+        let body = concat!(
+            ": keep-alive\r\n\r\n",
+            "event: ping\r\ndata: {\"type\":\"ping\"}\r\n\r\n",
+            "data:\r\n\r\ndata: \t \r\n\r\n",
+            "event: content_block_start\r\n",
+            r#"data:{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hello"}}"#,
+            "\r\n\r\n",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            "\r\n\r\ndata: [DONE]\r\n\r\ndata: ignored after terminator\r\n",
+        );
+
+        let response = parse_claude_stream(
+            sse_response(body).await,
+            &None,
+            ThinkingDisplay::Hidden,
+            "Test",
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.content.as_deref(), Some("Hello"));
+        assert_eq!(response.stop_reason.as_deref(), Some("end_turn"));
+    }
+
+    #[tokio::test]
+    async fn claude_sse_done_without_completion_is_truncated() {
+        let body = format!("{MESSAGE_START}data:[DONE]\n\ndata: invalid after terminator\n");
+        let error = parse_claude_stream(
+            sse_response(body).await,
+            &None,
+            ThinkingDisplay::Hidden,
+            "Test",
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("stream truncated"));
+    }
+
+    #[tokio::test]
+    async fn claude_sse_done_requires_tool_block_stop() {
+        const TOOL_START: &str = concat!(
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_test","name":"test_tool","input":{}}}"#,
+            "\n\n",
+        );
+        const TOOL_STOP: &str = "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+        let unfinished = parse_claude_stream(
+            sse_response(format!("{MESSAGE_START}{TOOL_START}data: [DONE]\n\n")).await,
+            &None,
+            ThinkingDisplay::Hidden,
+            "Test",
+        )
+        .await
+        .unwrap_err();
+        assert!(unfinished.to_string().contains("stream truncated"));
+        assert!(crate::llm::error_is_retryable(&*unfinished));
+
+        let finished = parse_claude_stream(
+            sse_response(format!(
+                "{MESSAGE_START}{TOOL_START}{TOOL_STOP}data: [DONE]\n\n"
+            ))
+            .await,
+            &None,
+            ThinkingDisplay::Hidden,
+            "Test",
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished.tool_calls.len(), 1);
+        assert_eq!(finished.tool_calls[0].arguments, serde_json::json!({}));
+    }
+
+    #[tokio::test]
+    async fn claude_sse_rejects_malformed_json_with_or_without_spacing() {
+        for prefix in ["data: ", "data:"] {
+            let body = format!("{MESSAGE_START}{prefix}{{\"type\":\n\n");
+            let error = parse_claude_stream(
+                sse_response(body).await,
+                &None,
+                ThinkingDisplay::Hidden,
+                "Test",
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.downcast_ref::<serde_json::Error>().is_some(),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_sse_diagnostic_masks_and_bounds_payload_preview() {
+        use lucidos_diagnostic_log::Destination;
+
+        let data = format!("{{\"text\":\"private\t\u{1b}{}", "é".repeat(250));
+        let error = serde_json::from_str::<serde_json::Value>(&data).unwrap_err();
+        let diagnostic = malformed_sse_diagnostic("Test", &error, &data);
+        let owner = diagnostic.render(Destination::Owner);
+        assert!(owner.contains("[Test] WARNING: malformed Claude SSE JSON"));
+        assert!(owner.contains(&error.to_string()));
+        let preview = owner
+            .split_once("(data shape: ")
+            .unwrap()
+            .1
+            .trim_end_matches(')');
+        assert!(preview.starts_with("{\"****\":\"*******"));
+        assert_eq!(preview.chars().count(), 198);
+        assert!(!preview.chars().any(char::is_control));
+        assert!(!preview.contains("private"));
+
+        let maintainer = diagnostic.render(Destination::Maintainer);
+        assert!(maintainer.contains("WARNING: malformed Claude SSE JSON"));
+        assert!(!maintainer.contains("Test"));
+        assert!(!maintainer.contains(&error.to_string()));
+        assert!(!maintainer.contains(preview));
     }
 
     #[tokio::test]

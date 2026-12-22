@@ -20,6 +20,7 @@ pub use event_wait_facades::{
 };
 pub mod build_deferral;
 pub mod coding_agent_updates;
+pub mod copyable_text;
 pub use lucidos_agent_runtime::engine::managed_binary;
 pub mod model_swap;
 pub mod sign_in_contexts;
@@ -64,8 +65,8 @@ pub use lucidos_llm::engine::{context_curation, context_guidance};
 pub mod engine_version {
     pub use crate::engine::engine_impl::shutdown::{open_teardown, stash_first_restart_actor};
     pub use lucidos_core::engine::boot_types::{
-        BuildFailure, BuildFailureKind, CommitGroup, CommitGroupKind, DeferredBuild,
-        FrontendBuildWatchStopped, PendingCommits, QueuedBuild, VersionStatus,
+        BuildFailure, BuildFailureKind, BuildWatchRestart, CommitGroup, CommitGroupKind,
+        DeferredBuild, FrontendBuildWatch, PendingCommits, QueuedBuild, VersionStatus,
         ENGINE_BUILD_LOG_PATH,
     };
 }
@@ -116,6 +117,7 @@ pub mod prompt_footprint {
 }
 pub mod raw_credential_ask;
 pub mod read_request;
+pub mod reply_language;
 pub mod release_notices {
     pub use crate::engine::ports::boot::{reported_release, running_release};
     pub use lucidos_core::engine::boot_types::{

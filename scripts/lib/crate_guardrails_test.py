@@ -501,6 +501,59 @@ class GraphTests(Fixture):
         )
         self.run_check("graph", failure=f"missing workspace tiers: {support}")
 
+    def test_wire_leaf_radius_exemption(self):
+        api = "lucidos-api"
+        root_bin = "lucidos-engine-bin"
+        gateway = "lucidos-gateway"
+        lower = "lucidos-events"
+        self.package(lower, kinds=("test",))
+        self.package(api, (lower, None), kinds=("test",))
+        self.package(root_bin, (api, None), kinds=("test",))
+        self.package(gateway, kinds=("test",))
+        self.write(
+            "crates/crate-tiers.tsv",
+            f"{lower}\t0\tengine\n{gateway}\t4\n{api}\t7\tleaf\n{root_bin}\t8\tengine\n",
+        )
+        self.write(f"crates/{api}/tests/feature.rs", "\n" * 100_000)
+        self.write(f"crates/{gateway}/tests/feature.rs", "\n" * 60_000)
+        self.write(f"crates/{root_bin}/tests/feature.rs", "\n" * 10)
+        self.write(f"crates/{lower}/tests/feature.rs", "\n" * 10)
+        baseline = "crates/crate-graph-baseline.tsv"
+        self.write(
+            baseline,
+            f"depth\t2\n{api}\t{root_bin}\n{root_bin}\t\n{gateway}\t\n{lower}\t{api},{root_bin}\n",
+        )
+        self.git("add", "crates")
+        self.git("commit", "-qm", "baseline")
+        self.run_check("graph")
+
+        # Pure tier -3 lucidos-wire with zero workspace deps and only leaf,
+        # engine-bin, or front-door dependents is exempt from the 150k cap.
+        wire = "lucidos-wire"
+        self.package(wire)
+        wire_edge = {"name": wire, "kind": None, "path": str(self.repo / "crates" / wire)}
+        self.packages[1]["dependencies"].append(wire_edge)
+        self.packages[3]["dependencies"].append(wire_edge)
+        self.write(
+            "crates/crate-tiers.tsv",
+            f"{wire}\t-3\n{lower}\t0\tengine\n{gateway}\t4\n{api}\t7\tleaf\n{root_bin}\t8\tengine\n",
+        )
+        self.write(baseline, self.run_check("graph", "--baseline"))
+        self.run_check("graph")
+
+        # Adding a lower-tier engine dependent breaks the narrow wire exemption.
+        self.packages[0]["dependencies"].append(wire_edge)
+        self.write(baseline, self.run_check("graph", "--baseline"))
+        self.run_check("graph", failure=f"{wire}: new crate exceeds 150000")
+        self.packages[0]["dependencies"].clear()
+
+        # Giving lucidos-wire a workspace dependency also breaks the exemption.
+        self.packages[4]["dependencies"].append(
+            {"name": lower, "kind": None, "path": str(self.repo / "crates" / lower)}
+        )
+        self.write(baseline, self.run_check("graph", "--baseline"))
+        self.run_check("graph", failure=f"{wire}: new crate exceeds 150000")
+
     def test_coding_agent_variant_branch_guard(self):
         engine = "lucidos-engine"
         leaf = "lucidos-agent-sample"

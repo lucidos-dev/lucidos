@@ -4,6 +4,8 @@
 - **Date**: 2026-10-18
 - **Amends**: [0153](0153-state-dirs-opt-out-of-file-level-backup.md)
   (decision 3 and its "Show backup key" consequence)
+- **Amended by**: [0909](0909-post-quantum-age-backup-keys.md)
+  (new backup keys default to hybrid post-quantum `age1pq1` while keeping classic X25519 compatible)
 
 ## Context
 

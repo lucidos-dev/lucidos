@@ -336,6 +336,35 @@ test('suite timings read full rounds once, by shape and by suite', () => {
   assert.equal(timings.suites.prose.failed, 1);
 });
 
+test('main check coverage counts recorded decisions once per full round in the window', () => {
+  const observedAt = '2026-11-02T12:00:00Z';
+  const fullRound = (seq, mode, reason, { at = observedAt, round = 'full', head = seq } = {}) => ({
+    seq, at, type: 'HardenRunCompleted', thread: 'thread-a', data: {
+      head_sha: `head-${head}`, iteration: 1, suites: {
+        round, suites: { agents: { queued: 100, start: 100, end: 120, exit: 0 } },
+        ...(mode === undefined ? {} : { main_check_coverage: { mode, reason } }),
+      },
+    },
+  });
+  const timings = suiteTimings([
+    fullRound(1),
+    fullRound(2, 'here', 'verified'),
+    fullRound(3, 'here', 'verified', { head: 2 }),
+    fullRound(4, 'here', 'verified'),
+    fullRound(5, 'off', 'git-push-refused'),
+    fullRound(6, 'off', 'probe-unreadable'),
+    fullRound(7, 'another-host', 'landing-another-host'),
+    fullRound(8, 'here', 'verified', { round: 'retry' }),
+    fullRound(9, 'here', 'verified', { at: '2026-11-02T12:00:01Z' }),
+    fullRound(10, 'off', 'git-push-refused', { at: '2026-10-26T11:59:59Z' }),
+    fullRound(11, 'off', 'verified'),
+  ], { observedAt, days: 7, cargoSuites: [] });
+  assert.deepEqual(timings.main_check_coverage, {
+    by_mode: { here: { verified: 2 }, off: { 'git-push-refused': 1, 'probe-unreadable': 1 }, 'another-host': { 'landing-another-host': 1 } },
+    unrecorded: 2,
+  });
+});
+
 const target = { queued: 100, start: 140, end: 150, exit: 0 };
 const earlier = { queued: 100, start: 110, end: 130, exit: 0 };
 const codegen = { start: 103, end: 110, exit: 0 };

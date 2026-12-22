@@ -39,6 +39,34 @@ const EMBEDDED_FILES: &[&str] = &[
     "crates/lucidos-app/src/styles/global/text-input.css",
 ];
 
+/// Host modules bundled into the SDK served by the engine. The real esbuild
+/// input graph is checked against this inventory in sdkSharedComponentBoundary.test.ts.
+const SDK_HOST_BUNDLE_INPUTS: &[&str] = &[
+    "crates/lucidos-app/src/components/shared/ControlOptionList.tsx",
+    "crates/lucidos-app/src/components/shared/ModelSelectionPicker.tsx",
+    "crates/lucidos-app/src/components/shared/SearchField.tsx",
+    "crates/lucidos-app/src/components/shared/SearchIcon.tsx",
+    "crates/lucidos-app/src/components/shared/dropdownPresentation.tsx",
+    "crates/lucidos-app/src/components/shared/typeahead.ts",
+    "crates/lucidos-app/src/components/shared/useListFilter.ts",
+    "crates/lucidos-app/src/hooks/anchorGap.ts",
+    "crates/lucidos-app/src/hooks/panelStepMorph.ts",
+    "crates/lucidos-app/src/hooks/useAnchoredPopover.ts",
+    "crates/lucidos-app/src/hooks/useEscapeStep.ts",
+    "crates/lucidos-app/src/hooks/useFocusWhenPlaced.ts",
+    "crates/lucidos-app/src/hooks/useModelSelection.ts",
+    "crates/lucidos-app/src/store/modelProviders.ts",
+    "crates/lucidos-app/src/store/modelSelection.ts",
+    "crates/lucidos-app/src/store/overlayStack.ts",
+    "crates/lucidos-app/src/store/reasoningLevels.ts",
+    "crates/lucidos-app/src/utils/disclosureMotion.ts",
+    "crates/lucidos-app/src/utils/dom.ts",
+    "crates/lucidos-app/src/utils/layoutMedia.ts",
+    "crates/lucidos-app/src/utils/listFilter.ts",
+    "crates/lucidos-app/src/utils/pointerPress.ts",
+    "crates/lucidos-app/src/utils/tapGesture.ts",
+];
+
 const APP_COMPILE_INPUTS: &[&str] = &[
     "crates/lucidos-app/tauri.conf.json",
     "crates/lucidos-app/Info.plist",
@@ -59,7 +87,8 @@ pub fn files_require_restart(files: &[String]) -> bool {
         // INVARIANT: packages/lucidos-sdk → /api/v1/sdk.js. The bundle is rebuilt by
         // `web-dev.sh -b` on engine restart; without restart the previously-
         // built dist/sdk.js keeps being served.
-        let is_sdk_bundle_source = f.starts_with("packages/lucidos-sdk/") && !is_test_or_doc;
+        let is_sdk_bundle_source = (f.starts_with("packages/lucidos-sdk/") && !is_test_or_doc)
+            || SDK_HOST_BUNDLE_INPUTS.contains(&f.as_str());
         let crate_name = f
             .strip_prefix("crates/")
             .and_then(|path| path.split_once('/'))
@@ -119,6 +148,16 @@ pub use crate::core::git::{CLIENT_BUNDLE_DIRS, CLIENT_BUNDLE_FILES};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_bundle_host_inputs_require_rebuild_but_host_adapters_do_not() {
+        for input in SDK_HOST_BUNDLE_INPUTS {
+            assert!(files_require_restart(&[(*input).into()]), "{input}");
+        }
+        assert!(!files_require_restart(&[
+            "crates/lucidos-app/src/components/shared/Disclosure.tsx".into()
+        ]));
+    }
 
     #[test]
     fn configured_engine_crates_include_embedded_assets() {

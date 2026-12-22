@@ -14,7 +14,9 @@ A picker repair can use its conditional section; a model addition must complete 
 1. **Establish the contract.** Read the provider's model documentation and each affected CLI's discovery response.
    Record sources, supported ids, context windows, route-specific capabilities and documented effort defaults.
    Leave an undocumented API default effort absent; distinguish it from a CLI's model-only default.
-2. **Register and route.** Seed or update the builtin `models` row in a migration. Record its routes, wire ids, windows and default effort.
+2. **Register and route.** Call `reconcile_model_defaults` in a forward migration with a JSON array of complete definitions (ADR 0921).
+   Include id, label, routes with wire IDs and windows, preferred_provider, vision, sort_order, default_effort and successor.
+   Use explicit nulls where appropriate. Test clean and pre-existing manual IDs. Keep retirement and saved pin migration explicit.
    Preserve account-specific eligibility, explicit provider pins and older model selections.
 3. **Price and reason.** Add dated cards in `llm/model_prices.json` from official prices, including cache and long-context tiers.
    Update route-specific reasoning support and request serialization, with protocol regressions.
@@ -129,10 +131,9 @@ README names each file's source.
    script with the AA release name and observed tiers. Keep historical names
    and tiers for evidence import. The migrated registry and the driver rules,
    not this mapping or one account's discovery response, decide surface membership.
-2. **Pull AA's Intelligence Index figures into `aa_rungs.csv`.** AA has one
-   page per model and effort, `https://artificialanalysis.ai/models/<slug>-<effort>`,
-   and the bare slug is the top effort. A page embeds only some models'
-   records, so fetch every cohort model's pages.
+2. **Pull AA's Intelligence Index figures into `aa_rungs.csv`.** For v5.1,
+   fetch each cohort model at `https://artificialanalysis.ai/models/<slug>`.
+   The bare page embeds the effort records. Effort suffix links redirect to it.
    - **Re-pull every row from one snapshot, never only the new model.** AA
      re-versions its index, and a version change moves every score and cost.
      Rows from two versions make one model look far cheaper or costlier.
@@ -183,8 +184,8 @@ README names each file's source.
 
    ```bash
    LUCIDOS_RUNG_CATALOG="$PWD/.lucidos/rung-catalog.json" \
-     ./scripts/test-engine.sh --package lucidos-engine-bin --tests-only -- \
-       --test runtime_integration_tests --ignored export_rung_catalog
+     ./scripts/test-engine.sh --package lucidos-engine-bin --package-targets -- \
+       --test runtime_integration_tests export_rung_catalog -- --ignored
    PYTHONDONTWRITEBYTECODE=1 python3 .claude/skills/update-lucidos-models/estimate_rungs.py \
      docs/plans/rung-estimate-inputs --catalog .lucidos/rung-catalog.json
    ```
@@ -211,13 +212,16 @@ README names each file's source.
    the shipped rungs, so a refresh that moves them updates the tests in the
    same change.
 
-Not covered yet:
+### Coverage in Intelligence Index v5.1
 
 - codex-cli 0.163.0 offers an `ultra` effort that no menu row offers, so it
   has no rung.
-- AA's current index no longer scores GPT-6 Sol below max, GPT-5.6 Sol,
-  GPT-5.6 Terra and Luna below max, Gemini 3.1 Pro or Grok 4.6. Their pairs
-  stay unbanded.
+- The Coding Agent Index measures GPT-6.3 Astra at all five efforts.
+  It measures Gemini 4 Hydrogen and Neon at High and Xhigh.
+- GPT-6.2 Astra has coding measurements but lacks comparable general scores.
+  Its pairs stay unbanded. GPT-6 Astra, GPT-6 Sol and the GPT-5.6 family
+  also lack general scores. So do Gemini 3.1 Pro, Gemini 3.8 Flash,
+  Gemini 3.1 Flash-Lite and Grok 4.6.
 - AA publishes no cost for GLM 5.2 or Grok 4.20 at an effort chat offers,
   and does not list Laguna S 2.1 or Ox Alpha. It measures Muse Spark 1.2
   only at xhigh, which chat does not offer. The other free models have no

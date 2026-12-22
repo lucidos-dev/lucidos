@@ -6,6 +6,7 @@ import {
   runQueueEntryNow,
   saveCapacityPolicy,
 } from '../../store/actions/threadQueue';
+import { requireSliceRefresh } from '../../store/bootstrapSliceLoads';
 import { focusThreadOrBootstrap } from '../../store/actions/threads';
 import { useDelayedLoading } from '../../hooks/useDelayedLoading';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
@@ -178,7 +179,7 @@ function CapacityPolicyEditor({ policy }: { policy: CapacityPolicy }) {
 }
 
 export function ThreadQueueView() {
-  usePanelRefresh('the thread queue', loadThreadQueue);
+  usePanelRefresh('the thread queue', () => { return requireSliceRefresh('thread_queue', loadThreadQueue); });
   const loadable = threadQueue.value;
   const showLoading = useDelayedLoading(loadable);
   const [policyOpen, setPolicyOpen] = useState(false);

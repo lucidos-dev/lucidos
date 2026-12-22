@@ -7,6 +7,7 @@
   Work this thread will not act on is a top-thread, not a `no-wake` child.
 - **Amended by**: [0545: A no-wake child files every report](0545-no-wake-child-files-every-report.md).
   A `no-wake` child's failure, cancel or interruption is filed too.
+- **Amended by**: [0908](0908-integrated-hand-up-checks.md). An integrated sub-thread in either waking mode can use `lucidos wake-parent yes --decision` to wake its parent for a decision. A live event wait takes precedence. Plain `yes` still follows the declared mode.
 
 Plan: `docs/plans/2026-10-12-the-spawn-declares-the-wake-mode.md`.
 

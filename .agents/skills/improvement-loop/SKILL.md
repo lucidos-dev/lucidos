@@ -98,6 +98,11 @@ shared group. Use each activation interval's own count. Pending engine
 changes are evidence of what was pending at Apply, not why activation proved
 first live. Do not call the interval after the activated build a user wait.
 
+When comparing hardening with and without main check coverage, cite the
+recorded mode, reason and full-round counts for both windows. Report the
+`unrecorded` count separately. Never infer coverage from the suite mix.
+Compare only like rounds and give the sample count for each timing.
+
 Numbers from this host describe this host. Never compare hosts.
 
 ## Crate-size proposals

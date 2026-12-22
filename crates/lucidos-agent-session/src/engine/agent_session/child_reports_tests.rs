@@ -235,6 +235,8 @@ async fn duplicate_reentry_is_answered_for_pending_and_persisted_child_report_ta
         &s.bus,
         s.thread_id,
         ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: None,
             status: crate::engine::thread_events::ChildCompletionStatus::Success,
@@ -468,6 +470,8 @@ async fn duplicate_reentry_is_dropped_after_coding_agent_input_read() {
         &s.bus,
         s.thread_id,
         ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: None,
             status: crate::engine::thread_events::ChildCompletionStatus::Success,

@@ -1012,9 +1012,11 @@ fn child_completed_block_names_the_branch_an_integrated_child_hands_up() {
         "got:\n{block}"
     );
     assert!(
-        block.contains("`git merge claude-code/follow-up`"),
+        block.contains("`git merge 0123abcd`")
+            && !block.contains("`git merge claude-code/follow-up`"),
         "got:\n{block}"
     );
+    assert!(block.contains("after all intended slices are integrated"));
     let plain = format_child_thread_completed_block(
         &child_report_row(json!({
             "child_thread_id": Uuid::new_v4().to_string(),
@@ -1024,6 +1026,21 @@ fn child_completed_block_names_the_branch_an_integrated_child_hands_up() {
         &ChangeStatuses::new(),
     );
     assert!(!plain.contains("Integrated branch"), "got:\n{plain}");
+}
+
+#[test]
+fn never_started_child_report_has_no_thread_address_or_follow_up_instruction() {
+    let reserved = Uuid::new_v4();
+    let payload = json!({"child_thread_id": reserved, "child_thread_title": "Review the slice", "status": "canceled", "never_started": true});
+    for kind in ["ChildThreadCompleted", "ChildReportFiled"] {
+        let mut row = child_report_row(payload.clone());
+        row.event_type = kind.into();
+        let block = format_child_thread_completed_block(&row, &ChangeStatuses::new());
+        assert!(block.contains("Review the slice"));
+        assert!(block.contains("Canceled before start"));
+        assert!(!block.contains(&reserved.to_string()));
+        assert!(!block.contains("run_thread"));
+    }
 }
 
 fn child_report_row(payload: serde_json::Value) -> EventRow {

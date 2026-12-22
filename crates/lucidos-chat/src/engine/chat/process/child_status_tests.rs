@@ -187,6 +187,8 @@ mod db {
             &bus,
             parent,
             ThreadEvent::ChildThreadCompleted {
+                never_started: false,
+                child_terminal_event_id: None,
                 child_thread_id: child,
                 child_thread_title: Some("Split".into()),
                 status: ChildCompletionStatus::Success,
@@ -227,6 +229,7 @@ mod db {
             &bus,
             parent,
             ThreadEvent::ChildReportFiled {
+                never_started: false,
                 child_thread_id: child,
                 child_thread_title: Some("Split".into()),
                 status: ChildCompletionStatus::Success,

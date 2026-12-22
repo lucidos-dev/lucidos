@@ -10,4 +10,5 @@ export type { WidgetPlace, WidgetSize } from '../widgetFrame';
 export type { CodingAgentChangeState, ThreadSummary, ThreadsListOptions, UnproposedReason } from '../threads';
 export type { SseEvent, SseThreadEvent, SseSystemEvent } from '../sse';
 export type { SelectOption, SelectCreateOptions, SelectInstance } from '../select';
+export type { DisclosureCreateOptions, DisclosureInstance, DisclosureTransitionOptions } from '../disclosure';
 export type { NavigateParams, ConfirmOptions, ToastType, ToastOptions, PromptOptions, FilePreviewParams } from '../ui';

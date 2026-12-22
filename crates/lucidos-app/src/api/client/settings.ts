@@ -1,7 +1,10 @@
 import { API, ApiError, json, text, throwIfRefused } from './_core';
+import { withPreloadedCallerDevice } from '../../utils/workspacePreload';
 import { repoFileUrl } from './fileUrls';
 import type { FormRequestEvent } from '../../store/thread-events/thread-event-types';
+import type { JudgeSuggestion, ProviderKind } from '../../generated/thread-event-wire';
 import { lucidos } from '@lucidos/sdk';
+import type { Tap } from '@lucidos/sdk';
 import { HEADER_DEVICE_ID } from '@lucidos/engine-constants';
 import type {
   AuthType,
@@ -10,18 +13,52 @@ import type {
   Notification,
   OAuthAccountInfo,
 } from '../../store/types';
-import type { AgentBinariesResponse, AgentBinaryStatus, ApiResult, CodingAgent, CodingAgentLadder, CodingAgentLadderSurface, IntelligenceLadder, IntelligenceRung, LadderSurface, BackgroundModels, CredentialsListResponse, DeviceInfo, EmbeddingModelStatus, EnvVarsListResponse, RecallDateResponse, RecallZoomResponse, SummaryTreeThreadsResponse, SummaryTreeTop, TreeBackfill, TreeBackfillEstimate, MemoryEntriesResponse, MemorySourceResponse, MemoryStatsResponse, NotificationsResponse } from '../types';
+import type { AgentBinariesResponse, AgentBinaryStatus, ApiResult, CodingAgent, CodingAgentLadder, CodingAgentLadderSurface, IntelligenceLadder, IntelligenceRung, LadderSurface, BackgroundModels, CredentialsListResponse, DeviceInfo, EmbeddingModelStatus, EnvVarsListResponse, RecallDateResponse, RecallZoomResponse, SummaryTreeThreadsResponse, SummaryTreeTop, TreeBackfill, TreeBackfillEstimate, MemoryEntriesResponse, MemorySourceResponse, MemoryStatsResponse, NotificationsResponse, NotificationWire } from '../types';
 
-export function getNotifications(params?: {
+export interface StoreNotificationsResponse {
+  notifications: Notification[];
+  unread_count: number;
+  has_more: boolean;
+}
+
+export function toStoreNotification(wire: NotificationWire): Notification {
+  const out: Notification = {
+    id: wire.id,
+    title: wire.title,
+    message: wire.message,
+    created_at: wire.created_at,
+    read: wire.read,
+  };
+  if (wire.task_id != null) out.task_id = wire.task_id;
+  if (wire.app_id != null) out.app_id = wire.app_id;
+  if (wire.thread_id != null) out.thread_id = wire.thread_id;
+  if (wire.event_id != null) out.event_id = wire.event_id;
+  if (wire.tap != null) out.tap = wire.tap as Tap;
+  return out;
+}
+
+export function toStoreNotificationsResponse(
+  wire: NotificationsResponse,
+): StoreNotificationsResponse {
+  return {
+    notifications: wire.notifications.map(toStoreNotification),
+    unread_count: wire.unread_count,
+    has_more: wire.has_more,
+  };
+}
+
+export async function getNotifications(params?: {
   limit?: number;
   before?: number;
   filter?: string;
-}): Promise<NotificationsResponse> {
-  return lucidos.notifications.list(params) as Promise<NotificationsResponse>;
+}): Promise<StoreNotificationsResponse> {
+  const wire = (await lucidos.notifications.list(params)) as unknown as NotificationsResponse;
+  return toStoreNotificationsResponse(wire);
 }
 
-export function getNotification(id: string): Promise<Notification | null> {
-  return json(`${API}/notification?id=${encodeURIComponent(id)}`);
+export async function getNotification(id: string): Promise<Notification | null> {
+  const wire = await json<NotificationWire | null>(`${API}/notification?id=${encodeURIComponent(id)}`);
+  return wire ? toStoreNotification(wire) : null;
 }
 
 export function markNotificationRead(id: string): Promise<void> {
@@ -333,6 +370,45 @@ export async function setPreference(
   return throwIfRefused(result, `the engine refused the '${key}' preference`);
 }
 
+export type CommandJudgeSwitch =
+  | { kind: 'switched' }
+  | { kind: 'stale'; offer: JudgeSuggestion | null };
+
+export interface WaitingJudgeGate {
+  thread_id: string;
+  event_id: string;
+}
+
+export async function getWaitingJudgeGate(): Promise<WaitingJudgeGate | null> {
+  return json(`${API}/command-judge/waiting-gate`);
+}
+
+export async function setCommandJudge(change: {
+  model: string;
+  reasoningEffort?: string | null;
+  provider?: ProviderKind;
+}): Promise<CommandJudgeSwitch> {
+  try {
+    const result: ApiResult = await json(`${API}/command-judge`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: change.model,
+        reasoning_effort: change.reasoningEffort ?? null,
+        provider: change.provider,
+      }),
+    });
+    throwIfRefused(result, 'the engine refused the command judge change');
+    return { kind: 'switched' };
+  } catch (error) {
+    if (error instanceof ApiError && error.httpCode === 409) {
+      const body = error.body as { offer?: JudgeSuggestion | null } | undefined;
+      return { kind: 'stale', offer: body?.offer ?? null };
+    }
+    throw error;
+  }
+}
+
 export function registerDevice(deviceId: string, userAgent: string): Promise<ApiResult> {
   return json(`${API}/devices/register`, {
     method: 'POST',
@@ -354,20 +430,27 @@ export function handOverDevice(
   });
 }
 
-export function getCallerDevice(): Promise<{ device_id: string | null }> {
-  return json(`${API}/devices/caller`);
+export function getCallerDevice(signal?: AbortSignal): Promise<{ device_id: string | null }> {
+  return withPreloadedCallerDevice(
+    (fallbackSignal) => {
+      fallbackSignal?.throwIfAborted();
+      return json(`${API}/devices/caller`, fallbackSignal ? { signal: fallbackSignal } : undefined);
+    },
+    { signal },
+  );
 }
 
 export function listDevices(): Promise<{ devices: DeviceInfo[] }> {
   return json(`${API}/devices`);
 }
 
-export function renameDevice(deviceId: string, name: string | null): Promise<ApiResult> {
-  return json(`${API}/devices/${deviceId}/name`, {
+export async function renameDevice(deviceId: string, name: string | null): Promise<ApiResult> {
+  const result = await json<ApiResult>(`${API}/devices/${encodeURIComponent(deviceId)}/name`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name }),
   });
+  return throwIfRefused(result, 'the engine refused the device name');
 }
 
 export async function setDevicePush(deviceId: string, pushEnabled: boolean): Promise<ApiResult> {
@@ -379,8 +462,13 @@ export async function setDevicePush(deviceId: string, pushEnabled: boolean): Pro
   return throwIfRefused(result, 'the engine refused the device push setting');
 }
 
-export function deleteDevice(deviceId: string): Promise<ApiResult> {
-  return json(`${API}/devices/${deviceId}`, { method: 'DELETE' });
+export function forgetOldDeviceRecords(ids: string[], observedAt: string): Promise<{ deleted: string[] }> {
+  const query = new URLSearchParams({ observed_at: observedAt });
+  return json(`${API}/devices/old-records?${query}`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids }),
+  });
 }
 
 export function getMemoryStats(): Promise<MemoryStatsResponse> {

@@ -25,6 +25,8 @@ Part of the Classic *memory module*. The *Lucidos Agent* searching long-term mem
 ### Model registry
 The database-backed list of chat models the user manages in **Settings → Models**. It is the catalogue the Lucidos Agent's *intelligence ladder* picks from, and tells the engine which *provider* serves each model. The model picker lists the models with a rung on that ladder. The engine seeds known models. The user can add models and delete their own (a builtin is never deleted).
 
+When Lucidos ships an ID you already added, the row becomes built-in and keeps your workspace settings. Supported coding agents can offer it subject to account access. Native agents use the shipped identity. Pi uses compatible workspace routes. **Restore defaults** shows what would change before you confirm. It keeps your ladder and saved picks.
+
 A model the user adds starts off the ladder, and **Settings → Intelligence** turns it on. Adding one takes an id, a label and a provider, plus an unusual *context window* and the *vision flag*. Each row also carries its *default effort*, which the engine seeds and the user cannot edit.
 
 A model listing several providers is served by whichever the workspace has credentials for: see *preferred provider*. The *rung control* lists *intelligence rungs* from the *intelligence ladder*, not these rows.
@@ -61,7 +63,7 @@ Cutting a *child thread* loose from its *parent thread*, so the parent stops wai
 
 The parent gets no further result and cannot follow up. The moved child keeps holding the parent's child slot while it is a *live child*, so a move frees nothing until the child finishes. It cannot be undone. Not the same as a *detached* event wait, a subscription holding no turn.
 
-The user can move any nested thread. An agent can move only its own direct children, and needs no other permission: any thread may create a *top-thread*.
+The user can move an independent child at any depth. An agent can move only its own independent children and needs no other permission. An *integrated sub-thread* cannot move away from its parent.
 See also: *child thread*, *parent thread*.
 
 ### Ready signal

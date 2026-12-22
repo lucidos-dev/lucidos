@@ -6,7 +6,7 @@ use super::cache_ttl::{CacheTtl, WriteSplit};
 use super::handoff_estimate::thread_model;
 use crate::engine::handoff_state::thread_context;
 use crate::engine::session_capture_sql::{
-    current_session_capture_sql, last_cache_refresh_started_sql,
+    begin_latest_capture_read, current_session_capture_sql, last_cache_refresh_started_sql,
 };
 use crate::llm::model_prices::{price_of, ModelPrice};
 use crate::runtime::agent_registry::AgentRegistry;
@@ -102,6 +102,7 @@ pub async fn last_turn_settings(
     pool: &PgPool,
     thread_id: Uuid,
 ) -> Result<(Option<String>, Option<String>), sqlx::Error> {
+    let mut tx = begin_latest_capture_read(pool).await?;
     let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(&format!(
         "SELECT payload->>'model', payload->>'reasoning_effort' FROM events \
           WHERE thread_id = $1 AND {} \
@@ -109,8 +110,9 @@ pub async fn last_turn_settings(
         current_session_capture_sql("$1")
     ))
     .bind(thread_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(row.unwrap_or((None, None)))
 }
 
@@ -196,14 +198,17 @@ async fn cache_age_and_ttl(
     pool: &PgPool,
     thread_id: Uuid,
 ) -> Result<(Option<f64>, CacheTtl), sqlx::Error> {
+    let mut tx = begin_latest_capture_read(pool).await?;
     let age: Option<f64> = sqlx::query_scalar(&format!(
         "SELECT EXTRACT(EPOCH FROM now() - {})::float8",
         last_cache_refresh_started_sql("$1")
     ))
     .bind(thread_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
-    let Some(write) = last_cache_write(pool, thread_id).await? else {
+    let write = last_cache_write_in(&mut tx, thread_id).await?;
+    tx.commit().await?;
+    let Some(write) = write else {
         return Ok((None, CacheTtl::Unknown));
     };
     Ok((age, write.ttl))
@@ -214,8 +219,8 @@ pub struct CacheWrite {
     pub model: Option<String>,
 }
 
-pub async fn last_cache_write(
-    pool: &PgPool,
+async fn last_cache_write_in(
+    conn: &mut sqlx::PgConnection,
     thread_id: Uuid,
 ) -> Result<Option<CacheWrite>, sqlx::Error> {
     let write: Option<(sqlx::types::Json<WriteSplit>, Option<String>)> = sqlx::query_as(&format!(
@@ -226,10 +231,20 @@ pub async fn last_cache_write(
         current_session_capture_sql("$1")
     ))
     .bind(thread_id)
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?;
     Ok(write.map(|(usage, model)| CacheWrite {
         ttl: CacheTtl::of_write(usage.0),
         model,
     }))
+}
+
+pub async fn last_cache_write(
+    pool: &PgPool,
+    thread_id: Uuid,
+) -> Result<Option<CacheWrite>, sqlx::Error> {
+    let mut tx = begin_latest_capture_read(pool).await?;
+    let write = last_cache_write_in(&mut tx, thread_id).await?;
+    tx.commit().await?;
+    Ok(write)
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::event_bus::EventBus;
+use crate::engine::handoff_estimate::{handoff_verdict, CheckpointRun, HandoffEstimate};
 use crate::test_support::{seed_coding_thread, seed_handoff, setup_test_db, teardown_test_db};
 
 const OPUS: &str = "claude-opus-5-5";
@@ -447,6 +448,159 @@ async fn the_fresh_median_limits_both_sources_together_before_skipping_missing_c
     }
     assert_eq!(fresh_tokens_median(&pool).await.unwrap(), Some(70_000.0));
     teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn cold_samples_match_serial_reads_across_the_full_candidate_window() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let name = "late-samples";
+    finished_run(&pool, &bus, name, 60_000, None, None, 1).await;
+    let mut candidates = Vec::new();
+    for n in [2, 4, 6] {
+        let thread = seed_coding_thread(&bus, None).await;
+        let start = checkpoint(&pool, thread, name, 60_000, Some((1, 3)), None).await;
+        calls(&pool, thread, n).await;
+        idle(&pool, thread).await;
+        candidates.push((thread, start));
+    }
+    let unfinished = seed_coding_thread(&bus, None).await;
+    for _ in 0..CANDIDATE_RUNS - 3 {
+        let start = checkpoint(&pool, unfinished, name, 60_000, None, None).await;
+        candidates.push((unfinished, start));
+    }
+
+    let mut serial = Vec::new();
+    for (thread, start) in candidates.into_iter().rev() {
+        if let Some(calls) = sample_calls(&pool, thread, start).await.unwrap() {
+            serial.push(Sample {
+                context_tokens: 60_000,
+                calls_per_unit: calls as f64 / 2.0,
+            });
+        }
+    }
+    assert_eq!(serial.len(), 3);
+    assert_eq!(samples(&pool, &key(name, None)).await.unwrap(), serial);
+
+    teardown_test_db(&db).await;
+}
+
+async fn advisory(pool: &PgPool, thread: Uuid, name: &str) -> HandoffEstimate {
+    let run = CheckpointRun::parse(name, None).unwrap();
+    handoff_verdict(pool, thread, &run)
+        .await
+        .unwrap()
+        .estimate
+        .unwrap()
+}
+
+async fn capture(pool: &PgPool, thread: Uuid, tokens: u64) {
+    insert(
+        pool,
+        thread,
+        "ContextCaptured",
+        serde_json::json!({"model": OPUS, "usage": {"input_tokens": tokens}}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn advisory_samples_keep_distinct_keys_and_context_bands() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    for _ in 0..MIN_SAMPLES {
+        finished_run(&pool, &bus, "pre-harden", 60_000, None, None, 2).await;
+        finished_run(&pool, &bus, "pre-harden", 300_000, None, None, 6).await;
+        finished_run(&pool, &bus, "phase-commit", 60_000, None, None, 12).await;
+    }
+    let thread = seed_coding_thread(&bus, None).await;
+    capture(&pool, thread, 60_000).await;
+    assert_eq!(
+        advisory(&pool, thread, "pre-harden").await.calls_per_unit,
+        2.0
+    );
+    assert_eq!(
+        advisory(&pool, thread, "phase-commit").await.calls_per_unit,
+        12.0
+    );
+
+    for _ in 0..=MIN_SAMPLES {
+        finished_run(&pool, &bus, "pre-harden", 300_000, None, None, 8).await;
+    }
+    capture(&pool, thread, 300_000).await;
+    assert_eq!(
+        advisory(&pool, thread, "pre-harden").await.calls_per_unit,
+        6.0,
+        "reuse the full cached samples, not the earlier band's median or the new history"
+    );
+
+    teardown_test_db(&db).await;
+}
+
+async fn seed_advisory_history(pool: &PgPool, n: usize, fresh: u64, runs: usize) {
+    let (bus, _rx) = EventBus::new(pool.clone());
+    for _ in 0..runs {
+        finished_run(pool, &bus, "pre-harden", 300_000, None, None, n).await;
+        let thread = seed_coding_thread(&bus, None).await;
+        insert(
+            pool,
+            thread,
+            "SessionStarted",
+            serde_json::json!({"continuity": {"kind": "handoff", "opening": "brief"}}),
+        )
+        .await;
+        calls(pool, thread, (FRESH_CALL - 1) as usize).await;
+        capture(pool, thread, fresh).await;
+    }
+}
+
+#[tokio::test]
+async fn advisory_history_is_pool_local_and_refreshes_after_expiry() {
+    let (pool, db) = setup_test_db().await;
+    let (other, other_db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (other_bus, _other_rx) = EventBus::new(other.clone());
+    let thread = seed_coding_thread(&bus, None).await;
+    let other_thread = seed_coding_thread(&other_bus, None).await;
+    capture(&pool, thread, 300_000).await;
+    capture(&other, other_thread, 300_000).await;
+    seed_advisory_history(&pool, 2, 60_000, MIN_SAMPLES).await;
+    seed_advisory_history(&other, 6, 90_000, MIN_SAMPLES).await;
+    let medians = |verdict: HandoffEstimate| (verdict.calls_per_unit, verdict.fresh_tokens);
+    assert_eq!(
+        medians(advisory(&pool, thread, "pre-harden").await),
+        (2.0, 60_000.0)
+    );
+    assert_eq!(
+        medians(advisory(&other, other_thread, "pre-harden").await),
+        (6.0, 90_000.0)
+    );
+
+    seed_advisory_history(&pool, 8, 80_000, MIN_SAMPLES + 1).await;
+    assert_eq!(
+        calls_per_unit(&pool, &key("pre-harden", None), 300_000)
+            .await
+            .unwrap(),
+        Some(8.0),
+        "direct sample reads stay uncached"
+    );
+    assert_eq!(fresh_tokens_median(&pool).await.unwrap(), Some(80_000.0));
+    assert_eq!(
+        medians(advisory(&pool.clone(), thread, "pre-harden").await),
+        (2.0, 60_000.0),
+        "a cloned pool handle sees the same cached history before expiry"
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(HISTORY_TTL).await;
+    tokio::time::resume();
+    assert_eq!(
+        medians(advisory(&pool, thread, "pre-harden").await),
+        (8.0, 80_000.0)
+    );
+
+    teardown_test_db(&db).await;
+    teardown_test_db(&other_db).await;
 }
 
 #[test]

@@ -1,9 +1,10 @@
 
 import { useSignal } from '@preact/signals';
+import type { WorkspaceOpenings } from '../../hooks/useWorkspaceOpening';
 import { peerWorkspaces, remotePeerWorkspaces } from '../../store/actions/app-badge';
 import { switchMenuItem } from '../../store/actions/menu';
 import { showToast, unreadCount, visibleWorkspaceName } from '../../store/store';
-import { REMOTE_GATEWAY, WORKSPACE_ID } from '../../utils/basePath';
+import { parseWorkspaceRoute, REMOTE_GATEWAY, WORKSPACE_ID } from '../../utils/basePath';
 import { notifyRows, type NotifyRow, type NotifyRowsInput } from '../../utils/notificationRows';
 export { notifyRows } from '../../utils/notificationRows';
 export type { NotifyRow } from '../../utils/notificationRows';
@@ -18,8 +19,10 @@ import {
 } from '../../utils/workspaceWindow';
 import { BellIcon } from '../shared/icons';
 import { workspaceActionRow } from './WorkspaceActionRow';
+import { OpeningLabel, workspaceClientMismatchDialog } from './WorkspaceSwitcher';
 import { GlyphBadge } from '../shared/GlyphBadge';
 import { countLabel } from './unreadCountLabel';
+import { openRemoteInPlace } from '../../utils/remoteWorkspaceOpen';
 
 const NOTIFY_ACTION_INDENT = 'brand-menu-ws-action-under-icon';
 
@@ -29,6 +32,8 @@ export interface NotificationsGroupProps extends NotifyRowsInput {
   contextId: string | null;
   onContext: (id: string | null) => void;
   onAlternate: (row: NotifyRow, mode: WorkspaceOpenMode) => void;
+  openingRoute?: string;
+  openingShown?: boolean;
 }
 
 function rowAlternate(row: NotifyRow, currentId: string | null): WorkspaceOpenMode | null {
@@ -40,6 +45,7 @@ function notifyRow(row: NotifyRow, props: NotificationsGroupProps) {
   const label = row.count === 1
     ? `1 unread notification in ${row.name}`
     : `${row.count} unread notifications in ${row.name}`;
+  const opening = row.id === props.openingRoute;
   const activate = (e: MouseEvent) => {
     if (row.isSelf) props.onOpenOwn();
     else props.onActivatePeer(row, e);
@@ -53,6 +59,8 @@ function notifyRow(row: NotifyRow, props: NotificationsGroupProps) {
       class="brand-menu-item brand-menu-notif-row"
       role="menuitem"
       aria-label={label}
+      aria-busy={opening || undefined}
+      aria-disabled={opening || undefined}
       onClick={activate}
       {...aux}
       onContextMenu={(e: MouseEvent) => { e.preventDefault(); props.onContext(row.id); }}
@@ -60,6 +68,7 @@ function notifyRow(row: NotifyRow, props: NotificationsGroupProps) {
     >
       <BellIcon />
       <span class="brand-menu-ws-name">{row.name}</span>
+      {opening && props.openingShown && <OpeningLabel />}
       <GlyphBadge class="brand-menu-ws-badge" aria-hidden="true">{countLabel(row.count)}</GlyphBadge>
     </button>
   );
@@ -91,16 +100,45 @@ export function notificationsMenuGroup(props: NotificationsGroupProps) {
   );
 }
 
-export function NotificationsMenuGroup({ onClose }: { onClose: () => void }) {
+export function NotificationsMenuGroup({ onClose, opening }: { onClose: () => void; opening: WorkspaceOpenings }) {
   const contextId = useSignal<string | null>(null);
 
+  async function openReadyRemote(route: string, report: (error: unknown) => void): Promise<void> {
+    const attempt = opening.begin(route);
+    if (!attempt) return;
+    try {
+      const mismatch = await openRemoteInPlace(route, attempt, 'notifications');
+      if (attempt.signal.aborted) return;
+      if (!mismatch) {
+        attempt.releaseAfterNavigation();
+        return;
+      }
+      if (!await workspaceClientMismatchDialog.preload()) {
+        if (!attempt.signal.aborted) opening.clear();
+        return;
+      }
+      if (attempt.signal.aborted) return;
+      opening.clear();
+      onClose();
+      await workspaceClientMismatchDialog.get().showWorkspaceClientMismatch(mismatch).catch(report);
+    } catch (e) {
+      if (attempt.signal.aborted) return;
+      opening.clear();
+      report(e);
+    }
+  }
+
   const open = (row: NotifyRow, mode: WorkspaceOpenMode) => {
+    const route = row.id;
+    if (!route || opening.blocked()) return;
     contextId.value = null;
+    const report = (e: unknown) => showToast(`Could not open ${row.name}: ${errorDetail(e)}`, 'error');
+    if (mode === 'in-place' && row.state === 'healthy' && parseWorkspaceRoute(route)?.gateway) {
+      void openReadyRemote(route, report);
+      return;
+    }
     onClose();
-    if (!row.id) return;
-    void openWorkspaceIn(mode, row.id, 'notifications').catch((e: unknown) => {
-      showToast(`Could not open ${row.name}: ${errorDetail(e)}`, 'error');
-    });
+    void openWorkspaceIn(mode, route, 'notifications').catch(report);
   };
 
   return notificationsMenuGroup({
@@ -119,5 +157,7 @@ export function NotificationsMenuGroup({ onClose }: { onClose: () => void }) {
     contextId: contextId.value,
     onContext: (id) => { contextId.value = id; },
     onAlternate: open,
+    openingRoute: opening.state.value?.route,
+    openingShown: opening.state.value?.shown,
   });
 }

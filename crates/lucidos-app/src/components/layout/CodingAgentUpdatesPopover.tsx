@@ -3,7 +3,7 @@ import { skipCodingAgentUpdates } from '../../api/client/settings';
 import { anchoredPanelStyle, useAnchoredPosition } from '../../hooks/useAnchoredPopover';
 import {
   agentInstalling, agentIsUpdating, agentProgressView, clearRecentlyInstalled,
-  codingAgentUpdatesAnchor, codingAgentUpdatesRunning, codingAgentUpdatesRevision,
+  codingAgentProviderReadinessTimedOut, codingAgentUpdatesAnchor, codingAgentUpdatesRunning, codingAgentUpdatesRevision,
   offerFrom, recentlyInstalledVersion, refreshCodingAgentUpdates, requestAgentUpdates,
   visibleCodingAgentUpdates,
 } from '../../store/codingAgentUpdates';
@@ -19,13 +19,35 @@ import { CodingAgentIcon } from '../shared/ThreadTypeIcon';
 import type { CodingAgentVersion } from '../../api/client/settings';
 
 const INSTALL_STATUS_POLL_MS = 2500;
+const MAX_PROVIDER_READINESS_RETRIES = 20;
 
 export function CodingAgentUpdatesSlot() {
   const revision = codingAgentUpdatesRevision.value;
   const connected = connectionStatus.value;
-  const providers = configuredProviders.value;
-  useEffect(() => { void refreshCodingAgentUpdates(); }, [revision, connected, providers]);
+  const providersKey = configuredProviders.value?.join(',') ?? null;
+  useEffect(() => {
+    if (connected !== 'connected') return;
+    void refreshCodingAgentUpdates();
+  }, [revision, connected, providersKey]);
   const running = codingAgentUpdatesRunning.value;
+  const hasProviderReadinessTimeout = codingAgentProviderReadinessTimedOut.value;
+  useEffect(() => {
+    if (connected !== 'connected' || running || !hasProviderReadinessTimeout) return;
+    let stopped = false;
+    let attempts = 0;
+    async function poll() {
+      attempts += 1;
+      await refreshCodingAgentUpdates();
+      if (!stopped && attempts < MAX_PROVIDER_READINESS_RETRIES) {
+        timer = window.setTimeout(() => void poll(), INSTALL_STATUS_POLL_MS);
+      }
+    }
+    let timer = window.setTimeout(() => void poll(), INSTALL_STATUS_POLL_MS);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [connected, providersKey, running, hasProviderReadinessTimeout]);
   useEffect(() => {
     if (!running) return;
     let stopped = false;
@@ -209,7 +231,7 @@ export function CodingAgentUpdatesPopover({ anchor }: { anchor: HTMLButtonElemen
                 </>
               )}
               {view && (
-                <div class={`progress-bar coding-agent-update-progress${view.indeterminate ? ' managed-progress-bar-indeterminate' : ''}`}>
+                <div class={`progress-bar coding-agent-update-progress${view.indeterminate ? ' progress-bar-indeterminate' : ''}`}>
                   <div
                     key={view.indeterminate ? 'indeterminate' : 'determinate'}
                     class="progress-bar-fill"

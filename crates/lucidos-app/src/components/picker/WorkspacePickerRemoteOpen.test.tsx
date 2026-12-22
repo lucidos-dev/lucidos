@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
-import type { GwRestoreStatus } from '../../api/client/control';
+import type { GwRestoreStatus, ListedWorkspace } from '../../api/client/control';
 import { LOADER_MIN_VISIBLE_MS, SPINNER_DELAY_MS } from '../../hooks/useDelayedLoading';
 import { NAVIGATION_RELEASE_MS } from '../../hooks/useWorkspaceOpening';
 import { recallLastWorkspaceCount, rememberLastWorkspace } from '../../utils/lastWorkspace';
@@ -11,6 +11,7 @@ const replaceDocument = vi.hoisted(() => vi.fn());
 const fetchHealth = vi.hoisted(() => vi.fn<typeof fetch>());
 const restartWorkspace = vi.hoisted(() => vi.fn(async () => {}));
 const startRemoteWorkspace = vi.hoisted(() => vi.fn(async () => {}));
+const createRemoteWorkspace = vi.hoisted(() => vi.fn<(gateway: string, name: string) => Promise<ListedWorkspace>>());
 const localHealth = vi.hoisted(() => ({ value: 'healthy' }));
 const localName = vi.hoisted(() => ({ value: 'Local' }));
 const restoreStatus = vi.hoisted(() => ({ value: { status: 'idle' } as GwRestoreStatus }));
@@ -27,6 +28,7 @@ vi.mock('../../api/client/control', async (original) => ({
   ...await original<typeof import('../../api/client/control')>(),
   restartWorkspace,
   startRemoteWorkspace,
+  createRemoteWorkspace,
   listRemoteControlWorkspaces: async () => [],
   listWorkspacesWithOrder: async () => ({ workspaces: [{ id: 'local', name: localName.value, health: localHealth.value }], order: [] }),
   listRemoteWorkspaces: async () => [{
@@ -57,6 +59,7 @@ afterEach(() => {
   restoreStatus.value = { status: 'idle' };
   vi.useRealTimers();
   localStorage.clear();
+  sessionStorage.clear();
   history.replaceState(null, '', '/');
   document.querySelector('meta[name="lucidos-pairing"]')?.remove();
 });
@@ -68,6 +71,8 @@ const mismatchBody = {
   ours: 2,
   theirs: '1-1',
 };
+const remoteQuiet = `ws:${mismatchBody.incompatible}:lucidos-splash-quiet`;
+const remoteQuietKeys = [remoteQuiet, `peer:cloud:${remoteQuiet}`, `${remoteQuiet}-at`];
 
 async function mount(readyRemote = 'Dev 0') {
   vi.stubGlobal('fetch', fetchHealth);
@@ -77,6 +82,34 @@ async function mount(readyRemote = 'Dev 0') {
   expect(row).not.toBeNull();
   return row!;
 }
+
+it.each(['healthy', 'booting'] as const)('opens a newly created remote workspace with health %s', async (health) => {
+  fetchHealth.mockImplementation(async () => new Response('ok'));
+  createRemoteWorkspace.mockResolvedValue({ id: 'new-notes', name: 'New Notes', health });
+  await mount();
+  const gateway = [...container.querySelectorAll<HTMLButtonElement>('.gateway-switcher button')]
+    .find((button) => button.textContent === 'cloud')!;
+  await act(async () => { gateway.click(); });
+  const newWorkspace = [...container.querySelectorAll<HTMLButtonElement>('.ws-picker-new')]
+    .find((button) => button.textContent?.trim() === '+ New workspace on cloud')!;
+  await act(async () => { newWorkspace.click(); });
+  const input = container.querySelector<HTMLInputElement>('[placeholder="Workspace name"]')!;
+  await act(async () => {
+    input.value = 'New Notes';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const create = container.querySelector<HTMLButtonElement>('.ws-picker-create .ws-picker-btn-confirm')!;
+  expect(create.disabled).toBe(false);
+  await act(async () => { create.click(); });
+  expect(createRemoteWorkspace).toHaveBeenCalledExactlyOnceWith('cloud', 'New Notes');
+  const ready = health === 'healthy';
+  await vi.waitFor(() => expect(replaceDocument).toHaveBeenCalledExactlyOnceWith(
+    ready ? '/new-notes@cloud/?preflight=1' : '/new-notes@cloud/',
+  ));
+  const probes = fetchHealth.mock.calls.filter(([url]) => url === '/new-notes@cloud/api/v1/health');
+  expect(probes).toHaveLength(ready ? 1 : 0);
+  expect(sessionStorage.getItem('ws:new-notes@cloud:lucidos-splash-quiet')).toBe(ready ? '1' : null);
+});
 
 it.each([
   ['success', 200, ''],
@@ -111,14 +144,36 @@ it.each([
     expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev-0@cloud/?preflight=1');
     expect(row.textContent).toContain('Opening');
   } else if (outcome === 'mismatch') {
+    for (const key of remoteQuietKeys) expect(sessionStorage.getItem(key)).toBeNull();
     expect(showWorkspaceClientMismatch).toHaveBeenCalledOnce();
     expect(replaceDocument).not.toHaveBeenCalled();
     expect(row.textContent).not.toContain('Opening');
   } else {
+    for (const key of remoteQuietKeys) expect(sessionStorage.getItem(key)).toBeNull();
     expect(container.querySelector('.ws-picker-error')?.textContent).toContain('Could not open Dev 0 on cloud');
     expect(replaceDocument).not.toHaveBeenCalled();
     expect(row.getAttribute('aria-disabled')).toBeNull();
   }
+});
+
+it('clears the destination quiet handoff before showing a redirected binding mismatch', async () => {
+  history.replaceState(null, '', '/~/?pick&incompatible=dev-0%40cloud&behind=remote-gateway&ours=2&theirs=1-1&binding-changed=1');
+  for (const key of remoteQuietKeys) sessionStorage.setItem(key, '1');
+  const otherQuiet = 'ws:dev-1@cloud:lucidos-splash-quiet';
+  sessionStorage.setItem(otherQuiet, '1');
+  let quietAtDialog: (string | null)[] = [];
+  showWorkspaceClientMismatch.mockImplementationOnce(async () => {
+    quietAtDialog = remoteQuietKeys.map((key) => sessionStorage.getItem(key));
+  });
+  fetchHealth.mockImplementation(async () => new Response('ok'));
+
+  await mount();
+  expect(showWorkspaceClientMismatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    route: { slug: 'dev-0', gateway: 'cloud' }, bindingChanged: true,
+  }), expect.any(Function));
+  expect(quietAtDialog).toEqual([null, null, null]);
+  expect(sessionStorage.getItem(otherQuiet)).toBe('1');
+  expect(replaceDocument).not.toHaveBeenCalled();
 });
 
 it('does not navigate on Enter or Space from a local row action', async () => {

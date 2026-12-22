@@ -22,8 +22,9 @@ import {
   type NotificationsFilter,
 } from '../store';
 import { toFailed, setLoadingIfFresh, type Notification } from '../types';
-import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
+import { isJoiningSliceLoads, loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 import { readIsPending, type PendingRead } from '../notificationReads';
+import { clearPersistedPanels } from '../persistedPanelRestore';
 import { savePreference } from './preferences';
 import { syncWorkspaceAppBadge } from './app-badge';
 import { revealContentPane } from './pane';
@@ -40,6 +41,7 @@ import { errorDetail, isAbortError } from '../../utils/errorDetail';
 import { createFailureCounter } from '../../utils/failureCounter';
 import { isTauri } from '../../utils/platform';
 import { nudgeDockBadge } from '../../utils/tauri';
+import { isBootNotificationNavigation, markBootTargetPainted } from '../../utils/bootTiming';
 
 const PAGE_SIZE = 15;
 
@@ -133,6 +135,7 @@ function findLoadedNotification(id: string): Notification | null {
 }
 
 function openNotificationDetail(notification: Notification): void {
+  clearPersistedPanels();
   panelOverlay.value = { type: 'notification-detail', notification };
   revealContentPane();
   pushNavState();
@@ -216,9 +219,32 @@ const unreadLoadFailures = createFailureCounter(UNREAD_LOAD_TOAST_THRESHOLD, () 
   );
 });
 
-export function loadUnreadNotifications(): Promise<void> {
+let unreadLoadInFlight: Promise<void> | null = null;
+let unreadNeedsRefresh = false;
+
+function loadUnreadOnce(): Promise<void> {
   return loadSlice('unread_notifications', unreadNotificationsSlice,
     () => getNotifications({ limit: UNREAD_LOAD_LIMIT, filter: 'unread' }));
+}
+
+export function loadUnreadNotifications(): Promise<void> {
+  if (isJoiningSliceLoads()) return loadUnreadOnce();
+  if (unreadLoadInFlight) {
+    unreadNeedsRefresh = true;
+    latestUnreadLoad = ++loadEpoch;
+    return unreadLoadInFlight;
+  }
+  unreadLoadInFlight = (async () => {
+    try {
+      do {
+        unreadNeedsRefresh = false;
+        await loadUnreadOnce();
+      } while (unreadNeedsRefresh);
+    } finally {
+      unreadLoadInFlight = null;
+    }
+  })();
+  return unreadLoadInFlight;
 }
 
 export const unreadNotificationsSlice: SliceOf<'unread_notifications', number> = {
@@ -236,14 +262,14 @@ export const unreadNotificationsSlice: SliceOf<'unread_notifications', number> =
         pruneReads();
       });
       syncWorkspaceAppBadge();
+      unreadLoadFailures.recordSuccess();
+      removeToast(UNREAD_STALE_TOAST_KEY);
     }
-    unreadLoadFailures.recordSuccess();
-    removeToast(UNREAD_STALE_TOAST_KEY);
     pruneReads();
   },
   fail: (e, epoch) => {
     loadsInFlight.unread.delete(epoch);
-    countUnreadLoadFailure(e);
+    if (epoch === latestUnreadLoad) countUnreadLoadFailure(e);
     pruneReads();
   },
   abandon: (epoch) => {
@@ -344,6 +370,10 @@ export async function viewNotification(
       return;
     }
     openNotificationDetail(notification);
+    if (isBootNotificationNavigation(signal)) {
+      markBootTargetPainted(() => isBootNotificationNavigation(signal) && lastView === view &&
+        viewingNotification.peek()?.id === id, signal);
+    }
     if (!browseListHas(id)) await loadNotifications();
     if (localGeneration !== null) {
       if (localGeneration === (sourceGeneration() ?? 'none')) markReadOptimistic(id);

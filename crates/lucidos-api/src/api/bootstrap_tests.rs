@@ -48,7 +48,7 @@ const SLICE_ROUTES: [(&str, &str); 25] = [
     ("devices", "/devices"),
     ("thread_queue", "/thread-queue"),
     ("filter_facets", "/threads/filter-facets"),
-    ("changes_state", "/changes?limit=15"),
+    ("changes_state", "/changes"),
     ("engine_version_status", "/engine/version-status"),
 ];
 
@@ -413,21 +413,45 @@ pub async fn the_snapshot_stays_inside_its_size_budget_case(
     for n in 0..past_page {
         notify(&state, &format!("Notification {n}")).await;
     }
-    let past_default = CHANGES_DEFAULT_LIMIT + 10;
-    for n in 0..past_default {
-        sqlx::query(
-            "INSERT INTO changes (id, request_id, branch_name, repo_root, status, resolved_at) \
-             VALUES ($1, $2, $3, '/repo', 'applied', now())",
-        )
-        .bind(uuid::Uuid::new_v4())
-        .bind(uuid::Uuid::new_v4())
-        .bind(format!("branch-{n}"))
-        .execute(&state.pool)
-        .await
-        .unwrap();
+    let reverted_id = seed_history_change(&state, "reverted-branch", "reverted").await;
+    let set_aside_id = seed_history_change(&state, "held-branch", "set_aside").await;
+    let legacy = bootstrap_as(&state, PHONE).await;
+    let mut headers = stamped_device_headers(PHONE);
+    headers.insert(header::IF_NONE_MATCH, legacy.headers[header::ETAG].clone());
+    let lean_path = "/bootstrap?include_changes_history=false";
+    let snapshot = get_as(&state, lean_path, headers).await;
+    assert_eq!(snapshot.status, StatusCode::OK);
+    assert_ne!(snapshot.headers[header::ETAG], legacy.headers[header::ETAG]);
+    let body: Value = serde_json::from_str(&snapshot.body).unwrap();
+    let lean = &body["changes_state"]["data"];
+    assert_eq!(lean["history_included"], false);
+    assert_eq!(lean["has_more_applied"], true, "reverted-only history");
+    assert_eq!(lean["applied"], json!([]));
+    assert_eq!(lean["set_aside"], json!([]));
+    let route = get_as(
+        &state,
+        "/changes?include_history=false",
+        stamped_device_headers(PHONE),
+    )
+    .await;
+    assert_eq!(route.status, StatusCode::OK);
+    assert_eq!(*lean, serde_json::from_str::<Value>(&route.body).unwrap());
+
+    let route = get_as(&state, "/changes?limit=15", stamped_device_headers(PHONE)).await;
+    assert_eq!(route.status, StatusCode::OK);
+    let full: Value = serde_json::from_str(&route.body).unwrap();
+    assert_eq!(full["history_included"], true);
+    assert_eq!(full["has_more_applied"], false);
+    assert_eq!(full["applied"][0]["id"], reverted_id.to_string());
+    assert_eq!(full["set_aside"][0]["id"], set_aside_id.to_string());
+    let legacy_body: Value = serde_json::from_str(&legacy.body).unwrap();
+    assert_eq!(legacy_body["changes_state"]["data"], full);
+
+    for n in 0..CHANGES_DEFAULT_LIMIT + 10 {
+        seed_history_change(&state, &format!("branch-{n}"), "applied").await;
     }
 
-    let snapshot = bootstrap_as(&state, PHONE).await;
+    let snapshot = get_as(&state, lean_path, stamped_device_headers(PHONE)).await;
     assert!(
         snapshot.body.len() < SNAPSHOT_BUDGET_BYTES,
         "{} bytes",
@@ -441,11 +465,36 @@ pub async fn the_snapshot_stays_inside_its_size_budget_case(
     );
     assert_eq!(unread["has_more"], true);
     let changes_state = &body["changes_state"]["data"];
+    assert_eq!(changes_state["applied"], json!([]));
+    assert_eq!(changes_state["set_aside"], json!([]));
+    assert_eq!(changes_state["has_more_applied"], true);
+
+    let route = get_as(&state, "/changes?limit=15", stamped_device_headers(PHONE)).await;
+    assert_eq!(route.status, StatusCode::OK);
+    let full: Value = serde_json::from_str(&route.body).unwrap();
     assert_eq!(
-        changes_state["applied"].as_array().unwrap().len() as i64,
+        full["applied"].as_array().unwrap().len() as i64,
         CHANGES_DEFAULT_LIMIT
     );
-    assert_eq!(changes_state["has_more_applied"], true);
+    assert_eq!(full["applied"][0]["status"], "applied");
+    assert_eq!(full["has_more_applied"], true);
+}
+
+#[cfg(feature = "test-support")]
+async fn seed_history_change(state: &AppState, branch: &str, status: &str) -> uuid::Uuid {
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO changes (id, request_id, branch_name, repo_root, status, resolved_at) \
+         VALUES ($1, $2, $3, '/repo', $4, now())",
+    )
+    .bind(id)
+    .bind(uuid::Uuid::new_v4())
+    .bind(branch)
+    .bind(status)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    id
 }
 
 #[test]
@@ -507,6 +556,59 @@ fn unchanged_preferences_serialize_to_the_same_bytes() {
     assert_eq!(keys, in_key_order);
 }
 
+#[tokio::test]
+async fn devices_list_and_bootstrap_share_the_asserted_callers_routes() {
+    if !in_engine_child(
+        "api::bootstrap::tests::devices_list_and_bootstrap_share_the_asserted_callers_routes",
+    )
+    .await
+    {
+        return;
+    }
+    let (_pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let state = permission_test_state(engine, workspace.path().to_path_buf()).await;
+    let directory = crate::gateway_devices::directory_for_test(json!({
+        "version":"\"fake\"","tombstones":[],"devices":[
+            {"id":"pair:phone", "home_gateway_id":"home", "access":{"kind":"relayed",
+             "pairing_id":"pair", "pairing_label":"Remote", "native_id":"phone",
+             "last_seen_at":"2026-12-21T12:00:00Z", "stale":false}},
+            {"id":"local", "access":{"kind":"paired-here", "paired_at":"2026-12-20T12:00:00Z",
+             "last_seen_at":"2026-12-21T12:00:00Z", "stale":false}}
+        ]
+    }));
+    crate::gateway_devices::with_test_directory(directory, async {
+        for (caller, route, standing) in [
+            (
+                Some("pair:phone"),
+                json!({"route":"caller-home", "device_id":"phone"}),
+                "current",
+            ),
+            (
+                Some("local"),
+                json!({"route":"remote", "home_gateway_id":"home", "device_id":"phone"}),
+                "active",
+            ),
+            (None, serde_json::Value::Null, "active"),
+        ] {
+            let headers = caller.map(stamped_device_headers).unwrap_or_default();
+            let list = get_as(&state, "/devices", headers.clone()).await;
+            let bootstrap = get_as(&state, "/bootstrap", headers).await;
+            assert_eq!(list.status, StatusCode::OK);
+            assert_eq!(bootstrap.status, StatusCode::OK);
+            let list: serde_json::Value = serde_json::from_str(&list.body).unwrap();
+            let bootstrap: serde_json::Value = serde_json::from_str(&bootstrap.body).unwrap();
+            assert_eq!(bootstrap["devices"]["data"], list);
+            let rows = list["devices"].as_array().unwrap();
+            let relay = rows.iter().find(|d| d["id"] == "pair:phone").unwrap();
+            assert_eq!(relay["revoke_via"], route);
+            assert_eq!(relay["standing"], standing);
+        }
+    })
+    .await;
+    teardown_test_db(&db).await;
+}
+
 #[cfg(test)]
 const PANICKING_READER: SliceReader = SliceReader {
     key: "panicked",
@@ -528,6 +630,7 @@ async fn a_reader_that_panics_fails_only_its_own_slice() {
     let context = SliceContext {
         state,
         headers: HeaderMap::new(),
+        query: BootstrapQuery::default(),
     };
 
     let snapshot = read_snapshot(&context, [&COUNTED, &PANICKED, &COUNTED].into_iter()).await;
@@ -574,6 +677,7 @@ pub async fn concurrent_snapshots_leave_the_pool_to_other_requests_case(
     let context = SliceContext {
         state: state.clone(),
         headers: HeaderMap::new(),
+        query: BootstrapQuery::default(),
     };
     let counted = read_snapshot(&context, std::iter::repeat_n(&COUNTED, 25)).await;
     assert_eq!(counted.0.len(), 25);

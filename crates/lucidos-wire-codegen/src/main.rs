@@ -19,10 +19,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (Some(out), Some(repo_root)) = (out, repo_root) else {
         return Err(USAGE.into());
     };
-    let path = out.join(lucidos_wire_codegen::WIRE_FILE);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    for (rel, content) in lucidos_wire_codegen::render_all(&repo_root) {
+        let path = out.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, content)?;
     }
-    std::fs::write(&path, lucidos_wire_codegen::render(&repo_root))?;
     Ok(())
 }

@@ -1,16 +1,21 @@
+// @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { h, render } from 'preact';
+import { act } from 'preact/test-utils';
 import {
   bootSplashShouldRelease,
   isWorkspaceReady,
   delayedBootStatus,
   remainingRevealMs,
   startDelayedBootStatus,
+  useBootSplashReady,
   workspaceIsUnreachable,
   BOOT_SPLASH_MIN_REVEAL_MS,
   STATUS_DELAY_MS,
 } from './useBootSplashReady';
-import { connectionStatus } from '../store/store';
-import { revealBootEscape, setBootStatus } from '../utils/bootSplash';
+import { connectionStatus, threadsLoaded } from '../store/store';
+import { bootSplashPlaysNoReveal, dismissBootSplash, revealBootEscape, setBootStatus } from '../utils/bootSplash';
+import { _resetBootTimingForTesting, markBoot } from '../utils/bootTiming';
 
 vi.mock('../utils/bootSplash', () => ({
   setBootStatus: vi.fn(),
@@ -39,10 +44,10 @@ describe('isWorkspaceReady', () => {
 });
 
 describe('bootSplashShouldRelease', () => {
-  it('releases a landed notification deep link without waiting for the list', () => {
+  it('releases a landed notification deep link without waiting for SSE or the list', () => {
     expect(bootSplashShouldRelease('connected', false, true, true)).toBe(true);
-    expect(bootSplashShouldRelease('connecting', false, true, true)).toBe(false);
-    expect(bootSplashShouldRelease('connected', true, true, false)).toBe(true);
+    expect(bootSplashShouldRelease('connecting', false, true, true)).toBe(true);
+    expect(bootSplashShouldRelease('disconnected', false, true, true)).toBe(true);
   });
 
   it('releases on the ordinary ready path', () => {
@@ -64,6 +69,37 @@ describe('bootSplashShouldRelease', () => {
 
   it('does not release for an unreachable ENGINE, which has its own escape', () => {
     expect(bootSplashShouldRelease('disconnected', false, false)).toBe(false);
+  });
+});
+
+describe('useBootSplashReady', () => {
+  it.each([false, true])('immediately dismisses on landing with ordinary fade armed: %s', (fadeArmed) => {
+    const host = document.createElement('div');
+    const probe = () => { useBootSplashReady(); return null; };
+    const previousUrl = location.href;
+    vi.mocked(bootSplashPlaysNoReveal).mockReturnValue(true);
+    vi.mocked(dismissBootSplash).mockClear();
+    history.replaceState({}, '', '?notification=n1');
+    markBoot('clientStarted');
+    connectionStatus.value = fadeArmed ? 'connected' : 'connecting';
+    threadsLoaded.value = fadeArmed;
+    try {
+      act(() => render(h(probe, null), host));
+      expect(vi.mocked(dismissBootSplash).mock.calls).toEqual(fadeArmed ? [[{ immediate: false }]] : []);
+      markBoot('landed');
+      connectionStatus.value = 'disconnected';
+      threadsLoaded.value = false;
+      expect(vi.mocked(dismissBootSplash).mock.calls).toEqual(fadeArmed
+        ? [[{ immediate: false }], [{ immediate: true }]]
+        : [[{ immediate: true }]]);
+    } finally {
+      act(() => render(null, host));
+      _resetBootTimingForTesting();
+      history.replaceState({}, '', previousUrl);
+      vi.mocked(bootSplashPlaysNoReveal).mockReturnValue(false);
+      connectionStatus.value = 'connecting';
+      threadsLoaded.value = false;
+    }
   });
 });
 

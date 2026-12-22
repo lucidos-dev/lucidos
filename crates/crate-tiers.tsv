@@ -60,8 +60,10 @@ lucidos-secret-store	-2
 lucidos-shell-env	-3
 lucidos-snapshot	2	engine
 lucidos-store	1	engine
+lucidos-stray-signal	-3
 lucidos-tailscale	-3
 lucidos-tools	7	leaf
 lucidos-update-channel	-3
 lucidos-voice	7	leaf
+lucidos-wire	-3
 lucidos-wire-codegen	-3

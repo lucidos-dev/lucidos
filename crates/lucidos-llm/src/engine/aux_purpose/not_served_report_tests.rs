@@ -7,13 +7,17 @@ use crate::test_support::{setup_test_db, teardown_test_db, MockEventEmitter};
 const HAIKU: &str = "claude-haiku-4-5";
 
 fn recorder(pool: &PgPool, source: ModelSource) -> NotServedRecorder {
+    recorder_for(pool, source, ContextPurpose::Title)
+}
+
+fn recorder_for(pool: &PgPool, source: ModelSource, purpose: ContextPurpose) -> NotServedRecorder {
     let bus = MockEventEmitter::with_pool(pool.clone());
     NotServedRecorder {
         bus: Arc::new(bus),
         pool: pool.clone(),
         registry: crate::llm::model_registry::empty(),
         reach: Reach::configured(&[ProviderKind::Vertex]),
-        purpose: ContextPurpose::CommandJudge,
+        purpose,
         source,
     }
 }
@@ -46,7 +50,7 @@ async fn a_failed_stored_pick_is_announced_and_notified_once() {
             .expect("the event");
     assert_eq!(payload["provider"], "vertex");
     assert_eq!(payload["model"], HAIKU);
-    assert_eq!(payload["purpose"], "command_judge");
+    assert_eq!(payload["purpose"], "title");
     assert!(payload.get("moved_to").is_none());
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -103,6 +107,18 @@ async fn a_failed_pick_notifies_after_a_default_moved_past_the_same_model() {
         .await;
     assert_eq!(count(&pool, NOT_SERVED_EVENT).await, 2);
     assert_eq!(count(&pool, "NotificationCreated").await, 1);
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_refused_judge_pick_is_recorded_but_left_to_the_judge_notice() {
+    let (pool, db_name) = setup_test_db().await;
+    recorder_for(&pool, ModelSource::Preference, ContextPurpose::CommandJudge)
+        .not_served(HAIKU, &refusal(), None)
+        .await;
+    assert_eq!(count(&pool, NOT_SERVED_EVENT).await, 1);
+    assert_eq!(count(&pool, "NotificationCreated").await, 0);
     pool.close().await;
     teardown_test_db(&db_name).await;
 }

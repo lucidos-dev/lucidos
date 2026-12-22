@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { BootstrapSliceKey } from '../api/client/bootstrap';
-import { joinSliceLoadsDuring, loadSlice, sharedSliceLoader, sliceLoadStarts, startSliceLoad, type BootstrapSlice } from './bootstrapSliceLoads';
+import { joinSliceLoadsDuring, loadSlice, requireSliceRefresh, sharedSliceLoader, sliceLoadStarts, startSliceLoad, type BootstrapSlice } from './bootstrapSliceLoads';
 
 function recordingSlice(log: string[]): BootstrapSlice<string, number> {
   let begun = 0;
@@ -33,6 +33,30 @@ describe('loadSlice', () => {
     const log: string[] = [];
     await load('users', recordingSlice(log), () => Promise.reject(new Error('down')));
     expect(log).toEqual(['begin', 'fail 1 down']);
+  });
+
+  it('rejects a thenable apply without advancing the applied watermark', async () => {
+    const log: string[] = [];
+    const slice = recordingSlice(log);
+    const apply = slice.apply;
+    const then = vi.fn();
+    slice.apply = (body, ctx) => body === 'thenable'
+      ? { then } as unknown as undefined
+      : apply(body, ctx);
+    const older = deferred<string>();
+    const first = load('users', slice, () => older.promise);
+    await load('users', slice, () => Promise.resolve('thenable'));
+    older.resolve('good');
+    await first;
+    expect(then).not.toHaveBeenCalled();
+    expect(log).toEqual(['begin', 'begin', 'fail 2 Bootstrap slice apply must be synchronous', 'apply 1 good']);
+  });
+
+  it('rejects an async apply at compile time', () => {
+    const slice = recordingSlice([]);
+    // @ts-expect-error: snapshot application cannot return a Promise
+    slice.apply = async () => {};
+    expect(typeof slice.apply).toBe('function');
   });
 
   it('hands an apply that throws to fail, as the loaders it replaces did', async () => {
@@ -228,5 +252,22 @@ describe('joinSliceLoadsDuring', () => {
   it('stops joining when the section throws', () => {
     expect(() => joinSliceLoadsDuring(Promise.resolve(), () => { throw new Error('boom'); })).toThrow('boom');
     expect(startSliceLoad('apps')).toBeNull();
+  });
+});
+
+describe('requireSliceRefresh', () => {
+  it('rejects when a slice refresh fails even though the loader swallows the error', async () => {
+    const slice = recordingSlice([]);
+    await load('apps', slice, () => Promise.resolve('cached'));
+    await expect(
+      requireSliceRefresh('apps', () => load('apps', slice, () => Promise.reject(new Error('500')))),
+    ).rejects.toThrow('500');
+  });
+
+  it('resolves when a slice refresh succeeds', async () => {
+    const slice = recordingSlice([]);
+    await expect(
+      requireSliceRefresh('apps', () => load('apps', slice, () => Promise.resolve('fresh'))),
+    ).resolves.toBeUndefined();
   });
 });

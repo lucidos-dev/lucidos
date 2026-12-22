@@ -752,6 +752,7 @@ struct QueryHardenedResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     tier: Option<&'static str>,
     expected_tier: &'static str,
+    integration_checks: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     fork_sha: Option<String>,
 }
@@ -1137,6 +1138,7 @@ pub(super) async fn query_hardened(
         head_sha,
         tier,
         expected_tier: expected.as_str(),
+        integration_checks: true,
         fork_sha,
     })
     .into_response()
@@ -1423,14 +1425,10 @@ pub(super) async fn ask_user_question(
         Err(refusal) => return refuse(body.questions, refusal),
     };
     if !matches!(prepared, PreparedAsk::Request { .. }) {
-        use crate::engine::integrated::read_thread_is_integrated;
+        use crate::engine::integrated::{read_thread_is_integrated, REPORT_DECISION_TO_PARENT};
         let refusal = match read_thread_is_integrated(&state.pool, thread_id).await {
             Ok(false) => None,
-            Ok(true) => Some(
-                "An integrated sub-thread reports decisions to its parent. Run \
-                 `lucidos wake-parent yes`, then end your turn with the decision and options \
-                 in your report. Your parent can answer by messaging this thread.",
-            ),
+            Ok(true) => Some(REPORT_DECISION_TO_PARENT),
             Err(e) => {
                 crate::log_legacy!("[AskUserQuestion] integration lookup for {thread_id}: {e}");
                 Some("Could not check whether this thread is integrated. Retry the question tool.")
@@ -1573,6 +1571,8 @@ pub(super) async fn request_app_capture_for_test(
     Json(serde_json::json!({ "result": text })).into_response()
 }
 
+mod integration;
+
 pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/internal/permission-prompt", post(permission_prompt))
@@ -1584,6 +1584,14 @@ pub(super) fn router() -> Router<AppState> {
             get(oauth_callback),
         )
         .route("/internal/mark-hardened", post(mark_hardened))
+        .route(
+            "/internal/integration/:thread_id/check-start",
+            post(integration::check_start),
+        )
+        .route(
+            "/internal/integration/:thread_id/ready",
+            post(integration::ready),
+        )
         .route(
             "/internal/coding-agent-diff-refresh",
             post(coding_agent_diff_refresh),
@@ -2017,7 +2025,7 @@ mod tests {
         );
     }
 
-    async fn repo_on_main() -> (tempfile::TempDir, std::path::PathBuf) {
+    pub(super) async fn repo_on_main() -> (tempfile::TempDir, std::path::PathBuf) {
         use crate::engine::git_ops::git_cmd;
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo = tmp.path().to_path_buf();
@@ -2104,6 +2112,87 @@ mod tests {
             validate_client_entry(&entry("perf", "m", big)),
             Err("data too large")
         );
+    }
+
+    #[tokio::test]
+    async fn integration_check_start_refuses_missing_or_cross_thread_attestations() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        if !crate::test_support::in_engine_child(
+            "api::internal::tests::integration_check_start_refuses_missing_or_cross_thread_attestations",
+        )
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let state = crate::api::permission_requests::tests::permission_test_state(
+            engine,
+            workspace.path().to_path_buf(),
+        )
+        .await;
+        let thread_id = Uuid::new_v4();
+        for token in [None, Some(minted_origin_token(Some(Uuid::new_v4())))] {
+            let mut request =
+                Request::post(format!("/internal/integration/{thread_id}/check-start"));
+            if let Some(token) = token {
+                request = request.header(
+                    crate::core::subprocess_origin::HEADER_AGENT_ORIGIN_TOKEN,
+                    token,
+                );
+            }
+            let response = router()
+                .with_state(state.clone())
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let branch = "pi/integration-check";
+        crate::test_support::start_cc_session(&state.engine.event_bus, thread_id, branch, None)
+            .await;
+        let parent = crate::test_support::seed_coding_thread(&state.engine.event_bus, None).await;
+        let start = || {
+            let state = state.clone();
+            let token = minted_origin_token(Some(thread_id));
+            async move {
+                let request =
+                    Request::post(format!("/internal/integration/{thread_id}/check-start"))
+                        .header(
+                            crate::core::subprocess_origin::HEADER_AGENT_ORIGIN_TOKEN,
+                            token,
+                        )
+                        .body(Body::empty())
+                        .unwrap();
+                router().with_state(state).oneshot(request).await.unwrap()
+            }
+        };
+        assert_eq!(start().await.status(), StatusCode::CONFLICT);
+        sqlx::query("UPDATE thread_summaries SET coding_agent_integrated = TRUE, parent_callback_pending = TRUE, parent_thread_id = $2 WHERE thread_id = $1")
+            .bind(thread_id)
+            .bind(parent)
+            .execute(&state.pool).await.unwrap();
+        let mut prior = None;
+        for _ in 0..2 {
+            let started = start().await;
+            assert_eq!(started.status(), StatusCode::OK);
+            let payload: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(started.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let id: Uuid = payload["attempt_id"].as_str().unwrap().parse().unwrap();
+            assert_ne!(Some(id), prior);
+            prior = Some(id);
+        }
+        crate::test_support::seed_pending_change(&state.engine.event_bus, thread_id, branch).await;
+        assert_eq!(start().await.status(), StatusCode::CONFLICT);
+        state.pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
     }
 
     #[tokio::test]

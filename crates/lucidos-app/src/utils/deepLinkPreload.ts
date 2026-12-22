@@ -29,22 +29,19 @@ export function extractPreloadThreadId(search: string, hash: string): string | n
   };
   if (!get('notification')) return null;
   const rawTap = get('tap');
-  if (rawTap) {
-    try {
-      const parsed = JSON.parse(rawTap) as { kind?: unknown; to?: { target?: unknown; id?: unknown; thread_id?: unknown } };
-      if (parsed?.kind === 'navigate' && parsed.to?.target === 'thread') {
-        const candidate = typeof parsed.to.id === 'string'
-          ? parsed.to.id
-          : typeof parsed.to.thread_id === 'string'
-            ? parsed.to.thread_id
-            : null;
-        if (candidate && PRELOAD_UUID_RE.test(candidate)) return candidate;
-      }
-    } catch {
-      return null;
-    }
+  if (!rawTap) return null;
+  try {
+    return preloadThreadIdForTap(JSON.parse(rawTap));
+  } catch {
+    return null;
   }
-  return null;
+}
+
+export function preloadThreadIdForTap(tap: unknown): string | null {
+  const parsed = tap as { kind?: unknown; to?: { target?: unknown; id?: unknown; thread_id?: unknown } } | null;
+  if (parsed?.kind !== 'navigate' || parsed.to?.target !== 'thread') return null;
+  const candidate = typeof parsed.to.id === 'string' ? parsed.to.id : parsed.to.thread_id;
+  return typeof candidate === 'string' && PRELOAD_UUID_RE.test(candidate) ? candidate : null;
 }
 
 async function readValidJson<T>(
@@ -105,4 +102,8 @@ export function consumePreloadedThreadSummary(threadId: string): Promise<ThreadS
 export function consumePreloadedThreadEvents(threadId: string): Promise<ThreadEventsSnapshot | null> | null {
   const pending = claimSlot(threadId, 'events');
   return pending ? readValidJson<ThreadEventsSnapshot>(pending, (b) => Array.isArray(b.events)) : null;
+}
+
+export function clearDeepLinkPreload(): void {
+  if (typeof window !== 'undefined') delete window.__lucidosDeepLinkPreload;
 }

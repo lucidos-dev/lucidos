@@ -415,7 +415,7 @@ pub const LANGUAGE: Pref<Optional> = Pref::optional(PrefSpec {
     scope: PrefScope::Global,
     value: PrefValue::Text,
     default: PrefDefault::Unset("detected from the conversation"),
-    description: "Preferred language for the Lucidos Agent's responses and session summaries (e.g. 'English', 'Norwegian', 'Spanish'). Voice calls use voice_language.",
+    description: "Default language for the Lucidos Agent's responses and session summaries (e.g. 'English', 'Norwegian', 'Spanish'). Replies follow the language the user uses, and this applies until a clear one appears. Trigger runs always use it. voice_language pins a call.",
     side_effect: PrefSideEffect::Language,
 });
 
@@ -437,7 +437,7 @@ pub const CHAT_MODEL: Pref<Text> = Pref::text(PrefSpec {
     access: PrefAccess::Agent,
     scope: PrefScope::Global,
     value: PrefValue::Text,
-    default: PrefDefault::Value("claude-opus-5-5"),
+    default: PrefDefault::Value("claude-opus-5-6"),
     description: "Default chat model id for NEW Lucidos Agent threads. Triggers have their own default, 'trigger_model'. A thread that's already running reuses its own last-used model, so changing this does NOT switch the current/running thread on its next turn (use the thread's in-thread picker for that). Must be an enabled model id from the registry: call get_preferences or manage_models(action='list') to see the options (e.g. 'claude-sonnet-5-5', 'claude-opus-5-5').",
     side_effect: PrefSideEffect::None,
 });
@@ -448,7 +448,7 @@ pub const TRIGGER_MODEL: Pref<Text> = Pref::text(PrefSpec {
     access: PrefAccess::Agent,
     scope: PrefScope::Global,
     value: PrefValue::Text,
-    default: PrefDefault::Value("claude-sonnet-5-5"),
+    default: PrefDefault::Value("claude-sonnet-5-6"),
     description: "Default model id for an intent trigger that pins no model of its own. A trigger's own model always wins. It never changes a chat thread, and a human follow-up in a trigger thread stays on the model the trigger ran on. The effort is the account's tier for this model in 'chat_reasoning_efforts', else the model's default effort. Must be an enabled model id from the registry: call get_preferences or manage_models(action='list') to see the options (e.g. 'claude-sonnet-5-5', 'claude-opus-5-5').",
     side_effect: PrefSideEffect::None,
 });
@@ -635,8 +635,8 @@ pub const MODEL_SUMMARY_COMPACTION: Pref<Optional> = Pref::optional(PrefSpec {
     access: PrefAccess::Agent,
     scope: PrefScope::Global,
     value: PrefValue::Text,
-    default: PrefDefault::Unset("the first of GPT-6.2 Sol, Gemini 4 Hydrogen and Sonnet 5.5 a configured provider serves, else the chat model"),
-    description: "Background model the compactor writes summary tree lines with: one line per message too long to keep verbatim, then one line per pair of lines. While unset, the engine picks the first of gpt-6.2-sol, gemini-4-hydrogen and claude-sonnet-5-5 that a configured provider serves, and falls back to the chat model. GET /api/v1/models/background says which model that resolves to.",
+    default: PrefDefault::Unset("the first of GPT-6.2 Sol, Gemini 4 Hydrogen, Sonnet 5.6 and Sonnet 5.5 a configured provider serves, else the chat model"),
+    description: "Background model the compactor writes summary tree lines with: one line per message too long to keep verbatim, then one line per pair of lines. While unset, the engine picks the first of gpt-6.2-sol, gemini-4-hydrogen, claude-sonnet-5-6 and claude-sonnet-5-5 that a configured provider serves, and falls back to the chat model. GET /api/v1/models/background says which model that resolves to.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -916,7 +916,7 @@ pub const MODEL_CONVERSATION_SUMMARY: Pref<Text> = Pref::text(PrefSpec {
     value: PrefValue::Text,
     default: PrefDefault::Value(BACKGROUND_MODEL),
     description: concat!(
-        "Background model that writes a thread's conversation summary: the one paragraph standing in for its older assistant turns. The input can be 80k tokens, far larger than any other background call. While unset, the engine runs the first of gpt-6.2-sol, gemini-4-hydrogen and claude-sonnet-5-5 that a configured provider serves, the compactor's list, else this default. It follows no other key.",
+        "Background model that writes a thread's conversation summary: the one paragraph standing in for its older assistant turns. The input can be 80k tokens, far larger than any other background call. While unset, the engine runs the first of gpt-6.2-sol, gemini-4-hydrogen, claude-sonnet-5-6 and claude-sonnet-5-5 that a configured provider serves, the compactor's list, else this default. It follows no other key.",
         aux_fallback_note!()
     ),
     side_effect: PrefSideEffect::None,
@@ -962,7 +962,7 @@ pub const VOICE_LANGUAGE: Pref<Text> = Pref::text(PrefSpec {
     scope: PrefScope::Global,
     value: PrefValue::Text,
     default: PrefDefault::Value("Automatic"),
-    description: "Spoken language for the next call. Automatic follows the caller across turns. A language name such as Norwegian fixes replies and pins transcription where supported.",
+    description: "Spoken language for the next call. Automatic replies in the caller's language and keeps the last clear one on a short turn. A language name such as Norwegian fixes replies and pins transcription where supported.",
     side_effect: PrefSideEffect::None,
 });
 

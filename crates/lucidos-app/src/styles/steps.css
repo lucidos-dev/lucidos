@@ -356,26 +356,8 @@
     box-shadow: inset var(--focus-ring);
 }
 
-.disclosure-chevron {
-    flex: 0 0 auto;
-    display: inline-flex;
-    width: var(--disclosure-chevron-size, 1rem);
-    height: var(--disclosure-chevron-size, 1rem);
-    transition: transform var(--duration-fast) ease, color var(--duration-fast) ease;
-}
-
 .context-sections .disclosure-chevron {
     color: var(--text-muted);
-}
-
-.disclosure-chevron svg {
-    display: block;
-    width: 100%;
-    height: 100%;
-}
-
-.disclosure-chevron[data-open="true"] {
-    transform: rotate(90deg);
 }
 
 .context-role-label,

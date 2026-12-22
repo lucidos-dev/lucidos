@@ -46,6 +46,7 @@ mod generated {
 mod handshake;
 mod hardened;
 mod http;
+mod integration;
 mod knowhow;
 mod mcp_permission_server;
 mod merge_driver;
@@ -442,16 +443,22 @@ enum Command {
     },
     /// Decide whether this turn's report wakes your parent thread.
     ///
-    /// For a sub-thread: run it before your final message. `yes` when your
-    /// parent must act on the report now: it waits for this result to take a
-    /// next step, combine results, retry, or decide. `no` when the report only
-    /// informs: it is filed, and your parent reads it on its next turn. A
-    /// failure always wakes it. Skipped, Lucidos decides, and a doubt wakes.
+    /// For an undeclared wake mode, run it before your final message. `yes`
+    /// when the parent must act. `no` when it can read the report later.
+    /// A plain call leaves any declared wake mode unchanged.
     /// Acts on `$LUCIDOS_THREAD_ID` and takes no thread argument.
     #[command(name = "wake-parent")]
     WakeParent {
         /// `yes` or `no`. Required: there is no default.
         answer: wake_parent::WakeAnswer,
+        /// Report options without a commit as an integrated sub-thread in a waking mode. Requires `yes`.
+        #[arg(long)]
+        decision: bool,
+    },
+    /// Attest to the commit checked for an integrated hand-up.
+    Integration {
+        #[command(subcommand)]
+        action: integration::IntegrationCmd,
     },
     /// Record/query hardening state. Invoked by `/harden` Phase 5.
     Hardened {
@@ -1356,19 +1363,16 @@ enum ThreadsCmd {
         #[arg(long)]
         urgent: bool,
     },
-    /// Move a child thread to top level, so its parent stops waiting for it.
+    /// Move an independent child thread to top level, so its parent stops waiting.
     ///
     /// The child keeps running and finishes on its own. It is not stopped,
     /// and no work is lost. Its former parent gets no result from it and
     /// cannot follow up on it. It holds the parent's child slot until it
     /// finishes. The move cannot be undone.
     ///
-    /// From inside a Lucidos thread you can only move your own DIRECT
-    /// children: the engine reads the calling thread from the origin token
-    /// this subprocess was spawned with. Outside a thread, it moves any
-    /// thread that has a parent, as the thread menu's "Move to top level"
-    /// does. It needs no other permission: any thread may create a
-    /// top-thread.
+    /// An agent can move only its own independent direct children. A device caller
+    /// can also move an independent child from deeper in the tree, as the thread
+    /// menu's "Move to top level" does. Integrated sub-threads stay with their parents.
     Detach {
         /// The child's uuid. Find it with `threads list --my-children`.
         #[arg(long)]
@@ -2836,6 +2840,10 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             }
             Ok(0)
         }
+        Command::Integration { action } => {
+            integration::run(&resolve_from_env()?, action)?;
+            Ok(0)
+        }
         Command::Hardened { action } => {
             let ws = resolve_from_env()?;
             match action {
@@ -2863,7 +2871,11 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                     } else {
                         successor::CheckpointKind::Automatic { default_floor }
                     };
-                    successor::cmd_offer(&ws, successor::CheckpointRun { name: at, progress }, kind)
+                    successor::cmd_offer(
+                        &ws,
+                        successor::CheckpointRun { name: at, progress },
+                        kind,
+                    )?
                 }
                 SuccessorCmd::Start {
                     narrative,
@@ -3320,9 +3332,9 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             expect_wake::cmd_expect_wake(&ws, duration, &reason)?;
             Ok(0)
         }
-        Command::WakeParent { answer } => {
+        Command::WakeParent { answer, decision } => {
             let ws = resolve_from_env()?;
-            wake_parent::cmd_wake_parent(&ws, answer)?;
+            wake_parent::cmd_wake_parent(&ws, answer, decision)?;
             Ok(0)
         }
         Command::EventWaits { action } => {

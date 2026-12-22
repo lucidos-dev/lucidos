@@ -245,6 +245,16 @@ impl AdmittedCall {
         self.pinned_model.as_deref()
     }
 
+    pub fn approved_route_provider(&self) -> Option<ProviderKind> {
+        let billing = self.approved_billing_provider?;
+        if billing == BillingProvider::AnthropicSubscription {
+            return Some(ProviderKind::Anthropic);
+        }
+        ProviderKind::ALL
+            .into_iter()
+            .find(|p| BillingProvider::from(*p) == billing)
+    }
+
     #[cfg(test)]
     pub fn approved_billing_provider(&self) -> Option<BillingProvider> {
         self.approved_billing_provider

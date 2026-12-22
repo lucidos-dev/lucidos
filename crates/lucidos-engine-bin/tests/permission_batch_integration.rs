@@ -1912,6 +1912,7 @@ async fn a_batch_picks_a_tool_card_button_but_never_an_always_allow() {
         thread_id: child,
         event: ThreadEvent::CommandPermissionResolved {
             standing_deny: None,
+            covered_by: None,
             request_id: "req-push".into(),
             allowed: false,
             reason: None,
@@ -2097,6 +2098,7 @@ async fn a_confirmed_batch_answers_tool_cards_and_permission_requests_as_the_own
                 tool_name: "run_bash".into(),
                 input: serde_json::json!({}),
                 tx,
+                recheck: None,
             },
         );
         state.by_request_id.insert("req-push".into(), key);
@@ -2580,6 +2582,7 @@ async fn a_confirmed_batch_marks_notifications_for_answered_cards_read() {
                 tool_name: "run_bash".into(),
                 input: serde_json::json!({}),
                 tx,
+                recheck: None,
             },
         );
         state.by_request_id.insert("req-notify".into(), key);

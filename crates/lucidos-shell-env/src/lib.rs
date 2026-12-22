@@ -30,7 +30,13 @@ const MARKER: &str = "__LUCIDOS_SHELL_ENV__";
 
 const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 
-const DRAIN_GRACE: Duration = Duration::from_millis(250);
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
+
+// Linux caps argv plus envp at 6 MiB however high the stack limit goes, and
+// macOS caps them at 1 MiB. So a whole environment dump fits under this cap.
+// The reader stops here and closes the pipe, so a descendant that keeps writing
+// after the shell exits cannot grow this process's memory.
+const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 
 pub fn hydrate_login_shell_env(log: impl Fn(String)) {
     let packaged = std::env::var_os("LUCIDOS_PACKAGED");
@@ -120,7 +126,9 @@ fn read_login_shell_env(shell: &Path, timeout: Duration) -> Result<Vec<u8>, Stri
 fn kill_process_group(pid: u32) {
     // SAFETY: a negative pid is POSIX for "every process in group |pid|". The
     // group is the one we created for our own child, so nothing outside this
-    // subtree can be in it. An already-dead group is a harmless ESRCH.
+    // subtree can be in it. That holds only while the leader is unreaped: a
+    // reaped leader's pid can be recycled once the group empties, so call this
+    // before `wait`, never after. An already-dead group is a harmless ESRCH.
     unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
     }
@@ -138,14 +146,14 @@ fn read_stdout_bounded(
         .map_err(|e| format!("could not run {label}: {e}"))?;
     let pid = child.id();
 
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| format!("{label} gave no stdout pipe"))?;
     let (done, output) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
+        let _ = stdout.take(MAX_OUTPUT_BYTES + 1).read_to_end(&mut buf);
         let _ = done.send(buf);
     });
 
@@ -168,8 +176,15 @@ fn read_stdout_bounded(
     match output.recv_timeout(DRAIN_GRACE) {
         Ok(buf) => {
             let _ = reader.join();
+            if buf.len() as u64 > MAX_OUTPUT_BYTES {
+                return Err(format!(
+                    "{label} printed more than {MAX_OUTPUT_BYTES} bytes and was cut off"
+                ));
+            }
             Ok(buf)
         }
+        // No group kill here: `try_wait` already reaped the leader, so `pid`
+        // may now name an unrelated group (see `kill_process_group`).
         Err(_) => Err(format!(
             "{label} answered but something it started still held its output open"
         )),
@@ -643,7 +658,7 @@ mod tests {
     fn the_timeout_takes_the_shells_descendants_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("descendant");
-        let script = format!("( sleep 0.5; touch '{}' ) & sleep 30", marker.display());
+        let script = format!("( sleep 1.0; touch '{}' ) & sleep 30", marker.display());
         let started = Instant::now();
         read_stdout_bounded(
             a_shell_running(&script),
@@ -680,6 +695,26 @@ mod tests {
         assert!(
             started.elapsed() < SHELL_TIMEOUT,
             "an exited shell with a live descendant must not stall the launch; took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_descendant_that_keeps_writing_cannot_grow_the_buffer_without_bound() {
+        let started = Instant::now();
+        let err = read_stdout_bounded(
+            a_shell_running("printf hello; cat /dev/zero & exit 0"),
+            "the test shell",
+            SHELL_TIMEOUT,
+        )
+        .expect_err("a writer that never stops cannot produce a usable answer");
+        assert!(
+            err.contains("printed more than"),
+            "the reader must stop at its cap rather than drain forever: {err}"
+        );
+        assert!(
+            started.elapsed() < SHELL_TIMEOUT,
+            "hitting the cap must not stall the launch; took {:?}",
             started.elapsed()
         );
     }

@@ -29,8 +29,29 @@ If the output is `ALREADY_HARDENED`, inform the user: "Already hardened, skippin
 
 If the output is `PLAN_ONLY`, inform the user: "This branch carries only implementation plans, which need no hardening." and stop. Do NOT mark it hardened: the hardening runs on the branch that implements the plan.
 
-On `NOT_HARDENED`, clear the old review head and round state so this run starts
-clean (§ Later iterations review only the fix, ADR 0846). Successor handoffs
+On `NOT_HARDENED`, run `./scripts/harden-gates.sh integration-mode` before review setup or any handoff checkpoint.
+
+- `hand-up`: commit the slice, then run all its planned targeted checks in one
+  `./scripts/harden-gates.sh integration-check -- <command> [args...]` invocation.
+  `integration-check` first runs the per-commit gates (`check-knowhow-coupling.sh`
+  and `check-em-dashes.sh`) against `lucidos hardened base`. Add `Knowhow-unchanged`
+  trailers, update docs, or fix commit messages on your commits before retrying.
+  When a sibling or later phase owns a coupled doc, pass `--defer-knowhow <surface>`
+  before `--`; the landing thread's `/harden` still enforces it.
+  Choose checks for the slice, not the full or fast suite. A passing invocation
+  records the exact clean HEAD. End with that SHA and the checks you ran. If a
+  check fails and cannot be fixed, report the reason without claiming readiness.
+  Do not merge main, start reviewers, or record a hardening marker.
+
+  The thread landing the combined work runs this playbook after integrating all slices.
+- `standalone`: continue below with the full tier. This includes integrated
+  branches that now have a Pending or SetAside change of their own.
+- `legacy-fast`: continue below with the fast tier. Only an older CLI or engine
+  without integration checks can take this path. A refused or failed call is
+  not a compatibility signal. Stop on an error instead of changing tiers.
+
+For `standalone` and `legacy-fast`, clear the old review head and round state
+(§ Later iterations review only the fix, ADR 0846). Successor handoffs
 skip Phase 0 and keep `.lucidos/harden-rounds/`.
 
 ```bash
@@ -92,17 +113,10 @@ handoff, end your turn: the successor session runs `/harden` from the start,
 but skips the first-entry checkpoint. An iteration handoff instead uses the
 continuation entry below; it never restarts Phase 0.
 
-Then read the tier this branch runs (ADR 0465):
-
-```bash
-lucidos hardened expected-tier 2>/dev/null || echo full
-```
-
-`fast` means an *integrated sub-thread*: its parent merges its branch and runs
-every suite once over the merged work. The fast tier changes four phases:
-Phase 0.3 is skipped, Phase 4 merges no `main`, Phase 4.5's script selects the
-fast suites itself, and Phase 5 marks `--tier fast`. Review runs as usual.
-`full` is every other branch, and the rest of this file as written.
+Continue with the tier selected at entry. The legacy fast tier (ADR 0465)
+changes four phases: Phase 0.3 is skipped, Phase 4 merges no `main`, Phase 4.5's
+script selects the fast suites, and Phase 5 marks `--tier fast`. Review runs as
+usual. A standalone run uses the full tier and follows the rest of this file.
 
 ## Phase 0.3: Catch Up With main
 
@@ -196,8 +210,8 @@ heads.
 
 When `python3 scripts/main-check-factory/coverage.py` returns `here` or
 `another-host`, check for a clean lane catch-up on a full marker with
-`--lane-suite-paths <hardened SHA>`.
-If that succeeds, pass `HEAD^2` as the base to the review command above.
+`--lane-suite-paths <hardened SHA>`. Add `--json` to the probe to see the reason.
+If the catch-up check succeeds, pass `HEAD^2` as the review base above.
 The second parent is the `main` tip the lane actually caught up to, which
 can be newer than local `main`.
 
@@ -321,8 +335,9 @@ lucidos events emit HardenRunCompleted --summary "harden iteration <n>: <pass|fa
   Queued to start is the wait for the cargo lane or the codegen step.
   `codegen_step` has the same fields for the lane's codegen step, or is null
   when no suite waited for it. `round` says whether the round was a full run
-  or a retry of what failed. The next round of tuning reads per-suite time
-  from it.
+  or a retry of what failed. `main_check_coverage` holds the `mode` and
+  `reason` recorded at suite start. The next round of tuning reads per-suite
+  time from this payload.
 - `findings` counts this iteration's aggregate findings. `code_review` counts
   findings from the parent's own family or inline review. `other_model` counts
   findings from other review sub-thread families (0 on inline runs). `fixed`
@@ -927,9 +942,11 @@ The early run skips both driver modules, and `wait` starts them by themselves.
 Never treat a driver-test failure as a finding until that module has run alone
 on a quiet host (`docs/harden-notes.md` § Timeouts under load).
 
-**A main check can cover a round** (ADR 0694). `start` records the result of
-`python3 scripts/main-check-factory/coverage.py`. Under `here` or `another-host`, the slow
-suites leave the round, and the main check runs them after landing:
+**A main check can cover a round** (ADR 0694). `start` prints and records the
+mode and reason from `python3 scripts/main-check-factory/coverage.py --json`.
+The verdict uses that same decision. Under `here` or `another-host`, the
+main check runs covered suites after landing. Explicit local requests still
+run. The default local selection changes as follows:
 
 - `engine-touched` replaces the engine suite. It runs guard tests and module
   filters in the engine libraries the diff touches directly. The broader run
@@ -940,9 +957,10 @@ suites leave the round, and the main check runs them after landing:
 - `script-libs` runs each changed script library's own test.
 - The release suite stays: the main check tests the mirror tree, which lacks it.
 
-Under `off`, or when the probe is unavailable, the round keeps every suite. A test that
-reads the source tree at run time belongs in a `mod guard_tests`. A meta-test,
-itself a guard test, fails the round otherwise.
+Under `off`, the round keeps the full selection for its tier. An unreadable
+probe or command failure records `off (probe-unreadable)`.
+A test that reads the source tree at run time belongs in a `mod guard_tests`.
+A meta-test, itself a guard test, fails the round otherwise.
 
 **The fast tier is the script's call, not yours.** `start` asks the engine for the
 tier and records it, and no variable overrides the answer. It keeps the two lint

@@ -13,40 +13,9 @@ One part of `system-knowhow/building-an-app`, which lists every part.
   3. **Styles with the theme CSS variables, never hardcoded colors:** `var(--bg-primary)`, `var(--text-primary)`, `var(--accent)`, `var(--border-color)`, etc. (full list in `system-knowhow/js-sdk/setup.md` § Theme variables). These flip light↔dark automatically; hex literals do not.
 
      **For the font, write nothing at all.** `sdk-iframe.css` already sets `body { font-family: var(--font-ui) }`, plus inputs and `.action-btn`, since form controls don't inherit the page font. A `font-family` stack of your own on `body` (`system-ui, sans-serif`, `-apple-system, "Segoe UI", …`) *overrides* it. The app then silently ships the system font instead of the user's. Re-declare `font-family` only for a deliberately different face, and then use a token, such as `var(--font-mono)` for code or numeric columns. The UI-font token is **`--font-ui`**.
-  4. **Reuses Lucidos's shared component classes for controls.** `sdk-iframe.css` ships the component layer the host shell uses, so the app looks like part of Lucidos, not a bare HTML form. Primary buttons are `<button class="action-btn">`, with `.action-btn-confirm` / `.action-btn-danger` variants and `.action-btn-secondary` for a neutral button beside a primary CTA. Also available: `.icon-btn`, `.label`, `.title`, `.list-row*`, `.segmented-control`, `.markdown-content`, `.progress-bar`, `.empty-state`, and `.text-input` for a free-text field (full table in `system-knowhow/js-sdk/setup-2.md` § Component classes). A plain unclassed `<button>` does **not** match Lucidos's blue primary button, and a hand-rolled outlined button is not a secondary one. `lucidos.ui.Select` draws from the same layer, so a themed dropdown matches Settings' own.
+  4. **Use Lucidos controls as shipped.** Choose the SDK control or shared class that matches the job, including state controls for choices and action buttons for commands. See `system-knowhow/js-sdk/setup-2.md` § Component classes and `system-knowhow/js-sdk.md` for markup and APIs. Mount dynamic forms and panels first, then enhance only the new subtree. Style layout and spacing around the controls, not their appearance, dimensions, or scale. Gate app-owned `:hover` rules behind `@media (hover: hover)`.
 
-     **The `.action-btn` variants are *additive*: always keep the base class.** The base `.action-btn` carries *all* the geometry (padding, radius, sizing, font). `-confirm` / `-danger` / `-secondary` only swap the color or fill, like Bootstrap's `btn btn-primary`. So every variant is `class="action-btn action-btn-X"`, never the variant alone:
-
-     ```html
-     <button class="action-btn">Save</button>                      <!-- primary (blue) -->
-     <button class="action-btn action-btn-confirm">Apply</button>  <!-- green -->
-     <button class="action-btn action-btn-danger">Delete</button>  <!-- red -->
-     <button class="action-btn action-btn-secondary">Cancel</button> <!-- neutral outline -->
-     ```
-
-     The trap: `.action-btn` alone works, because the base **is** the primary button (unlike Bootstrap's neutral bare `.btn`). A lone `.action-btn-secondary` does **not**: it matches no `.action-btn` rule and falls back to a plain grey browser button.
-
-     **A choice is state, not an action.** A view switch, a sort or a filter shows the current choice. It is not a button to press. Never show "selected" by swapping `.action-btn` variants: users read the blue one as the button to press.
-     - One of two or three options: `.segmented-control`, with `.active` on the current `.segmented-btn`. Add `.segmented-control-vertical` (`class="segmented-control segmented-control-vertical"`) when stacking options in a narrow column so the group uses theme-aware rounded corners and equal-width rows instead of a tall pill.
-     - Tabs, or one of more options: `.pill-bar` (see `system-knowhow/js-sdk/setup-2.md` § Component classes for its markup).
-     - An on/off filter: `.pill-bar-btn` with `aria-pressed="true"` while it is on.
-
-     ```html
-     <div class="segmented-control" role="group" aria-label="Sort by">
-       <button class="segmented-btn active">Cost</button>
-       <button class="segmented-btn">Date</button>
-     </div>
-     ```
-
-     **Put every `:hover` you write inside `@media (hover: hover)`.** On a touch screen an ungated hover stays on after a tap. The last control tapped then looks greyed or disabled. The shared classes gate their own hovers already.
-
-     ```css
-     @media (hover: hover) {
-       .card:hover { background: var(--bg-tertiary); }
-     }
-     ```
-
-     **The engine checks these rules when you write an app file.** After `create_app`, `write_file`, `edit_file` or `run_python` writes HTML, CSS or JS under `apps/<id>/`, the result can end with an `[APP LINT]` note. The note names each line with an ungated `:hover`, an `.action-btn` variant swapped to show a choice, or a variant without its base class. The file is saved. Fix every finding in the same turn.
+     Chat file tools return `[APP LINT]` notes with source paths and lines, without refusing the write. Fix those findings in the same turn. In an app worktree, check markup, styles, and rendered controls yourself before finishing.
   5. **Sizes in `rem`, never `px`, so it respects the user's font size.** The user's UI-scale preference is the root font-size, so only `rem`/`em` units scale with it. An app sized in `px` ignores the setting. Size spacing and radii with the `--space-*` / `--radius-*` tokens. `1px` borders are the only acceptable `px`.
 
      **Use a type-scale token for every font-size, never a hand-picked `rem`/`px` number.** Body text is `--font-size-sm`, a label or control `--font-size-md`, a title `--font-size-lg`, and meta `--font-size-xs`. A value like `0.95rem` or `0.78rem` is a magic number that misses the shared scale, so the element reads a hair off. Pick the nearest step. See `system-knowhow/js-sdk/setup.md` § "Respect the user's font size" and § "Theme variables" for the token values.
@@ -139,16 +108,7 @@ Six rules cover almost every app:
 - **Rows wrap.** A flex row of controls takes `flex-wrap: wrap` and a `--space-*` gap. For a row of buttons, use `.button-group`, which already wraps and ellipsizes.
 - **Tables and images use the wrappers, inside a `.markdown-content` container.** Wrap a table in `.table-scroll-wrapper` and an image in `.image-scroll-wrapper`. From three columns up, stamp `data-stack` on the table and `data-label` on every cell, and each row becomes a card at 768px and under. Every rule is scoped, as in `.markdown-content table[data-stack]`, so a wrapper outside that container silently does nothing. See `system-knowhow/js-sdk/setup-2.md` § Component classes.
 - **Text wraps, it does not overflow.** A long identifier, URL, or file path needs `overflow-wrap: break-word` on its container. Otherwise one unbreakable token widens the whole layout.
-- **Controls are tappable.** `.action-btn` is sized for a cursor, and the host's mobile stylesheet is **not** served to apps. Extend the hit area without changing the look, as the host shell does:
-
-  ```css
-  @media (pointer: coarse) {
-    .action-btn { position: relative; }
-    .action-btn::before { content: ''; position: absolute; inset: -0.375rem -0.25rem; }
-  }
-  ```
-
-  Give neighbouring controls at least a `--space-sm` gap, so one thumb cannot hit both.
+- **Controls are tappable.** Use the shared touch targets as shipped. Give neighbouring controls at least a `--space-sm` gap, so one thumb cannot hit both.
 
 ### The host paints over a fullscreen app: keep three regions clear
 

@@ -19,6 +19,10 @@ pub enum Tap {
     UndoConfigChange {
         event_id: uuid::Uuid,
     },
+    /// INVARIANT: Resolved at tap time, never at send time: it opens the oldest card
+    /// still waiting on a failed command judge, or the judge setting when none waits.
+    #[serde(rename = "judge-gate")]
+    JudgeGate,
 }
 
 // INVARIANT: Keep retired `{"kind":"none"}` objects readable as `Modal`.
@@ -52,6 +56,8 @@ impl<'de> Deserialize<'de> for Tap {
             UndoConfigChange {
                 event_id: uuid::Uuid,
             },
+            #[serde(rename = "judge-gate")]
+            JudgeGate,
         }
         Ok(match TapWire::deserialize(deserializer)? {
             TapWire::Modal | TapWire::None => Tap::Modal,
@@ -64,6 +70,7 @@ impl<'de> Deserialize<'de> for Tap {
                 handle,
             },
             TapWire::UndoConfigChange { event_id } => Tap::UndoConfigChange { event_id },
+            TapWire::JudgeGate => Tap::JudgeGate,
         })
     }
 }
@@ -137,12 +144,15 @@ pub enum PushGroup {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         to_driver: bool,
     },
+    /// The "<trigger> is waiting for you" notification: one banner per trigger.
+    TriggerWaiting { trigger_id: String },
 }
 
 impl PushGroup {
     pub fn tag(&self) -> String {
         match self {
             Self::UserOnlyMessages { thread_id, .. } => format!("user-{thread_id}"),
+            Self::TriggerWaiting { trigger_id } => format!("trigger-waiting-{trigger_id}"),
         }
     }
 
@@ -152,7 +162,8 @@ impl PushGroup {
         match self {
             Self::UserOnlyMessages {
                 to_driver: true, ..
-            } => {}
+            }
+            | Self::TriggerWaiting { .. } => {}
             Self::UserOnlyMessages {
                 thread_id,
                 to_driver: false,

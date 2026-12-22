@@ -8,12 +8,12 @@ One part of `system-knowhow/glossary`, which lists every part.
 ## Advanced (coding agents) (continued)
 
 ### Integrated sub-thread
-A *sub-thread* spawned to fold into its parent. It runs the fast tier of *hardening*, proposes nothing, and hands its branch up. Its parent is the *integrating parent*. A coding agent spawns one with `lucidos spawn-thread --relation child --integrated`, for a follow-up of its own work in Lucidos's own repo. The default spawn stays independent.
+A *sub-thread* spawned to fold into its parent. An integrated sub-thread runs targeted checks and hands its parent the exact commit. The thread that lands the combined work reviews and hardens it. Its parent is the *integrating parent*. Spawn one with `lucidos spawn-thread --relation child --integrated` in the Lucidos source repo. The default spawn stays independent.
 
-- **It has no change and no Apply.** Once hardened, its work waits as *unproposed work* with reason `integrated_into_parent`.
-- **Its ordinary decisions go to its parent.** It runs `lucidos wake-parent yes` and ends its turn with the decision and options in its report. The parent can reply by messaging the child. Prepared permission requests still go to the owner.
-- **Its report names its branch and the head its hardening certified.** The integrating parent's agent merges that branch into its own. Lucidos never writes the parent's branch.
-- **The parent's own hardening runs every suite once**, over all the merged work. Its review skips what a child's hardening already reviewed.
+- **It has no change and no Apply.** Once its checked commit is ready, the work waits as *unproposed work* with reason `integrated_into_parent`.
+- **Its ordinary decisions go to its parent.** In either waking mode it runs `lucidos wake-parent yes --decision` and ends with the decision and options, not a checked commit. The parent can reply by messaging the child. Prepared permission requests still go to the owner.
+- **Its report carries the exact checked commit.** The integrating parent's agent merges that SHA into its own branch. Lucidos never writes the parent's branch.
+- **The landing thread hardens the combined diff.** If the integrating parent is integrated too, it hands up its checked commit without a separate review.
 - **An archived parent sets an unmerged child's work aside**, as for any archived thread with *unproposed work*. Once the parent's change lands, a merged child's commits are on `main` and its worktree is finished.
 - **A parent's change that lands without the child's branch sets the child's work aside.** That covers a child that is idle and has reported to the parent. The strip stops naming the parent. Use **Resume** if the child is on hold, or **Move to Current** if it is archived.
 

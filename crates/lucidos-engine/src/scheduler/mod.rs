@@ -162,11 +162,12 @@ pub mod user_tasks {
         answered_park, chain_depth_for_thread, clamp_result_summary, current_event_trigger_depth,
         current_trigger_definition_digest, current_trigger_id, emit_trigger_notification,
         failure_notification_message, forget_chain_depth, in_trigger_run, is_self_deleting_trigger,
-        is_shutdown_interruption, record_trigger_completed, register_chain_depth,
-        run_folder_grants, run_program_grants, trigger_failure_title, AnsweredPark,
-        BlockedRunAllow, TriggerCommandBlocked, TriggerGrantScope, TriggerNotification,
-        TriggerRunAwaitsOwner, TriggerRunGrants, ACTIVE_TRIGGER_ID, EVENT_TRIGGER_DEPTH,
-        ORIGIN_THREAD_ID, RESULT_SUMMARY_MAX_CHARS, TRIGGER_DEFINITION, TRIGGER_SYSTEM_ADDENDUM,
+        is_shutdown_interruption, model_failure_reason, record_trigger_completed,
+        register_chain_depth, run_folder_grants, run_program_grants, trigger_failure_title,
+        AnsweredPark, BlockedCommand, BlockedGrant, BlockedRunAllow, TriggerCommandBlocked,
+        TriggerGrantScope, TriggerModelFailure, TriggerNotification, TriggerRunAwaitsOwner,
+        TriggerRunGrants, ACTIVE_TRIGGER_ID, EVENT_TRIGGER_DEPTH, ORIGIN_THREAD_ID,
+        RESULT_SUMMARY_MAX_CHARS, TRIGGER_DEFINITION, TRIGGER_SYSTEM_ADDENDUM,
     };
 
     use crate::engine::event_bus::EventBus;
@@ -224,6 +225,16 @@ pub mod user_tasks {
             .scheduler_service()
             .ok_or("scheduler service not registered")?;
         service.park_blocked_run(blocked).await
+    }
+
+    pub async fn park_failed_model_run(
+        engine: &SharedEngine,
+        failure: &TriggerModelFailure,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let service = engine
+            .scheduler_service()
+            .ok_or("scheduler service not registered")?;
+        service.park_failed_model_run(failure).await
     }
 
     pub async fn allow_blocked_run(

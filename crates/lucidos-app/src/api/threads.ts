@@ -33,6 +33,7 @@ export interface ThreadSummary {
   last_user_action?: string;
   last_agent_action?: string;
   message_count: number;
+  has_response?: boolean;
   saved?: boolean;
   pin_folder?: string;
   home?: boolean;
@@ -260,15 +261,19 @@ export interface OlderThreadsResponse {
     has_more: boolean;
 }
 
+export const ARCHIVE_PAGE_SIZE = 200;
+
 export async function fetchOlderThreads(
   before: string,
-  limit = 15,
+  limit = ARCHIVE_PAGE_SIZE,
   sources?: string[],
   triggerIds?: string[],
   repoIds?: string[],
   appIds?: string[],
+  beforeId?: string,
 ): Promise<OlderThreadsResponse> {
     const params = new URLSearchParams({ before, limit: String(limit) });
+    if (beforeId !== undefined) params.set('before_id', beforeId);
     setDrawerFilterParams(params, sources, triggerIds, repoIds, appIds);
     return json<OlderThreadsResponse>(`${API}/threads/older?${params}`);
 }

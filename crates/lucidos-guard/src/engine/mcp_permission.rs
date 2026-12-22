@@ -329,6 +329,7 @@ pub async fn ask_mcp_permission(
             namespaced_tool.to_string(),
             args.clone(),
             crate::engine::thread_events::GrantOffer::default(),
+            None,
         )
     };
 

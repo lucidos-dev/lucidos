@@ -50,6 +50,7 @@ pub struct ThreadSummary {
     pub last_user_action: chrono::DateTime<chrono::Utc>,
     pub last_agent_action: chrono::DateTime<chrono::Utc>,
     pub message_count: i64,
+    pub has_response: bool,
     pub saved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pin_folder: Option<String>,
@@ -521,6 +522,7 @@ fn row_to_thread_summary(
         last_user_action: r.last_user_action,
         last_agent_action: r.last_agent_action,
         message_count: r.message_count,
+        has_response: r.has_response,
         saved: r.is_saved,
         pin_folder: r.pin_folder,
         home: r.is_home,

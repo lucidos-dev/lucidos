@@ -206,8 +206,11 @@ done
 
 e2e_github_preflight "$PROJECT_DIR" "$commit" "$local_fallback" || exit "$pre_run_exit"
 # Every gh call below needs a named account, and nothing is pushed without one.
-[ -z "$dispatch_only" ] || unset GH_TOKEN
-github_auth || exit "$pre_run_exit"
+if [ -n "$dispatch_only" ]; then
+    main_check_git_credentials || exit "$pre_run_exit"
+else
+    github_auth || exit "$pre_run_exit"
+fi
 
 # ── Split the browser selection into the remote and local legs ──────────
 projects=()
@@ -330,7 +333,8 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 e2e_github_trap_detach
 
-e2e_github_sweep "$PROJECT_DIR"
+# Dispatch has a trigger deadline. Stale branches can wait for an interactive run.
+[ -n "$dispatch_only" ] || e2e_github_sweep "$PROJECT_DIR"
 
 # ── The local leg ────────────────────────────────────────────────────────
 local_log="$out_dir/local-claude-code.log"

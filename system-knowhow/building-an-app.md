@@ -9,6 +9,12 @@ description: Use when the user wants to build, scaffold, edit, or extend an app:
 
 How to guide a user from "I want X" to a working Lucidos app. File layout, SDK, and frontmatter rules live in `system-knowhow/best-practices.md`, `system-knowhow/js-sdk.md`, and `docs/taxonomy.md`. Load those when you need them.
 
+## Default controls
+
+Use Lucidos's shared UI wherever it fits. Keep controls as shipped so they respect the user's theme, font, UI scale, and motion settings. Use app CSS to lay out and space the controls, not to replace their chrome or sizing.
+
+If a shared control falls short, fix it centrally rather than making an app-local copy. Use `system-knowhow/js-sdk.md` for control names and APIs. Never add coloured edge stripes to cards, callouts, banners, or notices.
+
 ## Parts
 
 This doc is split into parts so each one fits a coding agent's tool output. Load the part that covers what you need.

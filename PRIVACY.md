@@ -16,8 +16,9 @@ machine.
 - Your workspace (events, threads, messages, memory, artifacts, settings) is
   stored **locally**, on the filesystem and in local Postgres. There is no
   account and no cloud sync.
-- Lucidos collects **no telemetry**: no analytics, usage statistics, or crash
-  reports.
+- Lucidos collects **no automatic telemetry**: no analytics, usage statistics, or
+  automatic crash reports. [Diagnostic reports](#diagnostic-reports) leave only
+  when you tap **Send**.
 - **One recurring request.** Once an hour Lucidos asks `lucidos.dev` whether a
   newer version is published. It sends only your platform, architecture and
   version. [Update checks](#update-checks) explains how to turn it off.
@@ -175,21 +176,38 @@ published.
 The marketplace registry starts empty. Plugin network traffic starts when you
 install a plugin or add a marketplace.
 
+### Diagnostic reports
+
+Lucidos never sends crash or error reports on its own. A diagnostic bundle
+leaves your machine only when you tap **Send** in **Report this problem** or
+approve a one-time agent request.
+
+You choose the destination: the **Lucidos maintainer**
+(`lucidos.dev/api/diagnostic-drop`), a local or paired workspace, or a saved
+file. Maintainer bundles remove conversation text and secrets before leaving
+your machine, then encrypt to the maintainer key pinned in your build. Your
+optional note goes as you wrote it.
+
+The diagnostic drop stores only ciphertext and deletes it after 30 days. Our
+CDN (Cloudflare) sees your **IP address** for the upload request.
+
 ## Telemetry: there is none
 
-Lucidos collects **no telemetry**: no analytics, no usage statistics, and no
-crash or error reports, to us or anyone else. Its only network traffic is the
-activity described above:
+Lucidos collects **no automatic telemetry**: no analytics, no usage statistics,
+and no automatic crash or error reports, to us or anyone else. Its only network
+traffic is the activity described above:
 
 - LLM, tool, coding-agent and plugin calls. Each serves a task you started, or
   polls a source you configured.
 - The gateway's hourly [update check](#update-checks) to `lucidos.dev`. It sends
   your platform, architecture and version, and you can turn it off.
+- [Diagnostic reports](#diagnostic-reports) you choose to send to the maintainer
+  at `lucidos.dev/api/diagnostic-drop`. They leave only when you tap **Send**.
 - The *What's New* panel's changelog download, when you open it.
 - The service worker's checks against **your own local engine** for a fresh
   frontend build.
 
-The update check is the only one of these that reaches a server we operate.
+The update check stays the only automatic request to a server we operate.
 
 ## The website (lucidos.dev)
 

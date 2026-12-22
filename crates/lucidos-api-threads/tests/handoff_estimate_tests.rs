@@ -1,4 +1,4 @@
-mod db {
+mod handoff_estimate {
     use chrono::Utc;
     use lucidos_api_threads::engine::handoff_estimate::{card_verdict, CardVerdict};
     use lucidos_core::test_support::{seed_coding_thread, setup_test_db, teardown_test_db};
@@ -26,7 +26,7 @@ mod db {
         let context = lucidos_engine::engine::handoff_state::thread_context(pool, thread_id)
             .await
             .unwrap();
-        card_verdict(pool, thread_id, &context)
+        card_verdict(pool, thread_id, &context, None)
             .await
             .unwrap()
             .expect("a reading")

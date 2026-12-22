@@ -100,6 +100,7 @@ pub fn current_trigger_definition_digest() -> Option<String> {
 pub struct TriggerRunGrants {
     pub programs: Vec<TriggerProgramGrant>,
     pub folders: Vec<TriggerFolderGrant>,
+    pub commands: Vec<String>,
 }
 
 tokio::task_local! {
@@ -115,6 +116,12 @@ pub fn run_program_grants() -> Vec<TriggerProgramGrant> {
 pub fn run_folder_grants() -> Vec<TriggerFolderGrant> {
     TRIGGER_RUN_GRANTS
         .try_with(|grants| grants.folders.clone())
+        .unwrap_or_default()
+}
+
+pub fn run_command_grants() -> Vec<String> {
+    TRIGGER_RUN_GRANTS
+        .try_with(|grants| grants.commands.clone())
         .unwrap_or_default()
 }
 
@@ -136,15 +143,35 @@ pub async fn in_trigger_run<F: std::future::Future>(
         .await
 }
 
-/// Failure of an unattended command, with an optional owner-grantable scope.
+/// Failure of an unattended command, with what the owner may grant for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerCommandBlocked {
     pub judge_failure: Option<JudgeFailureInfo>,
     pub saved_deny_reason: Option<String>,
     pub reason: String,
-    pub pattern: Option<String>,
-    pub folder: Option<TriggerFolderGrant>,
+    pub grant: BlockedGrant,
     pub thread_id: Uuid,
+}
+
+/// What the owner may grant a blocked trigger run. `Nothing` fails the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockedGrant {
+    Nothing,
+    /// One program grant covers the whole command.
+    Program(String),
+    /// No single program grant covers the command, or the judge failed.
+    Command(BlockedCommand),
+    Folder(TriggerFolderGrant),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedCommand {
+    /// The command as the run issued it. A once command grant matches it.
+    pub command: String,
+    /// The program grants that together cover the command. Empty when none can.
+    pub covering: Vec<String>,
+    /// Every segment's program grant. A trigger deny on any one ends the run.
+    pub programs: Vec<String>,
 }
 
 impl std::fmt::Display for TriggerCommandBlocked {
@@ -154,6 +181,44 @@ impl std::fmt::Display for TriggerCommandBlocked {
 }
 
 impl std::error::Error for TriggerCommandBlocked {}
+
+/// A trigger intent run's own model call that failed.
+pub struct TriggerModelFailure {
+    pub thread_id: uuid::Uuid,
+    /// The turn the failed call belongs to. The card carries it, since nothing
+    /// persisted may name the turn when the run's first call fails.
+    pub turn: uuid::Uuid,
+    pub model: String,
+    /// What the owner reads. Never raw provider text, which may echo secrets.
+    pub reason: String,
+    pub switch_to: Option<crate::engine::thread_events::permission::batch::TriggerModelPick>,
+}
+
+/// What the owner reads about a failed model call. It never quotes provider text,
+/// which may echo secrets.
+pub fn model_failure_reason(
+    model: &str,
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> String {
+    use lucidos_events::llm::provider_error::{ProviderError, ProviderErrorKind};
+    let provider_error = error.downcast_ref::<ProviderError>();
+    if error.is::<lucidos_events::llm::ModelNotServed>()
+        || provider_error.is_some_and(lucidos_events::llm::not_served::is_model_unavailable)
+    {
+        format!("{model} is no longer served by its provider.")
+    } else if error.is::<lucidos_events::llm::spend_cap::SpendCapReached>() {
+        "A spend cap stopped the model call.".into()
+    } else if error.is::<tokio::time::error::Elapsed>() {
+        format!("{model} timed out.")
+    } else if let Some(failure) = provider_error {
+        match failure.kind {
+            ProviderErrorKind::Unknown(_) => "The provider returned an unrecognized error.".into(),
+            _ => failure.kind.meaning(&failure.provider),
+        }
+    } else {
+        format!("{model} could not answer.")
+    }
+}
 
 #[derive(Debug)]
 pub struct TriggerRunAwaitsOwner;
@@ -263,10 +328,15 @@ pub async fn record_trigger_completed(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnsweredPark {
     pub turn: Uuid,
+    /// The owner granted the card, or the engine resolved it: a judge clearance,
+    /// a model retry, or another card's standing grant.
     pub granted: bool,
+    /// The model whose own call failed, when the run parked for that.
+    /// The resumed run tries this model again.
+    pub retry_model: Option<String>,
 }
 
 pub async fn answered_park(
@@ -277,16 +347,22 @@ pub async fn answered_park(
         format!(
             "WITH card AS ( \
                SELECT q.sequence, q.payload->>'tool_use_id' AS tool_use_id, \
+                      CASE WHEN q.payload->'permission_request'->'batch'->'items'->0->>'kind' \
+                                = 'trigger_model_retry' \
+                           THEN q.payload->'permission_request'->'batch'->'items'->0->>'model' \
+                      END AS retry_model, \
                       (SELECT NULLIF(e.payload->>'request_event_id', '')::uuid FROM events e \
-                        WHERE e.thread_id = $1 AND e.sequence < q.sequence \
+                        WHERE e.thread_id = $1 AND e.sequence <= q.sequence \
                           AND NULLIF(e.payload->>'request_event_id', '') IS NOT NULL \
                         ORDER BY e.sequence DESC LIMIT 1) AS turn \
                  FROM events q \
                 WHERE q.thread_id = $1 AND q.event_type = 'UserQuestionAsked' AND {engine_raised} \
                 ORDER BY q.sequence DESC LIMIT 1) \
-             SELECT card.turn, EXISTS (SELECT 1 FROM events g WHERE g.thread_id = $1 \
-                                         AND g.event_type = 'PermissionGranted' \
-                                         AND g.payload->>'request_tool_use_id' = card.tool_use_id) \
+             SELECT card.turn, card.retry_model, \
+                    a.payload->'answer'->>'kind' IN ('JudgeCleared', 'ModelRetried', 'GrantCovered') \
+                    OR EXISTS (SELECT 1 FROM events g WHERE g.thread_id = $1 \
+                                 AND g.event_type = 'PermissionGranted' \
+                                 AND g.payload->>'request_tool_use_id' = card.tool_use_id) \
                FROM card \
               JOIN events a ON a.thread_id = $1 AND a.event_type = 'UserQuestionAnswered' \
                            AND a.payload->>'tool_use_id' = card.tool_use_id \
@@ -302,14 +378,15 @@ pub async fn answered_park(
             engine_raised = crate::engine::question_park_sql::engine_raised_card_sql("q"),
         )
     });
-    let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(&SQL)
+    let row: Option<(Option<Uuid>, Option<String>, bool)> = sqlx::query_as(&SQL)
         .bind(thread_id)
         .fetch_optional(pool)
         .await?;
-    Ok(row.and_then(|(turn, granted)| {
+    Ok(row.and_then(|(turn, retry_model, granted)| {
         Some(AnsweredPark {
             turn: turn?,
             granted,
+            retry_model,
         })
     }))
 }
@@ -324,6 +401,7 @@ pub async fn refuse_blocked_run_on_bus(
         Ok(Some(AnsweredPark {
             turn,
             granted: false,
+            ..
         })) => turn,
         Ok(_) => return,
         Err(error) => {
@@ -391,6 +469,14 @@ pub async fn trigger_config_of_thread_in(
 pub enum TriggerGrantScope<'a> {
     Program(&'a str),
     Folder(&'a TriggerFolderGrant),
+    /// A blocked command, and the program grants that together cover it.
+    Command {
+        covering: &'a [String],
+    },
+    /// A failed model call. A lasting Allow writes `switch_to` as the trigger's model.
+    Model {
+        switch_to: Option<&'a crate::engine::thread_events::permission::batch::TriggerModelPick>,
+    },
 }
 
 pub struct BlockedRunAllow<'a> {
@@ -806,6 +892,8 @@ pub trait SchedulerHost: Send + Sync {
 
     async fn user_timezone(&self) -> String;
     async fn escalate_overdue_gates(&self);
+    async fn recheck_parked_commands(&self);
+    async fn recheck_after_judge_change(&self);
     async fn audience_of_notification(
         &self,
         tap: &Tap,
@@ -992,6 +1080,11 @@ pub trait SchedulerService: Send + Sync {
     async fn park_blocked_run(
         &self,
         blocked: &mut TriggerCommandBlocked,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
+
+    async fn park_failed_model_run(
+        &self,
+        failure: &TriggerModelFailure,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
 
     async fn allow_blocked_run(

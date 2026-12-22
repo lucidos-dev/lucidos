@@ -1,4 +1,6 @@
 pub(crate) mod background_build;
+pub(crate) mod build_watch_restart;
+pub(crate) mod build_watch_tracking;
 pub mod change_summary_consumer;
 pub mod changelog;
 pub mod config_change;

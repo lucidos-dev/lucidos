@@ -1,5 +1,5 @@
 import { test, expect, type Page } from './fixtures';
-import { gotoWithRetry } from './helpers';
+import { gotoWithRetry, patchBootstrap } from './helpers';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -35,19 +35,12 @@ const PLUGIN = {
 };
 
 async function openPlugins(page: Page) {
-  await page.route('**/api/v1/plugins/catalog', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        marketplaces: [{ id: 'mkt-e2e', name: 'E2E Marketplace', source: PLUGIN.source }],
-        plugins: [PLUGIN],
-        errors: [],
-        scanned_at: null,
-        scanning: false,
-        scan_error: null,
-      }),
-    }));
+  const catalog = {
+    marketplaces: [{ id: 'mkt-e2e', name: 'E2E Marketplace', source: PLUGIN.source }],
+    plugins: [PLUGIN], errors: [], scanned_at: null, scanning: false, scan_error: null,
+  };
+  await page.route('**/api/v1/plugins/catalog', route => route.fulfill({ json: catalog }));
+  await patchBootstrap(page, () => ({ plugin_catalog: { data: catalog } }));
   await page.route('**/api/v1/plugins/media/**', (route) => {
     const url = route.request().url();
     if (url.endsWith('.svg')) {

@@ -33,11 +33,9 @@ A "no" on any line means the app is not finished:
 - Does it follow **light *and* dark**? Mentally flip the theme.
 - Any **hardcoded hex / `rgb()` / named color**? → replace with a theme variable.
 - Any **`px` sizing** beyond `1px` borders? → convert to `rem` / `--space-*` / `--radius-*`.
-- Any **plain `<button>`** (or a hand-rolled outlined button) instead of `.action-btn` / `.action-btn-secondary`?
-- Does **every** `.action-btn-confirm` / `.action-btn-danger` / `.action-btn-secondary` still carry the base `.action-btn`?
-- Does a **view switch, sort or filter** show its current choice with `.action-btn` variants? → use `.segmented-btn.active`, or `.pill-bar-btn` with `aria-pressed`.
+- **Shared controls as shipped?** Use the matching class or API from `system-knowhow/js-sdk.md`. Keep app CSS to layout and spacing around the control, not its chrome, sizing, or scale.
 - Is **every `:hover`** you wrote inside `@media (hover: hover)`?
-- Any **left-edge stripe** on a card, callout, banner or notice? That means a coloured `border-left`, a `::before` bar or an inset `box-shadow`. It is forbidden. Use bold text, a raised `--bg-tertiary` surface, spacing or an inline icon.
+- Any **coloured edge stripe** on a card, callout, banner or notice? Remove it. Use type, spacing, a raised surface, or an inline icon instead.
 - For a **widget**: does it fit one phone screen, with about 5 rows, one control row and the rest behind "Show more"? Does it lead with one shape instead of a table, with no title and no border inside it?
 - Any **magic font-size number** (`0.95rem`, `0.78rem`, `18px`) instead of a `--font-size-*` token? → snap it to the nearest scale step.
 - Any **`font-family`** declaration whose value isn't a token? → delete it. Keep one only for a deliberately different face, set to `var(--font-mono)` or `var(--font-ui)`.
@@ -93,17 +91,7 @@ A "no" on any line means the app is not finished:
   if (name === null) return;  // user cancelled
   ```
 
-- **Select: a themed dropdown** (instead of a native `<select>`). The OS draws a native `<select>`'s popup, and it **cannot be themed**. Two ways in:
-  - **Declarative**: give your `<select>` the `lucidos-select` class and call `lucidos.ui.enhanceSelects()` once. The native element stays in the DOM (hidden), so its `value` and `change` events keep firing and existing form code still works.
-  - **Programmatic**: `lucidos.ui.Select.create({ options, value?, onChange? })` returns an instance; insert `instance.element` into the DOM and drive it with `setValue` / `setOptions` / `destroy`.
-
-  ```html
-  <select class="lucidos-select" data-placeholder="Status…">
-    <option value="todo">To do</option>
-    <option value="done">Done</option>
-  </select>
-  <script>lucidos.ui.enhanceSelects();</script>
-  ```
+- **Form controls and disclosures:** use the shared controls described in `system-knowhow/js-sdk.md`. For declarative controls in a dynamic section, mount the new subtree and then pass it to its enhancer. Keep native inputs as the form's source of truth.
 
 The rest of `lucidos.ui` covers navigation (`lucidos.ui.navigate`), opening a fresh chat (`lucidos.ui.startThread`), and theme application (`applyPreferences` / `watchPreferences`).
 

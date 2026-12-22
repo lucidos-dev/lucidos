@@ -359,6 +359,7 @@ async fn startup_resolves_orphan_permission_request() {
             summary: "Edit /tmp/x".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -438,6 +439,7 @@ async fn startup_skips_already_resolved_permission_requests() {
             summary: "Edit".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -454,6 +456,7 @@ async fn startup_skips_already_resolved_permission_requests() {
             reason: None,
             persist_scope: None,
             standing_deny: None,
+            covered_by: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -506,6 +509,7 @@ async fn typed_message_supersedes_pending_permission() {
             summary: "Bash ls".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -541,6 +545,7 @@ async fn typed_message_supersedes_pending_permission() {
                 tool_name: "Bash".into(),
                 input: serde_json::json!({"command": "ls"}),
                 tx,
+                recheck: None,
             },
         );
         state.by_request_id.insert("req-super".into(), key);
@@ -611,6 +616,7 @@ async fn supersede_is_noop_when_no_pending_permission() {
             summary: "Edit".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -627,6 +633,7 @@ async fn supersede_is_noop_when_no_pending_permission() {
             reason: None,
             persist_scope: None,
             standing_deny: None,
+            covered_by: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -674,6 +681,7 @@ async fn permission_resolution_resumes_waiting_thread() {
             summary: "Bash ls".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -702,6 +710,7 @@ async fn permission_resolution_resumes_waiting_thread() {
             reason: None,
             persist_scope: None,
             standing_deny: None,
+            covered_by: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -744,6 +753,7 @@ async fn permission_resolution_does_not_resurrect_idle_thread() {
             summary: "Bash sed".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -773,6 +783,7 @@ async fn permission_resolution_does_not_resurrect_idle_thread() {
             reason: None,
             persist_scope: None,
             standing_deny: None,
+            covered_by: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -821,6 +832,7 @@ async fn idle_sweep_clears_pending_permission_without_resurrecting() {
             summary: "Bash sed".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -849,6 +861,7 @@ async fn idle_sweep_clears_pending_permission_without_resurrecting() {
                 tool_name: "Bash".into(),
                 input: serde_json::json!({"command": "sed x"}),
                 tx,
+                recheck: None,
             },
         );
         state.by_request_id.insert("req-idle".into(), key);

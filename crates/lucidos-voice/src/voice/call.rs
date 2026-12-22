@@ -65,6 +65,17 @@ const NEVER_HEARD: &str = "\
 That one was dropped: the caller's own words never came through for it. Ask \
 them again if it still matters.";
 
+const CUT_BEFORE_IT_WENT_THROUGH: &str = "\
+Your reply was cut short before the request went through. You heard the \
+caller's words. Hand the request over again unless what the caller has said \
+since replaces it. For the same request, set retry_cut_request to true.";
+
+const CUT_WITHOUT_RETRY_ARGUMENT: &str = "\
+Your reply was cut short before the request went through. You heard the caller. \
+Tell them the request did not start. Only the caller's fresh words can carry \
+a request now. Hand over a complete new request or replacement. If you only \
+heard a fragment, say what you heard and ask for the full request.";
+
 const ASK_LOST_ITS_WORDS: &str = "\
 [NOT STARTED] The caller's words settled what was waiting, so the request you \
 made never started. Nothing is running for it. Offer it to them again if they \
@@ -97,6 +108,9 @@ it. Tell them you did not catch it, and ask them to say it again.";
 /// Re-armed on every word the caller says, so a long sentence is never cut in
 /// half by it. It runs from the last thing they said.
 const CALLER_WAITED_LONG_ENOUGH: Duration = Duration::from_secs(6);
+
+/// What the talker is asked to say when a cut left its reply unfinished and wordless.
+const FINISH_THE_CUT_POINT: &str = "The audio stopped. Briefly finish the interrupted point. Speak only. Do not act, choose, or call tools.";
 
 /// INVARIANT: The longest a caller waits on the answer check, counted from its launch.
 ///
@@ -448,11 +462,13 @@ pub async fn run_call(
         last_turn_transcript: String::new(),
         talker_answered_them: false,
         undelivered_words: None,
+        refused_request: None,
         continuing: None,
         acknowledge_by: None,
         noted_this_turn: false,
         seen_on_this_call: HashSet::new(),
         seen_through: session_started.seq,
+        capture_through: None,
         pending_delegation: None,
         ask_owed_by: None,
         pending_answer: None,
@@ -655,6 +671,7 @@ enum Step {
     BargeIn(Option<u64>, bool),
     PlaybackStopped(u64, u64),
     CutQuiet(u64),
+    CaptureWindow(bool),
     RecoverCut,
     CallerStartedSpeaking(Option<u64>),
     Undecodable,
@@ -742,6 +759,8 @@ struct Call<'a> {
     last_turn_transcript: String,
     talker_answered_them: bool,
     undelivered_words: Option<String>,
+    /// Only a fresh talker delegation can take these words. They cannot arm the watchdog or answer a card.
+    refused_request: Option<String>,
     /// INVARIANT: The last ask the doer took.
     ///
     /// The rest of that ask's sentence is offered to its turn, and never put
@@ -756,6 +775,7 @@ struct Call<'a> {
     /// A card above it opened after the caller began speaking, so their words
     /// can never answer it (ADR 0894). It starts at this call's own start event.
     seen_through: i64,
+    capture_through: Option<i64>,
     /// INVARIANT: The talker's reason from a `delegate` call with no utterance to pair
     /// with yet.
     ///
@@ -771,7 +791,7 @@ struct Call<'a> {
     /// Sticky, and still not forever: see [`Call::ask_owed_by`]. Write it
     /// through [`Call::hold_the_ask`] and read it back through
     /// [`Call::take_the_ask`], so the two can never disagree.
-    pending_delegation: Option<String>,
+    pending_delegation: Option<PendingDelegation>,
     /// INVARIANT: When a held ask gives up on the words it was made for.
     ///
     /// A tool call and a transcript come from two models on one socket, so an
@@ -921,6 +941,11 @@ enum NextOnset {
     AfterOlderWords(OnsetEvidence),
 }
 
+struct PendingDelegation {
+    reason: String,
+    earlier_words: Option<String>,
+}
+
 struct PendingAnswer {
     tool_call_id: String,
     choice_id: String,
@@ -1030,6 +1055,9 @@ impl Call<'_> {
                         return provider_failed(session.caller).await;
                     }
                 }
+                Step::CaptureWindow(active) => {
+                    self.capture_through = active.then_some(self.seen_through);
+                }
                 Step::CutQuiet(reply) => {
                     if let Some(cut) = &mut self.recovery {
                         if cut.reply == reply && cut.after.is_none() {
@@ -1042,7 +1070,8 @@ impl Call<'_> {
                     self.recovery = None;
                     if !self.the_talker_is_mid_turn() && self.waiting_to_be_said.is_empty() {
                         self.trace("wordless_cut");
-                        self.say(session, "The audio stopped. Briefly finish the interrupted point. Speak only. Do not act, choose, or call tools.".into()).await;
+                        self.refused_request = None;
+                        self.say(session, FINISH_THE_CUT_POINT.into()).await;
                         self.recovering = self.relaying;
                     }
                 }
@@ -1157,12 +1186,36 @@ impl Call<'_> {
             && self.onset.is_none()
             && self.evidence.is_some()
             && self.undelivered_words.is_some();
-        if self.recovering
+        let veto = self.recovering
             || self.floor == Floor::Held
-            || (self.interrupted.is_some() && !fresh_live_delegation)
-            || (!self.committed.is_empty() && self.evidence.is_none())
-        {
+            || (!self.committed.is_empty() && self.evidence.is_none());
+        let cut = self.interrupted.is_some() && !fresh_live_delegation;
+        if veto || cut {
             match &event {
+                VoiceEvent::DelegationRequested {
+                    tool_call_id,
+                    retry_cut_request,
+                    ..
+                } if cut && !veto => {
+                    if *retry_cut_request != Some(true) {
+                        self.refused_request = None;
+                    }
+                    if self.evidence.is_none() {
+                        if let Some(words) = self.undelivered_words.take() {
+                            self.refused_request = Some(join_spoken(
+                                self.refused_request.as_deref().unwrap_or_default(),
+                                &words,
+                            ));
+                        }
+                    }
+                    let note = if retry_cut_request.is_some() {
+                        CUT_BEFORE_IT_WENT_THROUGH
+                    } else {
+                        CUT_WITHOUT_RETRY_ARGUMENT
+                    };
+                    self.acknowledge(session, tool_call_id, note).await;
+                    return None;
+                }
                 VoiceEvent::DelegationRequested { tool_call_id, .. }
                 | VoiceEvent::AnswerRequested { tool_call_id, .. }
                 | VoiceEvent::HangupRequested { tool_call_id } => {
@@ -1357,8 +1410,12 @@ impl Call<'_> {
             VoiceEvent::DelegationRequested {
                 tool_call_id,
                 reason,
+                retry_cut_request,
                 ..
             } => {
+                if retry_cut_request != Some(true) {
+                    self.refused_request = None;
+                }
                 self.delegated(session, &tool_call_id, reason, fresh_live_delegation)
                     .await;
                 return None;
@@ -1740,7 +1797,11 @@ impl Call<'_> {
         self.answer_is_no_longer_owed();
         self.trace("delegate");
         self.delegated_this_turn = true;
-        self.hold_the_ask(reason);
+        let earlier_words = self.refused_request.take();
+        self.hold_the_ask(PendingDelegation {
+            reason,
+            earlier_words,
+        });
         self.settle_the_delegation(session).await;
     }
 
@@ -1776,12 +1837,12 @@ impl Call<'_> {
             .await;
     }
 
-    fn hold_the_ask(&mut self, reason: String) {
-        self.pending_delegation = Some(reason);
+    fn hold_the_ask(&mut self, ask: PendingDelegation) {
+        self.pending_delegation = Some(ask);
         self.ask_owed_by = Some(tokio::time::Instant::now() + CALLER_WAITED_LONG_ENOUGH);
     }
 
-    fn take_the_ask(&mut self) -> Option<String> {
+    fn take_the_ask(&mut self) -> Option<PendingDelegation> {
         self.ask_owed_by = None;
         self.pending_delegation.take()
     }
@@ -1838,6 +1899,7 @@ impl Call<'_> {
         match outcome {
             Resolution::Settled | Resolution::SettledWithTheirWords => {
                 self.undelivered_words = None;
+                self.refused_request = None;
                 // INVARIANT: An ask still waiting for those same words is now waiting for
                 // nothing. Left sticky it pairs with a LATER utterance. That
                 // wakes the doer on words asking for something else, under a
@@ -1848,7 +1910,7 @@ impl Call<'_> {
                 // is what lets the talker tell the caller.
                 if let Some(stale) = self.take_the_ask() {
                     log_legacy!("[Voice] The answer spent the words an ask was waiting for");
-                    let note = match stale.trim() {
+                    let note = match stale.reason.trim() {
                         "" => ASK_LOST_ITS_WORDS.to_string(),
                         why => format!("{}\n\n{}", ASK_LOST_ITS_WORDS, why),
                     };
@@ -1935,7 +1997,14 @@ impl Call<'_> {
         }
         self.evidence = None;
         let transcript = self.undelivered_words.take().unwrap_or_default();
-        let reason = self.take_the_ask().unwrap_or_default();
+        let PendingDelegation {
+            reason,
+            earlier_words,
+        } = self.take_the_ask()?;
+        let transcript = match earlier_words {
+            Some(earlier) => join_spoken(&earlier, &transcript),
+            None => transcript,
+        };
         self.heard_so_far.clear();
         self.answer_is_no_longer_owed();
 
@@ -2036,7 +2105,7 @@ impl Call<'_> {
 
     /// The cards open now, as a fresh onset's evidence.
     async fn onset_snapshot(&self, session: &mut Relay<'_>) -> OnsetEvidence {
-        let seen_at_onset = self.seen_through;
+        let seen_at_onset = self.capture_through.unwrap_or(self.seen_through);
         let mut cards = session
             .during(self.audible(), self.decisions.open(self.subject.thread_id))
             .await
@@ -2123,6 +2192,9 @@ impl Call<'_> {
     ) -> ServerFrame {
         let spoken = has_spoken_words(&transcript);
         if spoken {
+            if self.talker_answered_them && self.undelivered_words.is_some() {
+                self.refused_request = None;
+            }
             self.open_the_floor(Opener::CallerWords);
         }
         let onset = if let Some(onset) = self.committed.pop_front() {
@@ -2768,7 +2840,11 @@ impl Call<'_> {
                 // it. Clobbering it here would spend the caller's words under the wrong
                 // reason and leave that ask to claim a later, unrelated sentence.
                 if self.pending_delegation.is_none() {
-                    self.hold_the_ask(NOBODY_ANSWERED.to_string());
+                    self.refused_request = None;
+                    self.hold_the_ask(PendingDelegation {
+                        reason: NOBODY_ANSWERED.to_string(),
+                        earlier_words: None,
+                    });
                 }
                 self.settle_the_delegation(session)
                     .await
@@ -3026,6 +3102,9 @@ impl Relay<'_> {
             CallerFrame::Control(ClientControl::PlaybackStopped { reply, played_ms }) => {
                 Step::PlaybackStopped(reply, played_ms)
             }
+            CallerFrame::Control(ClientControl::CaptureWindow { active }) => {
+                Step::CaptureWindow(active)
+            }
             CallerFrame::Control(ClientControl::CutQuiet { reply }) => Step::CutQuiet(reply),
             CallerFrame::Control(ClientControl::BargeIn { reply }) => {
                 Step::BargeIn(reply, self.onset_awaits_audio)
@@ -3085,16 +3164,30 @@ async fn emit(
     }
 }
 
+pub(super) async fn talker_instructions(
+    pool: &sqlx::PgPool,
+    language: Option<&super::SpokenLanguage>,
+) -> String {
+    let literacy = crate::core::technical_literacy::read(pool).await;
+    let default_language = crate::core::prefs::LANGUAGE.stored(pool).await;
+    super::instructions_for(language, default_language.as_deref(), literacy)
+}
+
 pub async fn opening_for(
     engine: &LucidosEngine,
     thread_id: Uuid,
     language: Option<super::SpokenLanguage>,
 ) -> SessionOpening {
     let pool = engine.pool();
-    let literacy = crate::core::technical_literacy::read(pool).await;
+    let resident = resident::build_block(engine, thread_id).await;
     SessionOpening {
-        instructions: super::instructions_for(language.as_ref(), literacy),
-        resident_block: resident::build_block(engine, thread_id).await,
+        instructions: talker_instructions(pool, language.as_ref()).await,
+        resident_block: resident.body,
+        transcription_prompt: if language.as_ref().and_then(|l| l.code.as_ref()).is_none() {
+            resident.transcription_prompt
+        } else {
+            None
+        },
         voice: build::talker_voice(pool).await,
         transcriber: build::transcriber_model(pool).await,
         audio: Default::default(),

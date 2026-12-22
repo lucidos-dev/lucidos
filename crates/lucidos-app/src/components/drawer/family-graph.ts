@@ -1,7 +1,8 @@
 import { computed } from '@preact/signals';
 import { effectiveThreadStatus, getThreadDisplaySection, listsInOngoing, threadMap, threadIsBlocked, threadIsHeld, threadInReview, reviewLingerIds, changeAwaitsApply, ONGOING_GROUPS, selectedOngoingGroup, ongoingFilterChoice, setOngoingFilterChoice, ONGOING_PARTS, isSplitOngoingGroup, type OngoingFilter, type OngoingGroup, type OngoingPart, type SplitOngoingGroup, type ThreadChannel } from '../../store/store';
 import { visualStatusFor } from '../shared/threadVisualStatus';
-import { byRecent, byCreated, recencyKey, reviewTier, isExcludedFromSections } from '../../store/thread-events';
+import { byRecent, byCreated, recencyKey, reviewTier, isExcludedFromSections, compareArchiveKeys, changeReadyToReview, type ArchiveKey } from '../../store/thread-events';
+import type { ArchiveVisibility } from '../../store/archivePaging';
 import type { ThreadState } from '../../store/thread-events';
 import type { DisplaySection } from '../../generated/thread-lifecycle';
 import type { ThreadStatus } from '../../store/thread-events';
@@ -174,7 +175,7 @@ export function holdRootCount(threads: readonly ThreadState[]): number {
     return threads.filter(t => isHoldRoot(t) || !t.meta.parentThreadId || !ids.has(t.meta.parentThreadId)).length;
 }
 
-export function inboxThreadCount(threads: readonly ThreadState[]): number {
+export function unarchivedThreadCount(threads: readonly ThreadState[]): number {
     return threads.filter(t => t.meta.section !== 'archived').length;
 }
 
@@ -343,20 +344,44 @@ export function computeDrawerCategorization(
     triggerSelection: ReadonlySet<string>,
     repoSelection: ReadonlySet<string>,
     appSelection: ReadonlySet<string>,
+    archiveVisibility?: ArchiveVisibility,
 ): DrawerCategorization {
     const subSelectionActive =
         triggerSelection.size > 0 || repoSelection.size > 0 || appSelection.size > 0;
     const familyGraph = computeFamilyGraph(threads);
-    const allThreads = filterByTopThread(threads, familyGraph, t =>
-        threadPassesChannelFilter(t, channelFilter, triggerSelection, repoSelection, appSelection),
-        subSelectionActive,
-    );
+    const passesFilter = (t: ThreadState) =>
+        threadPassesChannelFilter(t, channelFilter, triggerSelection, repoSelection, appSelection);
+    const allThreads = filterByTopThread(threads, familyGraph, passesFilter, subSelectionActive);
     const familySections = computeFamilySections(allThreads, familyGraph);
     const categorized = categorizeThreads(allThreads, familyGraph, familySections);
     const decorations = computeFamilyDecorations(allThreads, familyGraph, familySections);
     const familyKeys = computeFamilyKeys(allThreads, familyGraph);
-    sortDrawerSections(categorized, familyKeys);
+    let archiveOrder = byCreated;
+    if (archiveVisibility) {
+        const rootId = (t: ThreadState) => familyGraph.rootByThread.get(t.meta.id)!;
+        const archiveKeys = new Map<string, ArchiveKey>();
+        for (const thread of categorized.archive) {
+            const { meta } = thread;
+            const visible = archiveVisibility.revealedIds.has(meta.id)
+                || (passesFilter(thread) && inCoveredArchive(meta, archiveVisibility, subSelectionActive));
+            if (!visible) continue;
+            const root = rootId(thread);
+            const newest = archiveKeys.get(root);
+            if (!newest || compareArchiveKeys(meta, newest) > 0) archiveKeys.set(root, meta);
+        }
+        categorized.archive = categorized.archive.filter(t => archiveKeys.has(rootId(t)));
+        archiveOrder = (a, b) => compareArchiveKeys(archiveKeys.get(rootId(b))!, archiveKeys.get(rootId(a))!)
+            || compareArchiveKeys(b.meta, a.meta);
+    }
+    sortDrawerSections(categorized, familyKeys, archiveOrder);
     return { categorized, familyGraph, decorations };
+}
+
+function inCoveredArchive(meta: ThreadState['meta'], visibility: ArchiveVisibility, hasFacet: boolean): boolean {
+    const actionable = meta.status === 'running' || meta.status === 'waiting_for_user_answer' || changeReadyToReview(meta);
+    // INVARIANT: Older engines omit has_response. Keep their Archive rows visible.
+    return (meta.hasResponse !== false || actionable || hasFacet)
+        && (visibility.exhausted || (visibility.displayFloor !== null && compareArchiveKeys(meta, visibility.displayFloor) >= 0));
 }
 
 export type FamilyKeys = {
@@ -378,13 +403,14 @@ export function orderedCurrentForReview(
 export function sortDrawerSections(
     sections: ThreadSections,
     familyKeys: ReadonlyMap<string, FamilyKeys>,
+    archiveOrder = byCreated,
 ): void {
     const byFamilyRecent = (a: ThreadState, b: ThreadState) =>
         familyKeys.get(b.meta.id)!.recentKey.localeCompare(familyKeys.get(a.meta.id)!.recentKey);
     sections.current.sort(byCreated);
     sections.onHold.sort(byCreated);
     sections.saved.sort(byFamilyRecent);
-    sections.archive.sort(byCreated);
+    sections.archive.sort(archiveOrder);
 }
 
 export function computeFamilyKeys(

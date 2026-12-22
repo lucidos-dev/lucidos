@@ -91,6 +91,10 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
 - **Permission restoration counted as fresh owner consent.** Check permission-event recipes against `system-knowhow/thread-events.md`.
   Flag a recipe treating `PermissionRestored` as a new owner tap or an extension into a later turn as **broken**.
 
+- **Judge clearance counted as owner consent.** Check permission-event recipes against `system-knowhow/thread-events/form-requests.md`.
+  A `CommandJudgeRechecked` clearance answers its card with `AnswerKind::JudgeCleared` and a once grant for one command.
+  Flag a recipe treating that `UserQuestionAnswered` as an owner tap or a standing grant as **broken**.
+
 - **Missing sandbox records treated as an opt-out.** Check session filters against `system-knowhow/thread-events.md` and `system-knowhow/agent-sandbox.md`.
   Legacy `SessionStarted` events omit `sandbox`; absence cannot establish that the process ran unsandboxed.
   Check private path edits against the process start time before claiming that a running trigger received them.

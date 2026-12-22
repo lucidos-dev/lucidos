@@ -19,12 +19,16 @@ pub mod context {
 }
 
 pub mod agent_permission;
+mod blocking_guard;
 pub mod coding_command_grants;
 pub mod command_guard;
 pub mod command_guard_corpus;
 pub mod command_judge;
 pub mod command_judge_questions;
 pub mod command_permission;
+pub mod command_recheck;
+pub mod covered_gates;
+pub mod judge_recheck;
 pub mod mcp_permission;
 pub mod permission;
 pub mod trusted_repo_scripts;

@@ -89,25 +89,37 @@ pub(in crate::api) async fn thread_context(
 ) -> Result<Json<ThreadContextResponse>, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
     let (is_coding_agent, coding_agent) = context_row(&state, thread_id).await?;
-    let context = crate::engine::handoff_state::thread_context(&state.pool, thread_id)
-        .await
-        .map_err(ApiError::db)?;
-    let implementer = if is_coding_agent {
-        Some(thread_implementer(&state.engine, thread_id, coding_agent.as_deref()).await?)
-    } else {
-        None
+    let read_context = async {
+        crate::engine::handoff_state::thread_context(&state.pool, thread_id)
+            .await
+            .map_err(ApiError::db)
     };
-    let (card, ceiling_handoff) = if is_coding_agent {
-        (
-            card_verdict(&state.pool, thread_id, &context)
-                .await
-                .map_err(ApiError::db)?,
+    let (context, implementer, card, ceiling_handoff) = if is_coding_agent {
+        let read_card = async {
+            let (context, implementer) = tokio::try_join!(
+                read_context,
+                thread_implementer(&state.engine, thread_id, coding_agent.as_deref()),
+            )?;
+            let card = card_verdict(
+                &state.pool,
+                thread_id,
+                &context,
+                implementer.reasoning_effort.as_deref(),
+            )
+            .await
+            .map_err(ApiError::db)?;
+            Ok((context, Some(implementer), card))
+        };
+        let read_ceiling_handoff = async {
             pending_ceiling_handoff(&state.pool, thread_id)
                 .await
-                .map_err(ApiError::db)?,
-        )
+                .map_err(ApiError::db)
+        };
+        let ((context, implementer, card), ceiling_handoff) =
+            tokio::try_join!(read_card, read_ceiling_handoff)?;
+        (context, implementer, card, ceiling_handoff)
     } else {
-        (None, None)
+        (read_context.await?, None, None, None)
     };
     Ok(Json(ThreadContextResponse {
         context,
@@ -835,11 +847,54 @@ async fn hand_off(
 mod tests {
     use super::*;
     use crate::runtime::CodingAgent;
+    use crate::test_support::{
+        boot_mock_engine, seed_coding_thread, setup_test_db, teardown_test_db, test_state,
+    };
+    use sqlx::PgPool;
+
+    include!("../../engine/handoff_estimate_capture_test.rs");
+
+    #[tokio::test]
+    async fn thread_context_prices_the_capture_not_the_implementer_model() {
+        let (pool, db) = setup_test_db().await;
+        let (engine, workspace) = boot_mock_engine(&db).await;
+        let thread_id = seed_coding_thread(&engine.event_bus, None).await;
+        calls(&pool, thread_id, "claude-opus-5-5", 400_000).await;
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::CodingAgentSettingsChanged {
+                    model: Some("unpriced-local-model".into()),
+                    reasoning_effort: Some("high".into()),
+                    coding_agent: CodingAgent::ClaudeCode,
+                    cc_session_id: None,
+                    claude_config_dir: None,
+                    claude_config_dir_explicit: None,
+                },
+                meta: EventMeta::default(),
+            })
+            .await
+            .unwrap();
+
+        let state = test_state(engine.clone(), workspace.path().into()).await;
+        let Json(response) = thread_context(State(state), Path(thread_id.to_string()))
+            .await
+            .unwrap();
+        let implementer = response.implementer.unwrap();
+        assert_eq!(implementer.model.as_deref(), Some("unpriced-local-model"));
+        assert_eq!(implementer.reasoning_effort.as_deref(), Some("high"));
+        assert!(response.card.expect("the captured model has a price").warm);
+
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
 
     #[tokio::test]
     async fn pi_next_is_not_a_successor_implementer() {
-        let (pool, db) = crate::test_support::setup_test_db().await;
-        let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
         let thread_id = Uuid::new_v4();
 
         let legacy = thread_implementer(&engine, thread_id, None).await.unwrap();
@@ -850,6 +905,6 @@ mod tests {
 
         drop(engine);
         pool.close().await;
-        crate::test_support::teardown_test_db(&db).await;
+        teardown_test_db(&db).await;
     }
 }

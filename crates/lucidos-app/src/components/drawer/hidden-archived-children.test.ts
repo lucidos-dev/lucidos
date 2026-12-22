@@ -5,7 +5,7 @@ import {
     computeFamilyDecorations,
     computeHiddenArchivedThreads,
     filterHiddenArchived,
-    inboxThreadCount,
+    unarchivedThreadCount,
     visibleChildrenCount,
     orderedCurrentForReview,
     renderedFamilyRows,
@@ -37,6 +37,7 @@ function makeThread(id: string, opts: ThreadOpts = {}): ThreadState {
         status: opts.status ?? 'idle',
         summaryVersion: 0,
         messageCount: 1,
+        hasResponse: true,
         section: opts.section ?? 'inbox',
         activeChildrenCount: 0,
         totalChildrenCount: opts.totalChildrenCount ?? 0,
@@ -360,8 +361,8 @@ describe('orderedCurrentForReview excludes default-hidden archived branches', ()
     });
 });
 
-describe('inboxThreadCount, the section badge', () => {
-    it('counts inbox threads only, as Archive all counts them', () => {
+describe('unarchivedThreadCount, the section badge', () => {
+    it('counts unarchived threads only, as Archive all counts them', () => {
         const lifted = inArchive('lifted', { totalChildrenCount: 2 });
         const live = running('live', { parentId: 'lifted' });
         const middle = inArchive('middle', { parentId: 'lifted', totalChildrenCount: 1 });
@@ -369,6 +370,6 @@ describe('inboxThreadCount, the section badge', () => {
         const revealed = inArchive('revealed', { parentId: 'live' });
         const idle = makeThread('idle');
 
-        expect(inboxThreadCount([lifted, live, middle, grandchild, revealed, idle])).toBe(3);
+        expect(unarchivedThreadCount([lifted, live, middle, grandchild, revealed, idle])).toBe(3);
     });
 });

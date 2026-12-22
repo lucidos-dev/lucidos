@@ -53,6 +53,8 @@ route /coding-agents/updates/install-all post
 route /coding-agents/updates/skip post
 route /command-checkpoint/diff get
 route /command-checkpoint/undo post
+route /command-judge put
+route /command-judge/waiting-gate get
 route /command-permission/consent post
 route /commits get
 route /commits/before get
@@ -73,6 +75,7 @@ route /devices/:device_id/name put
 route /devices/:device_id/push put
 route /devices/caller get
 route /devices/hand-over post
+route /devices/old-records delete
 route /devices/register post
 route /diagnostic-bundles post
 route /diagnostic-bundles/:id delete
@@ -93,6 +96,9 @@ route /email/mail/send post
 route /email/mailbox post
 route /email/send post
 route /engine/build-log get
+route /engine/build-watch/ack post
+route /engine/build-watch/log get
+route /engine/build-watch/restart post
 route /engine/changelog get
 route /engine/diagnostic-log get
 route /engine/diagnostic-snapshot get,post
@@ -144,6 +150,8 @@ route /internal/client-logs post
 route /internal/coding-agent-diff-refresh post
 route /internal/command-deny-check post
 route /internal/hardened-state get
+route /internal/integration/:thread_id/check-start post
+route /internal/integration/:thread_id/ready post
 route /internal/mark-hardened post
 route /internal/mark-planned post
 route /internal/permission-prompt post
@@ -448,6 +456,9 @@ event system CodingAgentInstallStarted
 event system CodingAgentInstalled
 event system CodingAgentRemoved
 event system CodingAgentUpdatesChanged
+event system CommandJudgeChanged
+event system CommandJudgeFailureObserved
+event system CommandJudgeRetired
 event system CopilotDownloadProgressed
 event system CopilotInstallFailed
 event system CopilotInstallStarted
@@ -464,6 +475,7 @@ event system DashboardTileRemoved
 event system DataFileDeleted
 event system DataFileEdited
 event system DataFileWritten
+event system DeviceAccessChanged
 event system DeviceDeleted
 event system DeviceHandedOver
 event system DeviceHidden
@@ -492,6 +504,8 @@ event system EventHookDisarmed
 event system EventHookObserved
 event system EventHookRefused
 event system EventHookRemoved
+event system FrontendBuildWatchNoticeAcknowledged
+event system FrontendBuildWatchRestartRequested
 event system FrontendBuildWatchStateChanged
 event system FrontendPreviewStarted
 event system FrontendPreviewStopped
@@ -599,6 +613,7 @@ event system SnapshotRestoreRequested
 event system StandingApplyArmed
 event system StandingApplyDropped
 event system StandingApplyFired
+event system StraySignalReceived
 event system SubThreadCardOpened
 event system ThreadComposeChanged
 event system ThreadEvent
@@ -703,6 +718,7 @@ event thread CodingAgentToolResult
 event thread CodingAgentUserMessageSent
 event thread CommandCheckpointReverted
 event thread CommandCheckpointed
+event thread CommandJudgeRechecked
 event thread CommandPermissionRequested
 event thread CommandPermissionResolved
 event thread ConfinementRunStarted
@@ -731,6 +747,8 @@ event thread HookStartParked
 event thread ImageDescribed
 event thread ImageUploaded
 event thread InlineWidgetSized
+event thread IntegrationCheckStarted
+event thread IntegrationReadyRecorded
 event thread LlmCallRetried
 event thread MachineMadeWorkspaceChanged
 event thread McpConsentRequested
@@ -832,5 +850,5 @@ event thread WidgetUnpinned
 event thread WorkDelegated
 event thread WorkingUnderstandingWritten
 event thread WorktreeCleaned
-wire crates/lucidos-app/src/generated/thread-event-wire.ts 3fd5e955ca7f41ee17dcf9f11771ea1b3b8622e90be39590e056b8bce9e331eb
-wire crates/lucidos-app/src/generated/thread-lifecycle.ts 06501275ce103371d385a7ae624836dfb59b765d4a05ea4d1c197b30f2482d22
+wire crates/lucidos-app/src/generated/thread-event-wire.ts e3fd75d61da2754488000ca272bd409ac1cdbcb779c8d3630c3f3b06dca9208e
+wire crates/lucidos-app/src/generated/thread-lifecycle.ts a8a93727bc5b11d67da60c124ddad03dd6b69ec6edb66256c814f9d263e89b59

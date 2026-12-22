@@ -36,15 +36,24 @@ pub(crate) struct TestGuardHost {
 
 impl TestGuardHost {
     pub(crate) fn new(pool: PgPool, workspace_path: PathBuf) -> Arc<Self> {
+        let mock = Arc::new(crate::llm::mock::MockProvider::new(
+            crate::llm::MOCK_MODEL.to_string(),
+        ));
+        Self::routing_to(pool, workspace_path, mock)
+    }
+
+    pub(crate) fn routing_to(
+        pool: PgPool,
+        workspace_path: PathBuf,
+        provider: Arc<dyn LlmProvider>,
+    ) -> Arc<Self> {
         let (event_bus, _rx) = EventBus::new(pool.clone());
         Arc::new(Self {
             pool,
             event_bus,
             model_registry: model_registry::empty(),
             workspace_path,
-            provider: Arc::new(crate::llm::mock::MockProvider::new(
-                crate::llm::MOCK_MODEL.to_string(),
-            )),
+            provider,
             tool_registry: crate::engine::agent_permission::BuiltinToolRegistry,
             pending_agent_permission: Arc::new(Mutex::new(PermissionState::default())),
             pending_command_permission: Arc::new(Mutex::new(PermissionState::default())),
@@ -157,5 +166,51 @@ impl GuardHost for TestGuardHost {
 
     async fn delete_workspaces(&self, _workspaces: &[String], _raiser: Uuid) -> BatchItemOutcome {
         BatchItemOutcome::Applied
+    }
+}
+
+/// A judge model that fails until `up` is set, then answers with `answer`.
+pub(crate) struct SwitchableJudge {
+    pub(crate) up: std::sync::atomic::AtomicBool,
+    answer: crate::test_support::JudgmentChatStub,
+    down: crate::test_support::JudgmentChatStub,
+}
+
+impl SwitchableJudge {
+    pub(crate) fn answering(answer: serde_json::Value) -> Arc<Self> {
+        Arc::new(Self {
+            up: std::sync::atomic::AtomicBool::new(false),
+            answer: crate::test_support::JudgmentChatStub::answering(answer),
+            down: crate::test_support::JudgmentChatStub::failing("503 upstream unavailable"),
+        })
+    }
+
+    fn current(&self) -> &crate::test_support::JudgmentChatStub {
+        if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            &self.answer
+        } else {
+            &self.down
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for SwitchableJudge {
+    async fn chat(
+        &self,
+        messages: Vec<crate::llm::Message>,
+        tools: Vec<crate::llm::provider::ToolDefinition>,
+        selection: crate::llm::ModelSelection<'_>,
+        system_prompt: Option<&str>,
+        on_token: Option<crate::llm::TokenCallback>,
+        call: crate::llm::metered::CallToken,
+    ) -> Result<crate::llm::provider::LlmResponse, Box<dyn std::error::Error + Send + Sync>> {
+        self.current()
+            .chat(messages, tools, selection, system_prompt, on_token, call)
+            .await
+    }
+
+    fn default_model(&self) -> &str {
+        self.current().default_model()
     }
 }

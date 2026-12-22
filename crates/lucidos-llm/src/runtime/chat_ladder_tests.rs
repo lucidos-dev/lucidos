@@ -55,7 +55,7 @@ fn an_upgrade_lists_every_enabled_model_in_shipped_order() {
     let enabled: Vec<String> = [
         "claude-haiku-5-5",
         "claude-sonnet-5-5[1m]",
-        "gpt-6-sol",
+        "gpt-6-luna",
         "my-model",
     ]
     .map(str::to_string)
@@ -64,7 +64,7 @@ fn an_upgrade_lists_every_enabled_model_in_shipped_order() {
         pair("claude-haiku-5-5", "low"),
         pair("claude-opus-5-5", "medium"),
         pair("claude-sonnet-5-5", "medium"),
-        pair("gpt-6-sol", "max"),
+        pair("gpt-6-luna", "max"),
         pair("my-model", "high"),
     ];
     let pairs = upgraded_chat_ladder(&EveryPair(joining), &enabled).expect("an override");
@@ -74,11 +74,12 @@ fn an_upgrade_lists_every_enabled_model_in_shipped_order() {
         .filter(|p| {
             (p.model == "claude-haiku-5-5" && (p.on || p.effort == "low"))
                 || (p.model == "claude-sonnet-5-5" && p.effort == "medium")
+                || (p.model == "gpt-6-luna" && p.on)
         })
         .map(|p| pair(&p.model, &p.effort))
         .collect();
     let mut expected = shipped;
-    expected.push(pair("gpt-6-sol", "max"));
+    expected.push(pair("gpt-6-luna", "max"));
     assert_eq!(pairs, expected);
     assert!(pairs.iter().all(|p| p.model != "claude-opus-5-5"));
 }
@@ -96,16 +97,16 @@ fn an_upgrade_leaves_a_model_without_an_estimate_off() {
 
 #[test]
 fn an_upgrade_keeps_the_shipped_rungs_of_a_model_whose_joining_rung_is_unestimated() {
-    let enabled: Vec<String> = ["claude-haiku-5-5", "gpt-6-sol"]
+    let enabled: Vec<String> = ["claude-haiku-5-5", "gpt-6-luna"]
         .map(str::to_string)
         .to_vec();
     let joining = vec![
-        pair("claude-haiku-5-5", "no-such-effort"),
-        pair("gpt-6-sol", "max"),
+        pair("claude-haiku-5-5", "low"),
+        pair("gpt-6-luna", "no-such-effort"),
     ];
     let pairs = upgraded_chat_ladder(&EveryPair(joining), &enabled).expect("an override");
-    assert!(pairs.iter().any(|p| p.model == "claude-haiku-5-5"));
-    assert!(!pairs.contains(&pair("claude-haiku-5-5", "no-such-effort")));
+    assert!(pairs.iter().any(|p| p.model == "gpt-6-luna"));
+    assert!(!pairs.contains(&pair("gpt-6-luna", "no-such-effort")));
 }
 
 #[test]
@@ -187,7 +188,7 @@ async fn upgrading_a_custom_enabled_set_hides_nothing_and_runs_once() {
         );
     }
     assert!(
-        ladder.lists_model("claude-opus-5-5"),
+        ladder.lists_model("claude-opus-5-6"),
         "the default stays on"
     );
     assert!(
@@ -543,6 +544,7 @@ async fn copy_from_chat_writes_the_coding_override_and_leaves_chat_alone() {
     let copied = copy(cc_surface.clone()).await.expect("a copy");
     let expected = vec![
         pair("claude-haiku-5-5", "high"),
+        pair("claude-opus-5-6", "medium"),
         pair("claude-opus-5-5", "max"),
     ];
     assert_eq!(copied, expected);
@@ -550,7 +552,7 @@ async fn copy_from_chat_writes_the_coding_override_and_leaves_chat_alone() {
         crate::core::preferences::read_pref_optional(&pool, cc_key)
             .await
             .as_deref(),
-        Some("claude-haiku-5-5=high, claude-opus-5-5=max")
+        Some("claude-haiku-5-5=high, claude-opus-5-6=medium, claude-opus-5-5=max")
     );
     assert_eq!(
         prefs::INTELLIGENCE_LADDER_CHAT.read(&pool).await.as_deref(),
@@ -625,14 +627,14 @@ async fn sort_ladder_writes_the_sorted_override_and_clears_one_equal_to_shipped(
         vec![
             pair("claude-haiku-5-5", "low"),
             pair("claude-sonnet-5-5", "high"),
-            pair("claude-opus-5-5", "medium")
+            pair("claude-opus-5-6", "medium")
         ]
     );
     assert_eq!(
         crate::core::preferences::read_pref_optional(&pool, target_key)
             .await
             .as_deref(),
-        Some("claude-haiku-5-5=low, claude-sonnet-5-5=high, claude-opus-5-5=medium")
+        Some("claude-haiku-5-5=low, claude-sonnet-5-5=high, claude-opus-5-6=medium")
     );
     let served = ladder::load_with_registry(&pool, &registry, &routes, target.clone()).await;
     assert!(served.climbs && served.customised);
@@ -670,7 +672,7 @@ async fn starring_an_unestimated_intelligence_rung_turns_on_only_that_effort() {
     let routes = routes_of(&pool).await;
     let registry = crate::runtime::intelligence_ladder::tests::test_coding_agent_registry();
     let surface = LadderSurface::CodingAgent(crate::runtime::AgentId::new("pi").unwrap());
-    let pick = pair("gpt-6.3-astra", "high");
+    let pick = pair("gpt-6.2-astra", "high");
     let load = || ladder::load_with_registry(&pool, &registry, &routes, surface.clone());
     let expected = load()
         .await

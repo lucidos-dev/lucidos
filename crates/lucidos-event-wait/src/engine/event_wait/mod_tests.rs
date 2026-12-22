@@ -353,6 +353,8 @@ async fn seed_completion_card(
         bus,
         parent_id,
         ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id,
             child_thread_title: Some(child_thread_title.to_string()),
             status: crate::engine::thread_events::ChildCompletionStatus::Success,
@@ -2303,6 +2305,51 @@ async fn the_lost_reentry_sweep_looks_past_transcript_only_events() {
     teardown_test_db(&db_name).await;
 }
 
+/// Boot replay skips a completion card that a wait already delivered, so the
+/// wait's own re-entry must still replay when only that card follows it.
+#[tokio::test]
+async fn the_lost_reentry_sweep_looks_past_the_card_for_the_delivered_terminal() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+
+    let thread_id = Uuid::new_v4();
+    seed_thread(&bus, thread_id).await;
+    let wait_id = emit_subscribe(&bus, thread_id, vec![sub("CodingAgentIdled", None)]).await;
+    let waits = LiveWaits::new();
+    rebuild_live_waits(&pool, &waits).await.unwrap();
+    let wait = waits.take(wait_id).await.unwrap();
+    let terminal = Uuid::new_v4();
+    emit_delivery(&bus, &wait, terminal, "CodingAgentIdled", &json!({}), 0)
+        .await
+        .unwrap();
+    let card = |terminal| ThreadEvent::ChildThreadCompleted {
+        child_thread_id: Uuid::new_v4(),
+        never_started: false,
+        child_terminal_event_id: Some(terminal),
+        child_thread_title: None,
+        status: crate::engine::thread_events::ChildCompletionStatus::Success,
+        summary: "done".into(),
+        pending_change_ids: vec![],
+        sub_thread_pending_changes: vec![],
+        integrated_branch: None,
+    };
+
+    seed_thread_event(&bus, thread_id, card(terminal)).await;
+    assert_eq!(
+        lost_wait_reentries(&pool).await.unwrap().len(),
+        1,
+        "the card for the delivered terminal leaves the re-entry to replay"
+    );
+    seed_thread_event(&bus, thread_id, card(Uuid::new_v4())).await;
+    assert!(
+        lost_wait_reentries(&pool).await.unwrap().is_empty(),
+        "another child's card is new input"
+    );
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
 #[tokio::test]
 async fn the_lost_reentry_sweep_skips_a_discarded_thread() {
     let (pool, db_name) = setup_test_db().await;
@@ -2827,6 +2874,7 @@ async fn known_omitted_auto_resolved_filter_stays_quiet_while_ne_typo_warns_accu
             summary: "Bash git push".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
     )
     .await;

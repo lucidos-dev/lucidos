@@ -37,7 +37,7 @@ use crate::engine::types::{ChatImage, ChatImageExt as _};
 use crate::llm::model_registry::{self, ModelRegistry, ProviderKind};
 use crate::llm::LlmProvider;
 use crate::managed;
-use crate::models::model_allowed;
+use crate::models::allowed_row;
 
 type LlmHandle = std::sync::Arc<std::sync::RwLock<std::sync::Arc<dyn LlmProvider>>>;
 
@@ -276,7 +276,17 @@ pub(super) fn launch(
     let args = launch.args;
     let model = args
         .model
-        .filter(|model| model_allowed(launch.model_registry, model, Some(model)))
+        .filter(|model| {
+            allowed_row(launch.model_registry, model, Some(model))
+                .and_then(|row| {
+                    crate::models::pi_resolved_route_for(
+                        model,
+                        &row,
+                        Some(launch.configured_providers),
+                    )
+                })
+                .is_some()
+        })
         .ok_or_else(|| match args.model {
             Some(model) => format!("Pi does not offer model '{model}'"),
             None => "A Pi session needs a model".to_string(),

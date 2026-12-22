@@ -8,7 +8,7 @@ import { ensureEventTargetResolved, eventHasTarget, jumpableEventId, showEventWh
 import { viewChangeDiff } from '../../store/actions/repositories';
 import { engineBuildDeferred, engineUnbuiltHead, checkpointDiffModal, contextViewer, eventConditionDoor, eventConditionPopoverOpenFor, findChangeById, lazyChanges, openImagePopupFromGroup, openSubAgentGroups, showToast, stepDetailModal, toggleEventConditionPopover, toggleSubAgentGroup } from '../../store/store';
 import { prefetchStepDetail } from '../../store/stepDetailCache';
-import { LUCIDOS_AGENT_LABEL, awaitedSubject, continuationCause, displayedWaitDeadline, plainEventName, responseAbortedState, starterEngineReason, groupSubscriptions, isRedirectCancel, isThinking, resumeEngineNote, stepStatus, subscriptionFilterNote, triggerRetrySummary } from '../../store/thread-events';
+import { CONTINUATION_PERMISSION_CARD_ANSWERED_REASON, LUCIDOS_AGENT_LABEL, PERMISSION_CARD_ANSWERED_NOTE_PREFIX, awaitedSubject, continuationCause, displayedWaitDeadline, plainEventName, responseAbortedState, starterEngineReason, groupSubscriptions, isRedirectCancel, isThinking, resumeEngineNote, stepStatus, subscriptionFilterNote, triggerRetrySummary } from '../../store/thread-events';
 import { threadLink } from './ChildCompletionRow';
 import { LucidosGlyph } from '../shared/LucidosMark';
 import { BlobImage } from '../shared/BlobImage';
@@ -344,22 +344,39 @@ function waitReentryCard(reason: EventWaitReason, opts: { carried?: ComponentChi
 export function ResumeCard({ exchange }: { exchange: Exchange }) {
   const ev = exchange.userEvent as { reason?: string; actor?: MessageOrigin };
   const note = resumeEngineNote(exchange);
+  const effectiveReason = ev.reason
+    ?? (note?.text.startsWith(PERMISSION_CARD_ANSWERED_NOTE_PREFIX)
+      ? CONTINUATION_PERMISSION_CARD_ANSWERED_REASON
+      : undefined);
+  const isPermissionAnswer = effectiveReason === CONTINUATION_PERMISSION_CARD_ANSWERED_REASON;
+  const why = describeContinuationReason(effectiveReason)
+    ?? describeEngineReason({ kind: 'continuation_started' });
   return eventRowBody({
     kind: 'resume',
     role: 'resume',
-    subject: eventNameChip({ kind: 'chip', name: 'ContinuationStarted', sentenceStart: true }),
-    stateLabel: continuationCause(ev.reason, ev.actor),
+    subject: isPermissionAnswer
+      ? eventNameChip({
+        kind: 'chip',
+        name: 'ContinuationStarted',
+        label: 'continued',
+        meaning: 'A permission card was answered, starting this follow-up turn.',
+        sentenceStart: true,
+      })
+      : eventNameChip({ kind: 'chip', name: 'ContinuationStarted', sentenceStart: true }),
+    stateLabel: continuationCause(effectiveReason, ev.actor),
     tone: 'arrived',
     fold: {
       label: 'Details',
       body: (
         <>
-          <p>{describeContinuationReason(ev.reason) ?? describeEngineReason({ kind: 'continuation_started' })}</p>
+          <p>{why}</p>
           {note && (
             <>
-              <p>{note.toolCount > 0
-                ? `Lucidos reminded the agent of the ${note.toolCount} step${note.toolCount === 1 ? '' : 's'} it had already taken.`
-                : 'Lucidos told the agent that none of its steps had finished.'}</p>
+              {note.isRerunSummary && (
+                <p>{note.toolCount > 0
+                  ? `Lucidos reminded the agent of the ${note.toolCount} step${note.toolCount === 1 ? '' : 's'} it had already taken.`
+                  : 'Lucidos told the agent that none of its steps had finished.'}</p>
+              )}
               <EventRowFoldView label="What the agent was told" pre body={note.text} />
             </>
           )}

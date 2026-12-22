@@ -27,7 +27,13 @@
     --radius-round: 999px;
     --transition: 0.15s ease;
 
+    --z-dropdown: 100;
+    --z-popover: 2220;
+    --z-modal: 2300;
     --z-tooltip: 10000;
+
+    --disclosure-fade: 1.5rem;
+    --icon-tap-target: 2.25rem;
 
     --duration-scale: 1;
     --duration-fast: calc(0.15s * var(--duration-scale));
@@ -53,8 +59,8 @@
     --brand-blue: #1a6fd0;
     --brand-blue-deep: #0a4ea8;
 
-    --focus-ring-width: 0.1875rem;
-    --focus-ring: 0 0 0 0.1875rem color-mix(in srgb, var(--accent) 55%, transparent);
+    --focus-ring-width: round(nearest, 0.1875rem, 1px);
+    --focus-ring: 0 0 0 round(nearest, 0.1875rem, 1px) color-mix(in srgb, var(--accent) 55%, transparent);
 }
 
 :root[data-motion="reduce"] {
@@ -199,56 +205,64 @@ input:focus, textarea:focus, select:focus {
 }
 
 button {
-    background: var(--bg-tertiary);
+    background-color: transparent;
     color: var(--text-primary);
     border: 1px solid var(--border-color);
-    border-radius: var(--radius-md);
-    padding: var(--space-sm) var(--space-lg);
+    border-radius: calc(var(--radius-control) * 0.75);
+    padding: calc(0.25rem - 1px) calc(0.625rem - 1px);
     font-family: var(--font-ui);
     font-size: var(--font-size-md);
+    overflow-wrap: break-word;
     cursor: pointer;
-    transition: background var(--transition), border-color var(--transition);
+    transition: background-color var(--duration-normal), border-color var(--duration-normal);
+}
+
+button:where(:not(.action-btn, .icon-btn, .segmented-btn, .pill-bar-btn, .toggle-switch, .accent-link, .list-row-add-card, .dropdown-trigger, .dropdown-option, .control-item, .disclosure-trigger, .search-field-clear, .surface-back, .surface-close)):focus-visible {
+    outline: 0.125rem solid transparent;
+    box-shadow: var(--focus-ring);
+}
+
+button:where(:not(.action-btn, .icon-btn, .segmented-btn, .pill-bar-btn, .toggle-switch, .accent-link, .list-row-add-card, .dropdown-trigger, .dropdown-option, .control-item, .disclosure-trigger, .search-field-clear, .surface-back, .surface-close)):disabled {
+    opacity: 0.4;
+    cursor: default;
 }
 
 @media (hover: hover) {
-    button:hover {
-        background: var(--border-color);
+    button:where(:not(.action-btn, .icon-btn, .segmented-btn, .pill-bar-btn, .toggle-switch, .accent-link, .list-row-add-card, .dropdown-trigger, .dropdown-option, .control-item, .disclosure-trigger, .search-field-clear, .surface-back, .surface-close)):hover {
+        background-color: var(--bg-hover);
         border-color: var(--text-muted);
     }
 }
 
-.lucidos-select {
-    position: relative;
-    display: inline-block;
-    font-family: var(--font-ui);
-    text-align: left;
+@media (pointer: coarse) {
+    button:where(:not(.action-btn, .icon-btn, .segmented-btn, .pill-bar-btn, .toggle-switch, .accent-link, .list-row-add-card, .dropdown-trigger, .dropdown-option, .control-item, .disclosure-trigger, .search-field-clear, .surface-back, .surface-close)) {
+        min-height: var(--icon-tap-target);
+    }
 }
 
-.lucidos-select-trigger {
+.lucidos-select {
+    display: inline-block;
+    max-width: 100%;
+    min-width: 0;
+}
+
+.lucidos-select > .dropdown-trigger {
     width: 100%;
 }
 
-.lucidos-select-label {
-    flex: 1;
+.lucidos-select .dropdown-sizer {
     min-width: 0;
+}
+
+.lucidos-select .dropdown-sizer > :first-child {
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
 }
 
-.lucidos-select-menu {
-    display: none;
-    position: absolute;
-    top: calc(100% + 0.25rem);
-    left: 0;
-    min-width: 100%;
-    max-height: 18.75rem;
-    overflow-y: auto;
-    z-index: 1000;
-}
-
-.lucidos-select[data-state="open"] > .lucidos-select-menu {
-    display: block;
+.dropdown-menu[data-sdk-select-menu] {
+    margin: 0;
+    inset: auto;
+    width: max-content;
 }
 
 .lucidos-select-option.disabled {
@@ -259,11 +273,13 @@ button {
 
 .lucidos-select-option.disabled.focused {
     background: transparent;
+    color: var(--text-muted);
 }
 
 @media (hover: hover) {
     .lucidos-select-option.disabled:hover {
         background: transparent;
+        color: var(--text-muted);
     }
 }
 

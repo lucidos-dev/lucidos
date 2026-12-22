@@ -18,7 +18,20 @@ describe('version status readiness', () => {
     expect(refresh).toHaveBeenCalledTimes(2);
   });
 
-  it('leaves the initial read to background checks when already settled', () => {
+  it('does not re-read on first readiness when bootstrap already served the version', () => {
+    const ready = signal(false);
+    const dismissal = signal<string | undefined>(undefined);
+    const refresh = vi.fn();
+    const stop = subscribeEngineVersionStatus(refresh, () => ready.value, () => dismissal.value);
+    dismissal.value = 'cached-build';
+    ready.value = true;
+    expect(refresh).not.toHaveBeenCalled();
+    dismissal.value = 'new-dismissal';
+    expect(refresh).toHaveBeenCalledOnce();
+    stop();
+  });
+
+  it('leaves the initial read to bootstrap when already settled', () => {
     const refresh = vi.fn();
     const stop = subscribeEngineVersionStatus(refresh, () => true);
     expect(refresh).not.toHaveBeenCalled();

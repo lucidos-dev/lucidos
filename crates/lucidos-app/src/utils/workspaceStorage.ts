@@ -1,6 +1,7 @@
 
 import { peerPrefix, peerScopedKey } from '../../../../packages/lucidos-sdk/src/_peerScope';
 import type { AppStorageArea } from '@lucidos/sdk';
+import { parseWorkspaceRoute } from './basePath';
 import { postClientLog } from './clientLog';
 import { SPENT_KEY } from './pairingCodeSeed';
 import { REMOTE_WORKSPACES_CACHE_KEY } from './remoteWorkspaces';
@@ -92,17 +93,48 @@ const INSTALLED = Symbol.for('lucidos.workspaceStorage.installed');
 const rawReaders = new WeakMap<object, Storage['getItem']>();
 
 const rawWriters = new WeakMap<object, Storage['setItem']>();
+const rawRemovers = new WeakMap<object, Storage['removeItem']>();
+const SPLASH_QUIET_KEY = 'lucidos-splash-quiet';
 
-export function markSplashQuiet(destinationSlug?: string): void {
-  const key = 'lucidos-splash-quiet';
+function splashQuietKeys(destinationRoute: string) {
+  const route = parseWorkspaceRoute(destinationRoute);
+  if (!route) return null;
+  const flag = namespacedKey(SPLASH_QUIET_KEY, destinationRoute);
+  return {
+    flag,
+    peerFlag: route.gateway === null ? null : peerScopedKey(flag, route.gateway),
+    timestamp: namespacedKey(`${SPLASH_QUIET_KEY}-at`, destinationRoute),
+  };
+}
+
+export function markSplashQuiet(destinationRoute?: string): void {
   try {
     const storage = sessionStorage;
-    if (destinationSlug === undefined) {
-      storage.setItem(key, '1');
+    if (destinationRoute === undefined) {
+      storage.setItem(SPLASH_QUIET_KEY, '1');
       return;
     }
+    const keys = splashQuietKeys(destinationRoute);
+    if (!keys) return;
     const write = rawWriters.get(Object.getPrototypeOf(storage)) ?? storage.setItem;
-    write.call(storage, namespacedKey(key, destinationSlug), '1');
+    if (keys.peerFlag !== null) {
+      write.call(storage, keys.timestamp, String(Date.now()));
+      write.call(storage, keys.peerFlag, '1');
+    }
+    write.call(storage, keys.flag, '1');
+  } catch {
+  }
+}
+
+export function clearSplashQuiet(destinationRoute: string): void {
+  try {
+    const keys = splashQuietKeys(destinationRoute);
+    if (!keys) return;
+    const storage = sessionStorage;
+    const remove = rawRemovers.get(Object.getPrototypeOf(storage)) ?? storage.removeItem;
+    remove.call(storage, keys.flag);
+    if (keys.peerFlag !== null) remove.call(storage, keys.peerFlag);
+    remove.call(storage, keys.timestamp);
   } catch {
   }
 }
@@ -179,6 +211,7 @@ export function installWorkspaceStorage(
     const rawSet = proto.setItem;
     rawWriters.set(proto, rawSet);
     const rawRemove = proto.removeItem;
+    rawRemovers.set(proto, rawRemove);
     const mapKey = (key: string): string => rawStorageKey(key, ws, peer);
 
     proto.getItem = function (this: Storage, key: string) {

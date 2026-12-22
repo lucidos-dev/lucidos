@@ -1,5 +1,5 @@
 import { useRef } from 'preact/hooks';
-import { activeMenuItem, panelOverlay, pinnedApps, appsList, changes, appliedChanges, actionableChangeCount } from '../../store/store';
+import { activeMenuItem, panelOverlay, pinnedApps, appsList, changes, appliedChanges, changesHasMore, actionableChangeCount } from '../../store/store';
 import { switchMenuItem } from '../../store/actions/menu';
 import { openUrl } from '../../store/actions/artifacts';
 import { revealContentPane } from '../../store/actions/pane';
@@ -62,7 +62,7 @@ export function Drawer() {
   const appliedLoadable = appliedChanges.value;
   const hasPendingChanges = changesLoadable.status === 'loaded' && changesLoadable.data.length > 0;
   const hasAppliedChanges =
-    appliedLoadable.status === 'loaded' && appliedLoadable.data.length > 0;
+    changesHasMore.value || (appliedLoadable.status === 'loaded' && appliedLoadable.data.length > 0);
   const showChanges =
     hasPendingChanges || hasAppliedChanges || activeMenuItem.value === 'changes';
 

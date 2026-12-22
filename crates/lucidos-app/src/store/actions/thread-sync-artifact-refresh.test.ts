@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 const loadArtifacts = vi.fn();
 const invalidateFilePreview = vi.fn();
 vi.mock('./artifacts', () => ({
-  loadArtifacts,
+  refreshArtifacts: loadArtifacts,
   invalidateFilePreview,
   openFilePreview: vi.fn(),
   openUrl: vi.fn(),

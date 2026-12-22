@@ -117,7 +117,12 @@ async fn a_report_the_child_wants_acted_on_still_wakes() {
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
     let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::Chat).await;
 
-    emit(&bus, child_id, ThreadEvent::ParentWakeRequested).await;
+    emit(
+        &bus,
+        child_id,
+        ThreadEvent::ParentWakeRequested { decision: false },
+    )
+    .await;
     emit(&bus, child_id, reply("Step one is done.")).await;
 
     assert_eq!(count_completion_cards(&pool, parent_id).await, 1);
@@ -262,6 +267,7 @@ async fn an_integrated_hardening_hold_wakes_the_parent_without_a_branch() {
             branch_name: "claude-code/test".into(),
             files: vec!["README.md".into()],
             reason: UnproposedReason::HardeningMissing,
+            head_sha: None,
             hook_refusal: None,
             agent_returns: false,
         },
@@ -306,6 +312,7 @@ async fn an_ordinary_hardening_hold_prefixes_the_summary_without_forcing_a_wake(
             branch_name: "claude-code/ordinary".into(),
             files: vec!["README.md".into()],
             reason: UnproposedReason::HardeningMissing,
+            head_sha: None,
             hook_refusal: None,
             agent_returns: false,
         },
@@ -415,7 +422,12 @@ async fn an_unchanged_integrated_report_files_without_waking_again() {
             emit(&bus, child_id, reply(text)).await;
         }
         if requested {
-            emit(&bus, child_id, ThreadEvent::ParentWakeRequested).await;
+            emit(
+                &bus,
+                child_id,
+                ThreadEvent::ParentWakeRequested { decision: false },
+            )
+            .await;
         }
         emit(
             &bus,
@@ -424,6 +436,7 @@ async fn an_unchanged_integrated_report_files_without_waking_again() {
                 branch_name: "claude-code/test".into(),
                 files: vec!["README.md".into()],
                 reason: UnproposedReason::IntegratedIntoParent,
+                head_sha: None,
                 hook_refusal: None,
                 agent_returns: false,
             },

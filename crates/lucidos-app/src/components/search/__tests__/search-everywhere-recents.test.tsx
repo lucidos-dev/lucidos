@@ -4,7 +4,12 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import type { SearchResultItem } from '../../../api/client';
 
-const engine = vi.hoisted(() => ({ hasThread: true }));
+const engine = vi.hoisted(() => ({ hasThread: true, listArtifacts: vi.fn() }));
+
+vi.mock('../../../api/client', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../api/client')>()),
+  listArtifacts: engine.listArtifacts,
+}));
 
 vi.mock('../../../store/actions/thread-loading', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../store/actions/thread-loading')>()),
@@ -16,7 +21,7 @@ vi.mock('../../../store/actions/threadQueue', async (importOriginal) => ({
 }));
 
 import { SearchEverywhere } from '../SearchEverywhere';
-import { searchEverywhereOpen, threadMap, threadsLoaded } from '../../../store/store';
+import { artifacts, searchEverywhereOpen, threadMap, threadsLoaded } from '../../../store/store';
 import { RECENTS_KEY } from '../../../store/actions/entityReferences';
 import { dropDeletedThreads } from '../../../store/actions/threads-drop';
 
@@ -46,6 +51,8 @@ function shownTitles(): string[] {
 beforeEach(() => {
   localStorage.setItem(RECENTS_KEY, JSON.stringify([THREAD_RECENT]));
   threadMap.value = new Map();
+  artifacts.value = { status: 'not-loaded' };
+  engine.listArtifacts.mockReset();
   host = document.createElement('div');
   document.body.appendChild(host);
   act(() => { render(<SearchEverywhere />, host); });
@@ -65,6 +72,19 @@ it.each(['settings', 'menu'])('hides a retired %s id instead of showing a dead-e
   localStorage.setItem(RECENTS_KEY, JSON.stringify([retired, THREAD_RECENT]));
   openPalette();
   expect(shownTitles()).toEqual([THREAD_RECENT.title]);
+});
+
+it('loads the file listing on demand and prunes deleted file recents', async () => {
+  const recent = (id: string): SearchResultItem => ({ id, category: 'files', title: id, subtitle: '', score: 1 });
+  const kept = recent('artifacts/kept.md');
+  const deleted = recent('artifacts/deleted.md');
+  localStorage.setItem(RECENTS_KEY, JSON.stringify([kept, deleted]));
+  engine.listArtifacts.mockResolvedValue({ artifacts: [kept.id] });
+  expect(engine.listArtifacts).not.toHaveBeenCalled();
+  openPalette();
+  await vi.waitFor(() => expect(shownTitles()).toEqual([kept.title]));
+  expect(engine.listArtifacts).toHaveBeenCalledOnce();
+  expect(savedRecents()).toEqual([kept]);
 });
 
 describe('thread recents', () => {

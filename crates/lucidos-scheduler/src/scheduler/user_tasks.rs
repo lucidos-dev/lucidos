@@ -27,11 +27,12 @@ pub use crate::ports::scheduler::{
     answered_park, chain_depth_for_thread, clamp_result_summary, current_event_trigger_depth,
     current_trigger_definition_digest, current_trigger_id, emit_trigger_notification,
     failure_notification_message, forget_chain_depth, in_trigger_run, is_self_deleting_trigger,
-    record_trigger_completed, refuse_blocked_run_on_bus, register_chain_depth, run_folder_grants,
-    run_program_grants, trigger_failure_title, AnsweredPark, BlockedRunAllow,
-    TriggerCommandBlocked, TriggerGrantScope, TriggerNotification, TriggerRunAwaitsOwner,
-    TriggerRunGrants, ACTIVE_TRIGGER_ID, EVENT_TRIGGER_DEPTH, ORIGIN_THREAD_ID,
-    RESULT_SUMMARY_MAX_CHARS, TRIGGER_DEFINITION, TRIGGER_SYSTEM_ADDENDUM,
+    model_failure_reason, record_trigger_completed, refuse_blocked_run_on_bus,
+    register_chain_depth, run_command_grants, run_folder_grants, run_program_grants,
+    trigger_failure_title, AnsweredPark, BlockedCommand, BlockedGrant, BlockedRunAllow,
+    TriggerCommandBlocked, TriggerGrantScope, TriggerModelFailure, TriggerNotification,
+    TriggerRunAwaitsOwner, TriggerRunGrants, ACTIVE_TRIGGER_ID, EVENT_TRIGGER_DEPTH,
+    ORIGIN_THREAD_ID, RESULT_SUMMARY_MAX_CHARS, TRIGGER_DEFINITION, TRIGGER_SYSTEM_ADDENDUM,
 };
 
 pub(crate) fn send_trigger_notification_push(notice: &TriggerNotification, host: &SharedHost) {
@@ -197,7 +198,7 @@ pub fn run_awaits_owner(
 
 fn denied_block_reason(
     config: &TriggerConfig,
-    pattern: Option<&str>,
+    programs: &[String],
     folder: Option<&std::path::Path>,
     one_line: impl FnOnce(&str) -> String,
 ) -> Option<String> {
@@ -206,10 +207,10 @@ fn denied_block_reason(
         let denied = config.denied_folder(folder)?;
         format!("write in {}", inline_code(&denied.to_string_lossy()))
     } else {
-        let pattern = pattern?;
-        config
-            .denies_program(pattern)
-            .then(|| format!("run {}", inline_code(pattern)))?
+        let pattern = programs
+            .iter()
+            .find(|pattern| config.denies_program(pattern))?;
+        format!("run {}", inline_code(pattern))
     };
     Some(format!(
         "You chose Always deny for \u{201c}{}\u{201d} to {what}, so this run ended without \
@@ -227,39 +228,247 @@ pub async fn park_blocked_run(
     host: &SharedHost,
     blocked: &mut TriggerCommandBlocked,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    if blocked.pattern.is_none() && blocked.folder.is_none() {
+    if blocked.grant == BlockedGrant::Nothing {
         return Ok(false);
     }
-    let Some((trigger_id, digest)) =
-        current_trigger_id().zip(TRIGGER_DEFINITION.try_with(Clone::clone).ok())
-    else {
+    let Some(config) = running_trigger_config(host) else {
         return Ok(false);
     };
-    let config = {
-        let configs = host
-            .trigger_configs()
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        configs
-            .get(&trigger_id)
-            .filter(|config| config.definition_digest() == digest)
-            .cloned()
+    let (programs, folder) = match &blocked.grant {
+        BlockedGrant::Nothing => (&[][..], None),
+        BlockedGrant::Program(pattern) => (std::slice::from_ref(pattern), None),
+        BlockedGrant::Command(command) => (command.programs.as_slice(), None),
+        BlockedGrant::Folder(grant) => (&[][..], Some(grant.folder.as_path())),
     };
-    let Some(config) = config else {
-        return Ok(false);
-    };
-    let folder = blocked.folder.as_ref().map(|grant| grant.folder.as_path());
-    if let Some(denied) = denied_block_reason(&config, blocked.pattern.as_deref(), folder, |s| {
+    if let Some(denied) = denied_block_reason(&config, programs, folder, |s| {
         host.permission_bridge().one_line(s)
     }) {
         blocked.reason = format!("{denied}\n\n{}", blocked.reason);
         blocked.saved_deny_reason = Some(denied);
-        blocked.pattern = None;
-        blocked.folder = None;
+        blocked.grant = BlockedGrant::Nothing;
         return Ok(false);
     }
     notify_blocked_trigger(host, &config, BlockedRun::Intent, blocked).await?;
     Ok(true)
+}
+
+/// The config of the trigger whose run is executing, while its definition is
+/// still the one the run started with.
+fn running_trigger_config(host: &SharedHost) -> Option<TriggerConfig> {
+    let (trigger_id, digest) =
+        current_trigger_id().zip(TRIGGER_DEFINITION.try_with(Clone::clone).ok())?;
+    let configs = host
+        .trigger_configs()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    configs
+        .get(&trigger_id)
+        .filter(|config| config.definition_digest() == digest)
+        .cloned()
+}
+
+/// INVARIANT: Park a trigger intent run whose own model failed on a card in its thread.
+/// `false` when the run's trigger changed, so the run fails as before. Only the
+/// owner's Switch changes the trigger's model.
+pub async fn park_failed_model_run(
+    host: &SharedHost,
+    failure: &TriggerModelFailure,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    use crate::engine::thread_events::permission::batch::{items_digest, Batch, BatchItem};
+    use crate::engine::thread_events::permission::request::{raise_request_for_turn, RequestCard};
+    use crate::engine::thread_events::permission::Action;
+
+    let Some(config) = running_trigger_config(host) else {
+        return Ok(false);
+    };
+    let item = BatchItem::TriggerModelRetry {
+        trigger_id: config.id.clone(),
+        definition_digest: config.definition_digest(),
+        model: failure.model.clone(),
+        switch_to: failure.switch_to.clone(),
+        run_thread_id: failure.thread_id,
+    };
+    let name = host.permission_bridge().one_line(&config.name);
+    let (question, options) = model_failure_card(&config.id, &name, failure);
+    raise_request_for_turn(
+        host.event_bus(),
+        failure.thread_id,
+        RequestCard {
+            question,
+            header: "Model",
+            action: Action::RunBatch,
+            breadth: None,
+            options,
+            batch: Some(Batch {
+                digest: items_digest(std::slice::from_ref(&item))?,
+                items: vec![item],
+            }),
+        },
+        EventChannel::Trigger,
+        failure.turn,
+    )
+    .await?;
+    notify_trigger_waiting(host, &config, WaitingNotice::Alert).await?;
+    Ok(true)
+}
+
+fn model_failure_card(
+    trigger_id: &str,
+    name: &str,
+    failure: &TriggerModelFailure,
+) -> (
+    String,
+    Vec<crate::engine::thread_events::permission::request::RequestOption>,
+) {
+    use crate::engine::thread_events::permission::request::{PermissionCardText, RequestOption};
+    use crate::engine::thread_events::permission::{Holder, Lifetime, PermissionChoice};
+
+    let model = &failure.model;
+    let minutes = MODEL_RETRY_AFTER_MINUTES.map(|m| m.to_string()).join(", ");
+    let question = PermissionCardText::new(&format!(
+        "\u{201c}{name}\u{201d} is waiting: {model} is not answering"
+    ))
+    .paragraph(&failure.reason)
+    .paragraph(&format!(
+        "The run waits in its own thread. Lucidos tries {model} again {minutes} minutes after \
+         it first failed."
+    ))
+    .finish(None);
+    let mut options = vec![RequestOption {
+        label: "Try again".into(),
+        description: format!("Try {model} again now. The trigger's model stays as it is."),
+        choice: PermissionChoice::grant(
+            Lifetime::Once,
+            Holder::Thread {
+                thread_id: failure.thread_id,
+            },
+        ),
+    }];
+    if let Some(pick) = &failure.switch_to {
+        options.push(RequestOption {
+            label: format!(
+                "Switch this trigger to {} ({})",
+                pick.model,
+                pick.provider.label()
+            ),
+            description: format!(
+                "Make {} this trigger's model and resume the run. Other triggers keep theirs.",
+                pick.model
+            ),
+            choice: PermissionChoice::grant(
+                Lifetime::Once,
+                Holder::Trigger {
+                    trigger_id: trigger_id.to_string(),
+                },
+            ),
+        });
+    }
+    options.push(RequestOption {
+        label: "End this run".into(),
+        description: "End this run. The trigger's model stays as it is.".into(),
+        choice: PermissionChoice::Refuse,
+    });
+    (question, options)
+}
+
+/// Minutes after a run's first model failure each scheduled retry runs.
+pub const MODEL_RETRY_AFTER_MINUTES: [i64; 3] = [5, 15, 60];
+
+/// INVARIANT: True when the retry after `attempts` is due for a card `age_secs` old.
+/// Each retry raises a fresh card on failure, so each waits only for its own gap.
+pub fn model_retry_due(age_secs: i64, attempts: i64) -> bool {
+    let Ok(at) = usize::try_from(attempts) else {
+        return false;
+    };
+    let Some(minutes) = MODEL_RETRY_AFTER_MINUTES.get(at) else {
+        return false;
+    };
+    let gap = minutes
+        - at.checked_sub(1)
+            .map_or(0, |prev| MODEL_RETRY_AFTER_MINUTES[prev]);
+    age_secs >= gap * 60
+}
+
+/// INVARIANT: Try the same model again for every run parked on a failed model whose
+/// next retry is due. The engine resolves the card, never as an owner answer, and
+/// resumes the run. Nothing here changes a trigger's model.
+pub async fn retry_parked_model_runs(host: &SharedHost) {
+    let due = match model_runs_due(host.pool()).await {
+        Ok(due) => due,
+        Err(error) => {
+            log_legacy!("[Scheduler] The runs waiting on a model are unreadable: {error}");
+            return;
+        }
+    };
+    for (thread_id, tool_use_id, model) in due {
+        let answered = host
+            .event_bus()
+            .emit(crate::engine::event_bus::BusEvent::Thread {
+                thread_id,
+                event: crate::engine::thread_events::ThreadEvent::UserQuestionAnswered {
+                    compose: None,
+                    tool_use_id,
+                    answer: crate::engine::thread_events::AnswerKind::ModelRetried { model },
+                    quiet: false,
+                },
+                meta: crate::engine::thread_events::EventMeta {
+                    channel: Some(EventChannel::Trigger),
+                    ..crate::engine::thread_events::EventMeta::NONE
+                },
+            })
+            .await;
+        if let Err(error) = answered {
+            log_legacy!("[Scheduler] The model retry on {thread_id} was not recorded: {error}");
+            continue;
+        }
+        let resumed = match allowed_run_grants(host.pool(), thread_id).await {
+            Ok(grants) => host.continue_chat_resumed(thread_id, None, grants).await,
+            Err(error) => Err(error),
+        };
+        match resumed {
+            Ok(true) => {}
+            Ok(false) => log_legacy!("[Scheduler] The run on {thread_id} did not resume"),
+            Err(error) => log_legacy!("[Scheduler] The run on {thread_id} did not resume: {error}"),
+        }
+    }
+}
+
+/// Open model-failure cards whose next retry is due, as (run thread, card, model).
+async fn model_runs_due(pool: &PgPool) -> Result<Vec<(uuid::Uuid, String, String)>, sqlx::Error> {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT q.thread_id, q.payload->>'tool_use_id', \
+                    q.payload->'permission_request'->'batch'->'items'->0->>'model', \
+                    EXTRACT(EPOCH FROM now() - q.created)::bigint, \
+                    (SELECT count(*) FROM events a WHERE a.thread_id = q.thread_id \
+                       AND a.event_type = 'UserQuestionAnswered' \
+                       AND a.payload->'answer'->>'kind' = 'ModelRetried' \
+                       AND a.sequence > COALESCE((SELECT o.sequence FROM events o WHERE o.id = \
+                             (SELECT NULLIF(e.payload->>'request_event_id', '')::uuid FROM events e \
+                               WHERE e.thread_id = q.thread_id AND e.sequence <= q.sequence \
+                                 AND NULLIF(e.payload->>'request_event_id', '') IS NOT NULL \
+                               ORDER BY e.sequence DESC LIMIT 1)), 0)) \
+               FROM events q \
+              WHERE q.event_type = 'UserQuestionAsked' \
+                AND q.payload->'permission_request'->'batch'->'items'->0->>'kind' \
+                    = 'trigger_model_retry' \
+                AND COALESCE((q.payload->'permission_request'->>'holds_a_turn')::boolean, false) \
+                AND {open} \
+                AND NOT EXISTS (SELECT 1 FROM events t WHERE t.thread_id = q.thread_id \
+                                  AND t.sequence > q.sequence \
+                                  AND t.event_type IN ('ResponseGenerated', 'ResponseCanceled', \
+                                                       'ResponseAborted', 'ResponseFailed')) \
+              ORDER BY q.sequence",
+            open = crate::engine::question_park_sql::open_posted_card_sql("q", "q.thread_id"),
+        )
+    });
+    let rows: Vec<(uuid::Uuid, String, Option<String>, i64, i64)> =
+        sqlx::query_as(&SQL).fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, _, age_secs, attempts)| model_retry_due(*age_secs, *attempts))
+        .filter_map(|(thread_id, tool_use_id, model, ..)| Some((thread_id, tool_use_id, model?)))
+        .collect())
 }
 
 /// Which run a blocked trigger card answers. A script run has already ended:
@@ -299,8 +508,8 @@ pub async fn notify_blocked_trigger(
     let permissions = host.permission_bridge();
     let thread_id = blocked.thread_id;
     let queue_entry_id = run.queue_entry_id();
-    let (item, what, target, header) = if let Some(folder) = &blocked.folder {
-        (
+    let (item, what, target, header) = match &blocked.grant {
+        BlockedGrant::Folder(folder) => (
             BatchItem::TriggerFolderGrant {
                 trigger_id: config.id.clone(),
                 definition_digest: config.definition_digest(),
@@ -311,9 +520,8 @@ pub async fn notify_blocked_trigger(
             format!("write in {}", folder.folder.display()),
             format!("write in {}", inline_code(&folder.folder.to_string_lossy())),
             "Folder grant",
-        )
-    } else if let Some(pattern) = &blocked.pattern {
-        (
+        ),
+        BlockedGrant::Program(pattern) => (
             BatchItem::TriggerProgramGrant {
                 trigger_id: config.id.clone(),
                 definition_digest: config.definition_digest(),
@@ -324,24 +532,32 @@ pub async fn notify_blocked_trigger(
             format!("run {pattern}"),
             format!("run {}", inline_code(pattern)),
             "Program grant",
-        )
-    } else {
-        return Err("The block names nothing to grant".into());
+        ),
+        BlockedGrant::Command(command) => (
+            BatchItem::TriggerCommandGrant {
+                trigger_id: config.id.clone(),
+                definition_digest: config.definition_digest(),
+                command: command.command.clone(),
+                covering: command.covering.clone(),
+                run_thread_id: thread_id,
+            },
+            "run a command".to_string(),
+            "run this command".to_string(),
+            "Command",
+        ),
+        BlockedGrant::Nothing => return Err("The block names nothing to grant".into()),
     };
     let current_grants = current_folder_grants(host, config);
-    let folder_downgrades = blocked
-        .folder
-        .as_ref()
-        .is_some_and(|folder| folder.would_downgrade(&current_grants));
-    let (question, options, title, message) = blocked_trigger_card(
-        config,
-        run,
-        thread_id,
-        &what,
-        &target,
-        folder_downgrades,
-        permissions,
-    );
+    let offer = match &blocked.grant {
+        BlockedGrant::Folder(folder) => CardOffer::folder(folder.would_downgrade(&current_grants)),
+        BlockedGrant::Command(command) => CardOffer::Command {
+            command: &command.command,
+            covering: &command.covering,
+        },
+        _ => CardOffer::Grant,
+    };
+    let (question, options, title, message) =
+        blocked_trigger_card(config, run, thread_id, &what, &target, offer, permissions);
     let batch = Batch {
         digest: items_digest(std::slice::from_ref(&item))?,
         items: vec![item],
@@ -361,6 +577,9 @@ pub async fn notify_blocked_trigger(
         blocked.judge_failure.clone(),
     )
     .await?;
+    if blocked.judge_failure.is_some() {
+        return notify_trigger_waiting(host, config, WaitingNotice::Alert).await;
+    }
     let event_id: Option<uuid::Uuid> = sqlx::query_scalar(
         "SELECT id FROM events WHERE thread_id = $1 AND event_type = 'UserQuestionAsked' \
          AND payload->>'tool_use_id' = $2",
@@ -392,6 +611,196 @@ pub async fn notify_blocked_trigger(
     Ok(())
 }
 
+/// Whether a waiting notice alerts the owner or only follows a closed card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitingNotice {
+    /// A run just paused, so the phone gets a push.
+    Alert,
+    /// A waiting run's card closed. The notice follows the runs still waiting, with no push.
+    Refresh,
+}
+
+/// One trigger run paused on an open card because a model failed.
+struct WaitingRun {
+    thread_id: uuid::Uuid,
+    card: uuid::Uuid,
+    /// The trigger's own model that failed. `None` when the command judge failed.
+    failed_model: Option<String>,
+}
+
+/// INVARIANT: Serializes the read, the mark-read and the post, so two cards closing
+/// at once leave one unread notice. One engine serves a workspace.
+static WAITING_NOTICES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// INVARIANT: One unread "<trigger> is waiting for you" notification per trigger. Each
+/// park, and each closed waiting card, marks the earlier one read and posts the count
+/// still waiting. The pushes share one tag, so a phone shows one banner per trigger.
+async fn notify_trigger_waiting(
+    host: &SharedHost,
+    config: &TriggerConfig,
+    notice: WaitingNotice,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::scheduler::notifications::{NotificationStore, PushGroup};
+    let _serialized = WAITING_NOTICES.lock().await;
+    let waiting = waiting_runs(host.pool(), &config.id).await?;
+    let group = PushGroup::TriggerWaiting {
+        trigger_id: config.id.clone(),
+    };
+    let earlier: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM notifications WHERE NOT read AND push_group = $1")
+            .bind(sqlx::types::Json(&group))
+            .fetch_all(host.pool())
+            .await?;
+    for id in earlier {
+        NotificationStore::mark_read(
+            host.pool(),
+            host.event_bus(),
+            &crate::gateway_users::Reader::Team,
+            id,
+            None,
+        )
+        .await?;
+    }
+    let (Some(oldest), Some(newest)) = (waiting.first(), waiting.last()) else {
+        return Ok(());
+    };
+    let (oldest_thread, oldest_card) = (oldest.thread_id, oldest.card);
+    let name = host.permission_bridge().one_line(&config.name);
+    let (title, message) =
+        trigger_waiting_copy(&name, waiting.len(), newest.failed_model.as_deref());
+    let notice_text = TriggerNotification::new(&title, &message);
+    let tap = crate::ports::notifications::default_tap(Some(oldest_thread), Some(oldest_card));
+    host.event_bus()
+        .emit(crate::engine::event_bus::BusEvent::System(
+            crate::engine::event_bus::SystemEvent::NotificationCreated {
+                id: notice_text.id.to_string(),
+                title: notice_text.title.clone(),
+                message: notice_text.message.clone(),
+                task_id: Some(config.id.clone()),
+                app_id: None,
+                thread_id: Some(oldest_thread.to_string()),
+                event_id: Some(oldest_card.to_string()),
+                tap: tap.clone(),
+                actor: None,
+                audience: None,
+                push_group: Some(group),
+            },
+        ))
+        .await?;
+    if notice == WaitingNotice::Alert {
+        crate::scheduler::push::send_push_to_all_with_app(
+            host,
+            &notice_text.title,
+            &notice_text.message,
+            Some(notice_text.id),
+            None,
+            Some(oldest_thread),
+            Some(oldest_card),
+            tap,
+        );
+    }
+    Ok(())
+}
+
+/// INVARIANT: When a waiting run's card closes, its trigger's waiting notification
+/// moves to the runs still waiting. A tap never opens a run that already resumed.
+pub async fn refresh_trigger_waiting(host: &SharedHost, thread_id: uuid::Uuid, tool_use_id: &str) {
+    let trigger_id: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT q.payload->'permission_request'->'batch'->'items'->0->>'trigger_id' \
+           FROM events q \
+          WHERE q.thread_id = $1 AND q.event_type = 'UserQuestionAsked' \
+            AND q.payload->>'tool_use_id' = $2 \
+            AND (jsonb_typeof(q.payload->'permission_request'->'judge_failure') = 'object' \
+                 OR q.payload->'permission_request'->'batch'->'items'->0->>'kind' \
+                    = 'trigger_model_retry') \
+          ORDER BY q.sequence DESC LIMIT 1",
+    )
+    .bind(thread_id)
+    .bind(tool_use_id)
+    .fetch_optional(host.pool())
+    .await
+    .map(Option::flatten);
+    let trigger_id = match trigger_id {
+        Ok(Some(trigger_id)) => trigger_id,
+        Ok(None) => return,
+        Err(error) => {
+            log_legacy!("[Scheduler] The closed card on {thread_id} is unreadable: {error}");
+            return;
+        }
+    };
+    let config = host
+        .trigger_configs()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&trigger_id)
+        .cloned();
+    let Some(config) = config else {
+        return;
+    };
+    if let Err(error) = notify_trigger_waiting(host, &config, WaitingNotice::Refresh).await {
+        log_legacy!("[Scheduler] The waiting notice for {trigger_id} was not refreshed: {error}");
+    }
+}
+
+fn trigger_waiting_copy(
+    trigger_name: &str,
+    runs: usize,
+    failed_model: Option<&str>,
+) -> (String, String) {
+    let paused = if runs == 1 {
+        "1 run is paused. Tap to review it.".to_string()
+    } else {
+        format!("{runs} runs are paused. Tap to review them.")
+    };
+    (
+        format!("{trigger_name} is waiting for you"),
+        match failed_model {
+            None => format!("The command judge could not check a command, so {paused}"),
+            Some(model) => format!("{model} is not answering, so {paused}"),
+        },
+    )
+}
+
+/// The trigger's runs parked on an open card because a model failed, the judge
+/// or the trigger's own, oldest first.
+async fn waiting_runs(pool: &PgPool, trigger_id: &str) -> Result<Vec<WaitingRun>, sqlx::Error> {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT q.thread_id, q.id, \
+                    CASE WHEN q.payload->'permission_request'->'batch'->'items'->0->>'kind' \
+                              = 'trigger_model_retry' \
+                         THEN q.payload->'permission_request'->'batch'->'items'->0->>'model' \
+                    END \
+               FROM events q \
+              WHERE q.event_type = 'UserQuestionAsked' \
+                AND (jsonb_typeof(q.payload->'permission_request'->'judge_failure') = 'object' \
+                     OR q.payload->'permission_request'->'batch'->'items'->0->>'kind' \
+                        = 'trigger_model_retry') \
+                AND q.payload->'permission_request'->'batch'->'items'->0->>'trigger_id' = $1 \
+                AND COALESCE((q.payload->'permission_request'->>'holds_a_turn')::boolean, false) \
+                AND {open} \
+                AND NOT EXISTS (SELECT 1 FROM events t WHERE t.thread_id = q.thread_id \
+                                  AND t.sequence > q.sequence \
+                                  AND t.event_type IN ('ResponseGenerated', 'ResponseCanceled', \
+                                                       'ResponseAborted', 'ResponseFailed')) \
+              ORDER BY q.sequence",
+            open = crate::engine::question_park_sql::open_posted_card_sql("q", "q.thread_id"),
+        )
+    });
+    let rows: Vec<(uuid::Uuid, uuid::Uuid, Option<String>)> = sqlx::query_as(&SQL)
+        .bind(trigger_id)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(thread_id, card, failed_model)| WaitingRun {
+            thread_id,
+            card,
+            failed_model,
+        })
+        .collect())
+}
+
 fn live_trigger_config(
     configs: &std::collections::HashMap<String, TriggerConfig>,
     fallback: &TriggerConfig,
@@ -418,13 +827,44 @@ fn current_folder_grants(
     current_trigger_config(host, fallback).folder_grants
 }
 
+/// The command a command card shows, redacted and fenced.
+fn fenced_command(command: &str) -> String {
+    let redacted = lucidos_diagnostic_log::redaction::redact_postgres_secrets(command.trim());
+    let fence = crate::engine::thread_events::permission::request::code_fence(&redacted);
+    format!("{fence}\n{redacted}\n{fence}")
+}
+
+/// What a blocked run's card may offer beyond a once grant and a refusal.
+#[derive(Clone, Copy)]
+enum CardOffer<'a> {
+    /// A program or folder grant the trigger may keep.
+    Grant,
+    /// A folder grant that would downgrade the trigger's grants.
+    FolderDowngrades,
+    /// A command no single program grant covers. `covering` may be empty.
+    Command {
+        command: &'a str,
+        covering: &'a [String],
+    },
+}
+
+impl CardOffer<'_> {
+    fn folder(downgrades: bool) -> Self {
+        if downgrades {
+            Self::FolderDowngrades
+        } else {
+            Self::Grant
+        }
+    }
+}
+
 fn blocked_trigger_card(
     config: &TriggerConfig,
     run: BlockedRun,
     thread_id: uuid::Uuid,
     what: &str,
     target: &str,
-    folder_downgrades: bool,
+    offer: CardOffer<'_>,
     permissions: &dyn crate::ports::scheduler::TriggerPermissionBridge,
 ) -> (
     String,
@@ -432,7 +872,9 @@ fn blocked_trigger_card(
     String,
     String,
 ) {
-    use crate::engine::thread_events::permission::request::{PermissionCardText, RequestOption};
+    use crate::engine::thread_events::permission::request::{
+        inline_code, PermissionCardText, RequestOption,
+    };
     use crate::engine::thread_events::permission::{Holder, Lifetime, PermissionChoice};
 
     let name = permissions.one_line(&config.name);
@@ -454,24 +896,48 @@ fn blocked_trigger_card(
         // batch may pick only a thread's, so it never widens a trigger.
         BlockedRun::Intent => {
             let mut text =
-                PermissionCardText::new(&format!("Let \u{201c}{name}\u{201d} {target}?"))
-                    .paragraph("The run waits in its own thread until you answer.");
-            if folder_downgrades {
+                PermissionCardText::new(&format!("Let \u{201c}{name}\u{201d} {target}?"));
+            if let CardOffer::Command { command, .. } = offer {
+                text = text.paragraph(&fenced_command(command));
+            }
+            text = text.paragraph("The run waits in its own thread until you answer.");
+            if matches!(offer, CardOffer::FolderDowngrades) {
                 text = text.paragraph(VOLUME_DOWNGRADE_REASON);
             }
+            let once = match offer {
+                CardOffer::Command { .. } => {
+                    "Run this command in this run only. Later runs ask again if the judge still \
+                     cannot answer."
+                }
+                _ => {
+                    "This run only. The run carries on, and the trigger's grants stay as they are."
+                }
+            };
             let mut options = vec![RequestOption {
                 label: permissions.allow_once_label().into(),
-                description: "This run only. The run carries on, and the trigger's grants \
-                              stay as they are."
-                    .into(),
+                description: once.into(),
                 choice: PermissionChoice::grant(Lifetime::Once, Holder::Thread { thread_id }),
             }];
-            if !folder_downgrades {
+            let lasting = match offer {
+                CardOffer::Grant => Some(
+                    "Add it to this trigger's grants. The run carries on, and later runs need no \
+                     card."
+                        .to_string(),
+                ),
+                CardOffer::Command { covering, .. } if !covering.is_empty() => Some(format!(
+                    "Add {} to this trigger's grants. Later runs need no card.",
+                    covering
+                        .iter()
+                        .map(|pattern| inline_code(pattern))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                _ => None,
+            };
+            if let Some(description) = lasting {
                 options.push(RequestOption {
                     label: permissions.always_allow_label().into(),
-                    description: "Add it to this trigger's grants. The run carries on, and later \
-                                  runs need no card."
-                        .into(),
+                    description,
                     choice: PermissionChoice::grant(
                         Lifetime::Once,
                         Holder::Trigger {
@@ -480,7 +946,13 @@ fn blocked_trigger_card(
                     ),
                 });
             }
-            options.push(always_deny);
+            let deny_names_one_program = match offer {
+                CardOffer::Command { covering, .. } => covering.len() == 1,
+                _ => true,
+            };
+            if deny_names_one_program {
+                options.push(always_deny);
+            }
             options.push(refuse(
                 permissions.dont_allow_label(),
                 "End this run. The trigger's grants stay as they are.",
@@ -503,7 +975,7 @@ fn blocked_trigger_card(
             } else {
                 trigger_failure_title(&config.name)
             };
-            if folder_downgrades {
+            if matches!(offer, CardOffer::FolderDowngrades) {
                 return (
                     PermissionCardText::new(&format!(
                         "Cannot permanently grant \u{201c}{name}\u{201d} to {target}"
@@ -589,9 +1061,13 @@ async fn allowed_run_grants(
                 jsonb_array_elements(q.payload->'permission_request'->'batch'->'items') item \
           WHERE q.thread_id = $1 AND q.event_type = 'UserQuestionAsked' \
             AND q.sequence > (SELECT sequence FROM events WHERE id = $2) \
-            AND EXISTS (SELECT 1 FROM events g WHERE g.thread_id = $1 \
-                          AND g.event_type = 'PermissionGranted' \
-                          AND g.payload->>'request_tool_use_id' = q.payload->>'tool_use_id')",
+            AND (EXISTS (SELECT 1 FROM events g WHERE g.thread_id = $1 \
+                           AND g.event_type = 'PermissionGranted' \
+                           AND g.payload->>'request_tool_use_id' = q.payload->>'tool_use_id') \
+                 OR EXISTS (SELECT 1 FROM events a WHERE a.thread_id = $1 \
+                              AND a.event_type = 'UserQuestionAnswered' \
+                              AND a.payload->>'tool_use_id' = q.payload->>'tool_use_id' \
+                              AND a.payload->'answer'->>'kind' = 'GrantCovered'))",
     )
     .bind(run_thread_id)
     .bind(turn)
@@ -615,9 +1091,21 @@ async fn allowed_run_grants(
                 queue_entry_id: None,
                 ..
             } => grants.folders.push(serde_json::from_value(grant)?),
+            BatchItem::TriggerCommandGrant { command, .. } => grants.commands.push(command),
             _ => {}
         }
     }
+    let cleared: Vec<String> = sqlx::query_scalar(
+        "SELECT r.payload->'outcome'->>'command' FROM events r \
+          WHERE r.thread_id = $1 AND r.event_type = 'CommandJudgeRechecked' \
+            AND r.payload->'outcome'->>'kind' = 'cleared' \
+            AND r.sequence > (SELECT sequence FROM events WHERE id = $2)",
+    )
+    .bind(run_thread_id)
+    .bind(turn)
+    .fetch_all(pool)
+    .await?;
+    grants.commands.extend(cleared);
     Ok(grants)
 }
 
@@ -647,6 +1135,26 @@ async fn record_trigger_grant(
                 .append_folder_grant(allow.trigger_id, allow.definition_digest, folder, actor)
                 .await
         }
+        TriggerGrantScope::Command { covering } => {
+            let grants = covering
+                .iter()
+                .map(|pattern| crate::triggers::config::TriggerProgramGrant {
+                    pattern: pattern.clone(),
+                    legacy: None,
+                })
+                .collect();
+            writer
+                .append_program_grants(allow.trigger_id, allow.definition_digest, grants, actor)
+                .await
+        }
+        TriggerGrantScope::Model {
+            switch_to: Some(pick),
+        } => {
+            writer
+                .switch_model(allow.trigger_id, allow.definition_digest, pick, actor)
+                .await
+        }
+        TriggerGrantScope::Model { switch_to: None } => Ok(false),
     }
     .map_err(|e| format!("The grant could not be saved: {e}"))?;
     if granted {
@@ -924,8 +1432,7 @@ async fn execute_script_task(
                             judge_failure: None,
                             saved_deny_reason: None,
                             reason: crate::triggers::folder_grant::folder_refusal_reason(&grant),
-                            pattern: None,
-                            folder: Some(grant),
+                            grant: BlockedGrant::Folder(grant),
                             thread_id,
                         };
                         let run = BlockedRun::Script {
@@ -1014,7 +1521,7 @@ fn script_refusal(
     one_line: impl FnOnce(&str) -> String,
 ) -> Option<ScriptRefusal> {
     let refusal = error.downcast_ref::<crate::triggers::folder_grant::ScriptFolderRefusal>()?;
-    let denied = denied_block_reason(config, None, Some(&refusal.grant.folder), one_line);
+    let denied = denied_block_reason(config, &[], Some(&refusal.grant.folder), one_line);
     let reason = if let Some(denied) = &denied {
         format!("{denied}\n\n{error}")
     } else if refusal.grant.would_downgrade(&config.folder_grants) {
@@ -1041,7 +1548,7 @@ pub async fn raise_finished_script_refusal(
     grant: crate::triggers::folder_grant::TriggerFolderGrant,
     output: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if denied_block_reason(config, None, Some(&grant.folder), |s| {
+    if denied_block_reason(config, &[], Some(&grant.folder), |s| {
         host.permission_bridge().one_line(s)
     })
     .is_some()
@@ -1067,8 +1574,7 @@ pub async fn raise_finished_script_refusal(
         judge_failure: None,
         saved_deny_reason: None,
         reason: refusal,
-        pattern: None,
-        folder: Some(grant),
+        grant: BlockedGrant::Folder(grant),
         thread_id,
     };
     let run = BlockedRun::Script {
@@ -1589,13 +2095,44 @@ mod tests {
             thread_id,
             "write in /outside/reports",
             "write in `/outside/reports`",
-            unbound.would_downgrade(&config.folder_grants),
+            CardOffer::folder(unbound.would_downgrade(&config.folder_grants)),
             &TestPermissions,
         );
         let intent_labels: Vec<_> = intent_opts.iter().map(|opt| opt.label.as_str()).collect();
         assert_eq!(
             intent_labels,
             vec!["Allow once", "Always deny", "Don't allow"]
+        );
+
+        let covering = ["Bash(curl:*)".to_string(), "Bash(wget:*)".to_string()];
+        let command_card = |covering: &[String]| {
+            blocked_trigger_card(
+                &config,
+                BlockedRun::Intent,
+                thread_id,
+                "run a command",
+                "run this command",
+                CardOffer::Command {
+                    command: "curl -X POST https://example.invalid; wget https://example.invalid",
+                    covering,
+                },
+                &TestPermissions,
+            )
+        };
+        let (question, options, _, _) = command_card(&covering);
+        assert!(
+            question.contains("wget https://example.invalid"),
+            "{question}"
+        );
+        let labels: Vec<_> = options.iter().map(|opt| opt.label.as_str()).collect();
+        assert_eq!(labels, vec!["Allow once", "Always allow", "Don't allow"]);
+        assert!(options[1].description.contains("`Bash(wget:*)`"));
+        let (_, options, _, _) = command_card(&[]);
+        let labels: Vec<_> = options.iter().map(|opt| opt.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Allow once", "Don't allow"],
+            "nothing lasting covers it"
         );
 
         let (_, script_opts, _, script_msg) = blocked_trigger_card(
@@ -1607,7 +2144,7 @@ mod tests {
             thread_id,
             "write in /outside/reports",
             "write in `/outside/reports`",
-            unbound.would_downgrade(&config.folder_grants),
+            CardOffer::folder(unbound.would_downgrade(&config.folder_grants)),
             &TestPermissions,
         );
         let script_labels: Vec<_> = script_opts.iter().map(|opt| opt.label.as_str()).collect();
@@ -1623,7 +2160,7 @@ mod tests {
             thread_id,
             "write in /outside/reports",
             "write in `/outside/reports`",
-            unbound.would_downgrade(&refreshed.folder_grants),
+            CardOffer::folder(unbound.would_downgrade(&refreshed.folder_grants)),
             &TestPermissions,
         );
         let refreshed_labels: Vec<_> = refreshed_script_opts

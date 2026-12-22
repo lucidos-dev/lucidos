@@ -354,6 +354,7 @@ async fn test_cc_idle_with_waiting_for_user_answer_sibling_keeps_count() {
             summary: "Edit /tmp/x".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),

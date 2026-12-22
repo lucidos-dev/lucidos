@@ -24,6 +24,7 @@ struct Recorder {
     created_on_first_offer: Mutex<Option<TriggerConfig>>,
     offers: Mutex<Vec<Offer>>,
     backup_reloads: AtomicUsize,
+    judge_rechecks: AtomicUsize,
 }
 
 impl Recorder {
@@ -68,6 +69,12 @@ impl SchedulerEffects for Arc<Recorder> {
     async fn reload_backup_schedule(&self) {
         self.backup_reloads.fetch_add(1, Ordering::SeqCst);
     }
+
+    async fn recheck_after_judge_change(&self) {
+        self.judge_rechecks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn refresh_trigger_waiting(&self, _: Uuid, _: &str) {}
 
     async fn dispatch_trigger(
         &self,
@@ -196,6 +203,7 @@ impl Harness {
             created_on_first_offer: Mutex::default(),
             offers: Mutex::default(),
             backup_reloads: AtomicUsize::default(),
+            judge_rechecks: AtomicUsize::default(),
         });
         let groups: TriggerGroups = Arc::default();
         let subscriber = BusSubscriber::new(
@@ -363,6 +371,33 @@ async fn a_lag_replays_a_renamed_role_event_for_a_legacy_subscription() {
     h.lag().await;
 
     assert_eq!(h.recorder.woken_for(event.event_id), ["t-watch"]);
+    drop(h);
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_judge_change_or_a_lag_rechecks_the_waiting_gates() {
+    let (pool, db) = setup_test_db().await;
+    let mut h = Harness::new(&pool, vec![]).await;
+    let changed = h
+        .bus
+        .emit(BusEvent::System(SystemEvent::CommandJudgeChanged {
+            model: Some("gpt-6-luna".into()),
+            reasoning: None,
+            actor: None,
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+    h.step_through(changed.event_id).await;
+    assert_eq!(h.recorder.judge_rechecks.load(Ordering::SeqCst), 1);
+
+    h.lag().await;
+    assert_eq!(
+        h.recorder.judge_rechecks.load(Ordering::SeqCst),
+        2,
+        "a lag may have swallowed a judge change"
+    );
     drop(h);
     teardown_test_db(&db).await;
 }

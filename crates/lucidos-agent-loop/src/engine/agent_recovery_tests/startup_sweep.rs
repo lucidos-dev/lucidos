@@ -816,6 +816,7 @@ mod settle_orphaned_live_sweep {
             summary: "Run ls".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         }
     }
 

@@ -425,7 +425,13 @@ impl LucidosEngine {
                 return Ok(());
             }
         }
-        if !crate::core::snapshot::boundary::thread_turn_after_restore(self.pool(), child_thread_id)
+        let never_started =
+            row.payload.get("never_started").and_then(|v| v.as_bool()) == Some(true);
+        if !never_started
+            && !crate::core::snapshot::boundary::thread_turn_after_restore(
+                self.pool(),
+                child_thread_id,
+            )
             .await?
         {
             return Ok(());
@@ -476,10 +482,12 @@ impl LucidosEngine {
             .await;
         let block = crate::core::store::format_child_thread_completed_block(&row, &statuses);
 
-        let callback_origin = Some(thread_events::MessageOrigin::thread_link_child(
-            child_thread_id,
-            thread_events::ActorMode::Agent,
-        ));
+        let callback_origin = (!never_started).then(|| {
+            thread_events::MessageOrigin::thread_link_child(
+                child_thread_id,
+                thread_events::ActorMode::Agent,
+            )
+        });
         self.agent_host()
             .process_message_with_steps(
                 self,

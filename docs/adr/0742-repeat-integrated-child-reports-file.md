@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-19
 - **Amends**: [0465](0465-integrated-sub-threads.md)
+- **Amended by**: [0908](0908-integrated-hand-up-checks.md). The repeat can now be at an attested checked head. Delivery compares report content, not the terminal event ID used to reconcile event-wait delivery.
 
 ## Context
 

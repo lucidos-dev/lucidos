@@ -36,6 +36,7 @@ lucidos-gateway-diagnostics = { path = "../lucidos-gateway-diagnostics" }
 lucidos-gateway-releases = { path = "../lucidos-gateway-releases" }
 lucidos-gateway-storage = { path = "../lucidos-gateway-storage" }
 lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
+lucidos-stray-signal = { path = "../lucidos-stray-signal" }
 lucidos-secret-store = { path = "../lucidos-secret-store" }
 lucidos-tailscale = { path = "../lucidos-tailscale" }
 lucidos-home = { path = "../lucidos-home" }
@@ -57,6 +58,7 @@ lucidos-gateway-constants = { path = "../lucidos-gateway-constants" }
 # control plane and the client cannot describe one machine two ways.
 lucidos-installs = { path = "../lucidos-installs" }
 lucidos-update-channel = { path = "../lucidos-update-channel" }
+lucidos-wire = { path = "../lucidos-wire" }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -69,7 +71,7 @@ lucidos-shell-env = { path = "../lucidos-shell-env" }
 # File locks and free disk space, the same calls the engine makes.
 # Already in the lockfile through the engine.
 fs2 = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["http2", "stream", "rustls-tls", "rustls-tls-native-roots"] }
 axum = { version = "0.7", features = ["macros"] }
 # The workspace engine WebSocket hop (ADR 0151) speaks HTTP/1.1 directly
 # over the engine socket and splices the two byte streams.

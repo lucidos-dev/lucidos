@@ -29,6 +29,16 @@ fn age_pair() -> (SealingKey, OpeningKey) {
     (SealingKey::Recipient(recipient), OpeningKey::Age(identity))
 }
 
+#[allow(deprecated)]
+fn classic_key_pair() -> (BackupIdentity, BackupRecipient) {
+    let identity = age::x25519::Identity::generate();
+    let recipient = identity.to_public();
+    (
+        BackupIdentity::X25519(identity),
+        BackupRecipient::X25519(recipient),
+    )
+}
+
 fn age_payload_start(sealed: &[u8]) -> usize {
     let mac_line = sealed
         .windows(5)
@@ -46,6 +56,13 @@ fn age_payload_start(sealed: &[u8]) -> usize {
 const AGE_CHUNK: usize = 64 * 1024 + 16;
 
 #[test]
+fn generate_key_pair_mints_a_post_quantum_key_pair() {
+    let (identity, recipient) = generate_key_pair();
+    assert!(backup_key_text(&identity).starts_with("AGE-SECRET-KEY-PQ-1"));
+    assert!(recipient.to_string().starts_with("age1pq1"));
+}
+
+#[test]
 fn an_age_archive_round_trips_through_the_backup_key_text() {
     let (identity, recipient) = generate_key_pair();
     let plaintext: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
@@ -55,6 +72,25 @@ fn an_age_archive_round_trips_through_the_backup_key_text() {
     let pasted: OpeningKey = backup_key_text(&identity).parse().unwrap();
     assert!(matches!(pasted, OpeningKey::Age(_)));
     assert_eq!(open_bytes(&pasted, &sealed).unwrap(), plaintext);
+}
+
+#[test]
+fn a_classic_x25519_archive_round_trips_and_refuses_pq_key() {
+    let (classic_id, classic_recipient) = classic_key_pair();
+    assert!(backup_key_text(&classic_id).starts_with("AGE-SECRET-KEY-1"));
+    assert!(classic_recipient.to_string().starts_with("age1"));
+    assert!(!classic_recipient.to_string().starts_with("age1pq1"));
+
+    let plaintext: Vec<u8> = (0..100_000).map(|i| (i % 241) as u8).collect();
+    let sealed = seal_bytes(&SealingKey::Recipient(classic_recipient), &plaintext);
+    let pasted: OpeningKey = backup_key_text(&classic_id).parse().unwrap();
+    assert_eq!(open_bytes(&pasted, &sealed).unwrap(), plaintext);
+
+    let (pq_id, _) = generate_key_pair();
+    let err = open_bytes(&OpeningKey::Age(pq_id), &sealed)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not open this archive"), "{err}");
 }
 
 #[test]
@@ -97,15 +133,35 @@ fn an_age_archive_with_a_flipped_header_byte_fails() {
 
 #[test]
 fn a_backup_key_parses_its_own_recipient() {
-    let (identity, recipient) = generate_key_pair();
-    let parsed = parse_backup_key(&backup_key_text(&identity)).unwrap();
-    assert_eq!(parsed.to_public().to_string(), recipient.to_string());
-    assert_eq!(
-        parse_pasted_recipient(&recipient.to_string())
-            .unwrap()
-            .to_string(),
-        recipient.to_string()
-    );
+    for (identity, recipient) in [generate_key_pair(), classic_key_pair()] {
+        let parsed = parse_backup_key(&backup_key_text(&identity)).unwrap();
+        assert_eq!(parsed.to_public().to_string(), recipient.to_string());
+        assert_eq!(
+            parse_pasted_recipient(&recipient.to_string())
+                .unwrap()
+                .to_string(),
+            recipient.to_string()
+        );
+    }
+}
+
+#[test]
+fn a_key_pasted_in_the_other_case_still_parses() {
+    for (identity, recipient) in [generate_key_pair(), classic_key_pair()] {
+        let lowercase_key = backup_key_text(&identity).to_ascii_lowercase();
+        let parsed = parse_backup_key(&lowercase_key).unwrap();
+        assert_eq!(parsed.to_public().to_string(), recipient.to_string());
+        let opening: OpeningKey = lowercase_key.parse().unwrap();
+        assert!(matches!(opening, OpeningKey::Age(_)));
+
+        let uppercase_recipient = recipient.to_string().to_ascii_uppercase();
+        assert_eq!(
+            parse_pasted_recipient(&uppercase_recipient)
+                .unwrap()
+                .to_string(),
+            recipient.to_string()
+        );
+    }
 }
 
 #[test]
@@ -181,7 +237,7 @@ fn a_key_of_the_wrong_kind_names_the_right_one() {
     let err = open_bytes(&legacy_open, &age_archive)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("AGE-SECRET-KEY-1"), "{err}");
+    assert!(err.contains("AGE-SECRET-KEY-"), "{err}");
 
     let legacy_archive = seal_bytes(&legacy, b"x");
     let err = open_bytes(&age_open, &legacy_archive)

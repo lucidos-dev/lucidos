@@ -9,7 +9,7 @@ const base = {
     label: 'Model',
     params: [{ key: 'model', options: [
       { value: 'default', label: 'Default', description: '' },
-      { value: 'claude-opus-5-6', label: 'Opus 5.6', description: '', reasoning_efforts: ['medium', 'high'] },
+      { value: 'claude-opus-5-5', label: 'Opus 5.5', description: '', reasoning_efforts: ['medium', 'high'] },
     ] }],
   }],
   builtin_commands: [],
@@ -17,10 +17,10 @@ const base = {
   current_model: null,
   current_reasoning_effort: null,
   has_active_session: true,
-  default_implementer: { model: 'claude-opus-5-6', effort: 'medium' },
+  default_implementer: { model: 'claude-opus-5-5', effort: 'medium' },
   ladder_rungs: [
-    { model: 'claude-opus-5-6', effort: 'medium', label: 'Opus 5.6', estimated: true },
-    { model: 'claude-opus-5-6', effort: 'high', label: 'Opus 5.6', estimated: true },
+    { model: 'claude-opus-5-5', effort: 'medium', label: 'Opus 5.5', estimated: true },
+    { model: 'claude-opus-5-5', effort: 'high', label: 'Opus 5.5', estimated: true },
   ],
 };
 
@@ -58,12 +58,12 @@ afterEach(() => {
 
 describe('a started thread with no model of its own', () => {
   it('names the default implementer', async () => {
-    expect(await renderStarted('claude-code')).toBe('Model and effort: Opus 5.6, medium, rung 1 of 2. Choose another');
+    expect(await renderStarted('claude-code')).toBe('Model and effort: Opus 5.5, medium, rung 1 of 2. Choose another');
   });
 
   it("keeps the thread's own effort beside the default model", async () => {
     response = { ...base, current_reasoning_effort: 'high' };
-    expect(await renderStarted('claude-code')).toBe('Model and effort: Opus 5.6, high, rung 2 of 2. Choose another');
+    expect(await renderStarted('claude-code')).toBe('Model and effort: Opus 5.5, high, rung 2 of 2. Choose another');
   });
 
   it('names the backend when no default implementer is set', async () => {

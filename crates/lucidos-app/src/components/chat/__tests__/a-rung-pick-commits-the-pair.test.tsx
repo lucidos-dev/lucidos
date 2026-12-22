@@ -12,8 +12,8 @@ const response: CodingAgentCommandsResponse = {
       key: 'model',
       options: [
         { value: 'default', label: 'Default (recommended)', description: '' },
-        { value: 'claude-opus-5-6', label: 'Opus 5.6', description: '', reasoning_efforts: ['medium', 'high'] },
-        { value: 'claude-opus-5-6[1m]', label: 'Opus 5.6 (1M)', description: '', reasoning_efforts: ['medium', 'high'] },
+        { value: 'claude-opus-5-5', label: 'Opus 5.5', description: '', reasoning_efforts: ['medium', 'high'] },
+        { value: 'claude-opus-5-5[1m]', label: 'Opus 5.5 (1M)', description: '', reasoning_efforts: ['medium', 'high'] },
         { value: 'claude-opus-4-8', label: 'Opus 4.8', description: '', reasoning_efforts: ['medium', 'high'] },
       ],
     }],
@@ -30,10 +30,10 @@ const response: CodingAgentCommandsResponse = {
   current_model: null,
   current_reasoning_effort: null,
   has_active_session: false,
-  default_implementer: { model: 'claude-opus-5-6', effort: 'medium' },
+  default_implementer: { model: 'claude-opus-5-5', effort: 'medium' },
   ladder_rungs: [
-    { model: 'claude-opus-5-6', effort: 'medium', label: 'Opus 5.6', estimated: true, intelligence: { multiple: 1, label: '1.0×' } },
-    { model: 'claude-opus-5-6', effort: 'high', label: 'Opus 5.6', estimated: true, intelligence: { multiple: 1.08, label: '1.08×' } },
+    { model: 'claude-opus-5-5', effort: 'medium', label: 'Opus 5.5', estimated: true, intelligence: { multiple: 1, label: '1.0×' } },
+    { model: 'claude-opus-5-5', effort: 'high', label: 'Opus 5.5', estimated: true, intelligence: { multiple: 1.08, label: '1.08×' } },
   ],
 } as unknown as CodingAgentCommandsResponse;
 
@@ -102,15 +102,15 @@ describe('the rung list', () => {
   it('offers the ladder rungs and the ladder link, checks the default rung, and lists no old model or 1M twin', async () => {
     await openRungList('d1');
     const labels = Array.from(document.querySelectorAll('.control-option-label')).map(e => e.textContent?.trim());
-    expect(labels).toEqual(['✓Opus 5.6 · medium', 'Opus 5.6 · high', 'Edit the intelligence ladder']);
+    expect(labels).toEqual(['✓Opus 5.5 · medium', 'Opus 5.5 · high', 'Edit the intelligence ladder']);
     expect(document.body.textContent).not.toMatch(/Default|Opus 4|1M|recommended/);
   });
 
   it("commits a rung's model and effort together into this draft only", async () => {
     await openRungList('d1');
-    click('.control-option', 'Opus 5.6 · high');
+    click('.control-option', 'Opus 5.5 · high');
     await settle();
-    expect(getComposeSelectionOverride('d1')).toMatchObject({ ccModel: 'claude-opus-5-6', ccReasoningEffort: 'high' });
+    expect(getComposeSelectionOverride('d1')).toMatchObject({ ccModel: 'claude-opus-5-5', ccReasoningEffort: 'high' });
     expect(getComposeSelectionOverride('d2').ccModel ?? null).toBeNull();
     expect(getComposeSelectionOverride('d2').ccReasoningEffort ?? null).toBeNull();
     expect(setChatModelSelection).not.toHaveBeenCalled();
@@ -118,14 +118,14 @@ describe('the rung list', () => {
 
   it('keeps two drafts on their own picks', async () => {
     await openRungList('d1');
-    click('.control-option', 'Opus 5.6 · high');
+    click('.control-option', 'Opus 5.5 · high');
     await settle();
     render(null, host);
     await openRungList('d2');
-    click('.control-option', 'Opus 5.6 · medium');
+    click('.control-option', 'Opus 5.5 · medium');
     await settle();
-    expect(getComposeSelectionOverride('d1')).toMatchObject({ ccModel: 'claude-opus-5-6', ccReasoningEffort: 'high' });
-    expect(getComposeSelectionOverride('d2')).toMatchObject({ ccModel: 'claude-opus-5-6', ccReasoningEffort: 'medium' });
+    expect(getComposeSelectionOverride('d1')).toMatchObject({ ccModel: 'claude-opus-5-5', ccReasoningEffort: 'high' });
+    expect(getComposeSelectionOverride('d2')).toMatchObject({ ccModel: 'claude-opus-5-5', ccReasoningEffort: 'medium' });
   });
 
   it('opens the ladder editor from its link, and picks nothing', async () => {
@@ -142,7 +142,7 @@ describe('the rung list', () => {
     expect(stepButtons().map((b) => b.getAttribute('aria-disabled'))).toEqual(['true', 'false']);
     stepButtons()[1].click();
     await settle();
-    expect(getComposeSelectionOverride('d1')).toMatchObject({ ccModel: 'claude-opus-5-6', ccReasoningEffort: 'high' });
+    expect(getComposeSelectionOverride('d1')).toMatchObject({ ccModel: 'claude-opus-5-5', ccReasoningEffort: 'high' });
     expect(getComposeSelectionOverride('d2').ccModel ?? null).toBeNull();
     expect(document.body.textContent).not.toContain('Model:');
     expect(stepButtons().map((b) => b.getAttribute('aria-disabled'))).toEqual(['false', 'true']);
@@ -155,9 +155,9 @@ describe('the rung list', () => {
     render(<RungControl composeThreadId="d1" codingAgent="claude-code" />, host);
     await settle();
     const face = () => host.querySelector('.rung-label')!.textContent;
-    expect(face()).toBe('1.0×Opus 5.6medium');
+    expect(face()).toBe('1.0×Opus 5.5medium');
     stepButtons()[1].click();
     await settle();
-    expect(face()).toBe('1.08×Opus 5.6high');
+    expect(face()).toBe('1.08×Opus 5.5high');
   });
 });

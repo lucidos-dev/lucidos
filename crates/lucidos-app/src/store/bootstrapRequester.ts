@@ -1,10 +1,12 @@
 import { ApiError } from '../api/client/_core';
+import { trackAdmittedRead } from '../utils/admittedRead';
+import { restoreAdmissionReady, waitForRestoreAdmission } from '../utils/restoreAdmission';
 import {
   fetchBootstrap,
   type BootstrapRead, type BootstrapSliceBody, type BootstrapSliceKey, type BootstrapSnapshot, type SliceResult,
 } from '../api/client/bootstrap';
 import {
-  beginSliceRead, failUnsentSliceRead, joinSliceLoadsDuring, releaseSliceRead, settleSliceRead, sliceLoadStarts, type BootstrapSlice, type SliceLanding,
+  beginSliceRead, failUnsentSliceRead, joinSliceLoadsDuring, releaseSliceRead, settleSliceRead, sliceFailedSince, sliceLoadStarts, sliceOutcomeGeneration, type BootstrapSlice, type SliceLanding,
 } from './bootstrapSliceLoads';
 
 export interface BootstrapSliceEntry<Body> {
@@ -25,6 +27,7 @@ export function sliceEntry<Body, Ctx>(
 
 export interface BootstrapRequestOptions {
   gapRepair?: () => void;
+  forAdmissionEpoch?: number;
 }
 
 interface StartedSlice {
@@ -52,6 +55,7 @@ export function createBootstrapRequester(
   let inFlight: Promise<void> | null = null;
   let askAgain = false;
   let heldFrames: Array<() => void> = [];
+  const admittedRead = trackAdmittedRead();
 
   function startSlices(): StartedSlice[] {
     const begun: Omit<StartedSlice, 'startsAtRequest'>[] = [];
@@ -69,14 +73,14 @@ export function createBootstrapRequester(
 
   async function applySnapshot(snapshot: BootstrapSnapshot, started: StartedSlice[]): Promise<void> {
     const missing: StartedSlice[] = [];
-    await Promise.all(started.map((slice) => {
+    await Promise.all(started.map(async (slice) => {
       const { key, entry, ctx, startsAtRequest } = slice;
       const result = snapshot[key] as SliceResult<unknown> | undefined;
       if (!result) {
         missing.push(slice);
         return;
       }
-      return settleSliceRead(key, startsAtRequest, entry.slice, ctx, landingOf(result));
+      settleSliceRead(key, startsAtRequest, entry.slice, ctx, landingOf(result));
     }));
     await loadNarrowly(missing.filter(({ key, entry, ctx, startsAtRequest }) => {
       const newest = sliceLoadStarts(key) === startsAtRequest;
@@ -98,23 +102,46 @@ export function createBootstrapRequester(
   }
 
   async function failAll(started: StartedSlice[], error: unknown): Promise<void> {
-    await Promise.all(started.map(({ key, entry, ctx, startsAtRequest }) =>
-      settleSliceRead(key, startsAtRequest, entry.slice, ctx, { error })));
+    await Promise.all(started.map(async ({ key, entry, ctx, startsAtRequest }) => {
+      settleSliceRead(key, startsAtRequest, entry.slice, ctx, { error });
+    }));
   }
 
   async function pass(): Promise<void> {
     const started = startSlices();
-    let answer: BootstrapRead;
+    const outcomesBefore = started.map(({ key }) => [key, sliceOutcomeGeneration(key)] as const);
+    let success = false;
     try {
-      answer = await read(held?.etag ?? null);
-    } catch (error) {
-      return failAll(started, error);
+      let answer: BootstrapRead;
+      try {
+        while (!restoreAdmissionReady()) {
+          admittedRead.markWaiting();
+          await waitForRestoreAdmission();
+        }
+        admittedRead.start();
+        answer = await read(held?.etag ?? null);
+      } catch (error) {
+        await failAll(started, error);
+        return;
+      }
+      if (answer.kind === 'route-missing') {
+        await loadNarrowly(started);
+      } else {
+        const snapshot = answer.kind === 'snapshot' ? answer.snapshot : held?.snapshot;
+        if (!snapshot) {
+          await failAll(started, new Error('The bootstrap answered "not modified" before any snapshot'));
+          return;
+        }
+        await applySnapshot(snapshot, started);
+        const allOk = outcomesBefore.every(([key, before]) => !sliceFailedSince(key, before));
+        if (answer.kind === 'snapshot' && allOk) held = { snapshot: answer.snapshot, etag: answer.etag };
+        success = allOk;
+        return;
+      }
+      success = outcomesBefore.every(([key, before]) => !sliceFailedSince(key, before));
+    } finally {
+      if (admittedRead.finish(success)) askAgain = true;
     }
-    // An engine older than the route (docs/temporary-measures.md § Bootstrap 404 fallback).
-    if (answer.kind === 'route-missing') return loadNarrowly(started);
-    if (answer.kind === 'snapshot') held = { snapshot: answer.snapshot, etag: answer.etag };
-    if (held) await applySnapshot(held.snapshot, started);
-    else await failAll(started, new Error('The bootstrap answered "not modified" before any snapshot'));
   }
 
   function releaseHeldFrames(): void {
@@ -151,9 +178,11 @@ export function createBootstrapRequester(
 
   return {
     requestBootstrap(options: BootstrapRequestOptions = {}): Promise<void> {
-      if (inFlight) askAgain = true;
-      else inFlight = run();
-      const bootstrap = inFlight;
+      if (admittedRead.needsRefresh(options.forAdmissionEpoch)) {
+        if (inFlight) askAgain = true;
+        else inFlight = run();
+      }
+      const bootstrap = inFlight ?? Promise.resolve();
       if (options.gapRepair) joinSliceLoadsDuring(bootstrap, options.gapRepair);
       return bootstrap;
     },

@@ -211,7 +211,7 @@ Recovery checks the first `ThreadQueued` event against the restore boundary.
 Boot recovery keys `ThreadQueued` provenance lookups on `aggregate = 'thread_queue'`
 and `aggregate_id = entry_id`, so large histories do not scan `events`.
 Missing provenance also refuses recovery. Later requeue events cannot renew archived authority.
-Cancellation persists through `ThreadQueueDropped`; fresh entries remain eligible on subsequent boots.
+Cancellation persists through `ThreadQueueDropped`; fresh entries remain eligible on subsequent boots. Dropping a queued sub-thread before it starts records its canceled report on the parent in the same transaction. It files or wakes according to its wake mode and batch. Its title is not a link because the thread never existed. Cleanup of snapshot-restored history does not send a fresh report.
 
 Queue orchestration lives in `crates/lucidos-event-wait/src/engine/thread_queue/`.
 The persisted lane and admission types live with core thread events.

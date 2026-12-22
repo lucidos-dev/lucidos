@@ -10,6 +10,7 @@ import {
   CONTINUATION_AUTO_RESUME_AFTER_API_ERROR_REASON,
   CONTINUATION_AUTO_RESUME_AFTER_SWITCH_REASON,
   CONTINUATION_EFFORT_RESTART_REASON,
+  CONTINUATION_PERMISSION_CARD_ANSWERED_REASON,
   CONTINUATION_USER_CLICKED_REASON,
   continuationCause,
   continuationStartedSummary,
@@ -239,6 +240,16 @@ describe('describeContinuationReason', () => {
     expect(continuationStartedSummary(CONTINUATION_EFFORT_RESTART_REASON, undefined))
       .toBe('Restarted at the new reasoning effort');
     expect(continuationCause(CONTINUATION_EFFORT_RESTART_REASON, undefined)).toBe('You changed effort');
+  });
+
+  it('describes permission_card_answered as a follow-up turn, not a restart', () => {
+    const text = describeContinuationReason(CONTINUATION_PERMISSION_CARD_ANSWERED_REASON);
+    expect(text).toMatch(/^You answered the permission card above/);
+    expect(text).not.toMatch(/stopped|restart/i);
+    expect(continuationStartedSummary(CONTINUATION_PERMISSION_CARD_ANSWERED_REASON, undefined))
+      .toBe('Continued after permission answer');
+    expect(continuationCause(CONTINUATION_PERMISSION_CARD_ANSWERED_REASON, undefined))
+      .toBe('You answered the permission card');
   });
 
   it('returns null for an unrecorded or unrecognized reason rather than inventing one', () => {

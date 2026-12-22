@@ -33,6 +33,7 @@ export function makeThreadState(id: string, overrides: MakeThreadOverrides = {})
       codingAgentIsExternalRepo: false,
       lastRevivedAt: '',
       messageCount: 0,
+      hasResponse: true,
       section: 'archived',
       activeChildrenCount: 0,
       totalChildrenCount: 0,

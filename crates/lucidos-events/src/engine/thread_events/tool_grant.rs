@@ -14,6 +14,20 @@ impl AllowScope {
             Self::Session => "session",
         }
     }
+
+    /// A standing grant outlives its thread, so it can cover other threads' cards.
+    pub const fn is_standing(self) -> bool {
+        matches!(self, Self::Narrow | Self::Broad)
+    }
+}
+
+/// The card whose standing grant resolved another waiting card.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CoveringGrant {
+    pub thread_id: uuid::Uuid,
+    /// The request id of a chat or coding-agent card, or the tool use id of a
+    /// trigger card.
+    pub card_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

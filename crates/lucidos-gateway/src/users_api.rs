@@ -238,7 +238,13 @@ async fn move_device(
 }
 
 pub fn signal_engines(state: &GatewayState) {
-    crate::engine_signal::signal_engines(state, ENGINE_USERS_CHANGED_PATH, None, "users");
+    crate::engine_signal::signal_engines(
+        state,
+        ENGINE_USERS_CHANGED_PATH,
+        None,
+        "users",
+        crate::engine_signal::Delivery::Refresh,
+    );
 }
 
 #[cfg(test)]

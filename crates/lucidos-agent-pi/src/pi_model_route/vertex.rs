@@ -10,16 +10,17 @@ use axum::{
 use super::dispatch::send_upstream;
 use super::RouteState;
 use super::{authorize, capture_on_route, refusal, streamed, Refusal, Report, UPSTREAM};
-use crate::llm::model_registry::{route_on, ModelRegistry};
+use crate::llm::model_registry::ModelRegistry;
 use crate::llm::vertex_auth::{self, TokenCache};
 use crate::llm::vertex_defaults as vertex;
 use crate::llm::ProviderKind;
-use crate::models::model_allowed;
+use crate::models::{allowed_row, matches_model};
 
 /// The methods pi calls on a Vertex model: its stream, and one whole answer.
 const METHODS: [&str; 2] = ["streamGenerateContent", vertex::GENERATE_CONTENT];
 
 pub(super) struct VertexTarget<'a> {
+    pub(super) approved: Option<ProviderKind>,
     pub(super) registry: &'a ModelRegistry,
     pub(super) project: &'a str,
     pub(super) location: &'a str,
@@ -42,13 +43,20 @@ pub(super) fn upstream_url<'c>(
             format!("Pi may not call `{method}`"),
         ));
     }
-    if !model_allowed(target.registry, model, target.pinned_model) {
+    let Some(row) = allowed_row(target.registry, model, target.pinned_model) else {
         return Err(refusal(
             StatusCode::FORBIDDEN,
             format!("Pi does not offer model '{model}'"),
         ));
-    }
-    let Some(route) = route_on(target.registry, model, ProviderKind::Vertex) else {
+    };
+    let Some(route) = row.routes.iter().find(|r| {
+        r.provider == ProviderKind::Vertex
+            && target
+                .approved
+                .or(row.preferred)
+                .is_none_or(|p| p == r.provider)
+            && matches_model(&row, model, r.provider, &r.wire_id)
+    }) else {
         return Err(refusal(
             StatusCode::FORBIDDEN,
             format!("Vertex does not serve model '{model}'"),
@@ -115,6 +123,7 @@ pub(super) async fn call_vertex(
     let admitted = authorize(&state.keys, &headers)?;
     let location = vertex::read_location(engine.vertex_location());
     let target = VertexTarget {
+        approved: admitted.approved_route_provider(),
         registry: engine.model_registry(),
         project: engine.vertex_project_id().trim(),
         location: &location,

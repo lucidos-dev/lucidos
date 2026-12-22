@@ -5,6 +5,7 @@ import { ArrivalList } from '../shared/ArrivalList';
 import { useArrivals } from '../shared/arrivals';
 import { Disclosure } from '../shared/Disclosure';
 import { confirmApprovalOobCode, subscribePendingOob, type PendingOobRow } from '../../store/approvalKey';
+import { ApprovalAttestationCancelled } from '../../store/approvalPrompt';
 import type { Loadable } from '../../store/types';
 import { GatewayError, revokePairedDevice, type PairedDevice } from '../../api/client/control';
 import { useDelayedLoading } from '../../hooks/useDelayedLoading';
@@ -15,7 +16,7 @@ import {
   type ManageRefusal,
   loadRemoteGatewayUsers,
   reloadRemoteGatewayLists,
-  remoteGatewayDevices,
+  remoteGatewayDevicesFor,
 } from '../../store/actions/remoteGatewayManage';
 import { pairedRows } from '../../store/actions/pairedDevices';
 import {
@@ -30,8 +31,9 @@ import { REMOTE_GATEWAY, WORKSPACE_ID } from '../../utils/basePath';
 import { errorDetail } from '../../utils/errorDetail';
 import { LoadableError } from '../shared/LoadableError';
 import { LoadingFade } from '../shared/LoadingFade';
-import { ListSkeletonOf, SkBlock, SkText } from '../shared/Skeleton';
-import { deviceDetails, revokePaired, usePairedDevices } from './pairedDevices';
+import { ListSkeletonOf } from '../shared/Skeleton';
+import { DeviceRevokeItem, DeviceRow } from './DeviceRow';
+import { deviceDetails, revokePaired, usePairedDevices } from './gatewayDevicePairings';
 import { DeviceUserPicker } from './UsersSection';
 
 export function remoteSectionTitle(gateway: string | null, localTitle: string): string {
@@ -114,39 +116,8 @@ async function revokeRemote(gateway: string, device: PairedDevice, count: number
   ]);
 }
 
-function DeviceListRow({
-  device,
-  picker,
-  onRevoke,
-}: {
-  device?: PairedDevice;
-  picker?: preact.ComponentChildren;
-  onRevoke?: () => void;
-}) {
-  return (
-    <div class="list-row">
-      <div class="list-row-info">
-        <SkText class="title" as="div" w="9rem">{device?.label}</SkText>
-        <SkText class="list-row-details list-row-details-prose" as="div" w="12rem">
-          {device && deviceDetails(device, Date.now())}
-        </SkText>
-      </div>
-      <div class="list-row-actions">
-        {device && picker}
-        <SkBlock w="4.5rem" h="2rem" round>
-          {device && (
-            <button class="action-btn action-btn-danger" onClick={onRevoke}>
-              Revoke
-            </button>
-          )}
-        </SkBlock>
-      </div>
-    </div>
-  );
-}
-
 export function RemoteGatewayDevicesSection({ gateway }: { gateway: string }) {
-  const list = remoteGatewayDevices.value;
+  const list = remoteGatewayDevicesFor(gateway);
   const showLoading = useDelayedLoading(list);
   const data = list.status === 'loaded' ? list.data : null;
   return (
@@ -157,16 +128,17 @@ export function RemoteGatewayDevicesSection({ gateway }: { gateway: string }) {
           {list.status === 'failed' && <LoadableError noun={`devices on ${gateway}`} error={list.error} />}
           <LoadingFade
             showSkeleton={showLoading}
-            skeleton={<ListSkeletonOf row={() => <DeviceListRow />} count={2} />}
+            skeleton={<ListSkeletonOf row={() => <DeviceRow />} count={2} />}
           >
             {data !== null && (data.length === 0
               ? <div class="settings-section-desc">No device is paired with {gateway} itself.</div>
               : data.map((device) => (
-                <DeviceListRow
+                <DeviceRow
                   key={device.id}
-                  device={device}
+                  name={device.label}
+                  facts={deviceDetails(device, Date.now())}
                   picker={<DeviceUserPicker deviceId={device.id} gateway={gateway} />}
-                  onRevoke={() => void revokeRemote(gateway, device, data.length)}
+                  menu={({ run }) => <DeviceRevokeItem onClick={run(() => void revokeRemote(gateway, device, data.length))} />}
                 />
               )))}
           </LoadingFade>
@@ -245,7 +217,7 @@ export function PendingApprovalSection() {
       setCode('');
       showToast('Approval session confirmed', 'success');
     } catch (e) {
-      showToast(`Couldn't confirm approval session: ${errorDetail(e)}`, 'error');
+      if (!(e instanceof ApprovalAttestationCancelled)) showToast(`Couldn't confirm approval session: ${errorDetail(e)}`, 'error');
     } finally {
       setBusy(false);
     }
@@ -336,16 +308,18 @@ export function ThisGatewayDevicesSection() {
           {list.status === 'failed' && <LoadableError noun="devices on this gateway" error={list.error} />}
           <LoadingFade
             showSkeleton={showLoading}
-            skeleton={<ListSkeletonOf row={() => <DeviceListRow />} count={2} />}
+            skeleton={<ListSkeletonOf row={() => <DeviceRow />} count={2} />}
           >
             {data !== null && (data.length === 0
               ? <div class="settings-section-desc">No device is paired with this gateway.</div>
               : data.map((device) => (
-                <DeviceListRow
+                <DeviceRow
                   key={device.id}
-                  device={device}
+                  name={device.label}
+                  current={device.id === selfId}
+                  facts={deviceDetails(device, Date.now())}
                   picker={<DeviceUserPicker deviceId={device.id} />}
-                  onRevoke={() => void revokePaired(device, { name: device.label, selfId, count: data.length, reload })}
+                  menu={({ run }) => <DeviceRevokeItem onClick={run(() => void revokePaired(device, { name: device.label, selfId, count: data.length, reload }))} />}
                 />
               )))}
           </LoadingFade>

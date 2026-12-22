@@ -1,6 +1,7 @@
 
 import { connectionNoticeStatus, visibleWorkspaceName, searchEverywhereOpen, searchEverywhereAnchor, llmConfigured, lucidosRelease, lucidosReleaseDirty, releaseCheck, whatsNewSeenRelease } from '../../store/store';
 import { hasUnreadWhatsNew } from '../../store/actions/whatsNew';
+import { useWorkspaceOpening } from '../../hooks/useWorkspaceOpening';
 import { unfocusThread } from '../../store/actions/threads';
 import { homeThreadId, openHomeThread } from '../../store/actions/homeThread';
 import { openWhatsNew } from '../../store/actions/menu';
@@ -52,6 +53,9 @@ export function BrandMenuRows({ onClose, actionsInRow, homeInRow }: {
   actionsInRow: boolean;
   homeInRow: boolean;
 }) {
+  // INVARIANT: Workspaces and Notifications share one opening, so a switch
+  // started in either section blocks the other until it settles.
+  const opening = useWorkspaceOpening();
   const release = lucidosRelease.value;
   const releaseDirty = lucidosReleaseDirty.value;
   const version = withUpdateChannel(lucidosVersionLabel(release, releaseDirty), release ? releaseCheck.value?.channel : undefined);
@@ -88,7 +92,7 @@ export function BrandMenuRows({ onClose, actionsInRow, homeInRow }: {
 
       <ActivityMenuGroup onClose={onClose} />
 
-      <NotificationsMenuGroup onClose={onClose} />
+      <NotificationsMenuGroup onClose={onClose} opening={opening} />
 
       <button
         type="button"
@@ -125,7 +129,7 @@ export function BrandMenuRows({ onClose, actionsInRow, homeInRow }: {
           )}
         </>
       )}
-      <WorkspacesMenuRow onClose={onClose} />
+      <WorkspacesMenuRow onClose={onClose} opening={opening} />
       <WorkspaceRefreshRow onClose={onClose} />
       <WorkspaceRestartRow onClose={onClose} />
     </>

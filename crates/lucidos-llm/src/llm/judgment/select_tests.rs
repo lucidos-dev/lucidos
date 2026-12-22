@@ -402,6 +402,28 @@ async fn picking_jev_without_a_key_runs_chat() {
 }
 
 #[tokio::test]
+async fn picking_jev_without_a_key_is_a_failed_pick_not_an_unpicked_site() {
+    if std::env::var(TYPESAFE_API_KEY_ENV).is_ok() {
+        return;
+    }
+    let (pool, db) = setup_test_db().await;
+    seed_preference(
+        &pool,
+        JudgmentSite::CommandGuard.preference_key().key(),
+        "jev",
+    )
+    .await
+    .expect("seed the preference");
+
+    let pick = system_one_pick_for(&pool, JudgmentSite::CommandGuard, A_TIMEOUT, &[]).await;
+    let SystemOnePick::Failed(reason) = pick else {
+        panic!("a pick that cannot start must not read as unpicked");
+    };
+    assert!(reason.contains("no TypeSafe key"), "{reason}");
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn the_custom_key_goes_only_inside_its_scope() {
     let (pool, db) = setup_test_db().await;
     seed_preference(

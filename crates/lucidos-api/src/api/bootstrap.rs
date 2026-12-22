@@ -1,4 +1,4 @@
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -10,7 +10,7 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
-use super::bootstrap_slice::{SliceContext, SliceReader, SliceResult};
+use super::bootstrap_slice::{BootstrapQuery, SliceContext, SliceReader, SliceResult};
 use super::{
     apps, backup, intelligence_ladder, memory, notifications, plugins, release_notices,
     repositories, settings, spend_cap_holds, trigger_groups, triggers, users, webhooks,
@@ -62,9 +62,9 @@ const API_SLICES: &[SliceReader] = &[
             Err(rejection) => SliceResult::of(Err::<(), _>(rejection)).await,
         }
     }),
-    slice!("apps", |context| SliceResult::of(apps::read_apps(
-        &context.state
-    ))
+    slice!("apps", |context| SliceResult::of(
+        apps::read_apps(&context.state).await
+    )
     .await),
     slice!("chat_models", |context| SliceResult::of(
         settings::read_models(&context.state).await
@@ -118,7 +118,7 @@ const API_SLICES: &[SliceReader] = &[
     )
     .await),
     slice!("devices", |context| SliceResult::of(
-        settings::read_devices(&context.state).await
+        settings::read_devices(&context.state, context.device_id()).await
     )
     .await),
 ];
@@ -165,9 +165,17 @@ async fn read_slice(
     (reader.key, slice)
 }
 
-async fn bootstrap(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn bootstrap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<BootstrapQuery>,
+) -> Response {
     let extra = super::effective_thread_surface(&state).bootstrap_slices;
-    let context = SliceContext { state, headers };
+    let context = SliceContext {
+        state,
+        headers,
+        query,
+    };
     let snapshot = read_snapshot(&context, slice_readers(extra)).await;
     match serde_json::to_vec(&snapshot) {
         Ok(body) => snapshot_response(body, &context.headers),

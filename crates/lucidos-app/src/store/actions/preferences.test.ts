@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { preferences, toasts, llmConfigured, selectedCodingAgent, threadMap, lastSuccessfulBackup } from '../store';
 import { makeThreadState } from './threads-test-helpers';
+import { createBootstrapRequester, sliceEntry, type BootstrapSliceTable } from '../bootstrapRequester';
 import { getComposeSelectionOverride, resolveCodingAgent, _resetComposeSelectionsForTesting } from '../composeSelections';
 import { preferencesSlice, currentAgentIconColors, setAgentIconColors, applyStyleOverrides, currentComposerEnterKey, setComposerEnterKey } from './preferences';
 import { PREF_COMPOSER_ENTER_KEY } from '@lucidos/preference-catalog';
@@ -463,6 +464,47 @@ describe('loadPreferences: a stale response cannot overwrite a fresher one', () 
 
     expect(apiClient.getPreferences).toHaveBeenCalledTimes(2);
   });
+
+  it('keeps the narrow read when a later bootstrap slice cannot begin', async () => {
+    let resolveNarrow!: (body: { preferences: Record<string, string> }) => void;
+    const narrow = new Promise<{ preferences: Record<string, string> }>((resolve) => { resolveNarrow = resolve; });
+    vi.spyOn(apiClient, 'getPreferences').mockReturnValueOnce(narrow);
+    const slices = {
+      preferences: sliceEntry(preferencesSlice, loadPreferences),
+      users: { slice: { begin: () => { throw new Error('cannot begin users'); } } },
+    } as unknown as BootstrapSliceTable;
+    const fetch = vi.fn();
+    const { requestBootstrap } = createBootstrapRequester(slices, fetch);
+
+    const load = loadPreferences();
+    await expect(requestBootstrap()).rejects.toThrow('cannot begin users');
+    expect(fetch).not.toHaveBeenCalled();
+    expect(preferences.value.status).toBe('loading');
+    resolveNarrow({ preferences: { 'theme-mode': 'dark' } });
+    await load;
+    expect(preferences.value).toEqual({ status: 'loaded', data: { 'theme-mode': 'dark' } });
+  });
+
+  it('resolves an overtaken narrow read when bootstrap releases preferences for fallback', async () => {
+    preferences.value = { status: 'loaded', data: {} };
+    let resolveNarrow!: (body: { preferences: Record<string, string> }) => void;
+    const narrow = new Promise<{ preferences: Record<string, string> }>((resolve) => { resolveNarrow = resolve; });
+    let resolveResponse!: (response: { kind: 'route-missing' }) => void;
+    const response = new Promise<{ kind: 'route-missing' }>((resolve) => { resolveResponse = resolve; });
+    vi.spyOn(apiClient, 'getPreferences').mockReturnValueOnce(narrow);
+    const fallback = vi.fn().mockResolvedValue(undefined);
+    const slices = { preferences: sliceEntry(preferencesSlice, fallback) } as BootstrapSliceTable;
+    const { requestBootstrap } = createBootstrapRequester(slices, () => response);
+
+    const load = loadPreferences();
+    const snapshot = requestBootstrap();
+    resolveNarrow({ preferences: {} });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    resolveResponse({ kind: 'route-missing' });
+    await snapshot;
+    await expect(load).resolves.toBeUndefined();
+    expect(fallback).toHaveBeenCalledOnce();
+  }, 1000);
 
   it('an older response landing after a newer one is discarded', async () => {
     let resolveOlder!: (v: { preferences: Record<string, string> }) => void;

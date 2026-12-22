@@ -655,9 +655,9 @@ e2e_spec_spawns_claude_code() {
 # Succeed when a spec has a test tagged @real-claude-code. GitHub mode keeps
 # those on this host, where Claude Code is logged in. Every other spec runs
 # on GitHub, against the fake in crates/lucidos-app/e2e/fake-claude-code/.
-# `-` reads the spec from stdin, for a spec read out of a commit.
+E2E_REAL_CLAUDE_CODE_TAG="@real-claude-code"
 e2e_spec_needs_real_claude_code() {
-    grep -q "@real-claude-code" "$1" 2>/dev/null
+    grep -qF "$E2E_REAL_CLAUDE_CODE_TAG" "$1" 2>/dev/null
 }
 
 # ── e2e_browser_projects ─────────────────────────────────────────────

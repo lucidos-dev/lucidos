@@ -4,6 +4,7 @@ import {
   savePreference,
   saveModelSelection,
   storedBackgroundSelection,
+  switchCommandJudge,
 } from '../../store/actions/preferences';
 import { LUCIDOS_TIER_VOCABULARY, PROVIDER_DEFAULT_EFFORT_LABEL } from '../../store/actions/models';
 import type { ModelSelectionPatch } from '../../hooks/useModelSelection';
@@ -61,6 +62,10 @@ export function JudgmentModelRow(props: {
 
   async function apply(patch: ModelSelectionPatch): Promise<void> {
     const writes = judgmentPickWrites(patch);
+    if (props.site === 'command-guard' && writes.selection) {
+      await switchCommandJudge({ model: writes.selection.model, reasoningEffort: writes.selection.reasoningEffort });
+      return;
+    }
     await savePreference(JUDGMENT_PREFERENCE_KEY[props.site], writes.judgment);
     if (writes.selection) await saveModelSelection(modelKey, reasoningKey, writes.selection);
   }

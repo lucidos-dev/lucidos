@@ -3,9 +3,9 @@ import { randomUUID } from 'crypto';
 import { test, expect } from './fixtures';
 import {
   navigateToApp, sendMessage, uniqueMessage, assertHealthy,
-  pickComposeDestination, newThread, countExchanges, waitForActionPanel,
+  pickComposeDestination, newThread, countExchanges, waitForActionPanel, waitForCCToFinish,
   waitForResponse, waitForVisibleInput, waitForStreamingToStart, isMobileViewport,
-  openThreadDrawer, ensureOnThreadPane, waitForPaneAtRest, composerControl,
+  openThreadDrawer, ensureOnThreadPane, waitForPaneAtRest, composerControl, watchPreferenceReads,
 } from './helpers';
 import { projectOpenCard, psql, createCCThreadWithChange, cleanupCCThread } from './db-helpers';
 import { waitForComposePut } from './compose-put';
@@ -60,11 +60,14 @@ test.describe('side questions in a Claude Code thread', () => {
       if (req.method() === 'POST' && /\/api\/v1\/chat\b/.test(req.url())) chatPosts.push(req.url());
     });
 
+    const preferencesSettled = watchPreferenceReads(page);
     await navigateToApp(page);
+    await preferencesSettled();
     await newThread(page);
     await pickComposeDestination(page);
     const token = uniqueMessage('side-codeword');
     await sendMessage(page, `Say exactly: "codeword ${token}" and nothing else. Do not create any files.`);
+    await waitForCCToFinish(page, 120_000);
     await waitForActionPanel(page, 'Archive', 120_000);
     const exchangesBefore = await countExchanges(page);
     const postsBefore = chatPosts.length;
@@ -87,6 +90,7 @@ test.describe('side questions in a Claude Code thread', () => {
 
     const head = card.locator('button.side-question-head');
     await expect(head).toHaveAttribute('aria-expanded', 'true');
+    await head.scrollIntoViewIfNeeded();
     const box = (await head.boundingBox())!;
     const centre = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
     for (const dy of [-21, 21]) {

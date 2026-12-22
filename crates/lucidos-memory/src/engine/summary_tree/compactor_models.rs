@@ -102,6 +102,11 @@ pub(crate) fn serves_flex(provider: ProviderKind, model: &str) -> bool {
     provider == ProviderKind::OpenAi && priced(model).is_some_and(|m| m.price().flex.is_some())
 }
 
+const SONNET_55_SEEDS: &[TierSeed] = &[
+    uncached("low", 4_383, 181, Some(2.2)),
+    uncached("medium", 4_422, 182, None),
+];
+
 pub(crate) const COMPACTOR_MODELS: &[CompactorModel] = &[
     CompactorModel {
         // INVARIANT: temporary measure, docs/temporary-measures.md. These seeds were measured on gpt-6.1-sol.
@@ -117,11 +122,13 @@ pub(crate) const COMPACTOR_MODELS: &[CompactorModel] = &[
         ],
     },
     CompactorModel {
+        // INVARIANT: Sonnet 5.6 borrows 5.5 seeds pending measurement. See docs/temporary-measures.md.
+        id: "claude-sonnet-5-6",
+        seeds: SONNET_55_SEEDS,
+    },
+    CompactorModel {
         id: "claude-sonnet-5-5",
-        seeds: &[
-            uncached("low", 4_383, 181, Some(2.2)),
-            uncached("medium", 4_422, 182, None),
-        ],
+        seeds: SONNET_55_SEEDS,
     },
 ];
 
@@ -195,10 +202,15 @@ mod tests {
     }
 
     #[test]
-    fn the_compactor_catalog_holds_one_model_per_provider_family() {
+    fn the_compactor_catalog_keeps_sonnet_55_after_56() {
         assert_eq!(
             compactor_ids(),
-            ["gpt-6.2-sol", "gemini-4-hydrogen", "claude-sonnet-5-5"]
+            [
+                "gpt-6.2-sol",
+                "gemini-4-hydrogen",
+                "claude-sonnet-5-6",
+                "claude-sonnet-5-5"
+            ]
         );
     }
 
@@ -286,6 +298,7 @@ mod tests {
         };
         assert_eq!(effort("gpt-6.2-sol").as_deref(), Some("low"), "measured");
         assert_eq!(effort("claude-opus-5-5").as_deref(), Some("medium"));
+        assert_eq!(effort("claude-sonnet-5-5").as_deref(), Some("low"));
         assert_eq!(effort("my-local-model"), None);
     }
 
@@ -349,6 +362,7 @@ mod tests {
     const PROSE_LABELS: &[(&str, &str)] = &[
         ("gpt-6.2-sol", "GPT-6.2 Sol"),
         ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+        ("claude-sonnet-5-6", "Sonnet 5.6"),
         ("claude-sonnet-5-5", "Sonnet 5.5"),
     ];
 
@@ -423,7 +437,7 @@ mod tests {
         );
         assert_eq!(
             resolved(&registry, &[Anthropic]),
-            Some(("claude-sonnet-5-5", "low", Anthropic)),
+            Some(("claude-sonnet-5-6", "low", Anthropic)),
             "only Anthropic"
         );
         assert_eq!(

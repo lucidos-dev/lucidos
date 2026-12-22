@@ -18,7 +18,7 @@ import { bumpThreadEvents } from '../threadActivity';
 import { settleDeliveredUnsentMessage } from './sendSettlement';
 import { noteImageLanded } from '../landedImages';
 import type { ThreadChannel } from '../store';
-import { handleNotificationSSE, loadUnreadNotifications } from './notifications';
+import { handleNotificationSSE } from './notifications';
 import { dropDeletedThreads } from './threads-drop';
 import { loadThreadQueue } from './threadQueue';
 import { handlePresenceCheck, type PresenceCheckPayload } from './presence-pong';
@@ -31,7 +31,8 @@ import {
   handleNativePushDismiss,
   type NativePushDismissRequestedPayload,
 } from './native-push';
-import { addRestartGroup, applyChangeSummarized, refreshChangesState, STANDING_APPLY_CANCELED } from './chat-changes';
+import { addRestartGroup, applyChangeSummarized, STANDING_APPLY_CANCELED } from './chat-changes';
+import { noteSliceStreamUpdate } from '../bootstrapSliceLoads';
 import {
   handleFrontendUpdateDeferred,
   handleFrontendUpdateStranded,
@@ -58,7 +59,7 @@ import { loadGatewayUsers } from './gatewayUsers';
 import { reloadRemoteGatewayLists, remoteGatewayUsers } from './remoteGatewayManage';
 import { agentPauseVersion, loadUsers, threadUsersVersion } from './users';
 import { loadReaderDevices, readIsMine } from './reader-devices';
-import { loadArtifacts, refreshArtifacts } from './artifacts';
+import { refreshArtifacts } from './artifacts';
 import { refreshAppUI, captureAppUI } from './apps';
 import { isSelectedFitRenderer, requestWidgetFit } from '../widgetFit';
 import { clearWipIfMatches } from './wipPreview';
@@ -71,7 +72,17 @@ import {
   refreshLlmConfigured,
   PROVIDER_PREFERENCE_KEYS,
 } from './entityReferences';
-import { refreshThreadEvents, forgetThreadEventsFailures, markLoadedThreadsStale, refreshArchivedCountAfterFlip } from './thread-loading';
+import {
+  clearPrefetchedThreadEvents,
+  isThreadEventsLoading,
+  refreshThreadEvents,
+  refreshThreadSummaryById,
+  threadNeedsFamilyRefresh,
+  forgetThreadEventsFailures,
+  markLoadedThreadsStale,
+  refreshArchivedCountAfterFlip,
+  type ThreadListLoadOptions,
+} from './thread-loading';
 import { refreshThreadList } from './thread-list-refresh';
 import { acceptComposeReport, parseComposeReport, type ComposeReportWire } from '../composeSync';
 import { clearDraft, setDraft } from '../composeDrafts';
@@ -79,15 +90,18 @@ import { removeThreadNavEntries } from './thread-navigation';
 import { isComposeFocusedHere } from '../../components/chat/promptFocus';
 import { formatBytes } from '../../utils/formatBytes';
 import { snapshotCaptureFailureMessage } from './snapshot-capture-failure';
-
 import { routeThreadNavigation } from './navigation-request';
+import { clearOverdueBackupVerdict } from './backup';
 import { dispatchSSEFrame } from '../sseFrame';
+import { holdGlobalFrame, requestBootstrap, reportBootstrapError } from '../bootstrap';
 import { isForThisDevice, type DeviceScopeActor } from './device-scope';
 import { openBackupSettings } from './menu';
 import { applyEmbeddingModelStatus } from './backgroundActivity';
 import { CHAT_DEFAULT_PREFS, CHAT_LADDER_PREF, LADDER_PREFS, LONG_PROMPT_SHARE_PREF } from '../intelligenceLadderPrefs';
 import { applyTreeBackfillFrame, applyTreeBackfillProgress, readyAfterCompleted } from './treeBackfill';
 import type { BackfillProgress, EmbeddingModelStatus } from '../../api/types';
+
+export { refreshMissingUnarchivedThreads } from '../archiveReconciliation';
 
 const BACKUP_FAILED_TOAST_KEY = 'backup-failed';
 const MAIN_PUSH_FAILED_TOAST_KEY = 'main-push-failed';
@@ -96,7 +110,7 @@ const MAIN_FOLLOW_REFUSED_TOAST_KEY = 'main-follow-refused';
 const PROXY_CONFIG_REJECTED_TOAST_KEY = 'proxy-config-rejected';
 
 let resyncInFlight: Promise<void> | null = null;
-let resyncAgain = false;
+let queuedResync: ThreadListLoadOptions | undefined;
 let repoChangesDebounce: ReturnType<typeof setTimeout> | null = null;
 
 const BACKUP_PREFERENCE_KEYS = new Set([
@@ -132,6 +146,12 @@ function findChangeHeadline(threadId: string, changeId: string): string | undefi
   return naming ? changeHeadline(naming) : undefined;
 }
 
+const IMMEDIATE_GLOBAL_FRAME_TYPES = new Set([
+  'PresenceCheck',
+  'NativePushRequested',
+  'NativePushDismissRequested',
+]);
+
 export function handleHostFrame(data: string): void {
   let parsed: Record<string, unknown>;
   try {
@@ -141,39 +161,36 @@ export function handleHostFrame(data: string): void {
     return;
   }
 
-  dispatchSSEFrame(parsed, {
+  const dispatch = () => dispatchSSEFrame(parsed, {
     thread: handleThreadEvent,
     system: handleGlobalEvent,
     references: processSSEForReferences,
   });
+  if (parsed.type === 'ThreadEvent' || IMMEDIATE_GLOBAL_FRAME_TYPES.has(String(parsed.type))) dispatch();
+  else holdGlobalFrame(dispatch);
 }
 
 function reconcileAfterEventGap(): void {
-  repairGapState();
-  void resyncLoadedThreads();
-  resyncChangesAndQueue();
+  void requestBootstrap({ gapRepair: repairGapState }).catch(reportBootstrapError);
+  void resyncLoadedThreads({ skipFilterFacets: true });
   void syncClientUpdateFromBuild();
-  readStateMissedBeforeOpen();
-}
-
-function readStateMissedBeforeOpen(): void {
   void syncPendingFormRequests();
   refreshArtifacts();
-  void loadUnreadNotifications();
-  void loadPreferences();
 }
 
-export function resyncLoadedThreads(): Promise<void> {
+export function resyncLoadedThreads({ skipFilterFacets = false }: ThreadListLoadOptions = {}): Promise<void> {
   if (resyncInFlight) {
-    resyncAgain = true;
+    queuedResync = { skipFilterFacets: (queuedResync?.skipFilterFacets ?? true) && skipFilterFacets };
     return resyncInFlight;
   }
   resyncInFlight = (async () => {
     try {
-      do {
-        resyncAgain = false;
-        await resyncPass();
-      } while (resyncAgain);
+      let pass: ThreadListLoadOptions | undefined = { skipFilterFacets };
+      while (pass) {
+        queuedResync = undefined;
+        await resyncPass(pass);
+        pass = queuedResync;
+      }
     } finally {
       resyncInFlight = null;
     }
@@ -181,20 +198,15 @@ export function resyncLoadedThreads(): Promise<void> {
   return resyncInFlight;
 }
 
-async function resyncPass(): Promise<void> {
+async function resyncPass(options: ThreadListLoadOptions): Promise<void> {
   markLoadedThreadsStale();
-  await refreshThreadList();
+  await refreshThreadList(options);
   const focused = focusedThreadId.value;
   const refreshFocused = !!focused && !!threadMap.value.get(focused)?.eventsLoaded;
   if (refreshFocused) {
     await refreshThreadEvents(focused, { coalesce: true });
   }
   rereadLoadedDashboards();
-}
-
-function resyncChangesAndQueue(): void {
-  void refreshChangesState();
-  void loadThreadQueue();
 }
 
 export function handleThreadEvent(data: Record<string, unknown>, envelopeId?: string): void {
@@ -376,6 +388,10 @@ export function handleThreadEvent(data: Record<string, unknown>, envelopeId?: st
     resolveBatchMember(event.change_id);
   }
 
+  if (event.type === 'ChangeApplied' || event.type === 'ChangeApplyFailed'
+      || event.type === 'ChangeQueued' || event.type === 'ChangeUnqueued') {
+    noteSliceStreamUpdate('changes_state');
+  }
   if (event.type === 'ChangeQueued' && event.change_id) {
     landingLane.value = laneWithChangeQueued(landingLane.value, event.change_id);
   } else if ((event.type === 'ChangeUnqueued' || event.type === 'ChangeApplied') && event.change_id) {
@@ -620,6 +636,7 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
     }
 
     case 'ApplyAllBatchStarted': {
+      noteSliceStreamUpdate('changes_state');
       applyAllInProgress.value = true;
       const changeIds = (data.change_ids ?? []) as string[];
       applyAllBatch.value = { changeIds, resolvedChangeIds: [], applyingChangeIds: [], resolvingChangeIds: [] };
@@ -631,6 +648,7 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
     }
 
     case 'ApplyAllBatchCompleted': {
+      noteSliceStreamUpdate('changes_state');
       const applied = (data.applied ?? []) as string[];
       const failed = ((data.failed ?? []) as Array<{ change_id?: string }>)
         .map((f) => f.change_id)
@@ -654,6 +672,7 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
     case 'LaneBatchStarted':
     case 'LaneBatchLanded':
     case 'LaneBatchFailed':
+      noteSliceStreamUpdate('changes_state');
       handleLaneFrame(type, data);
       break;
 
@@ -670,6 +689,7 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
     }
 
     case 'StandingApplyArmed': {
+      noteSliceStreamUpdate('changes_state');
       const threadId = data.thread_id as string | undefined;
       if (threadId) {
         standingApplyThreadIds.value = new Set([...standingApplyThreadIds.value, threadId]);
@@ -678,11 +698,13 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
     }
 
     case 'StandingApplyFired': {
+      noteSliceStreamUpdate('changes_state');
       forgetStandingApply(data.thread_id as string | undefined);
       break;
     }
 
     case 'StandingApplyDropped': {
+      noteSliceStreamUpdate('changes_state');
       const threadId = data.thread_id as string | undefined;
       forgetStandingApply(threadId);
       const reason = typeof data.reason === 'string' ? data.reason : '';
@@ -696,6 +718,7 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
     }
 
     case 'ChangesUpdated': {
+      noteSliceStreamUpdate('changes_state');
       const pending = (data.pending ?? []) as Change[];
       const applied = (data.applied ?? []) as Change[];
       changes.value = { status: 'loaded', data: pending };
@@ -734,6 +757,7 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
       const filename = String(data.filename ?? '');
       const size = formatBytes(Number(data.size_bytes ?? 0));
       showToast(`Backup created: ${filename} (${size})`, 'success');
+      clearOverdueBackupVerdict();
       backupStatusVersion.value++;
       break;
     }
@@ -789,6 +813,9 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
       break;
 
     case 'ModelNotServedObserved':
+    case 'CommandJudgeChanged':
+    case 'CommandJudgeFailureObserved':
+    case 'CommandJudgeRetired':
       backgroundModelsVersion.value++;
       break;
 
@@ -884,12 +911,12 @@ function handleTransientSideEffects(
 
     case 'ToolResult': {
       const result = event as { name: string };
-      if (ARTIFACT_REFRESHING_TOOLS.includes(result.name)) void loadArtifacts();
+      if (ARTIFACT_REFRESHING_TOOLS.includes(result.name)) refreshArtifacts();
       break;
     }
 
     case 'BackgroundBashCompleted':
-      void loadArtifacts();
+      refreshArtifacts();
       break;
 
     case 'AppUiRefreshRequested':
@@ -958,12 +985,40 @@ function handleTransientSideEffects(
 
 export { handleNavigationRequest } from './navigation-request';
 
-export function onStreamOpen(reopenedAfterError: boolean): void {
-  if (reopenedAfterError) reconcileAfterEventGap();
-  else {
-    handleEngineVersionStatusChanged();
-    readStateMissedBeforeOpen();
+export interface StreamOpenOptions {
+  hadProvisionalReads?: boolean;
+  admissionEpoch?: number;
+}
+
+function reconcileAfterProvisionalReads(): void {
+  clearPrefetchedThreadEvents();
+  markLoadedThreadsStale();
+  void syncPendingFormRequests();
+  const focused = focusedThreadId.value;
+  if (!focused) return;
+  void refreshThreadSummaryById(focused)
+    .then((loaded) => {
+      if (loaded && focusedThreadId.peek() === focused && threadNeedsFamilyRefresh(focused)) {
+        void refreshThreadList({ skipFilterFacets: true });
+      }
+    })
+    .catch((e: unknown) => {
+      console.warn('[SSE] failed to refresh provisionally-read focused thread summary:', e);
+    });
+  if (threadMap.value.get(focused)?.eventsLoaded || isThreadEventsLoading(focused)) {
+    void refreshThreadEvents(focused, { coalesce: true });
   }
+}
+
+export function onStreamOpen(reopenedAfterError: boolean, options: StreamOpenOptions = {}): void {
+  if (reopenedAfterError) {
+    reconcileAfterEventGap();
+    return;
+  }
+  if (options.hadProvisionalReads) reconcileAfterProvisionalReads();
+  else void syncPendingFormRequests();
+  void requestBootstrap({ forAdmissionEpoch: options.admissionEpoch }).catch(reportBootstrapError);
+  refreshArtifacts(options.admissionEpoch);
 }
 
 export function flushAdmittedComposeDrafts(): void {

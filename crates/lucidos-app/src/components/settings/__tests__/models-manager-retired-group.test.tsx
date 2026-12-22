@@ -38,8 +38,8 @@ function model(over: Partial<ModelInfo> & { id: string }): ModelInfo {
 }
 
 const OPUS_5 = model({ id: 'claude-opus-5[1m]', label: 'Opus 5 (1M)' });
-const OPUS_47 = model({ id: 'claude-opus-4-7', label: 'Opus 4.7', successor: 'claude-opus-5-6' });
-const OLD_USER = model({ id: 'my/old-model', label: 'My Old Model', source: 'user', successor: 'claude-opus-5-6' });
+const OPUS_47 = model({ id: 'claude-opus-4-7', label: 'Opus 4.7', successor: 'claude-opus-5-5' });
+const OLD_USER = model({ id: 'my/old-model', label: 'My Old Model', source: 'user', successor: 'claude-opus-5-5' });
 
 const text = (showRetired: boolean, models: ModelInfo[] = [OPUS_5, OPUS_47, OLD_USER]) =>
   vnodeToText(modelManagerList(models, { needs: false, retired: showRetired }, () => {}));
@@ -81,10 +81,10 @@ describe('the Retired group', () => {
 
 describe('the vision toggle', () => {
   it('shows on every row, pressed only when the model reads images', () => {
-    const looker = model({ id: 'claude-opus-5-6', label: 'Opus 5.6', vision: true });
+    const looker = model({ id: 'claude-opus-5-5', label: 'Opus 5.5', vision: true });
     const out = vnodeToText(modelManagerList([looker, OPUS_5], { needs: false, retired: false }, () => {}));
-    expect(out).toContain('aria-label="Opus 5.6 reads images" data-tooltip="Reads images"');
-    expect(out).toMatch(/pressed="true"[^>]*aria-label="Opus 5.6 reads images"/);
+    expect(out).toContain('aria-label="Opus 5.5 reads images" data-tooltip="Reads images"');
+    expect(out).toMatch(/pressed="true"[^>]*aria-label="Opus 5.5 reads images"/);
     expect(out).toMatch(/pressed="false"[^>]*aria-label="Opus 5 \(1M\) reads images"/);
   });
 });

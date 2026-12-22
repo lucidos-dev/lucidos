@@ -2,12 +2,12 @@ import { PREF_AGENTS_UNSANDBOXED, PREF_AGENT_ICON_COLORS, PREF_AUTOCORRECT, PREF
 import { applyCodingAgentDefault } from '../composeSelections';
 import { computed, effect, signal, untracked } from '@preact/signals';
 import { clampDashboardRailWidth } from '../dashboardRail';
-import { preferences, showToast, removeToast, notificationsFilter, NOTIFICATIONS_FILTER_STORAGE_KEY, currentModel, selectedCodingAgent, clampThreadDrawerWidth, llmConfigured, welcomeDismissed, lastSuccessfulBackup, type NotificationsFilter } from '../store';
+import { chatLadder, preferences, showToast, removeToast, notificationsFilter, NOTIFICATIONS_FILTER_STORAGE_KEY, currentModel, selectedCodingAgent, clampThreadDrawerWidth, llmConfigured, welcomeDismissed, lastSuccessfulBackup, type NotificationsFilter } from '../store';
 import type { CodingAgent } from '../../api/types';
 import type { ThreadState } from '../thread-events';
 import { failedIfFresh, type Loadable } from '../types';
-import { startSliceLoad, type SliceOf } from '../bootstrapSliceLoads';
-import { getPreferences, setPreference, isTransientFetchError, retryTransient, getTheme, ApiError, type LandingSetting, type LastSuccessfulBackupResponse } from '../../api/client';
+import { beginSliceLoad, settleSliceRead, type SliceLanding, type SliceOf } from '../bootstrapSliceLoads';
+import { getPreferences, setPreference, setCommandJudge, isTransientFetchError, retryTransient, getTheme, ApiError, type CommandJudgeSwitch, type LandingSetting, type LastSuccessfulBackupResponse } from '../../api/client';
 import { isDarkHex, resolvedTokenHex } from '../../utils/cssColor';
 import { getDeviceId } from './devices';
 import { errorDetail } from '../../utils/errorDetail';
@@ -829,8 +829,13 @@ export function setThemeEffects(pref: ThemeEffectsPref): Promise<void> {
 }
 
 
+export function automaticChatRung() {
+  const ladder = chatLadder.value;
+  return ladder.status === 'loaded' && !storedChatModel() ? ladder.data.default_rung : null;
+}
+
 export function currentChatModel(): string {
-  return currentPreference('chat_model');
+  return automaticChatRung()?.model ?? currentPreference('chat_model');
 }
 
 export function storedChatModel(): string | null {
@@ -868,6 +873,9 @@ export async function setChatModelSelection(
 }
 
 export function currentTriggerModel(): string {
+  const ladder = chatLadder.value;
+  const stored = preferences.value.status === 'loaded' && acceptedValue('trigger_model', preferences.value.data.trigger_model);
+  if (!stored && ladder.status === 'loaded' && ladder.data.automatic_trigger_model) return ladder.data.automatic_trigger_model;
   return currentPreference('trigger_model');
 }
 
@@ -958,8 +966,10 @@ export function setTimezone(timezone: string): Promise<void> {
 }
 
 
+let nextPreferencesSeq = 0;
 let preferencesLoadSeq = 0;
 let landedPreferencesSeq = 0;
+const activePreferencesReads = new Set<number>();
 let overtakenPreferencesLoads: Array<() => void> = [];
 
 function newestPreferencesReadLands(): Promise<void> | undefined {
@@ -967,15 +977,20 @@ function newestPreferencesReadLands(): Promise<void> | undefined {
   return new Promise((resolve) => { overtakenPreferencesLoads.push(resolve); });
 }
 
-function preferencesReadLanded(seq: number): void {
-  landedPreferencesSeq = seq;
+function finishPreferencesRead(seq: number, landed: boolean): void {
+  activePreferencesReads.delete(seq);
+  if (landed) landedPreferencesSeq = Math.max(seq, landedPreferencesSeq);
+  if (seq !== preferencesLoadSeq) return;
+  if (!landed) preferencesLoadSeq = Math.max(landedPreferencesSeq, ...activePreferencesReads);
+  if (preferencesLoadSeq !== landedPreferencesSeq) return;
   const waiting = overtakenPreferencesLoads;
   overtakenPreferencesLoads = [];
   for (const resolve of waiting) resolve();
 }
 
 export function loadPreferences(): Promise<void> {
-  return startSliceLoad('preferences') ?? loadPreferencesAs(preferencesSlice.begin());
+  const start = beginSliceLoad('preferences');
+  return typeof start === 'number' ? loadPreferencesAs(start) : start;
 }
 
 export const preferencesSettled = computed(() => {
@@ -988,26 +1003,33 @@ interface PreferencesRead {
   unansweredAtStart: Array<[string, PendingPreferenceWrite]>;
 }
 
-async function loadPreferencesAs(read: PreferencesRead): Promise<void> {
+async function loadPreferencesAs(start: number): Promise<void> {
+  const read = preferencesSlice.begin();
+  let landed: SliceLanding<Awaited<ReturnType<typeof getPreferences>>>;
   try {
-    const res = await retryTransient(() => getPreferences(getDeviceId()));
-    if (read.seq !== preferencesLoadSeq) return newestPreferencesReadLands();
-    preferencesSlice.apply(res, read);
-  } catch (e) {
-    if (read.seq !== preferencesLoadSeq) return newestPreferencesReadLands();
-    preferencesSlice.fail(e, read);
+    landed = { body: await retryTransient(() => getPreferences(getDeviceId())) };
+  } catch (error) {
+    landed = { error };
   }
+  settleSliceRead('preferences', start, preferencesSlice, read, landed);
+  return newestPreferencesReadLands();
 }
 
 export const preferencesSlice: SliceOf<'preferences', PreferencesRead> = {
   begin: () => {
+    const seq = ++nextPreferencesSeq;
+    preferencesLoadSeq = seq;
+    activePreferencesReads.add(seq);
     if (preferences.value.status === 'not-loaded') {
       preferences.value = { status: 'loading' };
     }
-    return { seq: ++preferencesLoadSeq, unansweredAtStart: [...unansweredWrites] };
+    return { seq, unansweredAtStart: [...unansweredWrites] };
   },
   apply: (res, { seq, unansweredAtStart }) => {
-    if (seq !== preferencesLoadSeq) return;
+    if (seq !== preferencesLoadSeq) {
+      finishPreferencesRead(seq, false);
+      return;
+    }
     const refreshing = preferences.value.status === 'loaded';
     preferences.value = {
       status: 'loaded',
@@ -1036,13 +1058,14 @@ export const preferencesSlice: SliceOf<'preferences', PreferencesRead> = {
     else selectedCodingAgent.value = currentCodingAgentDefault();
     refreshActiveThemeIfChanged();
     applyStyleOverridesFromPreferences();
-    preferencesReadLanded(seq);
+    finishPreferencesRead(seq, true);
   },
   fail: (e, { seq }) => {
-    if (seq !== preferencesLoadSeq) return;
+    if (seq !== preferencesLoadSeq) return finishPreferencesRead(seq, false);
     preferences.value = failedIfFresh(preferences.value, e);
-    preferencesReadLanded(seq);
+    finishPreferencesRead(seq, true);
   },
+  abandon: ({ seq }) => finishPreferencesRead(seq, false),
 };
 
 
@@ -1249,6 +1272,16 @@ export async function saveModelSelection(
 ): Promise<void> {
   await savePreference(modelKey, patch.model);
   if (patch.reasoningEffort !== null) await savePreference(reasoningKey, patch.reasoningEffort);
+}
+
+
+export async function switchCommandJudge(change: Parameters<typeof setCommandJudge>[0]): Promise<CommandJudgeSwitch | null> {
+  try {
+    return await setCommandJudge(change);
+  } catch (error) {
+    showToast(`Couldn't switch the command judge: ${errorDetail(error)}`, 'error');
+    return null;
+  }
 }
 
 

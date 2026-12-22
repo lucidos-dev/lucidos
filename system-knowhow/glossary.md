@@ -194,6 +194,9 @@ Core terms (continued).
 - OS surface
 - Orchestrator
 - Device
+- Device access
+- Old record
+- Stale pairing
 - One-off device
 - Pairing label
 - Paired device

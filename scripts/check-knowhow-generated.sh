@@ -27,7 +27,7 @@ fi
 [ -s "$ROOT/$MANIFEST" ] && [ -s "$OUT/committed.json" ] || {
     echo "knowhow-generated: $MANIFEST is missing or empty." >&2; exit 1;
 }
-if CACHED="$(codegen_cached "$ROOT" "$(codegen_fingerprint "$ROOT")")"; then
+if CACHED="$(codegen_step_cached "$ROOT" engine "$(codegen_step_fingerprint "$ROOT" engine)")"; then
     echo "knowhow-generated: comparing with the cached rendering for this tree"
     ln -s "$CACHED" "$OUT/rendered"
 elif [ -n "$CACHED_ONLY" ]; then

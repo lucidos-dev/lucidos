@@ -494,7 +494,12 @@ mod db {
         message(&bus, filed, Some(parent), "find the hotel").await;
         message(&bus, woken, Some(parent), "find the train").await;
         emit(&bus, filed, ThreadEvent::ParentWakeNotRequested).await;
-        emit(&bus, woken, ThreadEvent::ParentWakeRequested).await;
+        emit(
+            &bus,
+            woken,
+            ThreadEvent::ParentWakeRequested { decision: false },
+        )
+        .await;
 
         let clean = TurnFinish::Finished(ChildCompletionStatus::Success);
         for (child, wakes) in [(filed, false), (woken, true)] {

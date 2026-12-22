@@ -55,7 +55,10 @@ lucidos-api-threads = { path = "../lucidos-api-threads" }
 lucidos-chat = { path = "../lucidos-chat" }
 lucidos-engine = { path = "../lucidos-engine" }
 lucidos-engine-boot = { path = "../lucidos-engine-boot" }
+lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
+lucidos-stray-signal = { path = "../lucidos-stray-signal" }
 lucidos-event-wait = { path = "../lucidos-event-wait" }
+lucidos-events = { path = "../lucidos-events" }
 lucidos-git = { path = "../lucidos-git" }
 lucidos-guard = { path = "../lucidos-guard" }
 lucidos-landing = { path = "../lucidos-landing" }

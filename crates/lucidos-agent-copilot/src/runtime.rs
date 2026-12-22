@@ -53,6 +53,29 @@ use crate::usage;
 /// settings and policy over HTTPS and spawn `git`/`tgrep`. Under concurrent
 /// fan-out load, that can exceed 30s. Matches Codex's `HANDSHAKE_STEP_TIMEOUT`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Per-step startup budgets: the protocol handshake, then the session
+/// create or resume. Separate so a test can time out one step only.
+#[derive(Clone, Copy)]
+pub(crate) struct StartupBudget {
+    handshake: Duration,
+    session: Duration,
+}
+
+impl StartupBudget {
+    pub(crate) const STANDARD: Self = Self {
+        handshake: HANDSHAKE_TIMEOUT,
+        session: HANDSHAKE_TIMEOUT,
+    };
+
+    #[cfg(test)]
+    pub(crate) const fn with_session(session: Duration) -> Self {
+        Self {
+            session,
+            ..Self::STANDARD
+        }
+    }
+}
 const EXIT_DRAIN: Duration = Duration::from_millis(500);
 const PROCESS_LOG_TAIL_BYTES: usize = 2048;
 const PROCESS_LOG_READ_WINDOW: u64 = 16 * 1024;
@@ -121,11 +144,11 @@ impl CopilotRuntime {
         }
     }
 
-    pub(crate) async fn spawn_with_timeout(
+    pub(crate) async fn spawn_with_budget(
         &self,
         args: SpawnArgs<'_>,
         cancel: CancellationToken,
-        handshake_timeout: Duration,
+        budget: StartupBudget,
         managed_root: Option<&std::path::Path>,
     ) -> Result<RunningAgent, Box<dyn std::error::Error + Send + Sync>> {
         // INVARIANT: Errors before the session runs are AgentStartFailure::startup
@@ -241,7 +264,7 @@ impl CopilotRuntime {
         })?;
 
         let verify_started = Instant::now();
-        match await_startup_step(handshake_timeout, &cancel, client.verify_protocol_version()).await
+        match await_startup_step(budget.handshake, &cancel, client.verify_protocol_version()).await
         {
             StartupStepOutcome::Done(Ok(())) => {}
             StartupStepOutcome::Done(Err(e)) => {
@@ -272,7 +295,7 @@ impl CopilotRuntime {
                 return Err(AgentStartFailure::startup(format_startup_error(
                     &format!(
                         "Copilot did not complete protocol handshake within {}s",
-                        handshake_timeout.as_secs()
+                        budget.handshake.as_secs()
                     ),
                     &tail,
                 )));
@@ -349,7 +372,7 @@ impl CopilotRuntime {
                     opts = opts.with_inference(|inf| inf.with_reasoning_effort(eff.clone()));
                 }
             }
-            await_startup_step(handshake_timeout, &cancel, client.resume_session(opts)).await
+            await_startup_step(budget.session, &cancel, client.resume_session(opts)).await
         } else {
             let mut opts = CreateSessionOptions::default()
                 .with_session_id(session_id.clone())
@@ -380,7 +403,7 @@ impl CopilotRuntime {
                     opts = opts.with_inference(|inf| inf.with_reasoning_effort(eff.clone()));
                 }
             }
-            await_startup_step(handshake_timeout, &cancel, client.create_session(opts)).await
+            await_startup_step(budget.session, &cancel, client.create_session(opts)).await
         };
 
         let session = match session_res {
@@ -417,7 +440,7 @@ impl CopilotRuntime {
                 let msg = format_startup_error(
                     &format!(
                         "Copilot session did not start within {}s",
-                        handshake_timeout.as_secs()
+                        budget.session.as_secs()
                     ),
                     &tail,
                 );
@@ -497,7 +520,7 @@ impl AgentRuntime for CopilotRuntime {
         args: SpawnArgs<'_>,
         cancel: CancellationToken,
     ) -> Result<RunningAgent, Box<dyn std::error::Error + Send + Sync>> {
-        self.spawn_with_timeout(args, cancel, HANDSHAKE_TIMEOUT, None)
+        self.spawn_with_budget(args, cancel, StartupBudget::STANDARD, None)
             .await
     }
 }

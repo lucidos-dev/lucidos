@@ -1332,6 +1332,69 @@ fn s4_5_wake_skipped_when_notification_already_read() {
     );
 }
 
+#[tokio::test]
+async fn notification_and_wake_push_recheck_even_when_revoked_subscriptions_still_exist() {
+    let directory = lucidos_core::gateway_devices::directory_for_test(serde_json::json!({
+        "version": "\"new\"", "devices": [], "tombstones": [
+            {"kind":"paired-here", "id":"local"}, {"kind":"relayed", "id":"pair:phone"},
+            {"kind":"pairing-forgotten", "pairing_id":"gone"}
+        ]
+    }));
+    for kind in ["notification", "wake"] {
+        let deliveries = ["local", "pair:phone", "gone:phone", "unknown"]
+            .map(|id| (sub_with_device(id), "{}".to_string()))
+            .to_vec();
+        let sent = deliver_with_directory(
+            deliveries,
+            kind,
+            async { Ok(Some(Arc::new(directory.clone()))) },
+            |allowed| async move {
+                assert_eq!(allowed.len(), 1);
+                assert_eq!(allowed[0].0.device_id.as_deref(), Some("unknown"));
+                1
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent, Some(1));
+    }
+}
+
+#[tokio::test]
+async fn a_configured_gateway_that_cannot_answer_skips_notification_and_wake_push() {
+    for kind in ["notification", "wake"] {
+        for snapshot in [
+            Err("gateway unavailable".to_owned()),
+            Ok(Some(Default::default())),
+        ] {
+            let result = deliver_with_directory(
+                vec![(sub_with_device("phone"), "{}".into())],
+                kind,
+                async { snapshot },
+                |_| async { panic!("no push may leave without a directory answer") },
+            )
+            .await;
+            assert!(result.is_err());
+        }
+        for snapshot in [
+            None,
+            Some(Arc::new(
+                lucidos_core::gateway_devices::legacy_directory_for_test(),
+            )),
+        ] {
+            let sent = deliver_with_directory(
+                vec![(sub_with_device("phone"), "{}".into())],
+                kind,
+                async { Ok(snapshot) },
+                |allowed| async move { allowed.len() },
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent, Some(1));
+        }
+    }
+}
+
 type TestSend = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
 
 #[tokio::test(start_paused = true)]
@@ -1644,4 +1707,35 @@ fn single_reader_directory_keeps_direct_counts_separate_from_gateway_fallbacks()
             assert_eq!(values, vec![serde_json::json!(12), serde_json::Value::Null]);
         }
     }
+}
+
+#[test]
+fn a_trigger_waiting_push_shares_one_tag_per_trigger_without_actions() {
+    use crate::scheduler::notifications::PushGroup;
+    let group = |trigger_id: &str| PushGroup::TriggerWaiting {
+        trigger_id: trigger_id.into(),
+    };
+    let push = |group: &PushGroup| {
+        build_push_payload_fitted(
+            None,
+            "Report trigger is waiting for you",
+            "2 runs are paused.",
+            Some(uuid::Uuid::new_v4()),
+            None,
+            None,
+            None,
+            &Tap::Modal,
+            None,
+            None,
+            Some(group),
+        )
+    };
+    let first = push(&group("report"));
+    let second = push(&group("report"));
+    assert_eq!(first["notification"]["tag"], second["notification"]["tag"]);
+    assert_ne!(
+        first["notification"]["tag"],
+        push(&group("digest"))["notification"]["tag"]
+    );
+    assert!(first["notification"].get("actions").is_none());
 }

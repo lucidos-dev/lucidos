@@ -1,5 +1,5 @@
 import { loadSpendCapHolds } from './spendCapHolds';
-import { removeWindowItem } from '../../utils/windowStorage';
+import { OPEN_APP_KEY, removeWindowItem } from '../../utils/windowStorage';
 import { refreshReusableWidgets } from './widgets';
 import { onDashboardEvent, refreshDashboardsNaming } from './dashboards';
 import type { Dashboard } from '../../generated/thread-event-wire';
@@ -14,7 +14,7 @@ import { loadChatModels } from './models';
 import { loadTriggers, loadHistoricalTriggers } from './triggers';
 import { loadThreadQueue } from './threadQueue';
 import { loadTriggerGroups } from './triggerGroups';
-import { loadArtifacts, refreshArtifacts, invalidateFilePreview } from './artifacts';
+import { refreshArtifacts, invalidateFilePreview } from './artifacts';
 import { refreshThemesIfLoaded } from './themes';
 import { isActiveThemePath, refreshActiveTheme } from './preferences';
 import { refreshWorkspaceFontsIfLoaded } from './workspaceFonts';
@@ -195,9 +195,6 @@ export function processSSEForReferences(type: string, data: Record<string, unkno
       break;
     }
     case 'ArtifactImported':
-      invalidateArtifactPreview(data);
-      void loadArtifacts();
-      break;
     case 'ArtifactCreated':
     case 'ArtifactUpdated':
     case 'ArtifactDeleted':
@@ -366,7 +363,8 @@ export function processSSEForReferences(type: string, data: Record<string, unkno
     case 'DevicePushChanged':
     case 'DeviceDeleted':
     case 'DeviceHandedOver':
-      if (devices.value.status === 'loaded') void loadDevices();
+    case 'DeviceAccessChanged':
+      if (devices.value.status !== 'not-loaded') void loadDevices();
       break;
     case 'PinnedAppPinned':
     case 'PinnedAppUnpinned':
@@ -431,7 +429,7 @@ function closeOverlayIfStale(entity: string, id: string): void {
     case 'app':
       if (overlay.type === 'app-ui' && overlay.app.id === id) {
         panelOverlay.value = null;
-        removeWindowItem('app-window-open');
+        removeWindowItem(OPEN_APP_KEY);
       }
       break;
     case 'trigger':

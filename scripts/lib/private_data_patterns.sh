@@ -187,7 +187,8 @@ PRIVATE_DATA_HOMEPATH_ROOT_RE='/(Users|home)/'
 # below — `@` and `&` count as boundaries here even though a name may contain
 # them, because in practice they delimit (`user@host:/home/…`). Erring wide
 # over-matches, which the allow filter then narrows; erring narrow would MISS.
-PRIVATE_DATA_HOMEPATH_BOUNDARY_RE='(^|[^A-Za-z0-9._-])'
+PRIVATE_DATA_HOMEPATH_BOUNDARY_CHAR_RE='[^A-Za-z0-9._-]'
+PRIVATE_DATA_HOMEPATH_BOUNDARY_RE="(^|${PRIVATE_DATA_HOMEPATH_BOUNDARY_CHAR_RE})"
 # The character set a home-dir NAME is made of. Used POSITIVELY by the match
 # regex and NEGATED by the allow-list's trailing boundary, from this one
 # definition — an approved placeholder has to be the WHOLE name, never a prefix
@@ -212,7 +213,8 @@ PRIVATE_DATA_HOMEPATH_NAME_CHARS='A-Za-z0-9._@&-'
 # a registrable domain is an address someone can own. One list, interpolated
 # into an allow-regex covering both roots, because a per-root copy would drift.
 PRIVATE_DATA_HOMEPATH_PLACEHOLDER_RE='me|alex|x|u|k|dev|user|Anne|someone|a&b|a&amp|me\.x@example\.com|\.\.\.'
-PRIVATE_DATA_HOMEPATH_RE="${PRIVATE_DATA_HOMEPATH_BOUNDARY_RE}${PRIVATE_DATA_HOMEPATH_ROOT_RE}[${PRIVATE_DATA_HOMEPATH_NAME_CHARS}]+"
+PRIVATE_DATA_HOMEPATH_NAME_RE="${PRIVATE_DATA_HOMEPATH_ROOT_RE}[${PRIVATE_DATA_HOMEPATH_NAME_CHARS}]+"
+PRIVATE_DATA_HOMEPATH_RE="${PRIVATE_DATA_HOMEPATH_BOUNDARY_RE}${PRIVATE_DATA_HOMEPATH_NAME_RE}"
 PRIVATE_DATA_HOMEPATH_ALLOW_RE="${PRIVATE_DATA_HOMEPATH_BOUNDARY_RE}${PRIVATE_DATA_HOMEPATH_ROOT_RE}(${PRIVATE_DATA_HOMEPATH_PLACEHOLDER_RE})([^${PRIVATE_DATA_HOMEPATH_NAME_CHARS}]|\$)"
 
 # --- Self-exclude: the files that DEFINE the patterns legitimately contain
@@ -314,77 +316,38 @@ _private_data_git_grep() {
   rm -f "$errfile"
 }
 
-# _private_data_homepath_allow_filter <hits>
-# Given the raw home-path hit lines, print the ones that still carry at least
-# one home path which is NOT an approved generic placeholder. Line format is
-# passed through untouched — the release guard prints these verbatim and
-# `release_tree.sh` reads them as the hit list.
-#
-# PER OCCURRENCE, never per line. A line-wise `grep -vE "$ALLOW"` drops the
-# WHOLE line, so a line carrying an approved placeholder NEXT TO a real home
-# path — `/Users/me/ws vs the real /Users/<name>/ws`, the shape doc comments
-# and fixtures produce constantly — was discarded entirely and the real leak
-# shipped. Splitting the line into its individual matches first is what makes
-# the placeholder unable to vouch for anything but itself.
-#
-# The two regexes line up on their own: an occurrence extracted by `grep -oE`
-# carries exactly ONE leading boundary character (or none at line start), which
-# is what the allow regex's identical leading boundary expects, and the greedy
-# name-character run means the occurrence ENDS at the name, where the allow
-# regex's trailing `([^name]|$)` finds end-of-string. Both greps are case-EXACT,
-# matching the `exact` mode of the pass that produced these hits.
-#
-# Fail-closed like everything else here: a grep that ERRORS aborts the whole
-# filter (a short hit list would read as a cleaner tree than was scanned), and a
-# hit line that yields no occurrence at all — which cannot happen for a line
-# `git grep` just matched — is REPORTED rather than dropped, since nothing
-# proved it clean.
+# Keep the original line unless every occurrence is an approved placeholder.
 _private_data_homepath_allow_filter() {
   local hits="$1"
   [ -n "$hits" ] || return 0
-  local line occurrences rc
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    # `if`, not a bare assignment — same reason as in _private_data_git_grep:
-    # under the release scripts' `set -Eeuo pipefail` + exiting ERR trap, a
-    # non-zero anywhere else here kills this command substitution outright.
-    if occurrences="$(printf '%s\n' "$line" | grep -oE -e "$PRIVATE_DATA_HOMEPATH_RE")"; then
-      rc=0
-    else
-      rc=$?
-    fi
-    case "$rc" in
-      0) ;;
-      1) printf '%s\n' "$line"; continue ;; # unprovable ⇒ report it
-      *)
-        echo "private_data_grep_tree: home-path re-scan failed (status $rc) on hit:" >&2
-        echo "  $line" >&2
-        return 1
-        ;;
-    esac
-    # `-v` to /dev/null, NOT `-q`: rc 0 = some occurrence is NOT an approved
-    # placeholder (a real home dir, keep the line), rc 1 = every one of them is
-    # (drop it). `-q` would exit at the FIRST such occurrence, closing the pipe
-    # while `printf` is still writing — and on a line with more occurrences than
-    # the pipe buffer holds, printf then dies of SIGPIPE and `pipefail` (the
-    # release scripts' shell) reports 141, which the status check below would
-    # read as a failed scan and abort the release. Reading to EOF costs nothing
-    # and cannot race.
-    if printf '%s\n' "$occurrences" | grep -vE -e "$PRIVATE_DATA_HOMEPATH_ALLOW_RE" >/dev/null; then
-      rc=0
-    else
-      rc=$?
-    fi
-    case "$rc" in
-      0) printf '%s\n' "$line" ;;
-      1) ;;
-      *)
-        echo "private_data_grep_tree: home-path allow test failed (status $rc) on hit:" >&2
-        echo "  $line" >&2
-        return 1
-        ;;
-    esac
-  done <<EOF
+
+  # ENVIRON preserves the literal backslashes in the allow expression.
+  PRIVATE_DATA_HOMEPATH_RE="$PRIVATE_DATA_HOMEPATH_RE" \
+  PRIVATE_DATA_HOMEPATH_NEXT_RE="${PRIVATE_DATA_HOMEPATH_BOUNDARY_CHAR_RE}${PRIVATE_DATA_HOMEPATH_NAME_RE}" \
+  PRIVATE_DATA_HOMEPATH_ALLOW_RE="$PRIVATE_DATA_HOMEPATH_ALLOW_RE" \
+  awk '
+    BEGIN {
+      first = ENVIRON["PRIVATE_DATA_HOMEPATH_RE"]
+      subsequent = ENVIRON["PRIVATE_DATA_HOMEPATH_NEXT_RE"]
+      allow = ENVIRON["PRIVATE_DATA_HOMEPATH_ALLOW_RE"]
+    }
+    length($0) {
+      remaining = $0
+      if (!match(remaining, first)) {
+        print
+        next
+      }
+      do {
+        if (RLENGTH <= 0) exit 1
+        if (substr(remaining, RSTART, RLENGTH) !~ allow) {
+          print
+          break
+        }
+        remaining = substr(remaining, RSTART + RLENGTH)
+        # Only the original line can match at start-of-line.
+      } while (match(remaining, subsequent))
+    }
+  ' <<EOF
 $hits
 EOF
 }

@@ -98,6 +98,7 @@ async fn emit_permission_request(bus: &EventBus, thread_id: Uuid) {
             summary: "rm -rf build".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: codex_meta(),
     })

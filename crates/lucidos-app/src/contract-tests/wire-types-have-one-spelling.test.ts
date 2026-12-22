@@ -1,18 +1,26 @@
 
 import { describe, it, expect } from 'vitest';
 // @ts-expect-error: Node APIs available at runtime via Vitest, no @types/node in project
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 // @ts-expect-error: same
 import { join, relative } from 'node:path';
 // @ts-expect-error: same
 import { fileURLToPath } from 'node:url';
 
 const SRC = join(fileURLToPath(new URL('.', import.meta.url)), '..');
-const GENERATED = join(SRC, 'generated', 'thread-event-wire.ts');
+const GENERATED_DIR = join(SRC, 'generated');
+const THREAD_EVENT_WIRE = join(GENERATED_DIR, 'thread-event-wire.ts');
+const REST_DIR = join(GENERATED_DIR, 'rest');
+const CONTROL_WIRE = join(GENERATED_DIR, 'control.ts');
 const SELF = fileURLToPath(import.meta.url);
 
+function isInside(dir: string, file: string): boolean {
+  const rel = relative(dir, file);
+  return rel !== '' && !rel.startsWith('..');
+}
+
 function scanned(file: string): boolean {
-  return file !== GENERATED && file !== SELF;
+  return !isInside(GENERATED_DIR, file) && file !== SELF;
 }
 
 function sourceFiles(dir: string): string[] {
@@ -23,11 +31,28 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
+function wireFiles(): string[] {
+  const files: string[] = [THREAD_EVENT_WIRE];
+  if (existsSync(REST_DIR) && statSync(REST_DIR).isDirectory()) {
+    files.push(...sourceFiles(REST_DIR));
+  }
+  if (existsSync(CONTROL_WIRE) && statSync(CONTROL_WIRE).isFile()) {
+    files.push(CONTROL_WIRE);
+  }
+  return files;
+}
+
 const SCANNED = sourceFiles(SRC).filter(scanned);
 
 function generatedTypeNames(): string[] {
-  const src = readFileSync(GENERATED, 'utf8');
-  return [...src.matchAll(/^export (?:type|interface) (\w+)[\s={]/gm)].map((m) => m[1]);
+  const names = new Set<string>();
+  for (const file of wireFiles()) {
+    const src = readFileSync(file, 'utf8');
+    for (const m of src.matchAll(/^export (?:type|interface) (\w+)[\s={]/gm)) {
+      names.add(m[1]);
+    }
+  }
+  return [...names];
 }
 
 describe('the wire payload types have exactly one spelling', () => {
@@ -45,7 +70,7 @@ describe('the wire payload types have exactly one spelling', () => {
     expect(
       offenders,
       'These types are generated from Rust. Re-export them from ' +
-        "'generated/thread-event-wire' instead of declaring a second copy: " +
+        "'generated/' instead of declaring a second copy: " +
         offenders.join('; '),
     ).toEqual([]);
   });

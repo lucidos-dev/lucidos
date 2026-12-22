@@ -232,6 +232,7 @@ pub fn classify_event(event_type: &str) -> Option<EventClass> {
         | "PermissionRevoked"
         | "PermissionRequestPrepared"
         | "QuestionCardPrepared"
+        | "CommandJudgeRechecked"
         | "BatchItemRan" => EventClass::Metadata,
         "ThreadReadRequested" | "ThreadReadNotRequested" | "ThreadReplySeen" => {
             EventClass::Metadata
@@ -350,6 +351,8 @@ pub fn classify_event(event_type: &str) -> Option<EventClass> {
         | "ChangeBroughtBack"
         | "ChangeWithdrawn"
         | "ProposalWithheld"
+        | "IntegrationCheckStarted"
+        | "IntegrationReadyRecorded"
         | "ChangeQueued"
         | "ChangeHandoffStarted"
         | "ChangeUnqueued"
@@ -456,6 +459,7 @@ pub fn all_persisted_event_types() -> Vec<&'static str> {
         "PermissionRevoked",
         "PermissionRequestPrepared",
         "QuestionCardPrepared",
+        "CommandJudgeRechecked",
         "BatchItemRan",
         "ThreadStarted",
         "ThreadDiscarded",
@@ -474,6 +478,8 @@ pub fn all_persisted_event_types() -> Vec<&'static str> {
         "ChangeBroughtBack",
         "ChangeWithdrawn",
         "ProposalWithheld",
+        "IntegrationCheckStarted",
+        "IntegrationReadyRecorded",
         "ChangeQueued",
         "ChangeHandoffStarted",
         "ChangeUnqueued",
@@ -704,6 +710,10 @@ pub fn resolve_transition(
             ThreadType::CodingAgent => to_inbox,
             ThreadType::Chat => violation("ChangeWithdrawn is coding-agent-only"),
         },
+        "IntegrationCheckStarted" | "IntegrationReadyRecorded" => match thread_type {
+            ThreadType::CodingAgent => no_change,
+            ThreadType::Chat => violation("integration checks are coding-agent-only"),
+        },
         "ProposalWithheld" => match thread_type {
             ThreadType::CodingAgent => no_change,
             ThreadType::Chat => violation("ProposalWithheld is coding-agent-only"),
@@ -794,6 +804,7 @@ pub fn resolve_transition(
         | "PermissionRevoked"
         | "PermissionRequestPrepared"
         | "QuestionCardPrepared"
+        | "CommandJudgeRechecked"
         | "BatchItemRan"
         | "TriggerStarted"
         | "TriggerCompleted"

@@ -24,6 +24,9 @@
     "jsxImportSource": "preact",
     "paths": {
       "@lucidos/motion": ["./src/motion.ts"],
+      "@lucidos/disclosure-motion": ["./src/disclosureMotion.ts"],
+      "@lucidos/disclosure-roll": ["./src/disclosureRoll.ts"],
+      "@lucidos/dropdown-core": ["./src/DropdownCore.tsx"],
       "@lucidos/appearance": [
         "./src/appearance.ts"
       ],

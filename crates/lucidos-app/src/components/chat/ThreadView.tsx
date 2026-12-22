@@ -13,7 +13,7 @@ import { onClassifiedScroll } from './classifiedScroll';
 import type { ScrollClass } from './scrollState';
 import { StoppedChildNotice } from './StoppedChildNotice';
 import { ContinuedFromNotice, ContinuedInNotice } from './SuccessorNotice';
-import { currentCacheCards } from '../../store/actions/preferences';
+import { currentCacheCards, preferencesSettled } from '../../store/actions/preferences';
 import { CacheWarmLine, cacheWarmLineEligible } from './CacheKeepAlive';
 import { sideQuestionsFor } from '../../store/sideQuestions';
 import { threadVisualStatus } from '../shared/threadVisualStatus';
@@ -736,6 +736,7 @@ export function ThreadView() {
         savedScrollKey,
         {
             paused: !eventsLoaded,
+            placementHeld: !preferencesSettled.value,
             resetOnEmpty: true,
             followsLiveEdge: true,
             anchorsToContent: true,

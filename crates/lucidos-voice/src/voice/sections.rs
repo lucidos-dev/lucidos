@@ -27,7 +27,14 @@ use crate::scheduler::NotificationStore;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-pub type SectionFuture<'a> = Pin<Box<dyn Future<Output = Result<String, BoxError>> + Send + 'a>>;
+#[derive(Default)]
+pub struct ResidentContent {
+    pub body: String,
+    pub transcription_prompt: Option<String>,
+}
+
+pub type SectionFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ResidentContent, BoxError>> + Send + 'a>>;
 
 /// INVARIANT: One named piece of what a voice session opens knowing.
 pub struct ResidentSection {
@@ -95,7 +102,12 @@ pub const SECTIONS: &[ResidentSection] = &[
 ];
 
 fn who_and_where(engine: &LucidosEngine, _thread_id: uuid::Uuid) -> SectionFuture<'_> {
-    Box::pin(async move { workspace_clock(engine.pool(), &engine.workspace_name()).await })
+    Box::pin(async move {
+        Ok(ResidentContent {
+            body: workspace_clock(engine.pool(), &engine.workspace_name()).await?,
+            ..Default::default()
+        })
+    })
 }
 
 async fn workspace_clock(pool: &sqlx::PgPool, workspace: &str) -> Result<String, BoxError> {
@@ -151,18 +163,73 @@ fn this_thread(engine: &LucidosEngine, thread_id: uuid::Uuid) -> SectionFuture<'
             out.push_str(&format!("Title: {}\n\n", title));
         }
 
-        let events = events?;
+        let mut events = events?;
+        let window_size = events.len();
+        exclude_withdrawn_messages(&mut events);
         let messages = store.build_messages_now(&events).await;
         let record = record_of(&events, &messages);
         let lines = recent_lines(&record);
-        let dropped = earlier_turns_were_dropped(events.len(), record.len(), lines.len());
+        let dropped = earlier_turns_were_dropped(window_size, record.len(), lines.len());
         out.push_str(&fenced_record(&lines, dropped));
 
         for decision in &open? {
             out.push_str(&open_decision_block(decision));
         }
-        Ok(out)
+        Ok(ResidentContent {
+            body: out,
+            transcription_prompt: transcription_prompt(&events),
+        })
     })
+}
+
+fn exclude_withdrawn_messages(events: &mut Vec<EventRow>) {
+    let removed: HashSet<_> = events
+        .iter()
+        .filter(|event| event.event_type == "QueuedMessageRemoved")
+        .filter_map(|event| {
+            event.payload["removed_message_id"]
+                .as_str()?
+                .parse::<uuid::Uuid>()
+                .ok()
+        })
+        .collect();
+    events.retain(|event| !removed.contains(&event.id));
+}
+
+const PROMPT_CHARS: usize = 400;
+
+fn transcription_prompt(events: &[EventRow]) -> Option<String> {
+    use crate::engine::thread_events::MessageOrigin;
+
+    let lines = events
+        .iter()
+        .rev()
+        .filter_map(|event| {
+            let payload = &event.payload;
+            match event.event_type.as_str() {
+                "SpokenMessageReceived" => {}
+                "MessageReceived" if payload["mode"] == "human" => {
+                    match serde_json::from_value::<MessageOrigin>(payload.get("origin")?.clone())
+                        .ok()?
+                    {
+                        MessageOrigin::Device { .. } | MessageOrigin::SavedDraft { .. } => {}
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+            let text = payload.get("text")?.as_str()?.trim();
+            (!text.is_empty()).then_some(text)
+        })
+        .take(4);
+    let mut chars = lines
+        .flat_map(|line| line.chars().rev().chain(std::iter::once('\n')))
+        .take(PROMPT_CHARS)
+        .collect::<Vec<_>>();
+    if chars.last() == Some(&'\n') {
+        chars.pop();
+    }
+    (!chars.is_empty()).then(|| chars.into_iter().rev().collect())
 }
 
 /// INVARIANT: Whether the block is showing less than the whole conversation.
@@ -401,7 +468,7 @@ fn open_decision_block(decision: &OpenDecision) -> String {
 
 fn workspace_shape(engine: &LucidosEngine, thread_id: uuid::Uuid) -> SectionFuture<'_> {
     Box::pin(async move {
-        let apps = app_names(engine.app_manager());
+        let apps = app_names(&engine.app_manager).await;
 
         let mut triggers: Vec<String> = {
             let registry = engine
@@ -438,7 +505,10 @@ fn workspace_shape(engine: &LucidosEngine, thread_id: uuid::Uuid) -> SectionFutu
         let unread = unread
             .map(|rows| rows.into_iter().map(|n| n.title).collect())
             .map_err(Into::into);
-        Ok(shape_lines(apps, &triggers, unread, running, waiting))
+        Ok(ResidentContent {
+            body: shape_lines(apps, &triggers, unread, running, waiting),
+            ..Default::default()
+        })
     })
 }
 
@@ -519,9 +589,12 @@ async fn running_thread_names(
         .collect())
 }
 
-fn app_names(app_manager: &crate::core::AppManager) -> Result<Vec<String>, BoxError> {
+async fn app_names(
+    app_manager: &std::sync::Arc<crate::core::AppManager>,
+) -> Result<Vec<String>, BoxError> {
     let mut names: Vec<String> = app_manager
-        .list_apps()?
+        .list_apps_async()
+        .await?
         .into_iter()
         .map(|a| a.name)
         .collect();
@@ -551,14 +624,53 @@ mod tests {
     use crate::engine::thread_events::QuestionOption;
     use crate::test_support::{setup_test_db, teardown_test_db};
 
+    #[test]
+    fn transcription_uses_only_recent_caller_words() {
+        use crate::engine::thread_events::MessageOrigin;
+        use serde_json::json;
+        let typed = |text: &str| {
+            EventRow::new(
+                "MessageReceived",
+                json!({
+                    "text": text, "mode": "human", "origin": MessageOrigin::Device { device_id: "phone".into() }
+                }),
+            )
+        };
+        let events = [
+            typed("Hei"),
+            EventRow::new("SpokenReplyGenerated", json!({"text": "assistant"})),
+            EventRow::new("ToolResult", json!({"text": "tool"})),
+            EventRow::new("MessageReceived", json!({"mode": "agent", "text": "agent"})),
+            EventRow::new("SpokenMessageReceived", json!({"text": " Hva skjer? "})),
+        ];
+        assert_eq!(
+            transcription_prompt(&events).as_deref(),
+            Some("Hei\nHva skjer?")
+        );
+        assert_eq!(transcription_prompt(&events[1..4]), None);
+        let withdrawn = typed("Removed from queue");
+        let removal = EventRow::new(
+            "QueuedMessageRemoved",
+            json!({"removed_message_id": withdrawn.id}),
+        );
+        let mut history = vec![typed("Kept"), withdrawn, removal];
+        exclude_withdrawn_messages(&mut history);
+        assert_eq!(transcription_prompt(&history).as_deref(), Some("Kept"));
+        let long = "ø".repeat(PROMPT_CHARS);
+        assert_eq!(
+            transcription_prompt(&[typed("older"), typed(&long)]),
+            Some(long)
+        );
+    }
+
     #[tokio::test]
     async fn the_apps_line_names_no_widget() {
         let bus = crate::test_support::offline_event_bus();
         let tmp = tempfile::tempdir().unwrap();
-        let manager = crate::core::AppManager::new(tmp.path()).unwrap();
+        let manager = std::sync::Arc::new(crate::core::AppManager::new(tmp.path()).unwrap());
         crate::core::apps::tests::app_and_widget(&manager, &bus).await;
         assert_eq!(
-            app_names(&manager).unwrap(),
+            app_names(&manager).await.unwrap(),
             vec!["Habit Tracker".to_string()]
         );
     }
@@ -575,17 +687,14 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    #[test]
-    fn unreadable_apps_do_not_look_empty() {
+    #[tokio::test]
+    async fn unreadable_apps_do_not_look_empty() {
         let tmp = tempfile::tempdir().unwrap();
-        let manager = crate::core::AppManager::new(tmp.path()).unwrap();
+        let manager = std::sync::Arc::new(crate::core::AppManager::new(tmp.path()).unwrap());
         let apps = tmp.path().join("data/apps");
-        std::fs::create_dir_all(apps.parent().unwrap()).unwrap();
-        if apps.exists() {
-            std::fs::remove_dir(&apps).unwrap();
-        }
+        std::fs::remove_dir(&apps).unwrap();
         std::fs::write(apps, "").unwrap();
-        assert!(app_names(&manager).is_err());
+        assert!(app_names(&manager).await.is_err());
     }
 
     #[test]

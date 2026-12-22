@@ -4,7 +4,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::event_bus::{BusEvent, EventBus};
-use super::handoff_history::{calls_per_unit, fresh_tokens_median, thread_repo_sql, HistoryKey};
+use super::handoff_history::{
+    advisory_calls_per_unit, advisory_fresh_tokens_median, thread_repo_sql, HistoryKey,
+};
 use super::switch_estimate::{cache_remaining, CacheRemaining};
 use super::thread_events::{EventMeta, MessageOrigin, ThreadEvent};
 use crate::engine::handoff_state::ThreadContext;
@@ -289,10 +291,17 @@ async fn verdict_from(
             FloorRungs::default()
         },
     };
-    let Some(inputs) = estimate_inputs(pool, thread_id, run.name.as_str(), readings).await? else {
+    let Some(readings) = PricedReadings::new(
+        readings.context_tokens,
+        readings.model.as_deref(),
+        readings.reasoning_effort.as_deref(),
+    ) else {
         return Ok(unknown);
     };
-    let warmth = cache_warmth(pool, thread_id).await?;
+    let (inputs, warmth) = tokio::try_join!(
+        estimate_inputs(pool, thread_id, run.name.as_str(), readings),
+        cache_warmth(pool, thread_id),
+    )?;
     let mut estimate = inputs.estimate(run.units_left(), warmth);
     estimate.pays &= eligible;
     Ok(HandoffVerdict {
@@ -322,36 +331,52 @@ impl EstimateInputs {
     }
 }
 
+struct PricedReadings<'a> {
+    context_tokens: u64,
+    model: &'a str,
+    reasoning_effort: Option<&'a str>,
+    price: ModelPrice,
+}
+
+impl<'a> PricedReadings<'a> {
+    fn new(
+        context_tokens: Option<u64>,
+        model: Option<&'a str>,
+        reasoning_effort: Option<&'a str>,
+    ) -> Option<Self> {
+        let model = model?;
+        Some(Self {
+            context_tokens: context_tokens?,
+            model,
+            reasoning_effort,
+            price: price_of(model)?,
+        })
+    }
+}
+
 async fn estimate_inputs(
     pool: &PgPool,
     thread_id: Uuid,
     checkpoint: &str,
-    readings: &Readings,
-) -> Result<Option<EstimateInputs>, sqlx::Error> {
-    let (Some(context_tokens), Some(model)) = (readings.context_tokens, &readings.model) else {
-        return Ok(None);
+    readings: PricedReadings<'_>,
+) -> Result<EstimateInputs, sqlx::Error> {
+    let calls_per_unit = async {
+        let key = HistoryKey {
+            repo: thread_repo(pool, thread_id).await?,
+            name: checkpoint.to_string(),
+            model: readings.model.to_string(),
+            reasoning_effort: readings.reasoning_effort.map(str::to_string),
+        };
+        advisory_calls_per_unit(pool, key, readings.context_tokens).await
     };
-    let Some(price) = price_of(model) else {
-        return Ok(None);
-    };
-    let key = HistoryKey {
-        repo: thread_repo(pool, thread_id).await?,
-        name: checkpoint.to_string(),
-        model: model.clone(),
-        reasoning_effort: readings.reasoning_effort.clone(),
-    };
-    let calls_per_unit = calls_per_unit(pool, &key, context_tokens)
-        .await?
-        .unwrap_or(CALLS_PER_UNIT_FALLBACK);
-    let fresh_tokens = fresh_tokens_median(pool)
-        .await?
-        .unwrap_or(FRESH_TOKENS_FALLBACK);
-    Ok(Some(EstimateInputs {
-        context_tokens,
-        price,
-        calls_per_unit,
-        fresh_tokens,
-    }))
+    let (calls_per_unit, fresh_tokens) =
+        tokio::try_join!(calls_per_unit, advisory_fresh_tokens_median(pool))?;
+    Ok(EstimateInputs {
+        context_tokens: readings.context_tokens,
+        price: readings.price,
+        calls_per_unit: calls_per_unit.unwrap_or(CALLS_PER_UNIT_FALLBACK),
+        fresh_tokens: fresh_tokens.unwrap_or(FRESH_TOKENS_FALLBACK),
+    })
 }
 
 #[doc(hidden)]
@@ -373,30 +398,39 @@ pub async fn card_verdict(
     pool: &PgPool,
     thread_id: Uuid,
     context: &ThreadContext,
+    reasoning_effort: Option<&str>,
 ) -> Result<Option<CardVerdict>, sqlx::Error> {
-    let readings = Readings {
-        context_tokens: context.input_tokens,
-        model: thread_model(pool, thread_id).await?,
-        reasoning_effort: thread_effort_in_force(pool, thread_id).await?,
-    };
-    let Some(inputs) = estimate_inputs(pool, thread_id, CARD_CHECKPOINT, &readings).await? else {
+    let Some(context_tokens) = context.input_tokens else {
         return Ok(None);
     };
-    let held = offer_held_back(
-        crate::engine::handoff_state::latest_offer_decline(pool, thread_id).await?,
-        inputs.context_tokens,
-    );
-    let eligible = context.can_hand_off && !held && !holds_open_change(pool, thread_id).await?;
+    let model = thread_model(pool, thread_id).await?;
+    let Some(readings) =
+        PricedReadings::new(Some(context_tokens), model.as_deref(), reasoning_effort)
+    else {
+        return Ok(None);
+    };
+    let eligible = async {
+        let declined = crate::engine::handoff_state::latest_offer_decline(pool, thread_id).await?;
+        Ok(context.can_hand_off
+            && !offer_held_back(declined, context_tokens)
+            && !holds_open_change(pool, thread_id).await?)
+    };
+    let cache_state = async {
+        Ok(match cache_remaining(pool, thread_id).await? {
+            CacheRemaining::Unknown => (CacheWarmth::Unknown, None),
+            CacheRemaining::Cold => (CacheWarmth::Cold, None),
+            CacheRemaining::Warm(secs) => (
+                CacheWarmth::Cold,
+                Some(Utc::now() + chrono::Duration::seconds(secs)),
+            ),
+        })
+    };
+    let (inputs, eligible, (after_warm, cold_at)) = tokio::try_join!(
+        estimate_inputs(pool, thread_id, CARD_CHECKPOINT, readings),
+        eligible,
+        cache_state,
+    )?;
     let shows = |warmth| eligible && inputs.estimate(1, warmth).pays;
-    let remaining = cache_remaining(pool, thread_id).await?;
-    let after_warm = match remaining {
-        CacheRemaining::Unknown => CacheWarmth::Unknown,
-        CacheRemaining::Warm(_) | CacheRemaining::Cold => CacheWarmth::Cold,
-    };
-    let cold_at = match remaining {
-        CacheRemaining::Warm(secs) => Some(Utc::now() + chrono::Duration::seconds(secs)),
-        CacheRemaining::Cold | CacheRemaining::Unknown => None,
-    };
     Ok(Some(CardVerdict {
         warm: shows(CacheWarmth::Warm),
         cold: shows(after_warm),

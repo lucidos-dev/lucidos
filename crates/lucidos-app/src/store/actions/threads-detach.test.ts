@@ -66,6 +66,14 @@ describe('canMoveToTopLevel', () => {
     expect(canMoveToTopLevel('parent')).toBe(false);
     expect(canMoveToTopLevel('missing')).toBe(false);
   });
+
+  it('never offers or opens the move for an integrated sub-thread', async () => {
+    threadMap.value.get('child')!.meta.codingAgentIntegrated = true;
+    expect(canMoveToTopLevel('child')).toBe(false);
+    await handleDetachThread('child');
+    expect(confirmState.value.visible).toBe(false);
+    expect(detachThread).not.toHaveBeenCalled();
+  });
 });
 
 describe('handleDetachThread', () => {

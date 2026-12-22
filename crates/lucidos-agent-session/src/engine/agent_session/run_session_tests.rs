@@ -551,6 +551,7 @@ async fn a_report_filed_mid_turn_reaches_the_kept_alive_follow_up_once() {
     let spawn = emit(message_received("spawn the venue check")).await;
     emit(read(spawn)).await;
     emit(ThreadEvent::ChildReportFiled {
+        never_started: false,
         child_thread_id: Uuid::new_v4(),
         child_thread_title: Some("Check the venue".into()),
         status: ChildCompletionStatus::Success,
@@ -677,6 +678,7 @@ async fn an_image_only_follow_up_still_carries_the_note() {
 
     start_cc_session(&bus, thread_id, branch, None).await;
     emit(ThreadEvent::ChildReportFiled {
+        never_started: false,
         child_thread_id: Uuid::new_v4(),
         child_thread_title: Some("Check the venue".into()),
         status: ChildCompletionStatus::Success,
@@ -779,6 +781,7 @@ async fn thread_with_context_to_prepend(
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::ChildReportFiled {
+            never_started: false,
             child_thread_id: uuid::Uuid::new_v4(),
             child_thread_title: Some("Check the venue".into()),
             status: ChildCompletionStatus::Success,
@@ -1762,6 +1765,31 @@ mod run_loop_rule_tests {
             arm,
             ".lock().await .get(&thread_id) .is_some_and(|s| s.unforwarded_inputs.contains(&withdraw.input_event_id));"
         ));
+    }
+
+    #[test]
+    fn a_withdrawn_unforwarded_input_is_dropped_before_forwarding() {
+        let arm = slice(
+            "Some(mut user_input) = msg_rx.recv()",
+            "Some(withdraw) = withdraw_rx.recv()",
+        );
+        let check = arm
+            .find("withdrawn_before_forward")
+            .expect("the atomic commit-point check");
+        let prompt = arm.find("emit_follow_up_prompt(").expect("the audit event");
+        let send = arm.find("agent_input_tx.send(").expect("the forward");
+        assert!(check < prompt && prompt < send);
+    }
+
+    #[test]
+    fn fresh_session_history_excludes_removed_and_unforwarded_inputs() {
+        let block = slice(
+            "let thread_messages = self.event_store.get_thread_messages(",
+            "session_context.push(&thread_history_block(",
+        );
+        assert!(block.contains("QueuedMessageRemoved"));
+        assert!(block.contains("unforwarded_inputs"));
+        assert!(block.contains("unforwarded_withdraws"));
     }
 
     #[test]

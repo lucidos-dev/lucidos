@@ -11,11 +11,26 @@
  * stream down for every other document of the workspace.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { signal } from '@preact/signals-core';
+import { effect, signal } from '@preact/signals-core';
 import type { StreamDrop, StreamHealth } from '@lucidos/event-stream';
 import { gapClearedProgress, gapRefreshedVersion } from '../eventGap';
 import { engineVersionStatusVersion } from '../engineVersionStatus';
+import type { BootstrapRequestOptions, BootstrapSliceTable } from '../bootstrapRequester';
+import { joinSliceLoadsDuring, startSliceLoad } from '../bootstrapSliceLoads';
+import type { BootstrapRead } from '../../api/client/bootstrap';
+
+const bootstrap = vi.hoisted(() => ({
+  requestBootstrap: vi.fn((options?: BootstrapRequestOptions) => {
+    const snapshot = Promise.resolve();
+    if (options?.gapRepair) joinSliceLoadsDuring(snapshot, options.gapRepair);
+    return snapshot;
+  }),
+  holdGlobalFrame: vi.fn((apply: () => void) => apply()),
+  reportBootstrapError: vi.fn(),
+}));
+vi.mock('../bootstrap', () => bootstrap);
 import type { RestoreAdmissionPhase } from '../../utils/restoreAdmission';
+import type { Loadable } from '../types';
 
 const postClientLog = vi.fn();
 vi.mock('../../utils/clientLog', () => ({ postClientLog }));
@@ -24,7 +39,11 @@ const ERROR: StreamDrop = { reason: 'error' };
 let restoreRuntimeActive = false;
 let clearPhaseOnRestoreBegin = false;
 let restoreEpoch = 0;
-const acceptRestoreHello = vi.fn(async (_epoch: number, _generation: string | null) => true);
+let admittedEpoch = 0;
+const acceptRestoreHello = vi.fn(async (_epoch: number, _generation: string | null) => {
+  admittedEpoch++;
+  return true;
+});
 vi.mock('../restoreRuntime', () => ({
   hasRestoreRuntime: () => restoreRuntimeActive,
   beginRestoreConnection: () => {
@@ -39,12 +58,24 @@ let admissionPhase: RestoreAdmissionPhase = 'admitted';
 vi.mock('../../utils/restoreAdmission', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   restoreAdmissionPhase: () => admissionPhase,
+  restoreAdmissionEpoch: () => restoreRuntimeActive ? admittedEpoch : 0,
 }));
 afterEach(() => { admissionPhase = 'admitted'; });
 
 const refreshThreadEvents = vi.fn(async (_id: string) => {});
 const markLoadedThreadsStale = vi.fn();
-vi.mock('./thread-loading', () => ({ refreshThreadEvents, markLoadedThreadsStale }));
+const clearPrefetchedThreadEvents = vi.fn();
+const isThreadEventsLoading = vi.fn((_id: string) => false);
+const refreshThreadSummaryById = vi.fn(async (_id: string) => true);
+const threadNeedsFamilyRefresh = vi.fn((_id: string) => false);
+vi.mock('./thread-loading', () => ({
+  refreshThreadEvents,
+  markLoadedThreadsStale,
+  clearPrefetchedThreadEvents,
+  isThreadEventsLoading,
+  refreshThreadSummaryById,
+  threadNeedsFamilyRefresh,
+}));
 
 const refreshThreadList = vi.fn(async () => {});
 vi.mock('./thread-list-refresh', () => ({ refreshThreadList }));
@@ -104,7 +135,11 @@ const threadMap = signal(new Map<string, { meta: { id: string }; eventsLoaded: b
 const focusedThreadId = signal<string | null>(null);
 const recommendedCleanupProgress = gapClearedProgress<{ done: number; total: number }>();
 const diskUsageVersion = gapRefreshedVersion();
+const artifacts = signal<Loadable<string[]>>({ status: 'not-loaded' });
 vi.mock('../store', () => ({
+  artifacts,
+  expandedFolders: signal(new Set()),
+  engineRestarting: signal(false),
   threadMap,
   focusedThreadId,
   promptFootprintVersion: signal(0),
@@ -122,6 +157,7 @@ vi.mock('../store', () => ({
   diskUsageVersion,
   recoveryProgress: signal(null),
   panelOverlay: signal(null),
+  notificationDetailPending: signal(false),
   showConfirm: vi.fn(),
   showToast: vi.fn(),
   dismissToast: vi.fn(),
@@ -133,6 +169,7 @@ vi.mock('../../api/client', async () => ({
   API_BASE: '',
   API: '/api/v1',
   postMcpConsent: vi.fn(),
+  listArtifacts: (await vi.importActual<typeof import('../../api/client/apps')>('../../api/client/apps')).listArtifacts,
   isTransientFetchError: (await vi.importActual<typeof import('../../api/client/_core')>('../../api/client/_core')).isTransientFetchError,
 }));
 vi.mock('../thread-events', () => ({
@@ -276,21 +313,171 @@ describe('production restore generation admission', () => {
     vi.useRealTimers();
   });
 
-  it.each([
-    ['reconciles the gap after a provisional read', true, 1],
-    ['adds nothing to the first admission without one', false, 0],
-  ])('%s', async (_name, provisionalRead, reconciles) => {
+  it('reconciles only the provisionally-read focused thread on first admission and re-reads the snapshot', async () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
     disconnectThreadEvents();
     restoreRuntimeActive = true;
+    const targetId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    focusedThreadId.value = targetId;
+    threadMap.value = new Map([[targetId, { eventsLoaded: true } as never]]);
+    const beforeGap = gapRefreshedVersion().value;
+
     connectThreadEvents();
-    if (provisionalRead) noteProvisionalRead();
+    noteProvisionalRead();
     opened!.handlers.onOpen();
     opened!.handlers.onFrame(JSON.stringify({ type: 'StreamHello', data: { restore_generation: null } }));
     await vi.waitFor(() => expect(fanOutEventStreamStatus).toHaveBeenCalledWith('open'));
     await vi.runAllTimersAsync();
-    expect(refreshThreadList).toHaveBeenCalledTimes(reconciles);
+
+    expect(clearPrefetchedThreadEvents).toHaveBeenCalledTimes(1);
+    expect(markLoadedThreadsStale).toHaveBeenCalledTimes(1);
+    expect(refreshThreadSummaryById).toHaveBeenCalledWith(targetId);
+    expect(refreshThreadEvents).toHaveBeenCalledWith(targetId, { coalesce: true });
+    expect(syncPendingFormRequests).toHaveBeenCalledTimes(1);
+    expect(refreshThreadList).not.toHaveBeenCalled();
+    expect(bootstrap.requestBootstrap).toHaveBeenCalledTimes(1);
+    expect(refreshArtifacts).toHaveBeenCalledTimes(1);
+    expect(gapRefreshedVersion().value).toBe(beforeGap);
+
+    focusedThreadId.value = null;
+    threadMap.value = new Map();
+    vi.useRealTimers();
+  });
+
+  it('triggers a thread list refresh on first admission when the provisionally-read deep-link target is missing its family', async () => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    disconnectThreadEvents();
+    restoreRuntimeActive = true;
+    threadNeedsFamilyRefresh.mockReturnValueOnce(true);
+    const targetId = 'aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff';
+    focusedThreadId.value = targetId;
+    threadMap.value = new Map([[targetId, { eventsLoaded: false } as never]]);
+
+    connectThreadEvents();
+    noteProvisionalRead();
+    opened!.handlers.onOpen();
+    opened!.handlers.onFrame(JSON.stringify({ type: 'StreamHello', data: { restore_generation: null } }));
+    await vi.waitFor(() => expect(fanOutEventStreamStatus).toHaveBeenCalledWith('open'));
+    await vi.runAllTimersAsync();
+
+    expect(refreshThreadSummaryById).toHaveBeenCalledWith(targetId);
+    expect(refreshThreadList).toHaveBeenCalledWith({ skipFilterFacets: true });
+
+    focusedThreadId.value = null;
+    threadMap.value = new Map();
+    vi.useRealTimers();
+  });
+
+  it.each(['success', 'rejected'])('handles %s startup HTTP reads, stale revival and error reconnect', async (outcome) => {
+    vi.useRealTimers();
+    vi.clearAllMocks();
+    disconnectThreadEvents();
+    restoreRuntimeActive = true;
+    nextOwnsReconnect = true;
+    sinkLoaded = false;
+    artifacts.value = { status: 'not-loaded' };
+    const { createBootstrapRequester } = await import('../bootstrapRequester');
+    const realArtifacts = await vi.importActual<typeof import('./artifacts')>('./artifacts');
+    const requester = createBootstrapRequester({} as BootstrapSliceTable);
+    const originalRequest = bootstrap.requestBootstrap.getMockImplementation()!;
+    bootstrap.requestBootstrap.mockImplementation(requester.requestBootstrap);
+    refreshArtifacts.mockImplementation(realArtifacts.refreshArtifacts);
+    const routes = ['/bootstrap', '/data'] as const;
+    type PendingRead = { resolve: (response: Response) => void; reject: (error: Error) => void };
+    const pending = { '/bootstrap': [], '/data': [] } as Record<typeof routes[number], PendingRead[]>;
+    const reply = (route: typeof routes[number]) => Response.json(route === '/data' ? [] : {});
+    const respond = (index: number) => {
+      for (const route of routes) pending[route][index].resolve(reply(route));
+    };
+    const expectReads = async (count: number) => vi.waitFor(() => {
+      for (const route of routes) expect(pending[route], route).toHaveLength(count);
+    });
+    vi.stubGlobal('fetch', (url: string) => new Promise<Response>((resolve, reject) => {
+      const route = new URL(url, 'http://localhost').pathname.split('/api/v1')[1];
+      if (route !== '/bootstrap' && route !== '/data') throw new Error(`Unexpected request: ${url}`);
+      pending[route].push({ resolve, reject });
+    }));
+    const hello = JSON.stringify({ type: 'StreamHello', data: { restore_generation: null } });
+    const admit = () => {
+      opened!.handlers.onOpen();
+      opened!.handlers.onFrame(hello);
+    };
+    try {
+      connectThreadEvents();
+      admit();
+      await vi.waitFor(() => expect(status()).toBe('connected'));
+      const snapshot = requester.requestBootstrap();
+      const listing = realArtifacts.loadArtifacts();
+      await expectReads(1);
+      await idleSinks[idleSinks.length - 1].preload();
+      expect(bootstrap.requestBootstrap).toHaveBeenCalledExactlyOnceWith({ forAdmissionEpoch: admittedEpoch });
+      expect(refreshArtifacts).toHaveBeenCalledExactlyOnceWith(admittedEpoch);
+      const startupCount = outcome === 'rejected' ? 2 : 1;
+      if (outcome === 'rejected') {
+        for (const route of routes) pending[route][0].reject(new Error(`${route} fetch failed`));
+        await expectReads(startupCount);
+      }
+      respond(startupCount - 1);
+      await Promise.all([snapshot, listing]);
+      await expectReads(startupCount);
+      expect(artifacts.peek().status).toBe('loaded');
+
+      nextHealth = 'stale';
+      reviveThreadEvents();
+      admit();
+      await expectReads(startupCount + 1);
+      respond(startupCount);
+      await bootstrap.requestBootstrap.mock.results[1].value;
+
+      opened!.handlers.onError(ERROR);
+      admit();
+      await expectReads(startupCount + 2);
+      respond(startupCount + 1);
+      await bootstrap.requestBootstrap.mock.results[2].value;
+      expect(refreshThreadList).toHaveBeenCalledOnce();
+    } finally {
+      for (const route of routes) for (const read of pending[route]) read.resolve(reply(route));
+      bootstrap.requestBootstrap.mockImplementation(originalRequest);
+      refreshArtifacts.mockReset();
+      vi.unstubAllGlobals();
+      nextHealth = 'live';
+      nextOwnsReconnect = false;
+      sinkLoaded = true;
+    }
+  });
+
+  it('requests a snapshot and artifacts for each admitted epoch', async () => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    disconnectThreadEvents();
+    restoreRuntimeActive = true;
+
+    connectThreadEvents();
+    opened!.handlers.onOpen();
+    opened!.handlers.onFrame(JSON.stringify({ type: 'StreamHello', data: { restore_generation: null } }));
+    await vi.waitFor(() => expect(fanOutEventStreamStatus).toHaveBeenCalledWith('open'));
+    await vi.runAllTimersAsync();
+
+    expect(bootstrap.requestBootstrap).toHaveBeenCalledTimes(1);
+    expect(refreshArtifacts).toHaveBeenCalledTimes(1);
+    expect(refreshThreadList).not.toHaveBeenCalled();
+
+    nextHealth = 'stale';
+    reviveThreadEvents();
+    opened!.handlers.onOpen();
+    opened!.handlers.onFrame(JSON.stringify({ type: 'StreamHello', data: { restore_generation: null } }));
+    await vi.waitFor(() => expect(
+      fanOutEventStreamStatus.mock.calls.filter(([s]) => s === 'open'),
+    ).toHaveLength(2));
+    await vi.runAllTimersAsync();
+
+    expect(bootstrap.requestBootstrap).toHaveBeenNthCalledWith(1, { forAdmissionEpoch: admittedEpoch - 1 });
+    expect(bootstrap.requestBootstrap).toHaveBeenNthCalledWith(2, { forAdmissionEpoch: admittedEpoch });
+    expect(refreshArtifacts).toHaveBeenNthCalledWith(1, admittedEpoch - 1);
+    expect(refreshArtifacts).toHaveBeenNthCalledWith(2, admittedEpoch);
+    nextHealth = 'live';
     vi.useRealTimers();
   });
 
@@ -730,37 +917,56 @@ describe('the shell attaching to a transport', () => {
     expect(refreshArtifacts).toHaveBeenCalledTimes(2);
   });
 
-  it('reads the unread notifications on EVERY open, the first one included', () => {
-    connectThreadEvents();
-    expect(loadUnreadNotifications).not.toHaveBeenCalled();
-    opened?.handlers.onOpen();
-    expect(loadUnreadNotifications).toHaveBeenCalledTimes(1);
-
-    opened?.handlers.onError(ERROR);
-    opened?.handlers.onOpen();
-    expect(loadUnreadNotifications).toHaveBeenCalledTimes(2);
-  });
-
-  it('invalidates version status on the first open and reconnect', () => {
+  it('requests the snapshot on first open without a narrow unread, preferences or version read', () => {
     connectThreadEvents();
     const before = engineVersionStatusVersion.value;
+    expect(bootstrap.requestBootstrap).not.toHaveBeenCalled();
     opened?.handlers.onOpen();
-    expect(engineVersionStatusVersion.value).toBe(before + 1);
-    const firstOpen = engineVersionStatusVersion.value;
-    opened?.handlers.onError(ERROR);
-    opened?.handlers.onOpen();
-    expect(engineVersionStatusVersion.value).toBe(firstOpen + 1);
+    expect(bootstrap.requestBootstrap).toHaveBeenCalledOnce();
+    expect(loadUnreadNotifications).not.toHaveBeenCalled();
+    expect(loadPreferences).not.toHaveBeenCalled();
+    expect(engineVersionStatusVersion.value).toBe(before);
   });
 
-  it('reads the preferences on EVERY open, the first one included', () => {
-    connectThreadEvents();
-    expect(loadPreferences).not.toHaveBeenCalled();
-    opened?.handlers.onOpen();
-    expect(loadPreferences).toHaveBeenCalledTimes(1);
+  it('holds global frames and their references during bootstrap but dispatches thread frames', async () => {
+    let land!: (value: BootstrapRead) => void;
+    const { createBootstrapRequester } = await import('../bootstrapRequester');
+    const requester = createBootstrapRequester({} as BootstrapSliceTable, () => new Promise((resolve) => { land = resolve; }));
+    const snapshot = requester.requestBootstrap();
+    bootstrap.holdGlobalFrame.mockImplementation(requester.holdGlobalFrame);
+    try {
+      connectThreadEvents();
+      opened?.handlers.onFrame('{"type":"NotificationCreated","event_id":"global","data":{"id":"n-held"}}');
+      opened?.handlers.onFrame('{"type":"ThreadEvent","event_id":"thread","data":{"thread_id":"t","event":{"type":"ThreadArchived"}}}');
+      expect(processSSEForReferences.mock.calls.map((call) => call[2])).toEqual(['thread']);
+      expect(syncPendingFormRequests).toHaveBeenCalledOnce();
+      land({ kind: 'route-missing' });
+      await snapshot;
+      expect(processSSEForReferences.mock.calls.map((call) => call[2])).toEqual(['thread', 'global']);
+    } finally {
+      bootstrap.holdGlobalFrame.mockImplementation((apply) => apply());
+    }
+  });
 
-    opened?.handlers.onError(ERROR);
-    opened?.handlers.onOpen();
-    expect(loadPreferences).toHaveBeenCalledTimes(2);
+  it('dispatches deadline-bound notification frames immediately during bootstrap', async () => {
+    let land!: (value: BootstrapRead) => void;
+    const { createBootstrapRequester } = await import('../bootstrapRequester');
+    const requester = createBootstrapRequester({} as BootstrapSliceTable, () => new Promise((resolve) => { land = resolve; }));
+    const snapshot = requester.requestBootstrap();
+    bootstrap.holdGlobalFrame.mockImplementation(requester.holdGlobalFrame);
+    try {
+      connectThreadEvents();
+      opened?.handlers.onFrame('{"type":"PresenceCheck","event_id":"presence","data":{"notification_id":"n1","sent_at_ms":0,"deadline_ms":0}}');
+      opened?.handlers.onFrame('{"type":"NativePushRequested","event_id":"push","data":{"notification_id":"n2"}}');
+      opened?.handlers.onFrame('{"type":"NativePushDismissRequested","event_id":"dismiss","data":{"notification_id":"n2"}}');
+      opened?.handlers.onFrame('{"type":"NotificationCreated","event_id":"global","data":{"id":"n-held"}}');
+      expect(processSSEForReferences.mock.calls.map((call) => call[2])).toEqual(['presence', 'push', 'dismiss']);
+      land({ kind: 'route-missing' });
+      await snapshot;
+      expect(processSSEForReferences.mock.calls.map((call) => call[2])).toEqual(['presence', 'push', 'dismiss', 'global']);
+    } finally {
+      bootstrap.holdGlobalFrame.mockImplementation((apply) => apply());
+    }
   });
 
   it('reads the open form requests on EVERY open, the first one included', () => {
@@ -791,25 +997,6 @@ describe('the shell attaching to a transport', () => {
     expect(syncPendingFormRequests).toHaveBeenCalledTimes(1);
   });
 
-  it('reads the changes and the queue on the open that follows an error, not on the first one', () => {
-    connectThreadEvents();
-    opened?.handlers.onOpen();
-    expect(refreshChangesState).not.toHaveBeenCalled();
-    expect(loadThreadQueue).not.toHaveBeenCalled();
-
-    opened?.handlers.onError(ERROR);
-    opened?.handlers.onOpen();
-    expect(refreshChangesState).toHaveBeenCalledTimes(1);
-    expect(loadThreadQueue).toHaveBeenCalledTimes(1);
-  });
-
-  it('reads the changes and the queue when the broadcast lags', () => {
-    connectThreadEvents();
-    opened?.handlers.onOpen();
-    opened?.handlers.onFrame('{"type":"Lagged","data":{"count":12}}');
-    expect(refreshChangesState).toHaveBeenCalledTimes(1);
-    expect(loadThreadQueue).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe('the one repair after an event gap', () => {
@@ -863,24 +1050,39 @@ describe('the one repair after an event gap', () => {
     expect(progress.value).toBeNull();
   });
 
-  it('serves a lag the way it serves a reconnect', async () => {
-    const repairs = [markLoadedThreadsStale, refreshChangesState, loadThreadQueue, syncPendingFormRequests, syncClientUpdateFromBuild, refreshArtifacts, loadUnreadNotifications, loadPreferences];
-    const callCounts = () => repairs.map((fn) => fn.mock.calls.length);
+  it.each(['lag', 'reconnect'])('joins %s repair to one snapshot and keeps unrelated repairs', async (gap) => {
     connectThreadEvents();
     opened?.handlers.onOpen();
     await vi.runAllTimersAsync();
-
     vi.clearAllMocks();
-    opened?.handlers.onFrame('{"type":"Lagged","data":{"count":12}}');
-    await vi.runAllTimersAsync();
-    const afterLag = callCounts();
+    const narrowRead = vi.fn();
+    let seen = version.peek();
+    const dispose = effect(() => {
+      const current = version.value;
+      if (current === seen) return;
+      seen = current;
+      if (!startSliceLoad('changes_state')) narrowRead();
+    });
+    try {
+      if (gap === 'lag') opened?.handlers.onFrame('{"type":"Lagged","data":{"count":12}}');
+      else {
+        opened?.handlers.onError(ERROR);
+        opened?.handlers.onOpen();
+      }
+      await vi.runAllTimersAsync();
 
-    opened?.handlers.onError(ERROR);
-    vi.clearAllMocks();
-    opened?.handlers.onOpen();
-    await vi.runAllTimersAsync();
-
-    expect(afterLag).toEqual(callCounts());
+      expect(bootstrap.requestBootstrap).toHaveBeenCalledExactlyOnceWith({ gapRepair: expect.any(Function) });
+      expect(narrowRead).not.toHaveBeenCalled();
+      expect(refreshThreadList).toHaveBeenCalledExactlyOnceWith({ skipFilterFacets: true });
+      for (const repair of [markLoadedThreadsStale, syncPendingFormRequests, syncClientUpdateFromBuild, refreshArtifacts]) {
+        expect(repair).toHaveBeenCalledOnce();
+      }
+      for (const read of [refreshChangesState, loadThreadQueue, loadUnreadNotifications, loadPreferences]) {
+        expect(read).not.toHaveBeenCalled();
+      }
+    } finally {
+      dispose();
+    }
   });
 });
 

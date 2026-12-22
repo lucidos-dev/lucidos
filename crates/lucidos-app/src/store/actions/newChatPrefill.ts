@@ -6,6 +6,7 @@ import { LUCIDOS_SOURCE_REPO_NAME } from '../composeDestination';
 import { resolveScope } from '../composeSelections';
 import { applyDestination, updateComposeSelection } from './compose';
 import { refreshApps } from './apps';
+import { requireSliceRefresh } from '../bootstrapSliceLoads';
 import { matchRepository, rereadAndMatch } from './repoFileLink';
 
 export interface NewChatPicks {
@@ -34,7 +35,11 @@ async function resolveRepoFolder(folder: string): Promise<FolderResolution> {
 }
 
 async function resolveAppFolder(appId: string): Promise<FolderResolution> {
-  await refreshApps();
+  try {
+    await requireSliceRefresh('apps', refreshApps);
+  } catch {
+    return { problem: 'apps failed to load' };
+  }
   const apps = appsList.value;
   if (apps.status !== 'loaded') return { problem: 'apps failed to load' };
   return apps.data.some((a) => a.id === appId)

@@ -20,8 +20,6 @@ import {
   resolveScope,
   resolveCodingAgent,
   applyCodingAgentDefault,
-  resolveModel,
-  resolveReasoningEffort,
   resolveProvider,
   resolveCcModel,
   resolveCcReasoningEffort,
@@ -48,6 +46,7 @@ import { deviceIdHeader } from '../../utils/deviceIdHeader';
 import { createFailureCounter } from '../../utils/failureCounter';
 import { sendMessage } from './chatSend';
 import { refreshRepositories } from './repositoriesLoader';
+import { requireSliceRefresh } from '../bootstrapSliceLoads';
 import { forgetThreadEventsFailures } from './thread-loading';
 import { changeRows, focusThread, unfocusThread, versionsBeyondCurrent } from './threads';
 import { abandonRowIntent, acknowledgeRowIntent, holdRowIntent } from '../rowIntents';
@@ -135,7 +134,7 @@ export function dropRepoTargets(goneRepoIds: ReadonlySet<string>): void {
 }
 
 export function installUnregisteredRepoTargetReset(
-  refetch: () => Promise<void> = refreshRepositories,
+  refetch: () => Promise<void> = () => requireSliceRefresh('repositories', refreshRepositories),
 ): () => void {
   let scheduled = false;
   let confirming = false;
@@ -149,6 +148,8 @@ export function installUnregisteredRepoTargetReset(
     confirming = true;
     try {
       await refetch();
+    } catch {
+      return;
     } finally {
       confirming = false;
     }
@@ -734,8 +735,7 @@ export async function sendCompose(
     codingAgentFolder: boundCodingAgentFolder,
     codingAgent: boundCodingAgent,
   });
-  const modelOverride = resolveModel(threadId);
-  const reasoningEffortOverride = resolveReasoningEffort(threadId) ?? undefined;
+  const { model: modelOverride, reasoningEffort: reasoningEffortOverride } = getComposeSelectionOverride(threadId);
   const providerOverride = resolveProvider(threadId) ?? undefined;
   const ccModelOverride = resolveCcModel(threadId);
   const ccReasoningEffortOverride = resolveCcReasoningEffort(threadId);

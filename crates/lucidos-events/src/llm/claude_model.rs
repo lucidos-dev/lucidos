@@ -79,6 +79,11 @@ pub const ADAPTIVE_THINKING_MODELS: &[AdaptiveModel] = &[
         mode: ThinkingMode::OffByDefault,
     },
     AdaptiveModel {
+        fragment: "claude-opus-5-6",
+        max_output_tokens: 128_000,
+        mode: ThinkingMode::AlwaysOn,
+    },
+    AdaptiveModel {
         fragment: "claude-opus-5-5",
         max_output_tokens: 128_000,
         mode: ThinkingMode::AlwaysOn,
@@ -87,6 +92,11 @@ pub const ADAPTIVE_THINKING_MODELS: &[AdaptiveModel] = &[
         fragment: "claude-opus-5",
         max_output_tokens: 128_000,
         mode: ThinkingMode::OnByDefault,
+    },
+    AdaptiveModel {
+        fragment: "claude-sonnet-5-6",
+        max_output_tokens: 128_000,
+        mode: ThinkingMode::AlwaysOn,
     },
     AdaptiveModel {
         fragment: "claude-sonnet-5-5",

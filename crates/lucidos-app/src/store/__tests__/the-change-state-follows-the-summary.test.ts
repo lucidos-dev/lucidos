@@ -7,7 +7,7 @@ import {
   type ThreadAggregate,
   type ThreadState,
 } from '../thread-events';
-import { threadIsBlocked } from '../store';
+import { notReadyReason, threadIsBlocked } from '../store';
 import { upsertThread } from '../actions/thread-loading';
 import type { CodingAgentChangeState, ThreadSummary } from '../../api/threads';
 
@@ -76,14 +76,26 @@ describe('the change state on the live thread', () => {
   it('leaves integrated hardening holds with the parent after hydration and live updates', () => {
     const hold = { kind: 'unproposed', reason: 'hardening_missing' } as const;
     const map = new Map<string, ThreadState>();
-    upsertThread(map, { ...summary(1, hold), coding_agent_integrated: true }, false);
+    upsertThread(map, { ...summary(1, hold), coding_agent_integrated: true, parent_thread_id: 'parent' }, false);
     expect(threadIsBlocked(map.get(T)!)).toBe(false);
 
     const live = freshThread();
     applyAggregateToMeta(live.meta, aggregate(1, hold));
     expect(threadIsBlocked(live)).toBe(true);
-    applyAggregateToMeta(live.meta, { ...aggregate(2, hold), codingAgentIntegrated: true });
+    applyAggregateToMeta(live.meta, { ...aggregate(2, hold), codingAgentIntegrated: true, parentThreadId: 'parent' });
     expect(threadIsBlocked(live)).toBe(false);
+  });
+
+  it('offers regular hardening for an old hand-up hold on a previously moved thread', () => {
+    const hold = { kind: 'unproposed', reason: 'integrated_into_parent' } as const;
+    const live = freshThread();
+    applyAggregateToMeta(live.meta, { ...aggregate(1, hold), codingAgentIntegrated: true, parentThreadId: 'parent' });
+    expect(notReadyReason(live)).toBe('integrated_into_parent');
+    expect(threadIsBlocked(live)).toBe(false);
+
+    applyAggregateToMeta(live.meta, { ...aggregate(2, hold), codingAgentIntegrated: true });
+    expect(notReadyReason(live)).toBe('hardening_missing');
+    expect(threadIsBlocked(live)).toBe(true);
   });
 
   it('follows the list read', () => {

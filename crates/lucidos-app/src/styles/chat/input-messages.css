@@ -767,8 +767,6 @@
 }
 
 .control-preview-row .action-btn {
-    display: inline-flex;
-    align-items: center;
     text-decoration: none;
 }
 

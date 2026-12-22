@@ -56,9 +56,12 @@ paths:
   # The other two § Settings -> Access surfaces.
   - "crates/lucidos-app/src/components/settings/PairDeviceSection.tsx"
   - "crates/lucidos-app/src/components/picker/PairingGate.tsx"
-  # The device LIST, documented in remote-access.md.
-  - "crates/lucidos-app/src/components/settings/deviceList.ts"
+  # Settings → Devices, documented in remote-access/settings-access.md.
+  - "crates/lucidos-app/src/components/settings/DevicesPage.tsx"
+  - "crates/lucidos-app/src/components/settings/DeviceRow.tsx"
+  - "crates/lucidos-app/src/components/settings/deviceSections.ts"
   - "crates/lucidos-app/src/components/settings/pairedDevices.ts"
+  - "crates/lucidos-app/src/components/settings/SettingsView.tsx"
   - "crates/lucidos-runtime/src/runtime/python.rs"
   - "crates/lucidos-event-wait/src/engine/thread_queue/**"
   - "crates/lucidos-api-threads/src/api/thread_queue.rs"
@@ -117,7 +120,9 @@ A new surface here cannot land without a matching `system-knowhow/*.md`, either 
 
 ## `/harden` enforcement
 
-`scripts/check-knowhow-coupling.sh` checks committed `main...HEAD` changes against the surface registry and audit declarations.
+`scripts/check-knowhow-coupling.sh` checks committed changes since `main` (or `--base <ref>`) against the surface registry and audit declarations.
+`scripts/harden-gates.sh integration-check` runs it against `lucidos hardened base` during hand-up before targeted checks.
+When a sibling or later phase owns the doc update, pass `--defer-knowhow <surface>` (forwarded as `--defer <surface>`, requiring `--base`).
 It includes deleted and renamed source paths and rejects missing or malformed inputs.
 It reads both endpoint declarations, so deleting a mapping cannot erase its obligation.
 

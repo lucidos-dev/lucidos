@@ -45,8 +45,8 @@ class CouplingTests(unittest.TestCase):
         self.git('add', '-A')
         self.git('commit', '-qm', message)
 
-    def run_gate(self, code, cwd=None):
-        result = subprocess.run(['bash', str(CHECK)], cwd=cwd or self.root, text=True, capture_output=True)
+    def run_gate(self, code, cwd=None, args=()):
+        result = subprocess.run(['bash', str(CHECK), *args], cwd=cwd or self.root, text=True, capture_output=True)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
@@ -281,6 +281,74 @@ class CouplingTests(unittest.TestCase):
         self.put('system-knowhow/workspace-audit/tools/checks.md', 'Checks\n')
         self.commit()
         self.assertIn('cannot declare itself', self.run_gate(1))
+
+    def test_base_excludes_parent_commits_and_checks_child_commits(self):
+        self.put('src/tools/tool.rs', 'parent edit without trailer')
+        self.commit('Parent edit')
+        fork = self.git('rev-parse', 'HEAD').decode().strip()
+        self.git('checkout', '-q', '-b', 'child')
+        self.put('unrelated.txt', 'child unrelated')
+        self.commit('Child unrelated')
+        self.run_gate(0, args=('--base', fork))
+        self.run_gate(1)
+        self.put('src/tools/tool.rs', 'child edit without trailer')
+        self.commit('Child coupled edit')
+        self.assertRegex(self.run_gate(1, args=('--base', fork)), r'(?m)^(?:knowhow-coupling: )?tools: ')
+        self.git('commit', '--amend', '-qm', 'Child coupled edit\n\n'
+                 'Knowhow-unchanged: tools: Same contract.\n'
+                 'Knowhow-unchanged: audit/tools: Same checks.')
+        self.run_gate(0, args=('--base', fork))
+
+    def test_base_honours_parent_updated_docs_but_not_main_advances(self):
+        self.put('system-knowhow/tools.md', '# Parent updated tools')
+        self.update_audit()
+        self.commit('Parent doc update')
+        fork = self.git('rev-parse', 'HEAD').decode().strip()
+        self.git('checkout', '-q', '-b', 'child-with-parent-docs')
+        self.put('src/tools/tool.rs', 'child edit covered by parent docs')
+        self.commit('Child edit')
+        self.run_gate(0, args=('--base', fork))
+
+        # A doc edited only on main after the fork must not satisfy the child.
+        self.git('checkout', '-q', 'main')
+        self.git('checkout', '-q', '-b', 'branch-without-docs')
+        fork_plain = self.git('rev-parse', 'HEAD').decode().strip()
+        self.git('checkout', '-q', 'main')
+        self.put('system-knowhow/tools.md', '# Main moved ahead')
+        self.update_audit()
+        self.commit('Main doc advance')
+        self.git('checkout', '-q', 'branch-without-docs')
+        self.put('src/tools/tool.rs', 'child edit without docs or trailer')
+        self.commit('Child edit without docs')
+        self.assertRegex(self.run_gate(1, args=('--base', fork_plain)), r'(?m)^(?:knowhow-coupling: )?tools: ')
+
+    def test_defer_skips_only_declared_surface_and_requires_base(self):
+        fork = self.git('rev-parse', 'HEAD').decode().strip()
+        self.put('src/tools/tool.rs', 'child edit for sibling doc phase')
+        self.commit('Child edit')
+        output = self.run_gate(1, args=('--base', fork, '--defer', 'tools'))
+        self.assertNotRegex(output, r'(?m)^(?:knowhow-coupling: )?tools: ')
+        self.assertIn('audit/tools:', output)
+        self.run_gate(0, args=('--base', fork, '--defer', 'tools', '--defer', 'audit/tools'))
+        self.assertIn('unknown deferred surface',
+                      self.run_gate(1, args=('--base', fork, '--defer', 'nonexistent')))
+        self.assertIn('--defer requires --base', self.run_gate(1, args=('--defer', 'tools')))
+
+    def test_base_works_when_main_is_absent(self):
+        fork = self.git('rev-parse', 'HEAD').decode().strip()
+        self.git('branch', '-D', 'main')
+        self.put('unrelated.txt', 'child only')
+        self.commit('Child unrelated')
+        self.run_gate(0, args=('--base', fork))
+        self.put('src/tools/tool.rs', 'child coupled')
+        self.commit('Child coupled')
+        self.run_gate(1, args=('--base', fork))
+
+    def test_cli_argument_validation(self):
+        self.run_gate(0, args=('--help',))
+        for bad in (('--base',), ('--base', ''), ('--base', '-foo'), ('--base', 'no-such-ref'),
+                    ('--defer',), ('--defer', ''), ('--defer', '-foo'), ('--unknown',)):
+            self.run_gate(1, args=bad)
 
     def test_live_mappings_follow_the_chat_tool_owner(self):
         repo = CHECK.parents[1]

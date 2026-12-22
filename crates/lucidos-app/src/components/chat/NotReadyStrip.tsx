@@ -47,7 +47,7 @@ export const NOT_READY_COPY: Record<StripReason, { label: string; hint: string; 
     label: 'Not ready: not hardened',
     hint: 'Harden runs the checks, then the work moves on.',
     detail:
-      'Lucidos held this work back because it has not been hardened, so Apply would have to harden it first. Harden reviews the work and runs its tests. When it finishes, Lucidos proposes the change, or an integrated sub-thread hands it to its parent.',
+      'Harden reviews the work and runs its tests before Lucidos proposes it. An integrated sub-thread instead runs targeted checks and hands the exact checked commit to its parent.',
   },
   turn_incomplete: {
     label: 'Not ready: the turn did not finish',
@@ -63,9 +63,9 @@ export const NOT_READY_COPY: Record<StripReason, { label: string; hint: string; 
   },
   integrated_into_parent: {
     label: 'Integrated into its parent',
-    hint: "Its parent's agent merges this branch.",
+    hint: "Its parent's agent merges the checked commit.",
     detail:
-      "This is an integrated sub-thread. Its work folds into its parent's branch, so Lucidos never proposes it here. The parent's agent merges this branch, and the parent's change carries the work to Apply.",
+      'This sub-thread runs targeted checks and hands the exact commit to its parent instead of proposing it here. The thread that lands the combined work reviews and hardens it before Apply.',
   },
   hook_refused: {
     label: 'Not ready: an event hook stopped it',

@@ -28,6 +28,7 @@ export type Tap =
   | { kind: 'modal' }
   | { kind: 'restore-snapshot'; workspace_id: string; handle: string }
   | { kind: 'undo-config-change'; event_id: string }
+  | { kind: 'judge-gate' }
   | { kind: 'navigate'; to: NavigateUi };
 
 export interface Notification {

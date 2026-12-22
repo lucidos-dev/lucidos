@@ -3,6 +3,10 @@
 - **Status**: Accepted
 - **Date**: 2026-11-22
 
+[ADR 0918](0918-archive-drawer-coverage.md) amends the Archive window, cursor,
+eligibility and family display rules below. It also records current drawer
+terminology. The original decision follows.
+
 ## Context
 
 The thread drawer shows a REVIEW pile of inbox threads and an Archive pile of

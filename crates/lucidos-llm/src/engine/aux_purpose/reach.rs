@@ -65,6 +65,15 @@ impl Reach {
         Self::new(configured, not_served)
     }
 
+    /// INVARIANT: Static reach: the configured providers only, with no memory of past
+    /// refusals, so one failure never moves the next selection.
+    pub fn configured_on(router: &dyn LlmProvider) -> Self {
+        let configured = router
+            .configured_providers()
+            .unwrap_or_else(|| ProviderKind::ALL.to_vec());
+        Self::new(configured, NotServedLedger::default())
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn configured(kinds: &[ProviderKind]) -> Self {
         Self::new(kinds.to_vec(), NotServedLedger::default())
@@ -83,7 +92,7 @@ impl Reach {
         self.configured.contains(&kind)
     }
 
-    pub(crate) fn route(&self, registry: &ModelRegistry, model: &str) -> Option<RouteEntry> {
+    pub fn route(&self, registry: &ModelRegistry, model: &str) -> Option<RouteEntry> {
         resolve_route(registry, model, None, |kind| self.is_configured(kind)).ok()
     }
 

@@ -2417,12 +2417,11 @@ fn http_ok(port: u16, path: &str) -> bool {
         .is_ok_and(|response| response.status() == reqwest::StatusCode::OK)
 }
 
-pub(crate) fn gateway_body(
+pub(crate) fn gateway_request(
     port: u16,
     method: &str,
     path: &str,
-    json: Option<&str>,
-) -> Option<String> {
+) -> Option<reqwest::blocking::RequestBuilder> {
     let client = loopback_client()?;
     let method = reqwest::Method::from_bytes(method.as_bytes()).ok()?;
     let mut request = client
@@ -2432,7 +2431,17 @@ pub(crate) fn gateway_body(
         let token = crate::client_log::secret(token);
         request = request.header(lucidos_local_token::HEADER_LOCAL_TOKEN, token);
     }
-    request = match json {
+    Some(request)
+}
+
+pub(crate) fn gateway_body(
+    port: u16,
+    method: &str,
+    path: &str,
+    json: Option<&str>,
+) -> Option<String> {
+    let request = gateway_request(port, method, path)?;
+    let request = match json {
         Some(body) => request
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string()),
@@ -2493,13 +2502,19 @@ mod tests {
             .process_group(0);
         let mut child = command.spawn().unwrap();
         if role == "controller" {
+            // `Child::wait` closes stdin first, and the supervisor reads that
+            // EOF as a lost controller. Hold the pipe until this role ends.
+            let stdin = child.stdin.take();
             if std::env::var_os("DISPOSABLE_FIXTURE_CLOSE").is_some() {
                 while !root.join("ready").exists() {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                drop(child.stdin.take());
+                drop(stdin);
+                let _ = child.wait();
+            } else {
+                let _ = child.wait();
+                drop(stdin);
             }
-            let _ = child.wait();
         } else {
             let closed = super::watch_disposable_controller();
             super::supervise_disposable_group(

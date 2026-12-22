@@ -192,15 +192,15 @@ describe('SuccessorCard', () => {
   });
 
   it('continues on the picked model and effort, and names the pick', async () => {
-    successorCardPick.value = pickFor('claude-code', 'claude-opus-5-6', 'high');
+    successorCardPick.value = pickFor('claude-code', 'claude-opus-5-5', 'high');
     const host = await mount();
     expect(option(host, 'Continue with context').textContent).toContain('It runs on');
     await act(async () => { option(host, 'Continue with context').click(); });
-    expect(continueInSuccessor).toHaveBeenCalledWith('t1', { coding_agent_model: 'claude-opus-5-6', reasoning_effort: 'high' });
+    expect(continueInSuccessor).toHaveBeenCalledWith('t1', { coding_agent_model: 'claude-opus-5-5', reasoning_effort: 'high' });
   });
 
   it('discards an expired pick and continues only after a retry', async () => {
-    successorCardPick.value = pickFor('claude-code', 'claude-opus-5-6', 'high');
+    successorCardPick.value = pickFor('claude-code', 'claude-opus-5-5', 'high');
     const host = await mount();
     LADDER_PREFS['claude-code'].version.value++;
     await act(async () => { option(host, 'Continue with context').click(); });
@@ -270,7 +270,7 @@ describe('SuccessorCard', () => {
     vi.mocked(fetchThreadContext).mockResolvedValue(
       reading({ warm: true, cold: true, cold_at: new Date(Date.now() + 120).toISOString() }),
     );
-    const pick = pickFor('claude-code', 'claude-opus-5-6', 'high');
+    const pick = pickFor('claude-code', 'claude-opus-5-5', 'high');
     successorCardPick.value = pick;
     const host = await mount();
     expect(host.querySelector('.successor-card')?.getAttribute('data-offer')).toBe('warm');

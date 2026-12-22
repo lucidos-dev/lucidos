@@ -159,61 +159,99 @@ pub async fn system_one_for(
 /// never moves it, so its text never reaches the default's vendor.
 ///
 /// The mock provider serves nothing, so a test engine never reaches a vendor.
+/// A failed System One runs the site on its chat model meanwhile.
 pub async fn system_one_or_default_for(
     pool: &PgPool,
     site: JudgmentSite,
     timeout: Duration,
     served: &[ProviderKind],
 ) -> Option<Box<dyn JudgmentProvider>> {
+    match system_one_pick_for(pool, site, timeout, served).await {
+        SystemOnePick::Ready(provider) => Some(provider),
+        SystemOnePick::Unpicked => None,
+        SystemOnePick::Failed(reason) => {
+            warn_once(
+                site,
+                format!(
+                    "[Judgment] {reason}. Running the {} on its chat model meanwhile",
+                    site.label()
+                ),
+            );
+            None
+        }
+    }
+}
+
+/// Whether a site runs on System One, kept apart from a System One that
+/// failed to start. A site that must never swap judges reads this.
+pub enum SystemOnePick {
+    Unpicked,
+    Ready(Box<dyn JudgmentProvider>),
+    Failed(String),
+}
+
+/// INVARIANT: The System One choice [`system_one_or_default_for`] reads. A pick
+/// or default that cannot start, or whose settings are unreadable, is
+/// `Failed`, never `Unpicked`.
+pub async fn system_one_pick_for(
+    pool: &PgPool,
+    site: JudgmentSite,
+    timeout: Duration,
+    served: &[ProviderKind],
+) -> SystemOnePick {
     let preference = match site.preference_key().try_stored(pool).await {
         Ok(value) => value.filter(|v| !v.trim().is_empty()),
         Err(e) => {
-            log_legacy!(
-                "[Judgment] Could not read {}: {}. Running the {} on its chat model",
-                site.preference_key().key(),
-                e,
-                site.label()
-            );
-            return None;
+            return SystemOnePick::Failed(format!(
+                "{} could not be read: {e}",
+                site.preference_key().key()
+            ))
         }
     };
     let picked = preference.is_some();
     let endpoint = match preference {
-        Some(value) => picked_endpoint(Some(&value))?,
+        Some(value) => match picked_endpoint(Some(&value)) {
+            Some(endpoint) => endpoint,
+            None => return SystemOnePick::Unpicked,
+        },
         None => {
-            let endpoint = site.default_endpoint().filter(|endpoint| {
+            let Some(endpoint) = site.default_endpoint().filter(|endpoint| {
                 endpoint
                     .chat_provider()
                     .is_some_and(|k| served.contains(&k))
-            })?;
+            }) else {
+                return SystemOnePick::Unpicked;
+            };
             if !chat_model_unpinned(pool, site).await {
-                return None;
+                return SystemOnePick::Unpicked;
             }
             endpoint
         }
     };
 
     // INVARIANT: Read second, so a workspace with every site on chat pays no extra query.
-    // An unknown reads as OFF: the fallback is a working chat model.
-    if !provider_switch(pool, endpoint).await.unwrap_or(false) {
-        return None;
+    match provider_switch(pool, endpoint).await {
+        Some(true) => {}
+        Some(false) => return SystemOnePick::Unpicked,
+        None => {
+            return SystemOnePick::Failed(format!(
+                "{} could not be read",
+                endpoint.switch_key().key()
+            ))
+        }
     }
 
     match endpoint.provider(pool, timeout).await {
-        Ok(provider) => Some(provider),
+        Ok(provider) => SystemOnePick::Ready(provider),
         Err(reason) => {
             let how = if picked { "picks" } else { "defaults to" };
-            warn_once(
-                site,
-                format!(
-                    "[Judgment] {} {} {}, but {}. Running it on its chat model meanwhile",
-                    site.preference_key().key(),
-                    how,
-                    endpoint.label(),
-                    reason
-                ),
-            );
-            None
+            SystemOnePick::Failed(format!(
+                "{} {} {}, but {}",
+                site.preference_key().key(),
+                how,
+                endpoint.label(),
+                reason
+            ))
         }
     }
 }

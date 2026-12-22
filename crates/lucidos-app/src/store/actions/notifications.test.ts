@@ -599,15 +599,13 @@ describe('the app-icon badge is re-asserted, not diffed', () => {
     expect(syncWorkspaceAppBadge).toHaveBeenCalled();
   });
 
-  it('a superseded load never writes the badge', async () => {
+  it('a load superseded by a workspace snapshot never writes the badge', async () => {
     const stale = deferred<NotifResponse>();
-    (getNotifications as Mock)
-      .mockReturnValueOnce(stale.promise)
-      .mockResolvedValueOnce({ notifications: [], unread_count: 0, has_more: false });
+    (getNotifications as Mock).mockReturnValueOnce(stale.promise);
 
     const first = loadUnreadNotifications();
-    const second = loadUnreadNotifications();
-    await second;
+    const snapshot = unreadNotificationsSlice.begin();
+    unreadNotificationsSlice.apply({ notifications: [], unread_count: 0, has_more: false }, snapshot);
     (syncWorkspaceAppBadge as Mock).mockClear();
 
     stale.resolve({ notifications: makeUnread(4), unread_count: 4, has_more: false });
@@ -747,21 +745,31 @@ describe('unread set is resilient to out-of-order responses', () => {
     (markAllNotificationsRead as Mock).mockReset();
   });
 
-  it('discards a stale created-reload that resolves after the read-reload', async () => {
+  it('coalesces a burst of SSE updates into one trailing read and awaits its result', async () => {
+    activeMenuItem.value = 'files';
     const created = deferred<NotifResponse>();
+    const refreshed = deferred<NotifResponse>();
     (getNotifications as Mock)
       .mockReturnValueOnce(created.promise)
-      .mockResolvedValueOnce({ notifications: [], unread_count: 0, has_more: false });
+      .mockReturnValueOnce(refreshed.promise);
 
-    const createdReload = loadUnreadNotifications();
-    const readReload = loadUnreadNotifications();
-    await readReload;
-    expect(unreadCount.value).toBe(0);
+    const first = loadUnreadNotifications();
+    handleNotificationSSE();
+    handleNotificationSSE();
+    const joined = loadUnreadNotifications();
+    const settled = vi.fn();
+    void joined.then(settled);
+    expect(getNotifications).toHaveBeenCalledTimes(1);
 
     created.resolve({ notifications: [makeNotification('x', false)], unread_count: 1, has_more: false });
-    await createdReload;
+    await vi.waitFor(() => expect(getNotifications).toHaveBeenCalledTimes(2));
+    expect(settled).not.toHaveBeenCalled();
+    expect(unreadCount.value).toBe(0);
+    refreshed.resolve({ notifications: [], unread_count: 0, has_more: false });
+    await Promise.all([first, joined]);
 
     expect(unreadCount.value).toBe(0);
+    expect(getNotifications).toHaveBeenCalledTimes(2);
   });
 
   it('auto-read masks the row an in-flight created-reload brings back, so the badge never bumps (§2 Row 1)', async () => {
@@ -928,7 +936,7 @@ describe('a read holds until the server has acknowledged it', () => {
     expect(unreadCount.value).toBe(0);
   });
 
-  it('a superseded load that lands late still lets an acknowledged read go', async () => {
+  it('the trailing refresh lets an acknowledged read go', async () => {
     servedNotifications.value = { status: 'not-loaded' };
     const older = deferred<NotifResponse>();
     (getNotifications as Mock).mockReturnValueOnce(older.promise);
@@ -939,9 +947,9 @@ describe('a read holds until the server has acknowledged it', () => {
     await vi.waitFor(() => expect(markNotificationRead).toHaveBeenCalled());
     await Promise.resolve();
     (getNotifications as Mock).mockResolvedValueOnce({ notifications: [makeNotification('y', false)], unread_count: 1, has_more: false });
-    await loadUnreadNotifications();
+    const trailing = loadUnreadNotifications();
     older.resolve({ notifications: [makeNotification('x', false), makeNotification('y', false)], unread_count: 2, has_more: false });
-    await stale;
+    await Promise.all([stale, trailing]);
 
     expect(ids(unreadNotifications.value)).toEqual(['y']);
     expect(pendingNotificationReads.value.size).toBe(0);

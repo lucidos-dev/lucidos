@@ -581,8 +581,6 @@ export const threadsLoaded = signal(false);
 export const threadListFetched = signal(false);
 export const awaitedThreadId = signal<string | null>(null);
 export const generatedTitleIds = new Set<string>();
-export const threadHasMore = signal(true);
-export const threadLoadingMore = signal(false);
 export const archiveThreadCount = signal(0);
 export function effectiveThreadStatus(thread: ThreadState): ThreadStatus {
   void threadMap.value;
@@ -648,15 +646,19 @@ export function threadIsBlocked(thread: ThreadState): boolean {
   if (!listsInOngoing(thread)) return false;
   return effectiveThreadStatus(thread) === 'failed'
     || thread.meta.isStoppedChild === true
-    || (!thread.meta.codingAgentIntegrated && notReadyReason(thread) === 'hardening_missing');
+    || (!(thread.meta.parentThreadId && thread.meta.codingAgentIntegrated)
+      && notReadyReason(thread) === 'hardening_missing');
 }
 
 export function notReadyReason(thread: ThreadState | undefined): UnproposedReason | null {
   if (!thread || thread.meta.channel !== 'claude_code' || threadUnsettled(thread)) return null;
   if ((thread.meta.awaitedChildrenCount ?? 0) > 0) return null;
   const change = thread.meta.codingAgentChangeState;
-  if (change.kind !== 'unproposed' || change.reason === null) return null;
-  return agentHoldsUnreadMessage(thread) ? null : change.reason;
+  if (change.kind !== 'unproposed' || change.reason === null || agentHoldsUnreadMessage(thread)) return null;
+  if (change.reason === 'integrated_into_parent' && thread.meta.codingAgentIntegrated && !thread.meta.parentThreadId) {
+    return 'hardening_missing';
+  }
+  return change.reason;
 }
 
 export type SuccessorOffer = 'warm' | 'cold';

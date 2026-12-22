@@ -643,7 +643,10 @@ pub(crate) fn quiet_reply(answer: &AnswerKind, options: &[QuestionOption]) -> Op
         AnswerKind::FreeText { .. }
         | AnswerKind::HookInput { .. }
         | AnswerKind::Canceled
-        | AnswerKind::Superseded => false,
+        | AnswerKind::Superseded
+        | AnswerKind::JudgeCleared { .. }
+        | AnswerKind::ModelRetried { .. }
+        | AnswerKind::GrantCovered { .. } => false,
     };
     let replies: Vec<&str> = options
         .iter()
@@ -670,7 +673,10 @@ pub(crate) fn answer_is_quiet(answer: &AnswerKind, options: &[QuestionOption]) -
         AnswerKind::FreeText { .. }
         | AnswerKind::HookInput { .. }
         | AnswerKind::Canceled
-        | AnswerKind::Superseded => false,
+        | AnswerKind::Superseded
+        | AnswerKind::JudgeCleared { .. }
+        | AnswerKind::ModelRetried { .. }
+        | AnswerKind::GrantCovered { .. } => false,
     }
 }
 
@@ -713,7 +719,9 @@ fn resumes_parked_trigger_run(
                     queue_entry_id: None,
                     run_thread_id,
                     ..
-                } if *run_thread_id == thread_id
+                } | BatchItem::TriggerCommandGrant { run_thread_id, .. }
+                    | BatchItem::TriggerModelRetry { run_thread_id, .. }
+                    if *run_thread_id == thread_id
             )
         })
     })
@@ -1424,6 +1432,9 @@ pub(crate) async fn answer_pending_question_placed_svc(
                     ChatResumeAnchor::NewBoundary {
                         interrupted_turn: None,
                         resumed_abort: None,
+                        reason: Some(
+                            crate::engine::continuation_reason::PERMISSION_CARD_ANSWERED_REASON,
+                        ),
                     },
                 )
                 .await
@@ -1705,6 +1716,7 @@ pub(crate) fn resume_anchor_for_ask(
             ChatResumeAnchor::NewBoundary {
                 interrupted_turn: None,
                 resumed_abort: None,
+                reason: None,
             }
         }
     }

@@ -1,5 +1,6 @@
 use super::{require_inbox_reader, ApiError, AppState};
 use crate::{core::CredentialStore, diagnostic_bundles::Incoming, engine::event_bus::EventBus};
+use age::secrecy::{ExposeSecret, SecretString};
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
@@ -18,6 +19,41 @@ use uuid::Uuid;
 
 static OPERATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 const AGE_PREFIX: &[u8] = b"age-encryption.org/v1\n";
+
+#[derive(Clone)]
+enum DiagnosticIdentity {
+    Pq(age::pq::Identity),
+    X25519(age::x25519::Identity),
+}
+
+impl DiagnosticIdentity {
+    /// age parses an identity only in uppercase, though Bech32 ignores case.
+    fn parse(raw: &str) -> Result<Self, ()> {
+        let raw = SecretString::from(raw.to_ascii_uppercase());
+        let raw = raw.expose_secret();
+        if let Ok(identity) = raw.parse::<age::pq::Identity>() {
+            return Ok(Self::Pq(identity));
+        }
+        if let Ok(identity) = raw.parse::<age::x25519::Identity>() {
+            return Ok(Self::X25519(identity));
+        }
+        Err(())
+    }
+
+    fn public_key(&self) -> String {
+        match self {
+            Self::Pq(identity) => identity.to_public().to_string(),
+            Self::X25519(identity) => identity.to_public().to_string(),
+        }
+    }
+
+    fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, age::DecryptError> {
+        match self {
+            Self::Pq(identity) => age::decrypt(identity, ciphertext),
+            Self::X25519(identity) => age::decrypt(identity, ciphertext),
+        }
+    }
+}
 
 #[derive(Serialize)]
 pub(super) struct FetchResult {
@@ -77,7 +113,7 @@ async fn fetch_page(
     client: &reqwest::Client,
     endpoint: &str,
     token: &str,
-    identity: &age::x25519::Identity,
+    identity: &DiagnosticIdentity,
 ) -> Result<FetchResult, ApiError> {
     let fingerprint = recipient_fingerprint(identity);
     let after = cursor(pool, &fingerprint)
@@ -215,7 +251,7 @@ fn store_api_error(error: StoreError) -> ApiError {
 async fn store(
     bus: &EventBus,
     bytes: Vec<u8>,
-    identity: Option<age::x25519::Identity>,
+    identity: Option<DiagnosticIdentity>,
 ) -> Result<(Uuid, bool), StoreError> {
     let incoming = tokio::task::spawn_blocking(move || decode(&bytes, identity.as_ref()))
         .await
@@ -238,13 +274,13 @@ async fn store(
         })
 }
 
-fn decode(bytes: &[u8], identity: Option<&age::x25519::Identity>) -> Result<Incoming, DecodeError> {
+fn decode(bytes: &[u8], identity: Option<&DiagnosticIdentity>) -> Result<Incoming, DecodeError> {
     match identity {
         Some(identity) => {
             if !bytes.starts_with(AGE_PREFIX) {
                 return Err(DecodeError::Invalid);
             }
-            let plain = age::decrypt(identity, bytes).map_err(|error| match error {
+            let plain = identity.decrypt(bytes).map_err(|error| match error {
                 age::DecryptError::NoMatchingKeys => DecodeError::WrongKey,
                 _ => DecodeError::Invalid,
             })?;
@@ -278,12 +314,10 @@ async fn credential(pool: &sqlx::PgPool, name: &'static str) -> Result<String, A
         })
 }
 
-async fn identity(pool: &sqlx::PgPool) -> Result<age::x25519::Identity, ApiError> {
-    credential(pool, DROP_IDENTITY_SECRET)
-        .await?
-        .trim()
-        .parse()
-        .map_err(|_| ApiError::bad_request("Invalid diagnostic drop identity"))
+async fn identity(pool: &sqlx::PgPool) -> Result<DiagnosticIdentity, ApiError> {
+    let raw = credential(pool, DROP_IDENTITY_SECRET).await?;
+    DiagnosticIdentity::parse(raw.trim())
+        .map_err(|()| ApiError::bad_request("Invalid diagnostic drop identity"))
 }
 
 async fn request(request: reqwest::RequestBuilder) -> Result<reqwest::Response, ApiError> {
@@ -315,9 +349,9 @@ async fn read_body(mut response: reqwest::Response, max: usize) -> Result<Vec<u8
     Ok(bytes)
 }
 
-fn recipient_fingerprint(identity: &age::x25519::Identity) -> String {
+fn recipient_fingerprint(identity: &DiagnosticIdentity) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(identity.to_public().to_string()))
+    format!("{:x}", Sha256::digest(identity.public_key()))
 }
 
 async fn cursor(pool: &sqlx::PgPool, fingerprint: &str) -> Result<i64, sqlx::Error> {
@@ -369,27 +403,53 @@ fn inbox_error() -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use age::secrecy::ExposeSecret;
+    use crate::core::AuthType;
     use axum::{extract::Query, routing::get, Router};
     use serde_json::json;
+    use sha2::{Digest, Sha256};
 
-    #[tokio::test]
-    async fn fetch_and_import_share_a_receipt_without_exposing_credentials() {
-        let (pool, db) = crate::test_support::setup_test_db().await;
-        let (bus, _) = EventBus::new(pool.clone());
-        let token = "test-diagnostic-drop-token";
-        let identity = age::x25519::Identity::generate();
-        let other = age::x25519::Identity::generate();
-        let wrong = age::x25519::Identity::generate();
+    #[allow(deprecated)]
+    fn classic_identity() -> age::x25519::Identity {
+        age::x25519::Identity::generate()
+    }
+
+    fn sample_bundle_bytes(label: &str) -> Vec<u8> {
         let json = json!({"manifest": {
             "format_version": 1, "sources": {}, "trimmed_lines": 0,
-            "gateway_version": "test", "gateway_build": "test", "release": "test", "versions": {},
+            "gateway_version": label, "gateway_build": "test", "release": "test", "versions": {},
             "missing_versions": {}, "failure_window_days": 7, "failure_row_limit": 2000,
             "configured": {}, "engine_healthy": null
         }, "timeline": []});
-        let raw = zstd::stream::encode_all(json.to_string().as_bytes(), 3).unwrap();
-        let sealed = age::encrypt(&identity.to_public(), &raw).unwrap();
-        let retired = age::encrypt(&other.to_public(), &raw).unwrap();
+        zstd::stream::encode_all(json.to_string().as_bytes(), 3).unwrap()
+    }
+
+    async fn exercise_drop_round_trip(
+        identity_secret: &str,
+        expected_public_key: &str,
+        sealed: Vec<u8>,
+        retired: Vec<u8>,
+        wrong: DiagnosticIdentity,
+    ) {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (bus, _) = EventBus::new(pool.clone());
+        let token = "test-diagnostic-drop-token";
+        CredentialStore::upsert(
+            &pool,
+            &bus,
+            DROP_IDENTITY_SECRET,
+            &[],
+            AuthType::Secret,
+            identity_secret,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let loaded = identity(&pool).await.unwrap();
+        let expected_fp = format!("{:x}", Sha256::digest(expected_public_key.as_bytes()));
+        assert_eq!(recipient_fingerprint(&loaded), expected_fp);
+
         let download = sealed.clone();
         let app = Router::new()
             .route("/drop", get(move |headers: HeaderMap, Query(args): Query<std::collections::HashMap<String, i64>>| async move {
@@ -411,14 +471,14 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let wrong_fp = recipient_fingerprint(&wrong);
-        let right_fp = recipient_fingerprint(&identity);
+        let right_fp = recipient_fingerprint(&loaded);
         let mismatch = fetch_page(&pool, &bus, &client, &endpoint, token, &wrong)
             .await
             .unwrap();
         assert!(mismatch.reports.is_empty());
         assert_eq!(cursor(&pool, &wrong_fp).await.unwrap(), 4);
         assert_eq!(cursor(&pool, &right_fp).await.unwrap(), 0);
-        let first = fetch_page(&pool, &bus, &client, &endpoint, token, &identity)
+        let first = fetch_page(&pool, &bus, &client, &endpoint, token, &loaded)
             .await
             .unwrap();
         assert_eq!(first.reports.len(), 1);
@@ -432,11 +492,11 @@ mod tests {
             ])
         );
         assert_eq!(cursor(&pool, &right_fp).await.unwrap(), 4);
-        let again = fetch_page(&pool, &bus, &client, &endpoint, token, &identity)
+        let again = fetch_page(&pool, &bus, &client, &endpoint, token, &loaded)
             .await
             .unwrap();
         assert!(again.reports.is_empty());
-        let imported = store(&bus, sealed, Some(identity.clone())).await.unwrap();
+        let imported = store(&bus, sealed, Some(loaded)).await.unwrap();
         assert_eq!(imported, (first.reports[0].bundle_id, false));
         let events: Vec<String> = sqlx::query_scalar(
             "SELECT payload::text FROM events WHERE event_type = 'DiagnosticBundleReceived'",
@@ -445,12 +505,76 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(events.len(), 1);
-        let private = identity.to_string();
         for text in [&events[0], &serde_json::to_string(&first).unwrap()] {
             assert!(!text.contains(token));
-            assert!(!text.contains(private.expose_secret()));
+            assert!(!text.contains(identity_secret));
         }
         server.abort();
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn fetch_and_import_support_post_quantum_identities_without_exposing_credentials() {
+        let pq = age::pq::Identity::generate();
+        let other = age::pq::Identity::generate();
+        let wrong = DiagnosticIdentity::X25519(classic_identity());
+        let raw = sample_bundle_bytes("pq-test");
+        let sealed = age::encrypt(&pq.to_public(), &raw).unwrap();
+        let retired = age::encrypt(&other.to_public(), &raw).unwrap();
+        let secret = pq.to_string();
+        let public = pq.to_public().to_string();
+        exercise_drop_round_trip(secret.expose_secret(), &public, sealed, retired, wrong).await;
+    }
+
+    #[tokio::test]
+    async fn fetch_and_import_support_classic_x25519_identities_without_exposing_credentials() {
+        let classic = classic_identity();
+        let other = classic_identity();
+        let wrong = DiagnosticIdentity::Pq(age::pq::Identity::generate());
+        let raw = sample_bundle_bytes("x25519-test");
+        let sealed = age::encrypt(&classic.to_public(), &raw).unwrap();
+        let retired = age::encrypt(&other.to_public(), &raw).unwrap();
+        let secret = classic.to_string();
+        let public = classic.to_public().to_string();
+        exercise_drop_round_trip(secret.expose_secret(), &public, sealed, retired, wrong).await;
+    }
+
+    #[test]
+    fn an_identity_stored_in_lowercase_still_parses() {
+        let pq = age::pq::Identity::generate();
+        let classic = classic_identity();
+        for (secret, public) in [
+            (pq.to_string(), pq.to_public().to_string()),
+            (classic.to_string(), classic.to_public().to_string()),
+        ] {
+            let lowercase = secret.expose_secret().to_ascii_lowercase();
+            let parsed = DiagnosticIdentity::parse(&lowercase).expect("lowercase identity parses");
+            assert_eq!(parsed.public_key(), public);
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_rejects_invalid_stored_credential() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (bus, _) = EventBus::new(pool.clone());
+        CredentialStore::upsert(
+            &pool,
+            &bus,
+            DROP_IDENTITY_SECRET,
+            &[],
+            AuthType::Secret,
+            "not-an-age-identity",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let err = identity(&pool)
+            .await
+            .err()
+            .expect("invalid credential should fail");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
         crate::test_support::teardown_test_db(&db).await;
     }
 }

@@ -662,6 +662,7 @@ html[data-theme-mode="dark"] .thread-skeleton-block {
 }
 
 .question-text,
+.question-option-label,
 .question-option-desc,
 .question-option-preview {
     min-width: 0;
@@ -946,6 +947,14 @@ html[data-theme-mode="dark"] .thread-skeleton-block {
 .judge-fail-notice-copy p {
     margin: var(--space-xs) 0 0;
     color: var(--text-secondary);
+}
+
+.judge-fail-notice-actions {
+    display: flex;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--space-sm);
 }
 
 .permission-actions {

@@ -24,10 +24,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use lucidos_gateway_stamp::owner_approval::{
-    is_valid_approval_key_id, is_valid_approval_nonce, OwnerApprovalBinding,
-    APPROVAL_SIGNATURE_WINDOW_SECS, HEADER_APPROVAL_KEY_ID, HEADER_APPROVAL_NONCE,
-    HEADER_APPROVAL_SIGNATURE, HEADER_APPROVAL_TIMESTAMP, REASON_APPROVAL_ATTESTATION_REQUIRED,
-    REASON_APPROVAL_SIGNATURE_INVALID,
+    canonical_pairing_setup_payload, is_valid_approval_key_id, is_valid_approval_nonce,
+    OwnerApprovalBinding, APPROVAL_SIGNATURE_WINDOW_SECS, HEADER_APPROVAL_KEY_ID,
+    HEADER_APPROVAL_NONCE, HEADER_APPROVAL_SIGNATURE, HEADER_APPROVAL_TIMESTAMP,
+    REASON_APPROVAL_ATTESTATION_REQUIRED, REASON_APPROVAL_SIGNATURE_INVALID,
 };
 
 use crate::server::GatewayState;
@@ -37,6 +37,7 @@ use lucidos_gateway_tls as tls;
 pub const APPROVAL_KEY_TTL_SECS: i64 = 12 * 60 * 60;
 const CHALLENGE_TTL_SECS: i64 = 300;
 const OOB_TTL_SECS: i64 = 300;
+const PAIRING_GRANT_TTL_SECS: i64 = 15 * 60;
 const SECONDS_PER_MINUTE: i64 = 60;
 const MAX_KEYS_PER_DEVICE: usize = 16;
 const WEBAUTHN_ASSERT_DOMAIN: &[u8] = b"lucidos/webauthn-assert/v1";
@@ -47,6 +48,7 @@ pub enum AttestationKind {
     WebAuthn,
     TauriIpc,
     OutOfBand,
+    PairingGrant,
 }
 
 #[derive(Debug, Clone)]
@@ -65,12 +67,15 @@ struct StoredWebAuthnCredential {
     sign_count: u32,
     rp_id: String,
     enrolled_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 enum WebAuthnChallengeKind {
     Enrollment {
         replace: bool,
+        approval_epoch: Option<u64>,
     },
     Assertion {
         approval_key_id: String,
@@ -115,14 +120,26 @@ struct PendingOobConfirmation {
     key_expires_at: Option<i64>,
 }
 
+/// The right a freshly paired shell holds to enroll its first passkey with no
+/// OOB code. Memory only: a restart drops it, so losing it fails closed.
+#[derive(Debug, Clone)]
+struct PairingGrant {
+    approval_key_id: String,
+    verifying_key: VerifyingKey,
+    expires_at: i64,
+}
+
 #[derive(Default)]
 struct RegistryInner {
     keys: HashMap<(String, String), RegisteredApprovalKey>,
     spent_nonces: HashMap<(String, String), i64>,
     webauthn_credentials: HashMap<String, Vec<StoredWebAuthnCredential>>,
+    credential_generation: u64,
+    approval_epochs: BTreeMap<String, u64>,
     challenges: HashMap<String, PendingWebAuthnChallenge>,
     oob_by_code: HashMap<String, PendingOobConfirmation>,
     oob_by_id: HashMap<String, String>,
+    pairing_grants: HashMap<String, PairingGrant>,
 }
 
 impl RegistryInner {
@@ -169,6 +186,14 @@ impl ApprovalVerifyError {
         match self {
             Self::AttestationRequired(m) | Self::SignatureInvalid(m) => m,
         }
+    }
+}
+
+impl From<ApprovalVerifyError> for lucidos_gateway_base::error::ApiError {
+    fn from(err: ApprovalVerifyError) -> Self {
+        Self::forbidden(err.message())
+            .with_reason(err.reason())
+            .unchanged()
     }
 }
 
@@ -243,6 +268,10 @@ pub struct WebAuthnEnrollFinishRequest {
     pub approval_public_key_spki: Option<String>,
     #[serde(default)]
     pub defer_listing: bool,
+    /// The bound session key's signature over
+    /// [`canonical_pairing_setup_payload`]. Spends the device's pairing grant.
+    #[serde(default)]
+    pub pairing_grant_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -358,6 +387,52 @@ impl Default for ApprovalKeyRegistry {
     }
 }
 
+/// The four owner-approval signature headers of one request.
+pub(crate) struct SignedApprovalHeaders<'a> {
+    pub key_id: &'a str,
+    pub nonce: &'a str,
+    pub timestamp: u64,
+    pub signature_b64: &'a str,
+}
+
+/// The request's approval signature headers. `Ok(None)` when it carries none
+/// of them; a partial or malformed set is an invalid signature.
+pub(crate) fn read_approval_headers(
+    headers: &HeaderMap,
+) -> Result<Option<SignedApprovalHeaders<'_>>, ApprovalVerifyError> {
+    let read = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    match (
+        read(HEADER_APPROVAL_KEY_ID),
+        read(HEADER_APPROVAL_NONCE),
+        read(HEADER_APPROVAL_TIMESTAMP),
+        read(HEADER_APPROVAL_SIGNATURE),
+    ) {
+        (None, None, None, None) => Ok(None),
+        (Some(key_id), Some(nonce), Some(timestamp), Some(signature_b64)) => {
+            let timestamp = timestamp.parse::<u64>().map_err(|_| {
+                ApprovalVerifyError::SignatureInvalid(
+                    "Invalid owner-approval timestamp header".into(),
+                )
+            })?;
+            Ok(Some(SignedApprovalHeaders {
+                key_id,
+                nonce,
+                timestamp,
+                signature_b64,
+            }))
+        }
+        _ => Err(ApprovalVerifyError::SignatureInvalid(
+            "Incomplete owner-approval signature headers".into(),
+        )),
+    }
+}
+
 pub struct VerifyApprovalInput<'a> {
     pub device_id: &'a str,
     pub key_id: &'a str,
@@ -378,12 +453,20 @@ impl ApprovalKeyRegistry {
         }
     }
 
-    pub fn with_storage(path: PathBuf) -> Self {
-        let mut inner = RegistryInner::default();
+    pub fn with_storage(path: PathBuf, approval_epochs: BTreeMap<String, u64>) -> Self {
+        let mut inner = RegistryInner {
+            approval_epochs,
+            ..RegistryInner::default()
+        };
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(creds) =
+            if let Ok(mut creds) =
                 serde_json::from_str::<HashMap<String, Vec<StoredWebAuthnCredential>>>(&raw)
             {
+                creds.retain(|id, keys| {
+                    let epoch = inner.approval_epochs.get(id).copied();
+                    keys.retain(|key| key.approval_epoch == epoch);
+                    !keys.is_empty()
+                });
                 inner.webauthn_credentials = creds;
             }
         }
@@ -396,23 +479,63 @@ impl ApprovalKeyRegistry {
     }
 
     fn persist_current_credentials(&self) {
-        let Some(path) = &self.storage_path else {
-            return;
-        };
         let _persist_guard = self.persist_lock.lock().unwrap();
-        let snapshot = {
-            let guard = self.inner.lock().unwrap();
-            guard.webauthn_credentials.clone()
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
-            if let Err(e) =
-                lucidos_gateway_base::atomic_file::write_owner_only(path, json.as_bytes())
-            {
-                lucidos_gateway_base::log_legacy!(
-                    "[Gateway] could not persist WebAuthn credentials: {e}"
-                );
-            }
+        let snapshot = self.inner.lock().unwrap().webauthn_credentials.clone();
+        if let Err(e) = self.write_credentials(&snapshot) {
+            lucidos_gateway_base::log_legacy!("[Gateway] {e}");
         }
+    }
+
+    fn write_credentials(
+        &self,
+        snapshot: &HashMap<String, Vec<StoredWebAuthnCredential>>,
+    ) -> Result<(), String> {
+        if let Some(path) = &self.storage_path {
+            let json = serde_json::to_vec_pretty(snapshot).map_err(|e| e.to_string())?;
+            lucidos_gateway_base::atomic_file::write_owner_only(path, &json)
+                .map_err(|e| format!("could not persist WebAuthn credentials: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn renew_pairing(
+        &self,
+        device_id: &str,
+        commit: impl FnOnce() -> Result<u64, String>,
+    ) -> Result<(), String> {
+        let removed = {
+            let mut guard = self.inner.lock().unwrap();
+            // INVARIANT: The logged epoch invalidates stale passkeys on replay, even if cleanup fails.
+            let epoch = commit()?;
+            guard.approval_epochs.insert(device_id.to_string(), epoch);
+            self.clear_device(&mut guard, device_id)
+        };
+        if removed {
+            self.persist_current_credentials();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_passkey(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .webauthn_credentials
+            .get(device_id)
+            .is_some_and(|keys| !keys.is_empty())
+    }
+
+    pub(crate) fn passkey_snapshot(&self) -> (u64, std::collections::HashSet<String>) {
+        let guard = self.inner.lock().unwrap();
+        (
+            guard.credential_generation,
+            guard
+                .webauthn_credentials
+                .iter()
+                .filter(|(_, credentials)| !credentials.is_empty())
+                .map(|(id, _)| id.clone())
+                .collect(),
+        )
     }
 
     pub fn status(&self, device_id: &str, rp_id: Option<&str>, now: i64) -> ApprovalKeyStatus {
@@ -495,12 +618,16 @@ impl ApprovalKeyRegistry {
                 })
                 .unwrap_or_default()
         };
+        let approval_epoch = guard.approval_epochs.get(device_id).copied();
         guard.challenges.insert(
             challenge_id.clone(),
             PendingWebAuthnChallenge {
                 device_id: device_id.to_string(),
                 challenge: challenge.to_vec(),
-                kind: WebAuthnChallengeKind::Enrollment { replace },
+                kind: WebAuthnChallengeKind::Enrollment {
+                    replace,
+                    approval_epoch,
+                },
                 rp_id: rp_id.to_string(),
                 expected_origin: expected_origin.to_string(),
                 expires_at: now + CHALLENGE_TTL_SECS,
@@ -532,10 +659,11 @@ impl ApprovalKeyRegistry {
             RegistryError::Forbidden("WebAuthn enrollment challenge missing or expired".into())
         })?;
 
-        let replace = match pending.kind {
-            WebAuthnChallengeKind::Enrollment { replace } if pending.device_id == device_id => {
-                replace
-            }
+        let (replace, approval_epoch) = match pending.kind {
+            WebAuthnChallengeKind::Enrollment {
+                replace,
+                approval_epoch,
+            } if pending.device_id == device_id => (replace, approval_epoch),
             _ => {
                 return Err(RegistryError::Forbidden(
                     "WebAuthn enrollment challenge does not match this device".into(),
@@ -578,22 +706,44 @@ impl ApprovalKeyRegistry {
         };
 
         let credential_id_b64 = URL_SAFE_NO_PAD.encode(&parsed.credential_id);
-        let stored = StoredWebAuthnCredential {
-            credential_id_b64: credential_id_b64.clone(),
-            public_key_sec1_b64: URL_SAFE_NO_PAD.encode(&parsed.public_key_sec1),
-            sign_count: parsed.sign_count,
-            rp_id: pending.rp_id,
-            enrolled_at: now,
+        let pending_credential = PendingWebAuthnCredential {
+            credential: StoredWebAuthnCredential {
+                credential_id_b64: credential_id_b64.clone(),
+                public_key_sec1_b64: URL_SAFE_NO_PAD.encode(&parsed.public_key_sec1),
+                sign_count: parsed.sign_count,
+                rp_id: pending.rp_id,
+                enrolled_at: now,
+                approval_epoch,
+            },
+            replace,
         };
+
+        if let (Some(signature_b64), Some((key_id, key))) =
+            (&req.pairing_grant_signature, &initial_key)
+        {
+            let proof = PairingGrantProof {
+                approval_key_id: key_id,
+                verifying_key: key,
+                challenge_b64: &URL_SAFE_NO_PAD.encode(&pending.challenge),
+                signature_b64,
+            };
+            if let Some(summary) =
+                self.enroll_with_pairing_grant(device_id, &proof, &pending_credential, now)
+            {
+                return Ok(WebAuthnEnrollResult {
+                    enrolled: true,
+                    credential_id: credential_id_b64,
+                    approval_key: Some(summary),
+                    pending_oob: None,
+                });
+            }
+        }
 
         // Never commit a WebAuthn credential or session key on cookie alone.
         let pending_oob = self.stage_oob(
             device_id,
             initial_key,
-            Some(PendingWebAuthnCredential {
-                credential: stored,
-                replace,
-            }),
+            Some(pending_credential),
             req.defer_listing,
             now,
         )?;
@@ -603,6 +753,70 @@ impl ApprovalKeyRegistry {
             approval_key: None,
             pending_oob: Some(pending_oob),
         })
+    }
+
+    /// Let `device_id` enroll its first passkey with no OOB code, once, within
+    /// [`PAIRING_GRANT_TTL_SECS`], from the shell holding this session key.
+    pub fn grant_pairing_setup(
+        &self,
+        device_id: &str,
+        approval_key_id: &str,
+        public_key_spki_b64: &str,
+        now: i64,
+    ) -> Result<(), RegistryError> {
+        let verifying_key = parse_approval_key_input(approval_key_id, public_key_spki_b64)?;
+        let mut guard = self.inner.lock().unwrap();
+        prune_expired(&mut guard, now);
+        guard.pairing_grants.insert(
+            device_id.to_string(),
+            PairingGrant {
+                approval_key_id: approval_key_id.to_string(),
+                verifying_key,
+                expires_at: now + PAIRING_GRANT_TTL_SECS,
+            },
+        );
+        Ok(())
+    }
+
+    /// Commit a verified enrollment on the device's pairing grant. `None`
+    /// leaves the grant unspent and sends the caller to OOB staging.
+    fn enroll_with_pairing_grant(
+        &self,
+        device_id: &str,
+        proof: &PairingGrantProof<'_>,
+        credential: &PendingWebAuthnCredential,
+        now: i64,
+    ) -> Option<RegisteredKeySummary> {
+        let signature = decode_b64(proof.signature_b64).and_then(|b| parse_ecdsa_signature(&b))?;
+        let payload = canonical_pairing_setup_payload(
+            proof.challenge_b64,
+            &credential.credential.credential_id_b64,
+        );
+        let summary = {
+            let mut guard = self.inner.lock().unwrap();
+            prune_expired(&mut guard, now);
+            let grant = guard.pairing_grants.get(device_id)?;
+            let bound = grant.approval_key_id == proof.approval_key_id
+                && grant.verifying_key == *proof.verifying_key;
+            if !bound
+                || credential.credential.approval_epoch
+                    != guard.approval_epochs.get(device_id).copied()
+                || grant.verifying_key.verify(&payload, &signature).is_err()
+            {
+                return None;
+            }
+            commit_webauthn_credential(&mut guard, device_id, credential.clone());
+            insert_key(
+                &mut guard,
+                device_id,
+                proof.approval_key_id,
+                *proof.verifying_key,
+                AttestationKind::PairingGrant,
+                now,
+            )
+        };
+        self.persist_current_credentials();
+        Some(summary)
     }
 
     pub fn begin_webauthn_assertion(
@@ -839,6 +1053,13 @@ impl ApprovalKeyRegistry {
             .map_err(|e| RegistryError::BadRequest(format!("entropy unavailable: {e}")))?;
         let mut guard = self.inner.lock().unwrap();
         prune_expired(&mut guard, now);
+        if pending_webauthn_credential.as_ref().is_some_and(|pending| {
+            pending.credential.approval_epoch != guard.approval_epochs.get(device_id).copied()
+        }) {
+            return Err(RegistryError::Forbidden(
+                "The pairing changed during passkey enrollment".into(),
+            ));
+        }
         let code = loop {
             let code = random_8_digits()
                 .map_err(|e| RegistryError::BadRequest(format!("entropy unavailable: {e}")))?;
@@ -1059,21 +1280,7 @@ impl ApprovalKeyRegistry {
 
             let mut persisted_change = false;
             if let Some(pending_cred) = pending.pending_webauthn_credential {
-                let list = guard
-                    .webauthn_credentials
-                    .entry(pending.device_id.clone())
-                    .or_default();
-                if pending_cred.replace {
-                    list.retain(|c| !c.rp_id.eq_ignore_ascii_case(&pending_cred.credential.rp_id));
-                    list.push(pending_cred.credential);
-                } else if let Some(existing) = list.iter_mut().find(|c| {
-                    c.credential_id_b64 == pending_cred.credential.credential_id_b64
-                        && c.rp_id.eq_ignore_ascii_case(&pending_cred.credential.rp_id)
-                }) {
-                    *existing = pending_cred.credential;
-                } else {
-                    list.push(pending_cred.credential);
-                }
+                commit_webauthn_credential(&mut guard, &pending.device_id, pending_cred);
                 persisted_change = true;
             }
 
@@ -1233,23 +1440,59 @@ impl ApprovalKeyRegistry {
     }
 
     pub fn revoke_device(&self, device_id: &str) {
-        let removed = {
-            let mut guard = self.inner.lock().unwrap();
-            guard.keys.retain(|(dev, _), _| dev != device_id);
-            guard.spent_nonces.retain(|(dev, _), _| dev != device_id);
-            guard.challenges.retain(|_, c| c.device_id != device_id);
-            guard.oob_by_code.retain(|_, o| o.device_id != device_id);
-            let surviving_codes: std::collections::HashSet<String> =
-                guard.oob_by_code.keys().cloned().collect();
-            guard
-                .oob_by_id
-                .retain(|_, code| surviving_codes.contains(code));
-            self.pending_oob_changed.send_replace(());
-            guard.webauthn_credentials.remove(device_id).is_some()
-        };
+        let removed = self.clear_device(&mut self.inner.lock().unwrap(), device_id);
         if removed {
             self.persist_current_credentials();
         }
+    }
+
+    fn clear_device(&self, guard: &mut RegistryInner, device_id: &str) -> bool {
+        guard.keys.retain(|(dev, _), _| dev != device_id);
+        guard.spent_nonces.retain(|(dev, _), _| dev != device_id);
+        guard.challenges.retain(|_, c| c.device_id != device_id);
+        guard.oob_by_code.retain(|_, o| o.device_id != device_id);
+        let surviving_codes: std::collections::HashSet<String> =
+            guard.oob_by_code.keys().cloned().collect();
+        guard
+            .oob_by_id
+            .retain(|_, code| surviving_codes.contains(code));
+        guard.pairing_grants.remove(device_id);
+        self.pending_oob_changed.send_replace(());
+        let removed = guard.webauthn_credentials.remove(device_id).is_some();
+        guard.credential_generation += u64::from(removed);
+        removed
+    }
+}
+
+struct PairingGrantProof<'a> {
+    approval_key_id: &'a str,
+    verifying_key: &'a VerifyingKey,
+    challenge_b64: &'a str,
+    signature_b64: &'a str,
+}
+
+fn commit_webauthn_credential(
+    guard: &mut RegistryInner,
+    device_id: &str,
+    pending: PendingWebAuthnCredential,
+) {
+    guard.credential_generation += 1;
+    // A pairing grant covers only the first passkey, however it commits.
+    guard.pairing_grants.remove(device_id);
+    let list = guard
+        .webauthn_credentials
+        .entry(device_id.to_string())
+        .or_default();
+    if pending.replace {
+        list.retain(|c| !c.rp_id.eq_ignore_ascii_case(&pending.credential.rp_id));
+        list.push(pending.credential);
+    } else if let Some(existing) = list.iter_mut().find(|c| {
+        c.credential_id_b64 == pending.credential.credential_id_b64
+            && c.rp_id.eq_ignore_ascii_case(&pending.credential.rp_id)
+    }) {
+        *existing = pending.credential;
+    } else {
+        list.push(pending.credential);
     }
 }
 
@@ -1293,6 +1536,7 @@ fn prune_expired(guard: &mut RegistryInner, now: i64) {
     guard.spent_nonces.retain(|_, exp| *exp > now);
     guard.challenges.retain(|_, c| c.expires_at > now);
     guard.oob_by_code.retain(|_, o| o.expires_at > now);
+    guard.pairing_grants.retain(|_, g| g.expires_at > now);
     let live_codes: std::collections::HashSet<String> = guard.oob_by_code.keys().cloned().collect();
     guard.oob_by_id.retain(|_, code| live_codes.contains(code));
 }
@@ -1844,7 +2088,16 @@ async fn http_register_local(
         &body.public_key_spki,
         now_secs(),
     ) {
-        Ok(summary) => Json(summary).into_response(),
+        Ok(summary) => {
+            let result = state.record(|directory| {
+                if directory.user_of_device(&body.device_id).is_none() { return Err("device is not paired".into()); }
+                Ok(vec![lucidos_gateway_base::gateway_event_log::GatewayEvent::DesktopApprovalKeyRegistered { device_id: body.device_id.clone() }])
+            });
+            if !matches!(result, Ok(Ok(_))) {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            Json(summary).into_response()
+        }
         Err(err) => err.into_response(),
     }
 }
@@ -1896,7 +2149,12 @@ async fn http_webauthn_enroll_finish(
         .approval_keys()
         .finish_webauthn_enrollment(&device_id, &body, now_secs())
     {
-        Ok(res) => Json(res).into_response(),
+        Ok(res) => {
+            if res.enrolled {
+                crate::users_api::signal_engines(&state);
+            }
+            Json(res).into_response()
+        }
         Err(err) => err.into_response(),
     }
 }
@@ -2124,13 +2382,17 @@ async fn http_oob_confirm(
     Json(body): Json<OobConfirmBody>,
 ) -> Response {
     let form = auth::CookieForm::of(&headers, &connection);
+    let confirmed = |res: OobConfirmResult| {
+        crate::users_api::signal_engines(&state);
+        Json(res).into_response()
+    };
     match state.authorize(&headers, form) {
         Authorization::LocalProcess => match state.approval_keys().confirm_oob(
             &body.code,
             OobConfirmer::LocalProcess,
             now_secs(),
         ) {
-            Ok(res) => Json(res).into_response(),
+            Ok(res) => confirmed(res),
             Err(err) => err.into_response(),
         },
         Authorization::Device { id, .. } => {
@@ -2177,7 +2439,7 @@ async fn http_oob_confirm(
                 },
                 now_secs(),
             ) {
-                Ok(res) => Json(res).into_response(),
+                Ok(res) => confirmed(res),
                 Err(err) => err.into_response(),
             }
         }
@@ -2189,6 +2451,10 @@ async fn http_oob_confirm(
 }
 
 #[cfg(test)]
+#[path = "pairing_grant_tests.rs"]
+mod pairing_grant_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use lucidos_gateway_stamp::owner_approval::OwnerApprovalCardKind;
@@ -2196,7 +2462,7 @@ mod tests {
     use p256::ecdsa::SigningKey;
     use p256::pkcs8::EncodePublicKey;
 
-    fn test_signing_key(seed: u8) -> (SigningKey, String) {
+    pub(super) fn test_signing_key(seed: u8) -> (SigningKey, String) {
         let mut bytes = [seed; 32];
         bytes[0] = seed.max(1);
         let sk = SigningKey::from_bytes(&bytes.into()).unwrap();
@@ -2251,7 +2517,7 @@ mod tests {
         out
     }
 
-    fn build_attestation_object(
+    pub(super) fn build_attestation_object(
         rp_id: &str,
         flags: u8,
         cred_id: &[u8],
@@ -2281,7 +2547,11 @@ mod tests {
         URL_SAFE_NO_PAD.encode(cbor)
     }
 
-    fn build_client_data(kind: &str, challenge_b64: &str, origin: &str) -> (Vec<u8>, String) {
+    pub(super) fn build_client_data(
+        kind: &str,
+        challenge_b64: &str,
+        origin: &str,
+    ) -> (Vec<u8>, String) {
         let json = serde_json::json!({
             "type": kind,
             "challenge": challenge_b64,
@@ -2338,6 +2608,7 @@ mod tests {
                     approval_key_id: None,
                     approval_public_key_spki: None,
                     defer_listing: false,
+                    pairing_grant_signature: None,
                 },
                 now,
             )
@@ -2371,6 +2642,7 @@ mod tests {
                     approval_key_id: Some("ak_initial_1".into()),
                     approval_public_key_spki: Some(ephemeral_spki.clone()),
                     defer_listing: true,
+                    pairing_grant_signature: None,
                 },
                 now,
             )
@@ -2879,8 +3151,11 @@ mod tests {
                 })
                 .unwrap()
                 .secret;
-            let crate::server::PairingOutcome::Paired(cred) = state
-                .redeem_pairing(&secret, crate::pairing::PairingChannel::Public, None)
+            let crate::server::PairingOutcome::Paired(crate::server::PairedDevice {
+                credential: cred,
+                ..
+            }) = state
+                .redeem_pairing(&secret, crate::pairing::PairingChannel::Public, None, None)
                 .unwrap()
             else {
                 panic!("expected a paired device");
@@ -3095,8 +3370,11 @@ mod tests {
             .mint_pairing(crate::pairing::PairingIntent::labelled("MacBook"))
             .unwrap()
             .secret;
-        let crate::server::PairingOutcome::Paired(cred) = state
-            .redeem_pairing(&secret, crate::pairing::PairingChannel::Public, None)
+        let crate::server::PairingOutcome::Paired(crate::server::PairedDevice {
+            credential: cred,
+            ..
+        }) = state
+            .redeem_pairing(&secret, crate::pairing::PairingChannel::Public, None, None)
             .unwrap()
         else {
             panic!("expected PairingOutcome::Paired");
@@ -3203,6 +3481,7 @@ mod tests {
                         approval_key_id: None,
                         approval_public_key_spki: None,
                         defer_listing: false,
+                        pairing_grant_signature: None,
                     },
                     now,
                 )
@@ -3351,7 +3630,7 @@ mod tests {
     fn assertion_finish_rejects_credential_replaced_before_commit_and_scopes_sign_count() {
         let dir = tempfile::tempdir().unwrap();
         let storage_path = dir.path().join("approval-webauthn.json");
-        let reg = ApprovalKeyRegistry::with_storage(storage_path.clone());
+        let reg = ApprovalKeyRegistry::with_storage(storage_path.clone(), BTreeMap::new());
         let now = 1_700_000_000;
         let (sk_old, _) = test_signing_key(31);
         let (sk_other_rp, _) = test_signing_key(32);
@@ -3381,6 +3660,7 @@ mod tests {
                         approval_key_id: None,
                         approval_public_key_spki: None,
                         defer_listing: false,
+                        pairing_grant_signature: None,
                     },
                     now,
                 )
@@ -3541,7 +3821,7 @@ mod tests {
         }
 
         // Reload from disk and confirm the replacement persisted cleanly.
-        let reloaded = ApprovalKeyRegistry::with_storage(storage_path);
+        let reloaded = ApprovalKeyRegistry::with_storage(storage_path, BTreeMap::new());
         assert_eq!(
             reloaded
                 .status("dev-1", Some("host-a.test"), now)

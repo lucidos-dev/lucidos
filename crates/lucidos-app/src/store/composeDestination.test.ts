@@ -355,6 +355,21 @@ describe('a deleted repository stops being the compose target', () => {
       expect(getDraft('peer-draft').mode).toBe('claude_code');
     });
 
+    it('keeps a target when confirmation fails and leaves the cached list loaded', async () => {
+      listOf('kept');
+      const refetch = vi.fn(async () => { throw new Error('500'); });
+      dispose = installUnregisteredRepoTargetReset(refetch);
+      putThread('peer-draft', 'composing');
+      setComposeSelectionFromServer('peer-draft', { scope: { kind: 'external', repoId: 'added-elsewhere' } });
+      setDraft('peer-draft', { text: 'fix it', image_hashes: [], mode: 'claude_code' });
+      await settle();
+
+      expect(refetch).toHaveBeenCalledTimes(1);
+      expect(getComposeSelectionOverride('peer-draft').scope)
+        .toEqual({ kind: 'external', repoId: 'added-elsewhere' });
+      expect(getDraft('peer-draft').mode).toBe('claude_code');
+    });
+
     it('does not refetch while every target is registered', async () => {
       listOf('kept');
       selectedScope.value = kept;

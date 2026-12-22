@@ -14,11 +14,21 @@ vi.mock('../../../utils/basePath', async (importOriginal) => ({
 vi.mock('../../../store/store', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../store/store')>()),
   showConfirm: vi.fn(async () => true),
+  showToast: vi.fn(),
 }));
 
-import { remoteGatewayDevices, remoteGatewayUsers } from '../../../store/actions/remoteGatewayManage';
+vi.mock('../../../store/approvalKey', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../store/approvalKey')>()),
+  confirmApprovalOobCode: vi.fn(),
+}));
+
+import { confirmApprovalOobCode } from '../../../store/approvalKey';
+import { ApprovalAttestationCancelled, ApprovalAttestationError } from '../../../store/approvalPrompt';
+import { showToast } from '../../../store/store';
+
+import { loadRemoteGatewayDevices, loadRemoteGatewayUsers, recordRemoteGatewayUsers, remoteGatewayDevices, remoteGatewayUsers } from '../../../store/actions/remoteGatewayManage';
 import { gatewayUsers } from '../../../store/actions/gatewayUsers';
-import { RemoteGatewayDevicesSection, ThisGatewayDevicesSection } from '../remoteGatewaySections';
+import { PendingApprovalSection, RemoteGatewayDevicesSection, ThisGatewayDevicesSection } from '../remoteGatewaySections';
 import { repairGapState } from '../../../store/eventGap';
 import { panelRefreshSucceeded, panelRefreshing, runPanelRefresh } from '../../../store/panelRefresh';
 import { pairedRemoteGateways, selectSettingsGateway } from '../../../store/actions/settingsGateway';
@@ -49,6 +59,38 @@ afterEach(() => {
 const titles = () => [...host.querySelectorAll('.settings-section-title')].map((t) => t.textContent);
 
 describe('pending approval sessions on this gateway', () => {
+  it.each([true, false])('keeps the pending code retryable after attestation (cancelled: %s)', async cancelled => {
+    vi.mocked(showToast).mockClear();
+    const error = cancelled ? new ApprovalAttestationCancelled() : new ApprovalAttestationError('Gateway unavailable');
+    vi.mocked(confirmApprovalOobCode).mockRejectedValueOnce(error);
+    vi.stubGlobal('EventSource', class {
+      constructor() {
+        queueMicrotask(() => this.onmessage?.(new MessageEvent('message', { data: JSON.stringify([
+          { device_id: 'phone', device_label: 'Test phone', expires_in_mins: 3 },
+        ]) })));
+      }
+      onmessage?: (event: MessageEvent) => void;
+      close() {}
+    });
+    await act(async () => render(<PendingApprovalSection />, host));
+    const field = await vi.waitFor(() => {
+      const input = host.querySelector<HTMLInputElement>('[aria-label="8-digit approval confirmation code"]');
+      expect(input).not.toBeNull();
+      return input!;
+    });
+    await act(async () => {
+      field.value = '1234-5678';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const confirm = [...host.querySelectorAll('button')].find(button => button.textContent === 'Confirm')!;
+    await act(async () => confirm.click());
+    expect(confirmApprovalOobCode).toHaveBeenCalledWith('1234-5678');
+    expect(field.value).toBe('1234-5678');
+    expect(confirm.disabled).toBe(false);
+    if (cancelled) expect(showToast).not.toHaveBeenCalled();
+    else expect(showToast).toHaveBeenCalledWith(expect.stringContaining(error.message), 'error');
+  });
+
   it('replaces the full list on reconnect and closes when the Devices tab unmounts', async () => {
     const streams: TestEventSource[] = [];
     class TestEventSource {
@@ -136,25 +178,27 @@ describe('pending approval sessions on this gateway', () => {
 });
 
 describe('remote gateway devices', () => {
-  it("lists the remote gateway's devices under its name, each with Revoke", () => {
-    remoteGatewayDevices.value = {
-      status: 'loaded',
-      data: [{ id: 'b1', label: 'Office laptop', paired_at: '2026-01-01T00:00:00Z' }],
-    };
+  it("lists the remote gateway's devices under its name, each with Revoke", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json([{ id: 'b1', label: 'Office laptop', paired_at: '2026-01-01T00:00:00Z' }]));
+    await loadRemoteGatewayDevices('cloud');
     act(() => { render(<RemoteGatewayDevicesSection gateway="cloud" />, host); });
     expect(titles()).toEqual(['On cloud']);
     expect(host.textContent).toContain('Office laptop');
-    expect(host.querySelector('.action-btn-danger')?.textContent).toContain('Revoke');
+    expect(host.querySelector('input[type="checkbox"]')).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Actions for Office laptop"]')!.click());
+    expect(document.querySelector('[role="menu"]')?.textContent).toContain('Revoke access');
   });
 
-  it('says how to turn the grant on when the remote gateway refuses', () => {
-    remoteGatewayDevices.value = { status: 'loaded', data: { refused: 'not-granted' } };
+  it('says how to turn the grant on when the remote gateway refuses', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ reason: 'manage-not-granted' }, { status: 403 }));
+    await loadRemoteGatewayDevices('cloud');
     act(() => { render(<RemoteGatewayDevicesSection gateway="cloud" />, host); });
     expect(host.querySelector('[data-role="manage-not-granted"]')?.textContent).toContain('Paired gateways');
   });
 
-  it('asks to update a remote gateway too old for the hop', () => {
-    remoteGatewayDevices.value = { status: 'loaded', data: { refused: 'too-old' } };
+  it('asks to update a remote gateway too old for the hop', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ reason: 'remote-gateway-too-old' }, { status: 409 }));
+    await loadRemoteGatewayDevices('cloud');
     act(() => { render(<RemoteGatewayDevicesSection gateway="cloud" />, host); });
     expect(host.querySelector('[data-role="remote-gateway-too-old"]')?.textContent).toContain('Update cloud');
   });
@@ -164,10 +208,7 @@ const pressed = () => [...host.querySelectorAll('[aria-pressed="true"]')].map((b
 
 describe('the Gateway group in a remote workspace', () => {
   it("opens on the workspace's gateway and shows only its users", () => {
-    remoteGatewayUsers.value = {
-      status: 'loaded',
-      data: { users: [{ id: 'u1', name: 'Sam', emails: [], device_ids: ['b1'] }], relayed: [] },
-    };
+    recordRemoteGatewayUsers('cloud', { users: [{ id: 'u1', name: 'Sam', emails: [], device_ids: ['b1'] }], relayed: [] });
     act(() => { render(<GatewayUsersPage />, host); });
     expect(pressed()).toEqual(['cloud']);
     expect(titles()).toEqual(['On cloud']);
@@ -188,14 +229,16 @@ describe('the Gateway group in a remote workspace', () => {
     expect(titles()).toEqual(['On this gateway']);
   });
 
-  it('asks to update a remote gateway too old to manage', () => {
-    remoteGatewayUsers.value = { status: 'loaded', data: { refused: 'too-old' } };
+  it('asks to update a remote gateway too old to manage', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ reason: 'remote-gateway-too-old' }, { status: 409 }));
+    await loadRemoteGatewayUsers('cloud');
     act(() => { render(<GatewayUsersPage />, host); });
     expect(host.querySelector('[data-role="remote-gateway-too-old"]')).not.toBeNull();
   });
 
-  it('names the remote gateway when its users fail to load', () => {
-    remoteGatewayUsers.value = { status: 'failed', error: 'unreachable' };
+  it('names the remote gateway when its users fail to load', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ error: 'unreachable' }, { status: 502 }));
+    await loadRemoteGatewayUsers('cloud');
     act(() => { render(<GatewayUsersPage />, host); });
     expect(host.querySelector('.error-text')?.textContent).toContain('users on cloud');
   });

@@ -1,4 +1,4 @@
-import { readWindowItem, removeWindowItem, writeWindowItem } from '../../utils/windowStorage';
+import { OPEN_FILE_PREVIEW_KEY, readWindowItem, removeWindowItem, writeWindowItem } from '../../utils/windowStorage';
 import {
   artifacts,
   filePreviewRevision,
@@ -25,11 +25,15 @@ import { DATA_PATH_PREFIXES } from '../../utils/dataPathPrefixes';
 import { openExternal } from '../../utils/tauri';
 import { errorDetail } from '../../utils/errorDetail';
 import { inAppBrowserAvailable } from './preferences';
+import { restorePersistedPanel } from '../persistedPanelRestore';
+import { trackAdmittedRead } from '../../utils/admittedRead';
+import { restoreAdmissionReady, waitForRestoreAdmission } from '../../utils/restoreAdmission';
 
 let filePreviewRestoreAttempted = false;
 
 let listingInFlight: Promise<void> | null = null;
 let listAgain = false;
+const admittedRead = trackAdmittedRead();
 
 export function loadArtifacts(): Promise<void> {
   if (listingInFlight) {
@@ -40,7 +44,8 @@ export function loadArtifacts(): Promise<void> {
     try {
       do {
         listAgain = false;
-        await listArtifactsOnce();
+        const retry = await listArtifactsOnce();
+        listAgain ||= retry;
       } while (listAgain);
     } finally {
       listingInFlight = null;
@@ -49,17 +54,26 @@ export function loadArtifacts(): Promise<void> {
   return listingInFlight;
 }
 
-export function refreshArtifacts(): void {
-  if (artifacts.value.status !== 'not-loaded') void loadArtifacts();
+export function ensureArtifactsLoaded(): void {
+  if (artifacts.peek().status === 'not-loaded') void loadArtifacts();
+}
+
+export function refreshArtifacts(admissionEpoch?: number): void {
+  if (admittedRead.needsRefresh(admissionEpoch, artifacts.peek().status === 'not-loaded')) void loadArtifacts();
 }
 
 function sameList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((path, i) => path === b[i]);
 }
 
-async function listArtifactsOnce(): Promise<void> {
+async function listArtifactsOnce(): Promise<boolean> {
   setLoadingIfFresh(artifacts);
   try {
+    while (!restoreAdmissionReady()) {
+      admittedRead.markWaiting();
+      await waitForRestoreAdmission();
+    }
+    admittedRead.start();
     const data = await listArtifacts();
     const paths = data.artifacts || [];
     const prev = artifacts.value;
@@ -78,18 +92,20 @@ async function listArtifactsOnce(): Promise<void> {
 
     if (!filePreviewRestoreAttempted) {
       filePreviewRestoreAttempted = true;
-      const savedPath = readWindowItem('file-preview-open');
-      if (savedPath && panelOverlay.value?.type !== 'file-preview') {
-        if (paths.includes(savedPath)) {
-          openFilePreview(savedPath, { preserveSource: true });
-        } else {
-          removeWindowItem('file-preview-open');
-        }
-      }
+      restorePersistedPanel(() => {
+        const savedPath = readWindowItem(OPEN_FILE_PREVIEW_KEY);
+        if (!savedPath) return;
+        const current = artifacts.peek();
+        if (current.status !== 'loaded') return;
+        if (current.data.includes(savedPath)) openFilePreview(savedPath, { preserveSource: true });
+        else removeWindowItem(OPEN_FILE_PREVIEW_KEY);
+      });
     }
   } catch (error) {
     artifacts.value = toFailed(error);
+    return admittedRead.finish(false);
   }
+  return admittedRead.finish(true);
 }
 
 export function toggleFolder(path: string): void {
@@ -159,7 +175,7 @@ export function openFilePreview(path: string, opts?: { preserveSource?: boolean 
   lineScrollTarget.value = null;
   findRequest.value = null;
   panelOverlay.value = { type: 'file-preview', path };
-  writeWindowItem('file-preview-open', path);
+  writeWindowItem(OPEN_FILE_PREVIEW_KEY, path);
   revealContentPane();
   pushNavState();
 }
@@ -257,7 +273,7 @@ export function openUrl(url: string, source?: string): void {
     return;
   }
   const normalized = normalizeUrl(url);
-  removeWindowItem('file-preview-open');
+  removeWindowItem(OPEN_FILE_PREVIEW_KEY);
   panelOverlay.value = { type: 'url-preview', url: normalized };
   webviewInitialUrl.value = normalized;
   revealContentPane();

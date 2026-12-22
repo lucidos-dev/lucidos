@@ -1,5 +1,5 @@
 import { COMMAND_JUDGE_SETTINGS } from '../../utils/commandJudgeSettings';
-import { removeWindowItem, writeWindowItem } from '../../utils/windowStorage';
+import { OPEN_APP_KEY, OPEN_FILE_PREVIEW_KEY, removeWindowItem, writeWindowItem } from '../../utils/windowStorage';
 import {
   activeMenuItem,
   oauthConnectPrefill,
@@ -27,13 +27,15 @@ import { loadInstalledPlugins } from './plugins';
 import { loadPluginCatalog } from './plugin-marketplaces';
 import { pushNavState } from './navigation';
 import { providerAnchor } from '../modelProviders';
+import { ensureArtifactsLoaded } from './artifacts';
+import { ensureChangesHistoryLoaded } from './chat-changes';
 
 export function setActiveMenu(item: MenuItem, overlay: PanelOverlay = null) {
   settingsSubview.value = 'main';
 
   panelOverlay.value = overlay;
-  if (overlay?.type !== 'file-preview') removeWindowItem('file-preview-open');
-  if (overlay?.type !== 'app-ui') removeWindowItem('app-window-open');
+  if (overlay?.type !== 'file-preview') removeWindowItem(OPEN_FILE_PREVIEW_KEY);
+  if (overlay?.type !== 'app-ui') removeWindowItem(OPEN_APP_KEY);
 
   activeMenuItem.value = item;
   writeWindowItem('lucidos-active-menu-item', item);
@@ -42,6 +44,8 @@ export function setActiveMenu(item: MenuItem, overlay: PanelOverlay = null) {
 export function switchMenuItem(item: MenuItem) {
   setActiveMenu(item);
 
+  if (item === 'files') ensureArtifactsLoaded();
+  if (item === 'changes') ensureChangesHistoryLoaded();
   if (item === 'apps') void loadApps();
   if (item === 'plugins') void loadInstalledPlugins();
   if (item === 'triggers') void loadTriggers();

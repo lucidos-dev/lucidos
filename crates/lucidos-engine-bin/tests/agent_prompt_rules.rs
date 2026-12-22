@@ -4,20 +4,20 @@ use lucidos_agent_session::test_support::coding_agent_prompt_fixtures;
 use lucidos_api::runtime::agent_driver::CodingAgentDriver;
 
 const PROMPT_FLAVOR_CEILINGS: &[(&str, &str, usize)] = &[
-    ("worktree", "claude-code", 26506),
-    ("worktree", "codex", 26928),
-    ("external_repo", "claude-code", 19320),
-    ("external_repo", "codex", 19742),
-    ("recovery", "claude-code", 25223),
-    ("recovery", "codex", 25645),
-    ("external_repo_recovery", "claude-code", 19222),
-    ("external_repo_recovery", "codex", 19644),
-    ("app_worktree", "claude-code", 21927),
-    ("app_worktree", "codex", 22349),
-    ("app_worktree_recovery", "claude-code", 20487),
-    ("app_worktree_recovery", "codex", 20909),
-    ("conflict_resolution", "claude-code", 8107),
-    ("conflict_resolution", "codex", 10490),
+    ("worktree", "claude-code", 27081),
+    ("worktree", "codex", 27503),
+    ("external_repo", "claude-code", 19895),
+    ("external_repo", "codex", 20317),
+    ("recovery", "claude-code", 25798),
+    ("recovery", "codex", 26220),
+    ("external_repo_recovery", "claude-code", 19797),
+    ("external_repo_recovery", "codex", 20219),
+    ("app_worktree", "claude-code", 22502),
+    ("app_worktree", "codex", 22924),
+    ("app_worktree_recovery", "claude-code", 21062),
+    ("app_worktree_recovery", "codex", 21484),
+    ("conflict_resolution", "claude-code", 8682),
+    ("conflict_resolution", "codex", 11065),
 ];
 
 #[test]

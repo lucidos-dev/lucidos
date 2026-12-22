@@ -1,7 +1,7 @@
 import {
   chatLadder, chatModels, configuredProviders, showToast, showConfirm,
 } from '../store';
-import { failedIfFresh, toFailed, setLoadingIfFresh } from '../types';
+import { failedIfFresh, setLoadingIfFresh } from '../types';
 import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 import { MODELS, PROVIDERS, REASONING_LEVELS, providerLabel } from '../models';
 import {
@@ -23,7 +23,7 @@ export function isProviderConfigured(provider: string): boolean {
 export const chatModelsSlice: SliceOf<'chat_models'> = {
   begin: () => setLoadingIfFresh(chatModels),
   apply: (data) => { chatModels.value = { status: 'loaded', data: data.models || [] }; },
-  fail: (error) => { chatModels.value = toFailed(error); },
+  fail: (error) => { chatModels.value = failedIfFresh(chatModels.value, error); },
 };
 
 export function loadChatModels(): Promise<void> {
@@ -291,6 +291,14 @@ export async function saveModelRoutes(
     }),
     'Failed to save the routes'
   );
+}
+
+export async function restoreModelDefaults(id: string, revision: string): Promise<boolean> {
+  const saved = await runModelMutation(
+    () => updateModel(id, { restore_revision: revision }), 'Failed to restore model defaults',
+  );
+  if (!saved) await loadChatModels();
+  return saved;
 }
 
 export function setModelVision(id: string, vision: boolean): Promise<boolean> {

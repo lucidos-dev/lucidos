@@ -161,7 +161,7 @@ test_fresh_clean_takes_the_snapshot() {
     local rc=0
     ENGINE_BUILD_FRESH=1 run_build "$REPO" || rc=$?
     assert_eq 0 "$rc" "the build exits 0"
-    assert_eq "$TREE|$TREE/target|clean --profile dev -p lucidos-engine -p lucidos-engine-bin -p lucidos-gateway -p lucidos-cli" \
+    assert_eq "$TREE|$TREE/target|clean --profile dev -p lucidos-engine -p lucidos-engine-bin -p lucidos-gateway -p lucidos-cli -p lucidos-wire-codegen" \
         "$(head -n 1 "$CARGO_LOG")" "the clean runs first, in the tree"
     assert_eq 1 "$(builds_in "$CARGO_LOG" build)" "cargo compiled once"
     assert_eq 1 "$(grep -c "from the launch tree" "$OUT")" "one snapshot per build"

@@ -13,7 +13,7 @@ pub use crate::llm::intelligence_rungs::{
     SurfacePairs,
 };
 
-use super::chat_ladder_policy::{automatic_chat_model, chat_route_effort};
+use super::chat_ladder_policy::{automatic_chat_model, automatic_route, chat_route_effort};
 pub use super::chat_ladder_policy::{chat_joining_intelligence_rung, ChatOffer, ModelRoutes};
 pub use super::intelligence_ladder_policy::{
     assemble, climbs, copied_from_chat, drops_context_variant, effective_ladder, fallback_effort,
@@ -388,13 +388,11 @@ async fn load_resolved_with_registry(
         );
     }
     match chat_offer {
-        Some(offer) => assemble(
-            surface,
+        Some(offer) => assemble_chat(
             &offer,
             override_value.as_deref(),
-            default,
+            default.expect("a chat offer always has a default"),
             reference,
-            None,
         ),
         None => {
             let offer = CodingAgentOffer {
@@ -484,14 +482,30 @@ pub async fn load_chat_with_offer(
             .filter(|pair| is_estimated(&[], pair)),
     };
     let override_value = prefs::INTELLIGENCE_LADDER_CHAT.read(pool).await;
-    assemble(
+    assemble_chat(offer, override_value.as_deref(), default, reference)
+}
+
+fn assemble_chat(
+    offer: &ChatOffer,
+    override_value: Option<&str>,
+    default: DefaultImplementer,
+    reference: Option<IntelligenceRung>,
+) -> IntelligenceLadder {
+    let automatic_trigger_model = trigger_defaults()
+        .into_iter()
+        .find(|model| offer.available_route(model).is_some())
+        .map(str::to_owned)
+        .unwrap_or_else(|| default.model.clone());
+    let mut ladder = assemble(
         LadderSurface::Chat,
         offer,
-        override_value.as_deref(),
+        override_value,
         Some(default),
         reference,
         None,
-    )
+    );
+    ladder.automatic_trigger_model = Some(automatic_trigger_model);
+    ladder
 }
 
 pub async fn other_backend_ladders_with_registry(
@@ -568,10 +582,15 @@ pub async fn check_agent_pick_with_registry(
     }
 }
 
+fn trigger_defaults() -> [&'static str; 2] {
+    [prefs::TRIGGER_MODEL.default_text(), "claude-sonnet-5-5"]
+}
+
 pub async fn trigger_model_override(
     pool: &PgPool,
     registry: &ModelRegistry,
     is_configured: impl Fn(ProviderKind) -> bool,
+    provider: Option<&dyn crate::llm::LlmProvider>,
     pinned: Option<&str>,
 ) -> Option<String> {
     if let Some(pinned) = pinned {
@@ -580,9 +599,23 @@ pub async fn trigger_model_override(
     if let Some(stored) = prefs::TRIGGER_MODEL.stored_or_inherited(pool).await {
         return Some(stored);
     }
-    let default = prefs::TRIGGER_MODEL.default_text();
-    model_registry::reaches(registry, default, None, is_configured, |_, _| false)
-        .then(|| default.to_string())
+    for model in trigger_defaults() {
+        let Some(route) = automatic_route(registry, model, &is_configured) else {
+            continue;
+        };
+        if let Some(provider) = provider {
+            match provider
+                .route_available(route.provider, model, &route.wire_id)
+                .await
+            {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(e) => log_legacy!("[IntelligenceLadder] availability unknown for {model}: {e}"),
+            }
+        }
+        return Some(model.to_owned());
+    }
+    None
 }
 
 pub fn trigger_update_needs_ladder_check(update: &serde_json::Value, continuing: bool) -> bool {
@@ -607,6 +640,7 @@ pub async fn check_trigger_agent_pick(
         pool,
         &routes.registry,
         |kind| routes.configured.contains(&kind),
+        routes.provider.as_deref(),
         model,
     )
     .await;

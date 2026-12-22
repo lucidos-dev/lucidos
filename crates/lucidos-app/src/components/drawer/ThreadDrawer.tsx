@@ -2,10 +2,11 @@ import { LucidosGlyph } from '../shared/LucidosMark';
 import type { ComponentChildren, RefObject } from 'preact';
 import { useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'preact/hooks';
 import { memo } from 'preact/compat';
-import { batch, computed, effect, signal, useSignal } from '@preact/signals';
-import { threadMap, focusedThreadId, threadsLoaded, effectiveThreadStatus, getThreadDisplaySection, threadSearchQuery, threadSearchResults, threadHasMore, threadLoadingMore, archiveThreadCount, drawerGrouping, setDrawerGrouping, selectedOngoingGroup, setSelectedOngoingGroup, ongoingFilterChoice, setOngoingFilterChoice, isSplitOngoingGroup, type OngoingFilter, type OngoingPart, type SplitOngoingGroup, ONGOING_GROUPS, type OngoingGroup, repositories, focusedPane, mobileView, scaledDurationMs, showToast, ALL_CHANNELS, clearThreadFilter } from '../../store/store';
+import { batch, computed, effect, signal, useSignal, type Signal } from '@preact/signals';
+import { threadMap, focusedThreadId, threadsLoaded, effectiveThreadStatus, getThreadDisplaySection, threadSearchQuery, threadSearchResults, archiveThreadCount, drawerGrouping, setDrawerGrouping, selectedOngoingGroup, setSelectedOngoingGroup, ongoingFilterChoice, setOngoingFilterChoice, isSplitOngoingGroup, type OngoingFilter, type OngoingPart, type SplitOngoingGroup, ONGOING_GROUPS, type OngoingGroup, repositories, focusedPane, mobileView, scaledDurationMs, showToast, ALL_CHANNELS, clearThreadFilter } from '../../store/store';
 import { drawnDrawerShown, drawnDrawerWidth } from '../layout/drawnLayout';
 import { appliedThreadFilter, type ThreadFilterSelection } from '../../store/appliedThreadFilter';
+import { activeArchiveCursor, activeArchiveVisibility, archiveGeneration, filterChangedSinceLoad, loadOlderThreads, reloadAfterFilterChange, setArchiveReveal, threadHasMore, threadLoadingMore } from '../../store/archivePaging';
 import { resolveScope, resolveCodingAgent } from '../../store/composeSelections';
 import { composeDraftContextName } from '../../store/composeDestination';
 import { threadPassesChannelFilter } from '../../store/threadFilter';
@@ -17,7 +18,7 @@ import { focusThread } from '../../store/actions/threads';
 import { archiveAllPhase, handleArchiveAll } from '../../store/actions/archive-all';
 import { landingGroupFor, openListedThread, openOngoingThread } from '../../store/actions/event-navigation';
 import { preferencesSettled } from '../../store/actions/preferences';
-import { loadOlderThreads, reloadAfterFilterChange, filterChangedSinceLoad, ensureThreadInMap, loadThreadEvents } from '../../store/actions/thread-loading';
+import { ensureThreadInMap, loadThreadEvents } from '../../store/actions/thread-loading';
 import { ThreadStatusIcon } from '../shared/ThreadStatusIcon';
 import { ThreadIcon } from '../shared/ThreadIcon';
 import { resolveVisualStatus, visualStatusFor, type VisualStatus } from '../shared/threadVisualStatus';
@@ -45,7 +46,7 @@ import { readSavedScroll, useScrollMemory } from '../../hooks/useScrollMemory';
 import { forgetSavedScroll } from '../../store/savedScroll';
 import { useRowActionsGesture } from '../shared/useRowActionsGesture';
 import { RowWindowContext, WindowedRows, replanDrawerRowWindow, revealDrawerRow, rowWindowIsMounted, useRowWindowController } from './WindowedRows';
-import { getRemPx } from '../../utils/dom';
+import { ContextChip, flushContextChipWidths } from './ContextChip';
 import { isMobile, viewportIsMobile } from '../../utils/viewport';
 import { scrollBehavior } from '../../utils/motion';
 import type { ThreadSearchResult } from '../../api/threads';
@@ -70,7 +71,6 @@ function SectionPinIcon({ size }: { size?: string }) {
     return <PinIcon size={size} className="section-icon-pin" />;
 }
 
-export const MAX_PAGES_PER_FILL = 40;
 
 export const SECTION_META: Record<DisplaySection, { title: string; Icon: ComponentType<{ size?: string }> }> = {
     saved: { title: 'Pinned', Icon: SectionPinIcon },
@@ -590,6 +590,7 @@ export function revealThreadInFolders(threadId: string): void {
     batch(() => {
         clearThreadSearch();
         setDrawerGrouping('folders');
+        if (plan.section === 'archive') setArchiveReveal(threadId, true);
         setSectionCollapsed(plan.section, false);
         for (const id of plan.collapsedAncestors) setFamilyCollapsed(id, false);
         for (const id of plan.archivedAncestorsToReveal) setArchivedRevealed(id, true);
@@ -684,8 +685,8 @@ export function ThreadDrawer({ forceVisible }: { forceVisible?: boolean } = {}) 
     const leavingDrawing = useSignal<LeavingDrawing | null>(null);
     const memoryPaused = activeView !== 'folders' || !visible || !preferencesSettled.value;
     useEffect(() => {
-        drawerRestoreSettled = false;
-        drawerRestoreArmed = true;
+        drawerRestoreArmed = !memoryPaused;
+        if (!memoryPaused) drawerRestoreSettled = false;
     }, [memoryPaused]);
     useScrollMemory(listRef, DRAWER_SCROLL_KEY, {
         paused: memoryPaused,
@@ -745,7 +746,7 @@ export function ThreadDrawer({ forceVisible }: { forceVisible?: boolean } = {}) 
                             <LeavingViewSnapshot grouping={grouping} list={listRef} drawing={leavingDrawing}>
                                 {activeView === 'search' ? <SearchResults />
                                     : activeView === 'ongoing' ? <OngoingList />
-                                    : <ThreadList frozen={!visible} />}
+                                    : <ThreadList frozen={!visible} memoryPaused={memoryPaused} />}
                             </LeavingViewSnapshot>
                         </div>
                     )}
@@ -757,11 +758,11 @@ export function ThreadDrawer({ forceVisible }: { forceVisible?: boolean } = {}) 
 }
 
 
-import { ongoingBreakdown, ongoingFilter, ongoingPartOf, stepOngoingFilter, composingThreads, collapsedAncestorIds, computeDrawerCategorization, depthStyle, filterHiddenArchived, holdRootCount, inboxThreadCount, nestByParent, renderedFamilyRows, ongoingGroupLists, selectedOngoingRows, threadHasUnsentDraft, visibleChildrenCount } from './family-graph';
+import { ongoingBreakdown, ongoingFilter, ongoingPartOf, stepOngoingFilter, composingThreads, collapsedAncestorIds, computeDrawerCategorization, depthStyle, filterHiddenArchived, holdRootCount, unarchivedThreadCount, nestByParent, renderedFamilyRows, ongoingGroupLists, selectedOngoingRows, threadHasUnsentDraft, visibleChildrenCount } from './family-graph';
 import type { DrawerCategorization, FamilyGraph, NestedThread } from './family-graph';
 import { hasUnseenBlocked } from '../../store/blockedSeen';
 export * from './family-graph';
-function ThreadList({ frozen }: { frozen: boolean }) {
+function ThreadList({ frozen, memoryPaused }: { frozen: boolean; memoryPaused: boolean }) {
     const containerRef = useRef<HTMLDivElement>(null);
     const rowWindow = useRowWindowController(containerRef, frozen, pendingDrawerRestoreTop, highlightedRowKey);
     const sentinelRef = useRef<HTMLDivElement>(null);
@@ -771,6 +772,8 @@ function ThreadList({ frozen }: { frozen: boolean }) {
     const composingList = applied.channels.size === 0 ? [] : composingThreads(threadMap.value);
 
     const threadMapValue = threadMap.value;
+    const { displayFloor, exhausted, revealedIds } = activeArchiveVisibility.value;
+    const generation = archiveGeneration.value;
     const { categorized, familyGraph, decorations } = useMemo<DrawerCategorization>(
         () => hydrated
             ? computeDrawerCategorization(
@@ -779,6 +782,7 @@ function ThreadList({ frozen }: { frozen: boolean }) {
                 applied.triggerIds,
                 applied.repoIds,
                 applied.appIds,
+                { displayFloor, exhausted, revealedIds },
             )
             : {
                 categorized: { current: [], onHold: [], saved: [], archive: [], statusMap: new Map() },
@@ -789,7 +793,7 @@ function ThreadList({ frozen }: { frozen: boolean }) {
                     visibleDirectChildCount: new Map(),
                 },
             },
-        [hydrated, threadMapValue, applied],
+        [hydrated, threadMapValue, applied, displayFloor, exhausted, revealedIds],
     );
     const { current, onHold, saved, archive, statusMap } = categorized;
 
@@ -810,28 +814,30 @@ function ThreadList({ frozen }: { frozen: boolean }) {
     const folderSections: DrawerSectionRows[] = savedSplit.folders.map(({ folder, threads }, i) => ({
         name: customFolderSectionKey(folder.id),
         folder,
-        count: inboxThreadCount(threads),
+        count: unarchivedThreadCount(threads),
         threads: familyRows(visibleSavedSplit.folders[i].threads),
         hasRunning: sectionHasRunning(threads),
     }));
     const sectionByName: Record<DisplaySection, DrawerSectionRows> = {
         saved: {
             name: 'saved',
-            count: inboxThreadCount(savedSplit.pinned),
+            count: unarchivedThreadCount(savedSplit.pinned),
             threads: familyRows(visibleSavedSplit.pinned),
             hasRunning: sectionHasRunning(savedSplit.pinned),
         },
         on_hold: { name: 'on_hold', count: holdRootCount(onHold), threads: familyRows(visibleOnHold), hasRunning: sectionHasRunning(onHold) },
         current: {
             name: 'current',
-            count: composingList.length + inboxThreadCount(current),
+            count: composingList.length + unarchivedThreadCount(current),
             threads: [...nestByParent(composingList), ...familyRows(visibleCurrent)],
             hasRunning: sectionHasRunning(current),
         },
         archive: { name: 'archive', count: archiveCount, threads: familyRows(archive), hasRunning: sectionHasRunning(archive) },
     };
     const sections = [...folderSections, ...THREAD_DRAWER_SECTION_ORDER.map(name => sectionByName[name])];
-    const listed = (s: DrawerSectionRows) => s.threads.length > 0 || s.folder !== undefined;
+    const hasMore = threadHasMore.value;
+    const listed = (s: DrawerSectionRows) => s.threads.length > 0 || s.folder !== undefined
+        || (s.name === 'archive' && s.count > 0 && hasMore);
 
     const collapsed = collapsedSections.value;
     const sectionDefs: FlipSection[] = sections
@@ -868,6 +874,8 @@ function ThreadList({ frozen }: { frozen: boolean }) {
     useFlipTransitions(containerRef, sectionDefs, applied, [collapsedFamiliesSet, collapsed, revealedArchivedSet]);
 
     const fillingRef = useRef(false);
+    const frozenRef = useRef(frozen);
+    frozenRef.current = frozen;
     const loadWhileSentinelVisible = useCallback(async () => {
         if (fillingRef.current) return;
         const sentinel = sentinelRef.current;
@@ -875,37 +883,29 @@ function ThreadList({ frozen }: { frozen: boolean }) {
         if (!sentinel || !root) return;
         fillingRef.current = true;
         try {
-            let pages = 0;
-            while (
-                pages < MAX_PAGES_PER_FILL &&
-                threadHasMore.value &&
-                archivePaginationAllowed(collapsedSections.value) &&
-                sentinelInView(sentinel.getBoundingClientRect(), root.getBoundingClientRect())
-            ) {
-                const landed = await loadOlderThreads();
-                pages++;
-                await nextFrame();
-                if (!landed) break;
-            }
+            await fillArchiveWhile(() => sentinelRef.current === sentinel && !frozenRef.current
+                && sentinelInView(sentinel.getBoundingClientRect(), root.getBoundingClientRect()));
         } finally {
             fillingRef.current = false;
         }
     }, []);
 
     useEffect(() => {
-        if (!hydrated || !filterChangedSinceLoad()) return;
-        void reloadAfterFilterChange().then(() => void loadWhileSentinelVisible());
-    }, [hydrated, applied]);
+        if (!hydrated || frozen) return;
+        if (filterChangedSinceLoad()) {
+            void reloadAfterFilterChange().then(() => void loadWhileSentinelVisible());
+        } else {
+            void loadWhileSentinelVisible();
+        }
+    }, [hydrated, applied, generation, frozen, loadWhileSentinelVisible]);
 
-    const restoreCanAttach = preferencesSettled.value;
     useEffect(() => {
         const list = containerRef.current?.closest<HTMLElement>('.thread-drawer-list');
-        if (!hydrated || !restoreCanAttach || !list) return;
+        if (!hydrated || memoryPaused || !list) return;
         void pageInToSavedScroll(list).then(() => void loadWhileSentinelVisible());
         return () => { activePageIn = null; };
-    }, [hydrated, restoreCanAttach]);
+    }, [hydrated, memoryPaused, loadWhileSentinelVisible]);
 
-    const hasMore = threadHasMore.value;
     const paginationAllowed = archivePaginationAllowed(collapsed);
     const showLoadingMore = useDelayedFlag(threadLoadingMore.value);
 
@@ -1013,8 +1013,14 @@ function loadStringSet(key: string): Set<string> {
     } catch { return new Set(); }
 }
 
-function saveStringSet(key: string, set: Set<string>) {
-    localStorage.setItem(key, JSON.stringify([...set]));
+function setStoredMembership(set: Signal<Set<string>>, key: string, item: string, member: boolean) {
+    const current = set.peek();
+    if (current.has(item) === member) return;
+    const next = new Set(current);
+    if (member) next.add(item);
+    else next.delete(item);
+    set.value = next;
+    localStorage.setItem(key, JSON.stringify([...next]));
 }
 
 const collapsedSections = signal(loadStringSet(COLLAPSED_KEY));
@@ -1022,12 +1028,7 @@ const collapsedSections = signal(loadStringSet(COLLAPSED_KEY));
 const collapsedFamilies = signal(loadStringSet(COLLAPSED_FAMILIES_KEY));
 
 export function setSectionCollapsed(sectionKey: string, collapse: boolean) {
-    if (collapsedSections.value.has(sectionKey) === collapse) return;
-    const next = new Set(collapsedSections.value);
-    if (collapse) next.add(sectionKey);
-    else next.delete(sectionKey);
-    collapsedSections.value = next;
-    saveStringSet(COLLAPSED_KEY, next);
+    setStoredMembership(collapsedSections, COLLAPSED_KEY, sectionKey, collapse);
 }
 
 export function toggleSectionCollapse(sectionKey: string) {
@@ -1035,12 +1036,7 @@ export function toggleSectionCollapse(sectionKey: string) {
 }
 
 export function setFamilyCollapsed(threadId: string, collapse: boolean) {
-    if (collapsedFamilies.value.has(threadId) === collapse) return;
-    const next = new Set(collapsedFamilies.value);
-    if (collapse) next.add(threadId);
-    else next.delete(threadId);
-    collapsedFamilies.value = next;
-    saveStringSet(COLLAPSED_FAMILIES_KEY, next);
+    setStoredMembership(collapsedFamilies, COLLAPSED_FAMILIES_KEY, threadId, collapse);
 }
 
 export function toggleFamilyCollapse(threadId: string) {
@@ -1052,12 +1048,7 @@ const REVEALED_ARCHIVED_KEY = 'lucidos-drawer-revealed-archived';
 const revealedArchivedFamilies = signal(loadStringSet(REVEALED_ARCHIVED_KEY));
 
 export function setArchivedRevealed(threadId: string, revealed: boolean) {
-    if (revealedArchivedFamilies.value.has(threadId) === revealed) return;
-    const next = new Set(revealedArchivedFamilies.value);
-    if (revealed) next.add(threadId);
-    else next.delete(threadId);
-    revealedArchivedFamilies.value = next;
-    saveStringSet(REVEALED_ARCHIVED_KEY, next);
+    setStoredMembership(revealedArchivedFamilies, REVEALED_ARCHIVED_KEY, threadId, revealed);
 }
 
 export function toggleArchivedRevealed(threadId: string) {
@@ -1073,21 +1064,23 @@ async function pageInToSavedScroll(list: HTMLElement): Promise<void> {
         drawerRestoreArmed = false;
         const saved = readSavedScroll(DRAWER_SCROLL_KEY);
         if (saved?.kind !== 'offset') return;
-        const target = saved.top;
-        while (
-            activePageIn === token &&
-            !drawerRestoreSettled &&
-            list.scrollHeight - list.clientHeight < target &&
-            threadHasMore.value &&
-            archivePaginationAllowed(collapsedSections.value)
-        ) {
-            const inFlight = threadLoadingMore.value;
-            const landed = await loadOlderThreads();
-            if (!landed && !(inFlight && await paginationIdle())) break;
-            await nextFrame();
-        }
+        await fillArchiveWhile(() => activePageIn === token && !drawerRestoreSettled
+            && list.scrollHeight - list.clientHeight < saved.top);
     } finally {
         if (activePageIn === token) activePageIn = null;
+    }
+}
+
+async function fillArchiveWhile(canFill: () => boolean): Promise<void> {
+    while (threadHasMore.peek() && archivePaginationAllowed(collapsedSections.peek()) && canFill()) {
+        const start = activeArchiveCursor.peek().floor;
+        const selection = appliedThreadFilter.peek();
+        const epoch = archiveGeneration.peek();
+        const landed = await loadOlderThreads();
+        await nextFrame();
+        if (selection !== appliedThreadFilter.peek() || epoch !== archiveGeneration.peek()) continue;
+        if (landed ? start === activeArchiveCursor.peek().floor
+            : !(threadLoadingMore.peek() && await paginationIdle())) return;
     }
 }
 
@@ -1225,31 +1218,6 @@ function ThreadAgentRow({ channel, agents }: { channel: string; agents: CodingAg
             ))}
         </span>
     );
-}
-
-function ContextChip({ name }: { name: string }) {
-    const ref = useRef<HTMLSpanElement>(null);
-    useLayoutEffect(() => {
-        const el = ref.current;
-        if (!el) return;
-        const cs = getComputedStyle(el);
-        const maxW = parseFloat(cs.maxWidth);
-        el.style.width = Number.isFinite(maxW) && maxW > 0 ? `${maxW}px` : '';
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        const rects = range.getClientRects();
-        const naturalLines = rects.length;
-        if (naturalLines <= 1) { el.style.width = ''; return; }
-        const scaleX = el.offsetWidth > 0 ? el.getBoundingClientRect().width / el.offsetWidth : 1;
-        let maxLine = 0;
-        for (let i = 0; i < rects.length; i++) maxLine = Math.max(maxLine, rects[i].width / scaleX);
-        const chrome = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight)
-            + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
-        el.style.width = `${(Math.ceil(maxLine) + chrome + 1) / getRemPx()}rem`;
-        range.selectNodeContents(el);
-        if (range.getClientRects().length > naturalLines) el.style.width = '';
-    }, [name]);
-    return <span ref={ref} class="label thread-row-context">{name}</span>;
 }
 
 export function ComposingThreadRow({ thread, depth = 0 }: { thread: ThreadState; depth?: number }) {
@@ -1737,6 +1705,7 @@ function OngoingList() {
     const navKey = `${selected}:${rowIds.join(',')}`;
     usePublishedNavNodes(() => navList, navKey);
 
+    useLayoutEffect(flushContextChipWidths);
     useFlipTransitions(containerRef, [{ name: 'ongoing', ids: [ONGOING_TILES_FLIP_ID, ...rowIds, ...(emptyId ? [emptyId] : [])] }], 'ongoing', [selected, filter]);
 
     return (

@@ -135,3 +135,29 @@ describe('the Add Model form', () => {
     expect(settingsSubview.value).toBe('providers');
   });
 });
+
+it('reviews only changed settings and cancels without writing', () => {
+  const current = model('example', ['github-copilot']);
+  current.restore = {
+    revision: 'first',
+    defaults: { ...current, default_effort: 'high', routes: [{ provider: 'openai' }] },
+    metered: ['openai'],
+  };
+  chatModels.value = { status: 'loaded', data: [current] };
+  act(() => { render(<ModelsManager />, host); });
+  const click = (label: string) => act(() => {
+    const button = [...host.querySelectorAll('button')].find(b => b.textContent === label);
+    expect(button).toBeDefined();
+    button!.click();
+  });
+  expect(host.textContent).toContain('Built-in · Customized');
+  expect(host.textContent).not.toContain('Current order');
+  click('Restore defaults');
+  for (const text of ['Current order', 'Default order', 'Provider default', 'High', 'may charge']) {
+    expect(host.textContent).toContain(text);
+  }
+  expect(host.textContent).not.toContain('Current label');
+  click('Cancel');
+  expect(host.textContent).not.toContain('Current order');
+  expect(host.textContent).toContain('Customized');
+});

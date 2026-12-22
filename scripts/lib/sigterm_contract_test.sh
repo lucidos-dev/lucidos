@@ -1,7 +1,8 @@
 #!/bin/bash
 # Pins the SIGTERM-survival contract across the engine + scripts:
-#   * Engine main.rs installs a SIGTERM ignorer (catches and logs, never acts)
-#     and accepts SIGUSR1 as the legitimate stop signal.
+#   * Engine main.rs installs the SIGTERM recorder (crates/lucidos-stray-signal),
+#     which catches SIGTERM, records its sender and never acts on it. SIGUSR1
+#     stays the legitimate stop signal. The gateway installs the same recorder.
 #   * scripts/lib/workspace.sh kill_stale_processes sends SIGUSR1 (not SIGTERM)
 #     to the engine pid, so /api/v1/restart still works after the engine starts
 #     ignoring SIGTERM.
@@ -33,12 +34,32 @@ else
     fail "main.rs does not install a SIGUSR1 handler"
 fi
 
-echo "test: main.rs installs a SIGTERM ignorer (catches and logs, never acts)"
-if grep -q "SignalKind::terminate()" "$MAIN_RS" \
-   && grep -q "Received SIGTERM" "$MAIN_RS"; then
-    pass "SIGTERM ignorer + log line present in main.rs"
+echo "test: the engine installs the SIGTERM recorder (records the sender, never acts)"
+ENGINE_STRAY_RS="$PROJECT_DIR/crates/lucidos-engine-bin/src/stray_signal.rs"
+RECORDER_RS="$PROJECT_DIR/crates/lucidos-stray-signal/src/capture.rs"
+if grep -q "stray_signal::install()" "$MAIN_RS" \
+   && grep -q "lucidos_stray_signal::install_sigterm()" "$ENGINE_STRAY_RS" \
+   && grep -q "Received SIGTERM: ignored" "$ENGINE_STRAY_RS" \
+   && grep -q "register_sigaction(libc::SIGTERM" "$RECORDER_RS"; then
+    pass "SIGTERM recorder + log line present for the engine"
 else
-    fail "main.rs does not install + log-ignore SIGTERM"
+    fail "the engine does not install + log-ignore SIGTERM through the recorder"
+fi
+
+echo "test: main.rs no longer runs a second SIGTERM stream beside the recorder"
+if grep -q "SignalKind::terminate()" "$MAIN_RS"; then
+    fail "main.rs still listens for SIGTERM through tokio"
+else
+    pass "no tokio SIGTERM stream in main.rs"
+fi
+
+echo "test: the gateway installs the SIGTERM recorder"
+GATEWAY_RS="$PROJECT_DIR/crates/lucidos-gateway/src/server.rs"
+if grep -q "crate::stray_signal::install()" "$GATEWAY_RS" \
+   && ! grep -q "SignalKind::terminate()" "$GATEWAY_RS"; then
+    pass "gateway installs the recorder and no tokio SIGTERM stream"
+else
+    fail "the gateway does not ignore SIGTERM through the recorder"
 fi
 
 echo "test: workspace.sh kill_stale_processes uses kill -USR1 for engine"

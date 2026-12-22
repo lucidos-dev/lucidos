@@ -18,7 +18,6 @@ use crate::engine::session_queries::change_description_fallback;
 use crate::engine::switch_recovery_sql::{
     switch_abort_candidates_cte_sql, switch_abort_unsuperseded_sql, SWITCH_TEARDOWN_ABORT_SQL,
 };
-use crate::engine::undelivered_input::agent_never_engaged_sql;
 use crate::engine::worktree_artifacts::{WORKTREE_EXCLUDE_PATHS, WORKTREE_WORKSPACE_MARKER};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1121,35 +1120,22 @@ pub(crate) impl LucidosEngine {
         }
 
         boot_stages.sublap("worktree pass");
-        let unengaged = unengaged_switch_resume_candidates(self.pool()).await;
-        boot_stages.sublap("unengaged switch candidate scan");
-        for thread_id in unengaged {
-            if !crate::core::store::thread_hold::may_start_turn(self.pool(), thread_id).await {
-                continue;
-            }
-            recovering_threads.insert(thread_id);
-            self.enqueue_switch_resume(thread_id);
-            log_legacy!(
-                "[Recovery] Queued auto-resume after user switch for thread {} (agent read nothing)",
-                thread_id
-            );
-        }
-
-        boot_stages.sublap("unengaged switch enqueue");
-
-        // Review sub-threads use detached snapshots with no git branch, so the
-        // worktree loop skips them. Engaged ones are also excluded from
-        // `unengaged_switch_resume_candidates`. Re-enqueue them here for
-        // `resume_pending_switches`.
-        for thread_id in review_switch_resume_candidates(self.pool()).await {
+        // INVARIANT: Catch every active, paused coding-agent thread interrupted by a
+        // user-initiated switch that the worktree pass did not enqueue.
+        // This covers unengaged starts, follow-up turns cut before `SessionStarted`,
+        // threads with earlier pending changes, missing worktrees, and review threads.
+        for thread_id in coding_agent_switch_resume_candidates(self.pool()).await {
             if recovering_threads.contains(&thread_id) {
                 continue;
             }
             if thread_has_unanswered_question(self.pool(), thread_id).await {
                 log_legacy!(
-                    "[Recovery] Preserving review thread {} — parked on an unanswered question",
+                    "[Recovery] Preserving coding-agent thread {} — parked on an unanswered question",
                     thread_id
                 );
+                continue;
+            }
+            if thread_has_unactuated_start_approval(self.pool(), thread_id).await {
                 continue;
             }
             if !crate::core::store::thread_hold::may_start_turn(self.pool(), thread_id).await {
@@ -1158,12 +1144,12 @@ pub(crate) impl LucidosEngine {
             recovering_threads.insert(thread_id);
             self.enqueue_switch_resume(thread_id);
             log_legacy!(
-                "[Recovery] Queued auto-resume after user switch for review thread {}",
+                "[Recovery] Queued auto-resume after user switch for coding-agent thread {}",
                 thread_id
             );
         }
 
-        boot_stages.sublap("review switch candidates");
+        boot_stages.sublap("coding-agent switch candidates");
         log_legacy!(
             "[Recovery] Lost-branch pass: {}ms, worktree and switch passes: {}ms ({} recovering)",
             (t_lost_branches - t_classified).as_millis(),
@@ -1284,62 +1270,29 @@ pub async fn switch_was_user_initiated(pool: &sqlx::PgPool, thread_id: Uuid) -> 
 
 pub(crate) use crate::engine::ports::agent_loop::boundary_abort_already_emitted;
 
-pub fn unengaged_switch_resume_candidates_sql() -> String {
-    let candidates = switch_abort_candidates_cte_sql(
-        "t.source IN ('coding_agent', 'claude_code')
-         AND t.state = 'active'
-         AND t.archive_state != 'archived'",
-    );
-    format!(
-        "{candidates}
-         SELECT e.thread_id FROM switch_abort_candidates e
-         WHERE {unengaged}
-         ORDER BY e.sequence ASC",
-        unengaged = agent_never_engaged_sql("e.aggregate_id"),
-    )
-}
-
-pub async fn unengaged_switch_resume_candidates(pool: &sqlx::PgPool) -> Vec<Uuid> {
-    match sqlx::query_scalar::<_, Uuid>(&unengaged_switch_resume_candidates_sql())
-        .fetch_all(pool)
-        .await
-    {
-        Ok(ids) => ids,
-        Err(e) => {
-            log_legacy!(
-                "[Recovery] unengaged switch-resume scan failed: {}. \
-                 Affected threads keep their manual Continue",
-                e
-            );
-            Vec::new()
-        }
-    }
-}
-
-pub fn review_switch_resume_candidates_sql() -> String {
+pub fn coding_agent_switch_resume_candidates_sql() -> String {
     let candidates = switch_abort_candidates_cte_sql(&format!(
         "t.source IN ('coding_agent', 'claude_code')
-         AND t.coding_agent_review = TRUE
-         AND t.review_base_sha IS NOT NULL
-         AND t.review_head_sha IS NOT NULL
          AND t.state = 'active'
          AND t.status = {paused}
-         AND t.archive_state != 'archived'",
+         AND t.archive_state != 'archived'
+         AND (NOT COALESCE(t.coding_agent_review, FALSE)
+              OR (t.review_base_sha IS NOT NULL AND t.review_head_sha IS NOT NULL))",
         paused = ThreadStatus::Paused.sql_literal(),
     ));
     format!("{candidates} SELECT thread_id FROM switch_abort_candidates ORDER BY sequence ASC")
 }
 
-pub async fn review_switch_resume_candidates(pool: &sqlx::PgPool) -> Vec<Uuid> {
-    match sqlx::query_scalar::<_, Uuid>(&review_switch_resume_candidates_sql())
+pub async fn coding_agent_switch_resume_candidates(pool: &sqlx::PgPool) -> Vec<Uuid> {
+    match sqlx::query_scalar::<_, Uuid>(&coding_agent_switch_resume_candidates_sql())
         .fetch_all(pool)
         .await
     {
         Ok(ids) => ids,
         Err(e) => {
             log_legacy!(
-                "[Recovery] review switch-resume scan failed: {}. \
-                 Affected review threads keep their manual Continue",
+                "[Recovery] coding-agent switch-resume scan failed: {}. \
+                 Affected threads keep their manual Continue",
                 e
             );
             Vec::new()

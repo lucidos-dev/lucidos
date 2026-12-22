@@ -354,7 +354,7 @@ Env var beats `lucidos.toml`. A pinned port is never walked off: a foreign progr
 | `LUCIDOS_WORKSPACE` | (none) | Workspace directory |
 | `LUCIDOS_VITE_PORT` | (none) | Direct engine port, at least `17173`. Overrides the per-workspace offset and `lucidos.toml`. |
 | `LUCIDOS_DEV_GATEWAY_PORT` | `5251` | Shared dev gateway port for `/<slug>/` and `/~/` (`5251` keeps dev clear of the packaged app's `5252`). |
-| `LUCIDOS_MODEL` | `claude-opus-5-5@default` | LLM model name |
+| `LUCIDOS_MODEL` | `claude-opus-5-6@default` | LLM model name |
 | `VERTEX_PROJECT_ID` | (none) | GCP project (for `claude-*`/`gemini-*`) |
 | `VERTEX_REGION` | `europe-west1` | Vertex AI region |
 | `OPENAI_API_KEY` | (none) | OpenAI key (for `gpt-*` models). Fallback below a stored `openai` credential; if unset too, the engine auto-detects a key from the Codex CLI's `${CODEX_HOME:-~/.codex}/auth.json` (`apikey` login only). |

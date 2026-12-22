@@ -107,7 +107,8 @@ fn refusal(e: WidgetCheckFailed) -> ApiError {
 async fn list_reusable_widgets(State(state): State<AppState>) -> Result<Json<Vec<App>>, ApiError> {
     state
         .app_manager
-        .list_reusable_widgets()
+        .list_reusable_widgets_async()
+        .await
         .map(Json)
         .map_err(|e| ApiError::internal(e.to_string()))
 }
@@ -395,6 +396,45 @@ pub(super) fn router() -> Router<AppState> {
         .route("/widgets/dashboard-remove", post(remove_from_dashboard))
         .route("/widgets/arrange", post(arrange_dashboard))
         .route("/dashboard", get(get_dashboard))
+}
+
+#[cfg(test)]
+mod apps_and_widgets_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn apps_and_widgets_routes_keep_their_discovery_filters() {
+        use crate::api::permission_requests::test_fixtures::permission_test_state;
+        use crate::test_support::{boot_mock_engine, setup_test_db, teardown_test_db};
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, workspace) = boot_mock_engine(&db).await;
+        let state = permission_test_state(engine.clone(), workspace.path().to_path_buf()).await;
+        let manager = &state.app_manager;
+        crate::core::apps::tests::app_and_widget(manager, &engine.event_bus).await;
+        assert!(list_reusable_widgets(State(state.clone()))
+            .await
+            .unwrap()
+            .0
+            .iter()
+            .all(|app| app.id != "fare-grid"));
+        manager
+            .set_widget_reusable(&engine.event_bus, "fare-grid", true, None)
+            .await
+            .unwrap();
+        let widgets = list_reusable_widgets(State(state.clone())).await.unwrap().0;
+        assert!(widgets.iter().any(|app| app.id == "fare-grid"));
+        assert!(widgets.iter().all(|app| app.is_widget() && app.reusable));
+        let apps =
+            serde_json::to_value(super::super::apps::read_apps(&state).await.unwrap()).unwrap();
+        assert_eq!(apps.as_array().unwrap().len(), 1);
+        assert_eq!(apps[0]["id"], "habit-tracker");
+
+        drop(state);
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
 }
 
 #[cfg(test)]

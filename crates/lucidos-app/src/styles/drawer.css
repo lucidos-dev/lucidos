@@ -1248,8 +1248,7 @@ html:not([data-theme-mode="light"]) .thread-view-header.scrolled .thread-view-he
     padding-top: 0.25rem;
 }
 .thread-users-actions .action-btn {
-    font-size: var(--font-size-xs);
-    padding: 0.125rem 0.625rem;
+    padding: calc(0.125rem + var(--action-btn-trim-padding, 0rem)) 0.625rem;
 }
 .thread-users-edit {
     margin-right: auto;

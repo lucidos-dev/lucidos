@@ -70,6 +70,42 @@ async function openDrawerAndSettle(page: Page): Promise<void> {
   }, OPEN_DRAWER_WIDTH, { timeout: 5_000 });
 }
 
+type Readout = 'width' | 'opacity';
+
+async function armMidTransitionSample(page: Page, selector: string, property: Readout): Promise<void> {
+  await page.evaluate(({ selector, property }) => {
+    const el = document.querySelector(selector) as HTMLElement;
+    (window as unknown as { __midTransition: Promise<number | null> }).__midTransition =
+      new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(null), 3_000);
+        const onRun = (e: TransitionEvent) => {
+          if (e.target !== el || e.propertyName !== property) return;
+          el.removeEventListener('transitionrun', onRun);
+          clearTimeout(timer);
+          const animations = el.getAnimations();
+          const duration = Number(animations
+            .find(a => (a as CSSTransition).transitionProperty === property)
+            ?.effect?.getComputedTiming().duration ?? 0);
+          for (const a of animations) {
+            a.pause();
+            a.currentTime = duration / 2;
+          }
+          const value = property === 'width'
+            ? el.getBoundingClientRect().width
+            : parseFloat(getComputedStyle(el).opacity);
+          for (const a of animations) a.play();
+          resolve(value);
+        };
+        el.addEventListener('transitionrun', onRun);
+      });
+  }, { selector, property });
+}
+
+function midTransitionSample(page: Page): Promise<number | null> {
+  return page.evaluate(() =>
+    (window as unknown as { __midTransition: Promise<number | null> }).__midTransition);
+}
+
 test.describe('Split layout: dividers clamp at the pane minimums', () => {
   test.beforeEach(async ({ page, context }) => {
     await assertHealthy(page);
@@ -243,13 +279,12 @@ test.describe('Split layout: dividers clamp at the pane minimums', () => {
   test('drawer toggle slides the drawer header shut with the drawer — no pop', async ({ page }) => {
     await openDrawerAndSettle(page);
 
+    await armMidTransitionSample(page, '.threads-header', 'width');
     await page.locator(`button[aria-label^="${DRAWER_TOGGLE_LABEL}"]:visible`).first().click();
-    await page.waitForFunction(() => {
-      const header = document.querySelector('.threads-header');
-      if (!header) return false;
-      const w = header.getBoundingClientRect().width;
-      return w > 20 && w < 280;
-    }, undefined, { timeout: 2_000 });
+    const mid = await midTransitionSample(page);
+    expect(mid, 'the drawer header never transitioned its width: it popped shut').not.toBeNull();
+    expect(mid!).toBeGreaterThan(20);
+    expect(mid!).toBeLessThan(280);
 
     await expect.poll(
       () => page.evaluate(() => {
@@ -267,15 +302,12 @@ test.describe('Split layout: dividers clamp at the pane minimums', () => {
   });
 
   test('maximizing the content pane fades the thread-side header instead of popping it', async ({ page }) => {
-    const divider = page.locator('.split-divider');
-    await divider.dblclick();
-
-    await page.waitForFunction(() => {
-      const brand = document.querySelector('.desktop-header .pane-header-brand');
-      if (!brand) return false;
-      const opacity = parseFloat(getComputedStyle(brand).opacity);
-      return opacity > 0.05 && opacity < 0.95;
-    }, undefined, { timeout: 2_000 });
+    await armMidTransitionSample(page, '.desktop-header .pane-header-brand', 'opacity');
+    await page.locator('.split-divider').dblclick();
+    const mid = await midTransitionSample(page);
+    expect(mid, 'the thread-side header never faded: it popped out').not.toBeNull();
+    expect(mid!).toBeGreaterThan(0.05);
+    expect(mid!).toBeLessThan(0.95);
 
     await expect.poll(
       () => page.evaluate(() => {

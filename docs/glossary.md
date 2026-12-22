@@ -524,6 +524,11 @@ Home" toast. A window can inherit another window's marker through the shared
 seed. When that window turns out to be alive, the launch releases the thread
 (`releaseWithheldToLiveWindow`). Never server state. ADRs 0523, 0585.
 
+### Restore admission epoch
+A document-local counter that advances when a `StreamHello` opens the restore
+admission gate. Zero means no hello has been admitted. The shell snapshot and
+artifact listing track this epoch to avoid redundant reads. See ADR 0914.
+
 ### Provisional read
 A GET for one thread's summary or events (`/api/v1/threads/<uuid>`, or with
 `/events`) that skips restore admission, on a document never admitted
@@ -1210,7 +1215,7 @@ The Lucidos menu's rows for work in flight, one per job, above its notifications
 An apply's thread is a link to the event its phase started at. A *pending engine version* takes a row too, drawn with the badge's dot rather than a spinner, which re-opens its toast. The group renders nothing, separator included, when nothing runs. The badge and the menu read one derivation, `activityRows` in `store/actions/activityRows.ts`, so the badge cannot spin for a job the menu does not list. Each row carries its unfolded body as data (`ActivityBody`).
 
 ### Bootstrap snapshot
-One read of the workspace-wide state the shell draws outside any one thread. The engine serves it at `GET /api/v1/bootstrap`. No client calls the route yet (`docs/plans/2026-11-19-bootstrap-snapshot.md`, with what Phase 1 found in `docs/plans/2026-11-19-bootstrap-snapshot-phase-1-results.md`).
+One read of the workspace-wide state the shell draws outside any one thread. The engine serves it at `GET /api/v1/bootstrap`. The client reads it on cold start and first stream open, on resume, and after a stream gap or reconnect. See [ADR 0912](adr/0912-bootstrap-snapshot.md).
 
 - A **slice reader** is one row of the engine's slice table: a slice key and the read that answers it (`SliceReader` in `crates/lucidos-engine/src/api_shared/bootstrap_slice.rs`). A row calls the read function its narrow route's handler calls, so the two answers cannot differ.
 - The engine's table is two constants in `api/bootstrap.rs`: `API_SLICES` and `THREADS_API_SLICES`. The route reads both, at most `BOOTSTRAP_READ_CONCURRENCY` slices at a time.
@@ -1219,7 +1224,7 @@ One read of the workspace-wide state the shell draws outside any one thread. The
 
 - A **slice** is one entry of the snapshot: the body one narrow route answers, or the error that route would have returned. `BootstrapSnapshot` in `crates/lucidos-app/src/api/client/bootstrap.ts` lists the 25 slices.
 - A **slice loader** is the existing loader for that narrow route. Each one is split into a request and a `BootstrapSlice`: `begin`, `apply` and `fail` (`store/bootstrapSliceLoads.ts`). The loader and the snapshot call the same three functions, so a slice has one set of `Loadable` transitions. A slice whose `begin` holds something open also has `abandon`, which ends a read that another read took over.
-- The **slice table** maps every slice key to its `BootstrapSlice` and its loader (`BOOTSTRAP_SLICES` in `store/bootstrap.ts`). A row can name the slice its loader runs after when one bootstrap reads both narrowly.
+- The **slice table** maps every slice key to its `BootstrapSlice` and its loader (`BOOTSTRAP_SLICES` in `store/bootstrapSlices.ts`). `store/bootstrap.ts` preloads the table with the App shell. Mount waits for the handlers, not the response. A row can name the slice its loader runs after when one bootstrap reads both narrowly.
 - `createBootstrapRequester` (`store/bootstrapRequester.ts`) holds the ordering rules: one request in flight, a start count per slice, global frames held until the snapshot applies, and the slice loaders as the fallback. They read every slice on a 404, and any slice the snapshot lacks.
 - The **ordering rule** settles overlapping reads of one slice, narrow or bootstrap. Each read takes a start count when it begins. An answer applies unless a newer read already applied. A failure fails the slice unless a newer read applied or is still out (`settleSliceRead`). A read that hands its slice to another loader leaves the outstanding set (`releaseSliceRead`).
 
@@ -2214,6 +2219,11 @@ Chat, trigger and coding-agent cards use `command_guard::grant_head`. It names t
 ### Grant offer
 The grant patterns a permission card offers: `broad`, `narrow` and `session`, one per "Always allow"-style button. The engine stamps it on `CodingAgentPermissionRequest` and `CommandPermissionRequested` as `grant_offer`, and keeps a pattern only when storing it would cover that same request. The card renders exactly these buttons, and the consent endpoint stores exactly the clicked pattern. So no button stores a dead line (ADR 0571). A secret read offers no pattern and carries `withheld: "secret-read"`, so the card says why it offers only Allow once. Code: `agent_permission::grant_offer`, `command_permission::command_card_offer`, `claude_code::GrantOffer`.
 
+### Once command grant
+What **Allow once** on a parked trigger run's command card grants: that one command, in that one run (ADR 0002; plan `2026-12-18-command-judge-failures-never-break-work`). The resumed run holds it in `run_command_grants`, beside the run's once program grants. Nothing writes it to the trigger, so the next run asks again.
+
+A match uses `shell_syntax::same_command`. Two strictly readable scripts match on their shape: words with their quoting and expansion kind, operators and redirections. So a re-issue with new spacing runs. Anything else must match byte for byte. A changed flag, a changed quote such as `'reports/*.csv'` against `reports/*.csv`, or another run asks again. A card an Always allow covered (`AnswerKind::GrantCovered`) resumes its run with that card's grants held the same way.
+
 ### File-level backup
 A backup taken by the operating system or a third-party product that copies files off the machine: Time Machine, restic, borg. Distinct from a Lucidos **backup**, which is the workspace's own age archive (ADR 0520) with a `pg_dump` inside it.
 
@@ -2290,15 +2300,22 @@ See also: `.claude/rules/testing.md` § Contract Tests.
 A file rendered from source already in git, for another language: the TS, CSS and JSON under the three `generated/` folders, and the SDK bundles in `packages/lucidos-sdk/dist/`. A build output, never hand-edited. `./scripts/codegen.sh` writes every one, and every consumer runs it first: Vite, the npm scripts, the launchers, e2e, release staging and worktree spawn. No Rust compile reads one, so `cargo build` works on a clean clone. Generated Rust (the CLI's commands) lives in `OUT_DIR`.
 See also: *codegen fingerprint*, *codegen cache*, `docs/plans/2026-10-12-generated-files-become-build-outputs.md`.
 
+### Codegen step
+One of the two rendering phases run by `./scripts/codegen.sh`: `wire` and `engine`.
+The `wire` step runs `lucidos-wire-codegen` on Rust source without compiling the engine.
+The `engine` step renders compiled catalogs, constants, CSS, and the agent surface through `lucidos-codegen`.
+
 ### Codegen fingerprint
-The hash that keys a rendering of the *generated files*: the blob ids of every input a renderer compiles or reads (`CODEGEN_INPUT_ROOTS` in `scripts/lib/codegen.sh`), with dirty and untracked files hashed by content. Computable for the working tree or for any commit, with no checkout. A file the engine embeds but no renderer reads is listed in `CODEGEN_COMPILE_ONLY` instead, so a frontend change stays a cache hit. Every rendering checks the list against cargo's dep-info and fails on an input it does not cover.
+The hash that keys one *codegen step*'s rendering: blob ids of its inputs (`CODEGEN_WIRE_INPUT_ROOTS` or `CODEGEN_INPUT_ROOTS` in `scripts/lib/codegen.sh`), hashing dirty and untracked files by content.
+Without `--step`, `--fingerprint` hashes both steps together so equality checks detect drift in either step.
+A file the engine compiles but no engine renderer reads sits in `CODEGEN_COMPILE_ONLY`, keeping wire and frontend edits an engine cache hit.
 
 ### Codegen cache
-Where `./scripts/codegen.sh` keeps renderings, one per *codegen fingerprint*, in the git common dir (`lucidos-codegen/`).
+Where `./scripts/codegen.sh` keeps renderings under the git common dir, split by *codegen step* (`lucidos-codegen/wire/<fp>` and `lucidos-codegen/engine/<fp>`).
 The main checkout and every worktree share it.
-A hit copies ordinary files, writing only bytes that changed, then splices cached fragments into each current *generated block*.
-A miss renders with a freshly built `lucidos-codegen`, or `lucidos-engine-bin`'s `tests::write_generated_outputs`, which reuses the test compile.
-`--cached-only` never compiles: worktree spawn and Vite use it, so a frontend-only thread never builds the engine.
+A hit copies ordinary files, writing only changed bytes, then splices cached fragments into each *generated block*.
+A wire miss runs `lucidos-wire-codegen`; an engine miss runs `lucidos-codegen` or `lucidos-engine-bin`'s `tests::write_generated_outputs`.
+`--cached-only` never compiles: worktree spawn and Vite use it so a frontend-only thread never builds Rust.
 
 ### Generated block
 A rendered section inside a handwritten document, bounded by `<!-- generated:begin <name> -->` and `<!-- generated:end -->`.
@@ -2898,7 +2915,7 @@ not configure it. The `ThinkingMode` column of `ADAPTIVE_THINKING_MODELS`
 |---|---|---|
 | `OffByDefault` | Opus 4.7, Opus 4.8 | no `thinking` field |
 | `OnByDefault` | Opus 5, Sonnet 5 | `thinking: {type: "disabled"}`, no effort |
-| `AlwaysOn` | Opus 5.5, Sonnet 5.5, Fable 5.x | `low`, since `none` is not offered |
+| `AlwaysOn` | Opus and Sonnet 5.5 and 5.6, Fable 5.x | `low`, since `none` is not offered |
 
 `reasoning::supported_efforts` drops `none` for `AlwaysOn` models, so a stored
 `none` snaps to `low` at the routing chokepoint. An `AlwaysOn` model also asks
@@ -3617,7 +3634,7 @@ Why hold: the panel covers the list completely (`position: absolute; inset: 0` o
 
 The reported symptom was the Coding Agent checkbox lagging behind the tap. It was worst on that row because coding-agent threads carry sub-threads. A collapsed family's descendants drop out of the rendered list, so the fill loop kept paging without the sentinel ever moving.
 
-It is the single source for display AND fetch (`currentThreadFilterParams`, and therefore `loadOlderThreads`' cursor and `refreshArchivedCount`). The cursor deliberately uses the same predicate as the display, so the two cannot drift.
+It is the single source for display and fetch. `currentThreadFilterParams` supplies `loadOlderThreads` and `refreshArchivedCount`. Each selection has its own *older-threads cursor*. Changing the selection does not derive a cursor from the rows on screen.
 
 Its **identity** is the contract. `ThreadList` memoizes its categorization on the object, and its refetch effect fires on a change of it. So the sync compares CONTENTS, and leaves the same object in place when nothing really changed. That covers a panel opened and closed unchanged, and a selection toggled away and back.
 
@@ -3730,9 +3747,12 @@ See [ADR 0854](adr/0854-adaptive-hardening-and-build-throughput.md).
 The commit SHA and tier from a *harden marker*, stored in `hardened_branches` by repository and branch. `HardenCertificate::covers` requires the exact SHA and a tier at least as strong as the gate asks for. Proposal and Apply supply the SHA they act on. `FRESH` and `STALE` compare the marker to the live branch for diagnostics. They do not decide for a landing snapshot. See [ADR 0890](adr/0890-hardening-certifies-the-commit-that-lands.md).
 
 ### Fast tier
-The part of `/harden` an *integrated sub-thread* runs: review, clippy and rustfmt (`make lint`), tsc, Vitest, `vite build` and the gates, with no engine suite. It also skips Phase 0.3's merge of `main`, since the integrating parent merges it. `scripts/harden-suites.sh` asks the engine for the tier (`lucidos hardened expected-tier`), and Phase 5 marks it with `lucidos hardened mark --tier fast`. `hardened_branches.tier` records it.
+The legacy `/harden` run for an *integrated sub-thread*: review, clippy and rustfmt (`make lint`), tsc, Vitest, `vite build` and the gates, with no engine suite. It also skips Phase 0.3's merge of `main`, since the integrating parent merges it. `scripts/harden-suites.sh` asks the engine for the tier (`lucidos hardened expected-tier`), and Phase 5 marks it with `lucidos hardened mark --tier fast`. `hardened_branches.tier` records it.
 
 A fast marker certifies only an integrated sub-thread's work. An independent branch carrying one still reads as unhardened, for its proposal, for Apply and for `lucidos hardened query`. A full marker covers either need. See [ADR 0465](adr/0465-integrated-sub-threads.md).
+
+### Integration readiness
+An integrated sub-thread's attestation that its targeted checks passed on a clean commit. `IntegrationCheckStarted` opens the attempt. `IntegrationReadyRecorded` names the attempt and the exact SHA it checked. Neither event certifies review or authorizes Apply. A newer attempt, new instructions or a settled report ends the attempt's authority.
 
 ### Landing merge
 The merge commit that lands one change: first parent what the change landed on, second parent the change's *snapshot*. A clean pass builds it with `git merge-tree --write-tree` and `git commit-tree`, so no worktree is touched. In a *lane batch*, the lane thread makes it with `git merge --no-ff` on the *integration branch*. `ChangeApplied.landing_merge_sha` records it, and Revert undoes exactly that commit with `git revert -m 1`.
@@ -3922,15 +3942,23 @@ A frontend-only Apply has its own twin, **`frontend_refresh_elapsed_ms`**: how l
 The running engine's per-build values: its `ENGINE_BUILD_ID`, the `RELEASE` it reports, whether the commit is past the last `RELEASE` bump, and its CalVer. The executable (`crates/lucidos-engine-bin`) stamps them and calls `BuildIdentity::install` once at startup. The library reads them through `lucidos_engine::build_identity()` and compiles in no per-commit value, so a commit rebuilds only the small executable (ADR 0392). Unit tests get a fixture carrying the repository `RELEASE`.
 
 ### Shared build-watch
-The one `dev-build-watch.mjs` process per CHECKOUT that republishes `crates/lucidos-app/dist/` on every frontend source change (ADR 0014). A checkout-level singleton, not a per-workspace one: every workspace launched from the same checkout serves that same directory, so the first `--built` launch owns the watch and later ones reuse it (`start_frontend_built`). Its locks, pid and log live in `crates/lucidos-app/.build-watch/`, and `scripts/lib/workspace.sh` is the only thing that starts or stops it. The watcher holds `watch.lock` as its *owner lock* for its whole life. Every engine serving the checkout holds `consumers.lock` as a *consumer lock* (ADR 0438).
+The one `dev-build-watch.mjs` process per CHECKOUT that republishes `crates/lucidos-app/dist/` on every frontend source change (ADR 0014). A checkout-level singleton, not a per-workspace one: every workspace launched from the same checkout serves that same directory, so the first `--built` launch owns the watch and later ones reuse it (`start_frontend_built`). Its locks, pid and log live in `crates/lucidos-app/.build-watch/`. Only `scripts/build-watch-start.sh` starts it and only `scripts/build-watch-stop.sh` stops it, for the launcher and the engine alike. The watcher holds `watch.lock` as its *owner lock* for its whole life. Every engine serving the checkout holds `consumers.lock` as a *consumer lock* (ADR 0438).
 
-It has three states, and the distinction is load-bearing. Only one of them licenses telling the user their change will arrive on its own. **Running**: a watcher holds `watch.lock`. **Stopped**: the directory exists and nobody holds the lock, so nothing will republish until the stack is relaunched. **Unknown**: there is no `.build-watch/` at all, so this checkout never ran one, which in practice means packaged serving. `read_build_watch_state` (`crates/lucidos-engine-boot/src/engine/frontend_refresh.rs`) is the one definition, and only Stopped reaches the wire, as `build_watch_stopped` on *FrontendUpdateStranded*.
+It has three states, and the distinction is load-bearing. Only one of them licenses telling the user their change will arrive on its own. **Running**: a watcher holds `watch.lock`. **Stopped**: the directory exists and nothing that publishes holds the lock, so nothing will republish until a *build-watch restart* or a relaunch. **Unknown**: there is no `.build-watch/` at all, so this checkout never ran one, which in practice means packaged serving.
+
+`build_watch_identity.sh state` is the one definition, which the launcher, the stop and the engine all run. Stopped reaches the wire as `build_watch_stopped` on *FrontendUpdateStranded*, and as the `stopped` *build-watch notice*.
 
 The directory outlives the watch. So a one-shot stack over a `dist/` that `web-dev.sh` once watched (e2e, `run.sh`) reads Stopped, which is the honest answer: nothing is watching it, and a relaunch is what republishes.
 
 **`.build-watch/status.json` cannot answer that question, and reading it as though it could is what produced the incident.** The status records the last COMPLETED build, so a watch that dies leaves a healthy `{"ok": true}` behind it. A teardown once killed the watch under a live workspace and `dist/` froze for five hours. Every frontend Apply in that window read the stale success, found no build error to name, and promised the change would appear on its own.
 
 The status file says *why the last build failed*; the watch lock beside it says *whether anything is still building*. Two questions, two files. A third failure sits inside **Running**: the lock is held and the process lives, yet its `fs.watch` events stopped (a *deaf* watch). The watch polls git for its committed inputs every 10 s and re-creates its handles when they moved with no event. See `docs/plans/2026-09-19-a-live-workspace-keeps-its-build-watch.md`.
+
+### Build-watch restart
+The owner's **Restart build-watch** on a *build-watch notice*, from any device. It lives in `.build-watch/restart.json` beside the watcher, not in one workspace's database, because two workspaces can serve one checkout. A second request while one is unsettled joins it. Every engine on the checkout reads the same record, and any of them settles it, exactly once, under `restart.lock`. It settles as `running`, `first_build_failed` or `restart_failed`, and its deadline is 180 s. See `crates/lucidos-engine-boot/src/engine/build_watch_restart.rs`.
+
+### Build-watch notice
+The toast the *shared build-watch* shows on every device while it needs attention: `stopped` (after 60 s), `restarting`, `first_build_failed` or `restart_failed`. Version status carries it as `frontend_build_watch`. Its `notice_id` names one stop (`stop:<pid>@<pid file mtime>`) or one restart (`restart:<id>`). OK records `FrontendBuildWatchNoticeAcknowledged` for that id, so it stays hidden everywhere until a new stop or restart.
 
 **Teardown asks the consumer lock** (ADR 0438). `teardown_shared_build_watch_if_idle` makes one exclusive, non-blocking try on `consumers.lock`. Granted means no engine serves the checkout and no launch is starting the watch, and none can register until it lets go. Every engine takes that lock itself, however it was started, which is what the old `frontend.pid` marker and process-table vote (ADR 0226) could not see. Every refusal says so.
 
@@ -4362,17 +4390,19 @@ A candidate must clear five tests. Two come from the projection: a coding-agent 
 The newest-event test is the load-bearing one, and it replaced a negative formulation. "Old `last_activity` and no live session" reads as proof that nothing is coming, and is not: a thread waiting for a capacity slot matches it exactly. Nor can the waiters be enumerated in SQL, since `thread_queue` holds only background spawns and a waiting user message lives only in the queue's memory. Agent output as the newest event is a positive claim the thread's own log settles, and nothing merely waiting satisfies it. The list is enumerated rather than inverted so an unknown event type never settles.
 
 ### Family
-A root thread plus every transitive descendant reachable through `parentThreadId` — the unit the thread drawer renders together. Distinct from *sub-thread* (any single descendant): a family is the whole set. The drawer routes families as one (highest-priority section wins: current > saved > archive — any live or attention-needing member keeps the whole family in Current, with the CTA rendered inline on the responsible child row). *Saved* and Archive sort families by the freshest user action anywhere in the subtree, so a parent automatically rises with its descendants; *Current* sorts by *thread* creation time (newest first) instead, so it doesn't reshuffle as agents work. Either way `nestByParent` puts each child directly under its parent. The **family root** is the topmost ancestor present in the currently-rendered list; an orphan child (parent paginated out / filtered) is its own root. Implemented in `crates/lucidos-app/src/components/drawer/family-graph.ts` as the `FamilyGraph` (`{ byId, rootByThread }`) and `FamilyKeys` (`{ recentKey }`) types, built by `computeFamilyGraph` and `computeFamilyKeys`.
+A root thread plus every transitive descendant reachable through `parentThreadId`. Distinct from *sub-thread* (any single descendant): a family is the whole set. The drawer routes related threads together, so a member that needs attention can keep the family in Current. `nestByParent` nests each child under its parent. If no ancestor is present, the child renders as a root.
+
+Saved sorts by the freshest user action in the family. Current and On hold keep newest-first creation order. Archive sorts families by the `(created_at, thread_id)` of their newest qualifying member, descending. A member qualifies if it is eligible within the covered range or explicitly revealed. One qualifying member admits the whole filtered Archive family, not just that member. See `computeDrawerCategorization` in `crates/lucidos-app/src/components/drawer/family-graph.ts`.
 
 ### Family extension
-The ancestor + descendant threads of a paginated set that get loaded eagerly so the drawer can render them under their parent, even when their own `last_activity` falls below the loaded window. Backend helper `EventStore::fetch_family_extension` (recursive CTE over `thread_summaries.parent_thread_id`); HTTP layer returns them in a separate `family_threads` field on `GET /threads` and `GET /threads/older`. The frontend upserts them into `threadMap` like any other thread but tracks their ids in `familyExtensionIds` (in `store/actions/thread-loading.ts`) so they're **excluded from the `loadOlderThreads` pagination cursor** — without that exclusion, a single old child would advance the cursor past every intervening thread. An id is removed from the set when natural pagination later returns it as a base thread.
+The additional ancestors and descendants loaded with a page so the drawer can render them as a family. `EventStore::fetch_family_extension` walks `thread_summaries.parent_thread_id`. `GET /threads` and `GET /threads/older` return the result separately as `family_threads`. The frontend merges them into `threadMap`; only base rows can advance the *older-threads cursor*.
 
 ### Older-threads cursor
-Where the drawer's Archive pagination asks the server to continue from: the `before` param on `GET /threads/older`. It has two inputs, and the one reaching further back wins (`earlierCursor` in `store/actions/thread-loading.ts`). The **loaded-row** half is the oldest loaded archived thread passing the *applied thread filter*, minus every *family extension*. The **server-progress** half is `olderThreadsCursor`: the `created_at` of the oldest row the last page returned. It is paired with the selection it was fetched for, because a different filter is a different cursor space.
+The Archive page boundary for the *applied thread filter*. `store/archivePaging.ts` keeps it in `archiveCursorByFilter` as `floor`. `GET /threads/older` takes its `(created_at, thread_id)` as `before` and `before_id` and returns rows strictly below it.
 
-The second half is what keeps pagination moving. That endpoint pages EVERY thread by `created_at`. The initial window already holds every unarchived thread, whatever its age. So a page can hold nothing this device lacks, and the loaded-row half does not move on one. Treating that as an exhausted archive is the wrong verdict, and it hides the rest of the pile until a reload.
+Only unsaved archived base rows seed the unfiltered boundary. A channel-only selection can start at that boundary; a sub-selected facet starts from now. The oldest base row of each page advances the boundary, even if it is unarchived or already cached. Focus, search, explicit reveals and *family extensions* cannot move it.
 
-Server progress also gives the drawer's fill loop its termination proof. Every returned row is strictly older than the `before` that fetched it. So the cursor moves strictly back on each landed page.
+`displayFloor` is the oldest covered key the drawer can still display while a resync replays pages from a newer network boundary. The new window must prove overlap to retain older coverage. A facet must prove overlap on its own first page. The Archive generation and applied selection guard against stale page responses. See [ADR 0918](adr/0918-archive-drawer-coverage.md).
 
 ### Awaited thread
 The focused thread this client is **waiting for**, held in `awaitedThreadId` (`crates/lucidos-app/src/store/store.ts`). It is not in `threadMap` yet, and its absence is expected rather than stale.
@@ -4434,9 +4464,9 @@ The fallible half of the *command guard* (ADR 0002, Phase 3), in `engine/command
 
 For the `IrreversibleDanger` lane it also tags a *SideEffectCategory* (`email` / `external_api` / `cloud_cli` / `out_of_workspace_destruction` / `other`). The judge errs toward *ask* through thresholds in Rust: a weak, missing or malformed answer resolves to `IrreversibleDanger` with category `Other`, on every provider. The category question also offers `none`, read as `Other`, and an `email` answer for a command with no messaging signal (`command_has_messaging_signal`) reads as `Other` too.
 
-Its model is *measured only*: unset, it resolves to the first of `gemini-4-hydrogen`, `gpt-6-luna` and `claude-haiku-5-5` a provider serves, and never to the chat model (`aux_purpose::judge_model`). With the guard and the judge on and no judge model served, `guarded_turn_refusal` fails the turn before its first round. A workspace with no provider at all keeps "No LLM provider configured" instead (ADR 0644).
+Its model is *measured only*: unset, it resolves to the first of `gemini-4-hydrogen`, `gpt-6-luna` and `claude-haiku-5-5` a provider serves, and never to the chat model (`aux_purpose::judge_model`). It calls exactly that model: no failover, no predecessor, and no memory of past refusals (ADR 0910). A turn with no judge model served still starts, and each command that needs the judge gates on the owner.
 
-It returns `Err` only when nothing answered: no judge model, a failed call, or a timeout. The guard then falls back to `fallback_classify` and `static_side_effect_category`. `command_guard_judge` gates it, and defaults on when the guard is on. Verdicts are cached per response by `JudgeInput::cache_key`: the tool, the command text, the out-of-workspace marker and the refusal flag. So a re-emit does not re-pay, and a link laid down mid-turn misses the cache.
+When nothing answered, `judge_command` returns a gating verdict carrying `judge_failure`, with one suggested model and its provider. That covers no judge model, a failed call and a timeout. It records a `CommandJudgeFailureObserved` event, and the owner gets one notification per failing judge per six hours. `command_guard_judge` gates it, and defaults on when the guard is on. Verdicts are cached per response by `JudgeInput::cache_key`: the tool, the command text, the out-of-workspace marker and the refusal flag. So a re-emit does not re-pay, and a link laid down mid-turn misses the cache.
 
 The judge also classifies commands on trigger runs. `judge_with` is the provider-agnostic core, exercised offline with stubbed judgment providers in tests.
 
@@ -4753,9 +4783,18 @@ Two more things widen it. The snapshot serves the raw JSONB column, so an old ro
 
 `crates/lucidos-app/src/generated/thread-event-wire.ts` is the wire shape as a type, generated by the *wire reader*. Every divergence above is a declared row in that generator, never a hand edit to the output. Distinct from a *view model* such as `ContextCapture`, which adds frontend-only fields on purpose and is not a mirror of anything. See ADR 0166.
 
+### Wire type
+A public Rust `struct` or `enum` that derives `Serialize` or `Deserialize` and defines a JSON payload crossing the engine or gateway boundary.
+
+### Wire crate
+The pure tier `-3` leaf crate `crates/lucidos-wire` holding REST and control *wire types*.
+It has zero workspace dependencies and depends only on `serde`, `serde_json`, `chrono`, and `uuid`.
+
 ### Wire reader
 
-The crate `lucidos-wire-codegen`. It parses Rust source with `syn` and writes the *wire shape* as TypeScript, into `thread-event-wire.ts`. It reads source and compiles none, so it depends on no workspace crate. Its library serves the engine's codegen in `lucidos-engine-boot`. Its binary writes the same file without an engine compile.
+The crate `lucidos-wire-codegen`. It parses Rust source with `syn` and writes TypeScript *wire types* (`thread-event-wire.ts` and `generated/rest/*.ts`).
+It reads source and compiles none, so it depends on no workspace crate.
+Its library serves enum inspection in `lucidos-engine-boot`, and its binary runs the `wire` *codegen step* without compiling the engine.
 
 ### MCP tool surface
 What the running *MCP servers* contribute to ONE thread's tool array right now, plus the generation stamp saying when that was true. `McpToolSurface` in `crates/lucidos-guard/src/mcp/mod.rs`, read by `McpManager::tool_surface`, which takes the thread's *enabled MCP servers* (`thread_summaries.enabled_mcp_servers`). Every tool of every running server the thread enabled, under its *wire tool name*. A stopped server contributes nothing, nor does a running one the thread did not enable. A *disabled tool* is absent by definition (ADR 0430).
@@ -5259,7 +5298,7 @@ The pin reaches the LLM as the explicit `model_override` / `reasoning_effort` of
 A trigger may also pin the backend, `TriggerConfig::provider`, when its pinned model has more than one *route*. It needs a model pin and must name one of that model's routes, and clearing the model clears it. A pin to an unconfigured backend refuses the fire rather than running elsewhere, since a trigger fires unattended.
 
 ### trigger model default
-The model an intent trigger runs on when it pins none. It is the global `trigger_model` preference, default `claude-sonnet-5-5`, separate from the chat default (`chat_model`, `claude-opus-5-5`). Effort is not a second preference: it stays per model in `chat_reasoning_efforts`, falling back to the model's *default effort*. When `trigger_model` is unset and its default is on no configured backend, the fire follows the chat resolver instead of failing. A trigger's own pin always wins. See ADR 0533 and `docs/plans/2026-10-20-trigger-default-model.md`.
+The model an intent trigger runs on when it pins none. It is the global `trigger_model` preference, default `claude-sonnet-5-6`, separate from the chat default (`chat_model`, `claude-opus-5-6`). Effort is not a second preference: it stays per model in `chat_reasoning_efforts`, falling back to the model's *default effort*. Without a stored choice, triggers try available routes for Sonnet 5.6, then 5.5, before falling back to the chat resolver. A trigger's own pin always wins. See ADR 0533 and `docs/plans/2026-10-20-trigger-default-model.md`.
 
 ### model-tolerance measure
 A change made *only* to compensate for current LLMs making a predictable, recurring mistake — a deliberate, temporary crutch (a forgiving alias, a tolerated wrong name, a fallback that fires on a model error), not something the design needs. Removable by intent — but the bar is the *weakest* model in the *model registry*, not the newest: the measure becomes dead weight only once every routed model has stopped making the mistake, so shipping a stronger default does not by itself retire it. It is one typed category of *temporary measure*, tracked in the umbrella [`docs/temporary-measures.md`](temporary-measures.md) (§ Model-tolerance measures) with a removal condition. Distinct from genuine ergonomics / backward-compat / external-robustness, which stay regardless of model quality. The test: *would we still want this if the model were perfect?* No → it's a tolerance measure. See `.claude/rules/temporary-measures.md`.
@@ -6264,6 +6303,11 @@ A `device_aliases` row that maps a replaced *device* id to the id that replaced 
 ### Stamped device registration
 What the *owner-device gate* does for a device the gateway stamped but the workspace has no row for: it registers the device and carries on, rather than refusing. It happens when the gateway re-pairs a window under a new id. The stamp is the gateway's own assertion, so a client has no heal to run and no refusal to read. The next page load adopts the gateway's id and hands the old row over, so push and per-device preferences move with it. Plan: `docs/plans/2026-11-21-owner-gate-registers-a-stamped-device.md`.
 
+### Pairing grant
+The gateway's one-shot permission for a newly paired device to enroll its first approval passkey with no out-of-band code (ADR 0911). Only a secret redemption of a *signed mint* issues one. A signed mint is `POST /auth/pairing-code` signed as a `pairing-mint` card by a live attested approval key. The grant binds to the device id and the session approval key sent with `POST /auth/pair`, and lasts 15 minutes.
+
+It lives in `ApprovalKeyRegistry` memory only, so a restart drops it and a revoke clears it. Enrollment spends it only with the bound key's signature over `canonical_pairing_setup_payload`. Anything less stages behind out-of-band confirmation, as ADR 0883 has it. The redemption answers `approval_setup: true` when it issued one, and only the redeeming shell reads that.
+
 ### Caller device id
 The *device* id the gateway in front of the engine asserts for a request, read back by `GET /api/v1/devices/caller` as `{ "device_id": <id or null> }`. It is `null` when no gateway asserts one, as on a direct engine port. On a relayed route (*gateway relay*) it is the namespaced `<pairing id>:<device id>` that B's engine sees (*relay claim*). That differs from the plain id the browser minted.
 
@@ -7087,7 +7131,7 @@ offers the registry's models, its recommended ones first (ADR 0375).
 
 ### Compactor default
 The model and tier the *compactor* runs on while `model_summary_compaction` is
-unset: the first of GPT-6.2 Sol, Gemini 4 Hydrogen and Sonnet 5.5 that a
+unset: the first of GPT-6.2 Sol, Gemini 4 Hydrogen, Sonnet 5.6 and Sonnet 5.5 that a
 configured provider serves, at `low`, else the chat model. One ordered list in
 `summary_tree/compactor_models.rs` defines it (ADR 0373). The conversation
 summary leads its *auxiliary default* with the same three (ADR 0377).

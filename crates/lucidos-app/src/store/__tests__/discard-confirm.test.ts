@@ -17,7 +17,8 @@ vi.mock('../../api/client', async () => {
   };
 });
 
-const { discardSingleChange, discardAllChanges } = await import('../actions/chat-changes');
+const { discardSingleChange } = await import('../actions/chat-changes');
+const { discardAllChanges } = await import('../actions/changesViewBulkActions');
 
 beforeEach(() => {
   showConfirm.mockReset();

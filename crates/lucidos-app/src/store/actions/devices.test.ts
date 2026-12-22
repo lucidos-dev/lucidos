@@ -19,7 +19,7 @@ vi.mock('../../api/client', () => ({
 const pairingSession = vi.fn();
 const handOverDeviceMock = vi.fn();
 const getCallerDeviceMock = vi.fn();
-vi.mock('../../api/client/pairing', () => ({
+vi.mock('../../api/client/pairingSession', () => ({
   pairingSession: (...args: unknown[]) => pairingSession(...args),
 }));
 
@@ -809,5 +809,173 @@ describe('turnDeviceName', () => {
     const { mod } = await load();
     mod.devices.value = { status: 'loaded', data: [] };
     expect(mod.turnDeviceName('0a1b2c3d-gone')).toBe('device-0a1b2c3d');
+  });
+});
+
+describe('device identity adoption deadlines and late-reply guards', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    localStorage.clear();
+    pairingSession.mockReset();
+    getCallerDeviceMock.mockReset();
+    handOverDeviceMock.mockReset();
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    localStorage.clear();
+    vi.resetModules();
+  });
+
+  it('aborts adoptGatewayDeviceId at its 4s deadline and refuses late storage commits', async () => {
+    const late = deferred<{ device_id?: string }>();
+    let observedSignal: AbortSignal | undefined;
+    pairingSession.mockImplementation((signal?: AbortSignal) => {
+      observedSignal = signal;
+      return late.promise;
+    });
+
+    const { adoptGatewayDeviceId } = await import('./devices');
+    const pending = adoptGatewayDeviceId('dev');
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await pending).toBe(false);
+    expect(observedSignal?.aborted).toBe(true);
+
+    late.resolve({ device_id: 'late-gateway-id' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(localStorage.getItem('lucidos-device-id')).toBeNull();
+  });
+
+  it('aborts adoptRelayedDeviceId at its 4s deadline and refuses late relayed commits', async () => {
+    const late = deferred<{ device_id: string | null }>();
+    let observedSignal: AbortSignal | undefined;
+    getCallerDeviceMock.mockImplementation((signal?: AbortSignal) => {
+      observedSignal = signal;
+      return late.promise;
+    });
+
+    const { adoptRelayedDeviceId } = await import('./devices');
+    const { getRelayedDeviceId, setRelayedDeviceId } = await import('../../utils/deviceIdHeader');
+    setRelayedDeviceId(null);
+
+    const pending = adoptRelayedDeviceId(null);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await pending).toBe(false);
+    expect(observedSignal?.aborted).toBe(true);
+
+    late.resolve({ device_id: 'peer:late-relayed-id' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(localStorage.getItem('lucidos-relayed-device-id')).toBeNull();
+    expect(getRelayedDeviceId()).toBeNull();
+  });
+
+  it('guards reconcileDeviceIdWithNativeStore against writing after its abort signal fires', async () => {
+    const lateNative = deferred<string>();
+    const controller = new AbortController();
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: vi.fn((k: string, v: string) => { store.set(k, v); }),
+    };
+
+    const { reconcileDeviceIdWithNativeStore } = await import('./devices');
+    const run = reconcileDeviceIdWithNativeStore({
+      workspace: 'dev',
+      getOrCreate: () => lateNative.promise,
+      storage,
+      randomUUID: () => 'candidate-uuid',
+      signal: controller.signal,
+    });
+
+    expect(store.get('lucidos-device-id')).toBe('candidate-uuid');
+    controller.abort();
+    lateNative.resolve('durable-late-uuid');
+    await run;
+
+    expect(store.get('lucidos-device-id')).toBe('candidate-uuid');
+  });
+
+  it('reconciles localStorage when an already-issued gateway hand-over finishes after the 4s deadline', async () => {
+    localStorage.setItem('lucidos-device-id', 'old-device-id');
+    pairingSession.mockResolvedValue({ device_id: 'new-gateway-id' });
+    const handOverGate = deferred<{ outcome: string }>();
+    handOverDeviceMock.mockReturnValue(handOverGate.promise);
+
+    const { adoptGatewayDeviceId } = await import('./devices');
+    const pending = adoptGatewayDeviceId('dev');
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await pending).toBe(false);
+    expect(handOverDeviceMock).toHaveBeenCalledWith('old-device-id', 'new-gateway-id');
+
+    handOverGate.resolve({ outcome: 'moved' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(localStorage.getItem('lucidos-device-id')).toBe('new-gateway-id');
+  });
+
+  it('does not commit gateway identity after deadline when an in-flight hand-over reports no-such-device', async () => {
+    localStorage.setItem('lucidos-device-id', 'old-device-id');
+    pairingSession.mockResolvedValue({ device_id: 'new-gateway-id' });
+    const handOverGate = deferred<{ outcome: string }>();
+    handOverDeviceMock.mockReturnValue(handOverGate.promise);
+
+    const { adoptGatewayDeviceId } = await import('./devices');
+    const pending = adoptGatewayDeviceId('dev');
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await pending).toBe(false);
+    expect(handOverDeviceMock).toHaveBeenCalledWith('old-device-id', 'new-gateway-id');
+
+    handOverGate.resolve({ outcome: 'no-such-device' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(localStorage.getItem('lucidos-device-id')).toBe('old-device-id');
+  });
+
+  it('reconciles relayed identity when an already-issued hand-over moves the row after the 4s deadline', async () => {
+    localStorage.setItem('lucidos-relayed-device-id', 'peer:old-id');
+    getCallerDeviceMock.mockResolvedValue({ device_id: 'peer:new-id' });
+    const handOverGate = deferred<{ outcome: string }>();
+    handOverDeviceMock.mockReturnValue(handOverGate.promise);
+
+    const { adoptRelayedDeviceId } = await import('./devices');
+    const { getRelayedDeviceId, setRelayedDeviceId } = await import('../../utils/deviceIdHeader');
+    setRelayedDeviceId(null);
+
+    const pending = adoptRelayedDeviceId(null);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await pending).toBe(false);
+    expect(handOverDeviceMock).toHaveBeenCalledWith('peer:old-id', 'peer:new-id');
+
+    handOverGate.resolve({ outcome: 'moved' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(localStorage.getItem('lucidos-relayed-device-id')).toBe('peer:new-id');
+    expect(getRelayedDeviceId()).toBe('peer:new-id');
+  });
+
+  it('does not commit relayed identity after deadline when an in-flight hand-over reports no-such-device', async () => {
+    localStorage.setItem('lucidos-device-id', 'bare-id');
+    getCallerDeviceMock.mockResolvedValue({ device_id: 'peer:new-id' });
+    const handOverGate = deferred<{ outcome: string }>();
+    handOverDeviceMock.mockReturnValue(handOverGate.promise);
+
+    const { adoptRelayedDeviceId } = await import('./devices');
+    const { getRelayedDeviceId, setRelayedDeviceId } = await import('../../utils/deviceIdHeader');
+    setRelayedDeviceId(null);
+
+    const pending = adoptRelayedDeviceId('bare-id');
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await pending).toBe(false);
+    expect(handOverDeviceMock).toHaveBeenCalledTimes(1);
+
+    handOverGate.resolve({ outcome: 'no-such-device' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(handOverDeviceMock).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem('lucidos-relayed-device-id')).toBeNull();
+    expect(getRelayedDeviceId()).toBeNull();
   });
 });

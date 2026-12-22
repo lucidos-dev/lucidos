@@ -3,6 +3,25 @@ import { test, expect } from './fixtures';
 import { assertHealthy, navigateToApp, ensureOnThreadPane, waitForPaneAtRest, hideDashboardRail, isMobileViewport } from './helpers';
 import { projectOpenCard, psql, cleanupCCThread } from './db-helpers';
 
+test('the model menus offer Claude 5.6 on Claude Code but not Copilot', async ({ page }) => {
+  await assertHealthy(page);
+  const menu = async (agent: string) => {
+    const response = await page.request.get(`/api/v1/coding-agents/commands?coding_agent=${agent}`);
+    expect(response.ok()).toBeTruthy();
+    return (await response.json()).control_commands[0].params[0].options as {
+      value: string; label: string; reasoning_efforts: string[];
+    }[];
+  };
+  const claude = await menu('claude-code');
+  const copilot = await menu('copilot');
+  expect(copilot.some(row => row.value === 'fusion')).toBeTruthy();
+  for (const id of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
+    expect(claude.find(row => row.value === id)?.reasoning_efforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect(copilot.some(row => row.value.startsWith(id))).toBeFalsy();
+  }
+  expect(claude.find(row => row.value === 'claude-opus-5-6[1m]')?.label).toBe('Opus 5.6 (1M)');
+});
+
 for (const status of ['idle', 'running', 'waiting_for_user_answer'] as const) {
   test(`the composer keeps its model picker in place while ${status}`, async ({ page }) => {
     await assertHealthy(page);

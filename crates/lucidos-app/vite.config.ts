@@ -13,6 +13,7 @@ import { readHeadCommit, sourceCommitStamp } from './vite/sourceCommitStamp';
 import { installedClientInventory } from './vite/installedClientInventory';
 import { ensureGenerated } from './vite/ensureGenerated';
 import { frontendPreviewPath, previewPathFromEnv } from './vite/frontendPreviewPath';
+import { BUILD_ID_ENV, publishStagedDist } from './atomic-dist.mjs';
 
 ensureGenerated(resolve(__dirname, '../..'));
 
@@ -151,9 +152,6 @@ function syncPublicDir(): Plugin {
 
 function atomicDistPublish(): Plugin {
   const enabled = !!process.env.LUCIDOS_ATOMIC_DIST;
-  const staging = resolve(__dirname, 'dist.staging');
-  const live = resolve(__dirname, 'dist');
-  const prev = resolve(__dirname, 'dist.prev');
   return {
     name: 'lucidos-atomic-dist-publish',
     apply: 'build',
@@ -162,14 +160,9 @@ function atomicDistPublish(): Plugin {
     },
     closeBundle() {
       if (!enabled) return;
-      if (!fs.existsSync(resolve(staging, 'index.html'))) {
-        console.warn('[atomic-dist] staged build has no index.html — keeping previous dist/');
-        return;
+      if (!publishStagedDist(__dirname, process.env[BUILD_ID_ENV])) {
+        console.warn('[atomic-dist] staged build has no index.html, so the previous dist/ stays');
       }
-      fs.rmSync(prev, { recursive: true, force: true });
-      if (fs.existsSync(live)) fs.renameSync(live, prev);
-      fs.renameSync(staging, live);
-      fs.rmSync(prev, { recursive: true, force: true });
     },
   };
 }
@@ -201,16 +194,26 @@ export default defineConfig({
         manualChunks(id) {
           const shell = smallLazyChunk(id);
           if (shell) return shell;
+          if (id.includes('/src/components/plugins/')) return 'plugins';
           if (id.endsWith('/src/components/settings/SettingsView.tsx')
             || id.endsWith('/src/components/settings/NotifyWhenNeededRow.tsx')
             || id.endsWith('/src/store/actions/notify-when-needed-offer.ts')) return 'SettingsView';
+          if (id.endsWith('/src/components/layout/BrandMenuRows.tsx')
+            || id.endsWith('/src/components/layout/ActivityMenuRows.tsx')
+            || id.endsWith('/src/components/layout/NotificationsMenuRows.tsx')
+            || id.endsWith('/src/components/layout/WorkspaceMenuRows.tsx')
+            || id.endsWith('/src/components/layout/WorkspaceSwitcher.tsx')
+            || id.endsWith('/src/components/layout/WorkspaceActionRow.tsx')
+            || id.endsWith('/src/store/actions/landingLaneRow.ts')
+            || id.endsWith('/src/utils/remoteWorkspaceOpen.ts')) return 'BrandMenuRows';
           if (id.endsWith('/src/components/picker/WorkspacePicker.tsx')
-            || id.endsWith('/src/components/shared/WorkspaceClientMismatchDialog.ts')
-            || id.endsWith('/src/utils/remoteWorkspaceOpen.ts')) return 'workspace-picker';
+            || id.endsWith('/src/components/shared/WorkspaceClientMismatchDialog.ts')) return 'workspace-picker';
           if (id.endsWith('/src/store/approvalKey.ts')
             || id.endsWith('/src/utils/p256Fallback.ts')
             || id.endsWith('/src/utils/hmacSha256.ts')
             || id.endsWith('/src/components/shared/ApprovalOobModal.tsx')
+            || id.endsWith('/src/components/picker/PairingApprovalSetup.tsx')
+            || id.endsWith('/src/api/client/pairing.ts')
             || id.endsWith('/src/components/shared/DiagnosticDialog.tsx')
             || id.endsWith('/src/api/client/diagnostics.ts')) return 'owner-approval';
           if (/\/src\/(?:components\/terminal\/|terminal\/)/.test(id)) return 'terminal';
@@ -229,14 +232,16 @@ export default defineConfig({
     },
   },
   test: {
-    include: [
-      'src/**/*.test.ts',
-      'src/**/*.test.tsx',
-      '../../packages/lucidos-sdk/src/**/*.test.ts',
-      'e2e/**/*.test.ts',
-    ],
     setupFiles: ['src/test-setup.ts'],
     pool: 'threads',
+    projects: [
+      { extends: true, test: { name: 'app', include: ['src/**/*.test.ts', 'src/**/*.test.tsx', 'e2e/**/*.test.ts'] } },
+      {
+        extends: true,
+        resolve: { alias: { '@lucidos/motion': resolve(__dirname, '../../packages/lucidos-sdk/src/motion.ts') } },
+        test: { name: 'sdk', include: ['../../packages/lucidos-sdk/src/**/*.test.ts'] },
+      },
+    ],
   },
   resolve: {
     alias: {
@@ -244,6 +249,9 @@ export default defineConfig({
       '@lucidos/restore-generation': resolve(__dirname, '../../packages/lucidos-sdk/src/_restoreGeneration.ts'),
       '@lucidos/sdk': resolve(__dirname, '../../packages/lucidos-sdk/src/index.ts'),
       '@lucidos/appearance': resolve(__dirname, '../../packages/lucidos-sdk/src/appearance.ts'),
+      '@lucidos/disclosure-motion': resolve(__dirname, '../../packages/lucidos-sdk/src/disclosureMotion.ts'),
+      '@lucidos/disclosure-roll': resolve(__dirname, '../../packages/lucidos-sdk/src/disclosureRoll.ts'),
+      '@lucidos/dropdown-core': resolve(__dirname, '../../packages/lucidos-sdk/src/DropdownCore.tsx'),
       '@lucidos/font-faces': resolve(__dirname, '../../packages/lucidos-sdk/src/fontFaces.ts'),
       '@lucidos/geometry': resolve(__dirname, '../../packages/lucidos-sdk/src/geometry.ts'),
       '@lucidos/motion': resolve(__dirname, 'src/utils/motion.ts'),

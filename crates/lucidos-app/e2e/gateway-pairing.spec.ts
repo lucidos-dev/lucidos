@@ -88,6 +88,7 @@ test('an unpaired document reaches pairing with and without a legacy worker', as
       expect(await session()).toMatchObject({ paired: true, device_id: device.device_id });
       const health = await page.evaluate(async path => (await fetch(path)).status, workspace + 'api/v1/health');
       expect(health).toBe(200);
+      await page.goto(origin + '/worker-fixture');
       await page.evaluate(value => localStorage.setItem('lucidos-last-workspace', value), slug);
     } finally {
       const listed = await gatewayApi.get(gateway + auth + '/devices', { headers: localHeaders });

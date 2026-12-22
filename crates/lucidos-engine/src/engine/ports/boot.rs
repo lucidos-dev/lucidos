@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use lucidos_core::engine::boot_types::{
-    BuildDeferral, ChangelogRelease, FrontendPreviewStatus, GuardExposure, NoticeView,
-    VersionStatus,
+    BuildDeferral, BuildWatchRestart, ChangelogRelease, FrontendPreviewStatus, GuardExposure,
+    NoticeView, VersionStatus,
 };
 use lucidos_core::engine::thread_events::MessageOrigin;
 use semver::Version;
@@ -120,6 +120,21 @@ pub trait BootPort: Send + Sync + 'static {
     fn published_engine_exe(&self) -> Option<PathBuf>;
 
     fn published_launch_dir(&self, exe: &Path) -> Option<PathBuf>;
+
+    async fn request_build_watch_restart(
+        &self,
+        engine: &LucidosEngine,
+        actor: MessageOrigin,
+    ) -> Result<Option<BuildWatchRestart>, String>;
+
+    async fn acknowledge_build_watch_notice(
+        &self,
+        engine: &LucidosEngine,
+        notice_id: String,
+        actor: MessageOrigin,
+    ) -> Result<(), String>;
+
+    fn build_watch_log_path(&self, engine: &LucidosEngine) -> Option<PathBuf>;
 }
 
 fn default_version_status() -> VersionStatus {
@@ -138,7 +153,7 @@ fn default_version_status() -> VersionStatus {
         build_deferred: None,
         pending_commits: None,
         frontend_refresh_elapsed_ms: None,
-        frontend_build_watch_stopped: None,
+        frontend_build_watch: None,
     }
 }
 
@@ -283,5 +298,36 @@ impl LucidosEngine {
 
     pub fn published_launch_dir(&self, exe: &Path) -> Option<PathBuf> {
         self.boot_port()?.published_launch_dir(exe)
+    }
+
+    /// Restart the shared build-watch, or join the restart in progress.
+    /// `Ok(None)` means this engine serves no build-watch checkout.
+    pub async fn request_build_watch_restart(
+        &self,
+        actor: MessageOrigin,
+    ) -> Result<Option<BuildWatchRestart>, String> {
+        match self.boot_port() {
+            Some(port) => port.request_build_watch_restart(self, actor).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Hide a build-watch notice on every device. `Ok` means the ack is saved.
+    pub async fn acknowledge_build_watch_notice(
+        &self,
+        notice_id: String,
+        actor: MessageOrigin,
+    ) -> Result<(), String> {
+        match self.boot_port() {
+            Some(port) => {
+                port.acknowledge_build_watch_notice(self, notice_id, actor)
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub fn build_watch_log_path(&self) -> Option<PathBuf> {
+        self.boot_port()?.build_watch_log_path(self)
     }
 }

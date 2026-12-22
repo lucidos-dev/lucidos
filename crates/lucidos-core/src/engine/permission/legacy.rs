@@ -252,6 +252,7 @@ impl LegacyCard {
             summary: summary.into(),
             auto_resolved: false,
             grant_offer: offer,
+            judge_failure: None,
         })
     }
 }

@@ -16,7 +16,7 @@ fn version_status_watch_enabled(packaged: bool) -> bool {
 fn fingerprint(mut status: VersionStatus) -> serde_json::Value {
     status.build_elapsed_ms = None;
     status.frontend_refresh_elapsed_ms = None;
-    status.frontend_build_watch_stopped = None;
+    status.frontend_build_watch = None;
     if let Some(deferred) = &mut status.build_deferred {
         deferred.deferred_ms = 0;
     }

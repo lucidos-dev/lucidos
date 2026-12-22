@@ -34,6 +34,21 @@ fn pi_effort_provider(id: &str, row: &ModelRouting) -> Option<ProviderKind> {
         .map(|r| r.provider)
 }
 
+pub(crate) fn matches_model(
+    row: &ModelRouting,
+    id: &str,
+    provider: ProviderKind,
+    wire: &str,
+) -> bool {
+    row.builtin.as_ref().is_none_or(|d| {
+        d.routes
+            .iter()
+            .find(|r| r.provider == provider)
+            .map_or(id, |r| &r.wire_id)
+            == wire
+    })
+}
+
 /// Resolve the `(ProviderKind, wire_id)` pair whose effort tiers Pi offers for
 /// `id` on this workspace. When `configured` is provided, uses
 /// [`model_registry::resolve_registered_route`]. On `Err` (including an
@@ -44,17 +59,20 @@ pub fn pi_resolved_route_for(
     row: &ModelRouting,
     configured: Option<&[ProviderKind]>,
 ) -> Option<(ProviderKind, String)> {
+    let checked = |provider, wire: String| {
+        matches_model(row, id, provider, &wire).then_some((provider, wire))
+    };
     if let Some(configured) = configured {
         if let Ok(route) = model_registry::resolve_registered_route(row, None, |provider| {
             configured.contains(&provider)
         }) {
-            return Some((route.provider, route.wire_id));
+            return checked(route.provider, route.wire_id);
         }
         if let Some(preferred) = row
             .preferred
             .and_then(|p| row.routes.iter().find(|r| r.provider == p))
         {
-            return Some((preferred.provider, preferred.wire_id.clone()));
+            return checked(preferred.provider, preferred.wire_id.clone());
         }
     }
     let provider = pi_effort_provider(id, row)?;
@@ -64,7 +82,7 @@ pub fn pi_resolved_route_for(
         .find(|r| r.provider == provider)
         .map(|r| r.wire_id.clone())
         .unwrap_or_else(|| id.to_string());
-    Some((provider, wire_id))
+    checked(provider, wire_id)
 }
 
 /// Single source of truth for Pi's supported reasoning efforts for `model` on
@@ -113,7 +131,11 @@ const PI_MENU_POLICY: CuratedMenuPolicy = CuratedMenuPolicy {
 
 pub fn pi_model_options(registry: &ModelRegistry) -> Arc<[CcMenuOption]> {
     PI_MENU_POLICY
-        .curated_options_with(registry, |id, row| pi_resolved_route_for(id, row, None))
+        .curated_options_with(
+            registry,
+            |row| row,
+            |id, row| pi_resolved_route_for(id, row, None),
+        )
         .into()
 }
 
@@ -122,14 +144,21 @@ pub fn pi_model_options_for(
     configured: &[ProviderKind],
 ) -> Arc<[CcMenuOption]> {
     PI_MENU_POLICY
-        .curated_options_with(registry, |id, row| {
-            pi_resolved_route_for(id, row, Some(configured))
-        })
+        .curated_options_with(
+            registry,
+            |row| row,
+            |id, row| pi_resolved_route_for(id, row, Some(configured)),
+        )
         .into()
 }
 
 pub fn pi_pinned_model_option(registry: &ModelRegistry, id: &str) -> Option<CcMenuOption> {
-    PI_MENU_POLICY.pinned_option_with(registry, id, |id, row| pi_resolved_route_for(id, row, None))
+    PI_MENU_POLICY.pinned_option_with(
+        registry,
+        id,
+        |row| row,
+        |id, row| pi_resolved_route_for(id, row, None),
+    )
 }
 
 pub fn pi_pinned_model_option_for(
@@ -137,9 +166,12 @@ pub fn pi_pinned_model_option_for(
     configured: &[ProviderKind],
     id: &str,
 ) -> Option<CcMenuOption> {
-    PI_MENU_POLICY.pinned_option_with(registry, id, |id, row| {
-        pi_resolved_route_for(id, row, Some(configured))
-    })
+    PI_MENU_POLICY.pinned_option_with(
+        registry,
+        id,
+        |row| row,
+        |id, row| pi_resolved_route_for(id, row, Some(configured)),
+    )
 }
 
 pub fn pi_effort_options() -> Vec<CcMenuOption> {
@@ -151,11 +183,15 @@ pub fn pi_effort_vocabulary() -> &'static [&'static str] {
 }
 
 /// INVARIANT: A retired model may run only under a key bound to that model by the engine.
-pub(crate) fn model_allowed(registry: &ModelRegistry, id: &str, pin: Option<&str>) -> bool {
-    routing_for(registry, id).is_some_and(|row| {
+pub(crate) fn allowed_row(
+    registry: &ModelRegistry,
+    id: &str,
+    pin: Option<&str>,
+) -> Option<ModelRouting> {
+    routing_for(registry, id).filter(|row| {
         row.is_builtin
             && row.routes.iter().any(|r| pi_route(r.provider))
-            && (current_builtin(&row) || pin == Some(id))
+            && (current_builtin(row) || pin == Some(id))
     })
 }
 
@@ -168,6 +204,27 @@ mod tests {
     use crate::runtime::CodingAgentDriver;
     use std::collections::HashMap;
     use std::sync::RwLock;
+
+    #[test]
+    fn workspace_override_cannot_redirect_coding() {
+        let registry = migrated_test_registry();
+        let id = "gpt-6.3-astra";
+        let configured = [ProviderKind::OpenAi];
+        registry
+            .write()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .routes
+            .iter_mut()
+            .find(|r| r.provider == ProviderKind::OpenAi)
+            .unwrap()
+            .wire_id = "other".into();
+        assert!(!pi_model_options_for(&registry, &configured)
+            .iter()
+            .any(|o| o.value == id));
+        assert!(pi_route_efforts(&registry, Some(&configured), id).is_empty());
+    }
 
     #[test]
     fn pi_accepts_legacy_disabled_and_any_provider_route() {
@@ -195,7 +252,7 @@ mod tests {
                 options.iter().any(|row| row.value == id),
                 "expected {id} on Pi menu"
             );
-            assert!(model_allowed(&registry, id, None));
+            assert!(allowed_row(&registry, id, None).is_some());
         }
     }
 
@@ -242,8 +299,21 @@ mod tests {
                 );
             }
         }
+        let native = pi_model_options_for(&registry, &[ProviderKind::Anthropic]);
+        for id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            let opt = native.iter().find(|o| o.value == id).unwrap();
+            assert_eq!(
+                opt.reasoning_efforts.as_ref().unwrap(),
+                &["low", "medium", "high", "xhigh"]
+            );
+        }
         let openrouter = pi_model_options_for(&registry, &[ProviderKind::OpenRouter]);
-        for id in ["gpt-6.2-sol", "gpt-6.3-astra"] {
+        for id in [
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+        ] {
             let opt = openrouter
                 .iter()
                 .find(|o| o.value == id)

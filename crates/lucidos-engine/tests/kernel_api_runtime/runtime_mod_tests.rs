@@ -71,7 +71,7 @@ mod guard_tests {
         );
         for launch in [
             "run_gateway_supervised \"$(gateway_data_dir)\"",
-            "exec perl \"$WORKSPACE_LIB_DIR/build_watch_exec.pl\"",
+            "exec \"$WORKSPACE_LIB_DIR/../build-watch-start.sh\"",
         ] {
             let line = script
                 .lines()

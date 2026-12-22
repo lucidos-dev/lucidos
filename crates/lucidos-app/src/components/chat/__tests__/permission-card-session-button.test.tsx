@@ -2,6 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
+import { ApprovalAttestationCancelled, ApprovalAttestationError } from '../../../store/approvalPrompt';
+import { showToast } from '../../../store/store';
+
+vi.mock('../../../store/store', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../store/store')>()),
+  showToast: vi.fn(),
+}));
 
 const resolveCommand = vi.fn((..._args: unknown[]) => new Promise<void>(() => {}));
 vi.mock('../../../store/actions/permissions', async (importOriginal) => ({
@@ -30,6 +37,7 @@ afterEach(() => {
   host.remove();
   for (const id of ['r-1', 'r-2', 'r-3']) pendingVerdicts.clear(id);
   resolveCommand.mockClear();
+  vi.mocked(showToast).mockClear();
 });
 
 function openRemember(): HTMLElement[] {
@@ -57,6 +65,18 @@ describe('the command-guard card', () => {
       event={{ request_id: 'r-1', tool_use_id: 't-1', tool_name: 'run_bash', command, summary: command }}
     />
   );
+
+  it.each([true, false])('restores an unanswered card after attestation (cancelled: %s)', async cancelled => {
+    const error = cancelled ? new ApprovalAttestationCancelled() : new ApprovalAttestationError('Gateway unavailable');
+    resolveCommand.mockRejectedValueOnce(error);
+    render(card('git status'), host);
+    const allow = [...host.querySelectorAll('button')].find(button => button.textContent === 'Allow once')!;
+    await act(async () => allow.click());
+    expect(allow.disabled).toBe(false);
+    expect(pendingVerdicts.map.value.has('r-1')).toBe(false);
+    if (cancelled) expect(showToast).not.toHaveBeenCalled();
+    else expect(showToast).toHaveBeenCalledWith(expect.stringContaining(error.message), 'error');
+  });
 
   it('offers no thread grant for a command with no readable head', () => {
     render(card('> /tmp/out'), host);

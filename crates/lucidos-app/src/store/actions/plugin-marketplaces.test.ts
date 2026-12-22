@@ -659,7 +659,7 @@ describe('a scan landing', () => {
     resyncPluginCatalog();
     await vi.runAllTimersAsync();
     await refresh;
-    expect(marketplaceCatalog.value.status).toBe('failed');
+    expect(marketplaceCatalog.value).toEqual({ status: 'loaded', data: catalogOf() });
   });
 
   it('re-reads an open catalog on reconnect, and leaves an unopened one alone', async () => {

@@ -2,6 +2,7 @@ import { useAutoResizeTextarea } from '../../hooks/useAutoResizeTextarea';
 import { PROSE_TEXT_ATTRS } from '../../utils/noAutofill';
 
 interface Props {
+  id?: string;
   value: string;
   onInput: (value: string) => void;
   placeholder?: string;
@@ -9,7 +10,7 @@ interface Props {
   disabled?: boolean;
 }
 
-export function AutoTextarea({ value, onInput, placeholder, required, disabled }: Props) {
+export function AutoTextarea({ id, value, onInput, placeholder, required, disabled }: Props) {
   const ref = useAutoResizeTextarea(value);
 
   function handleInput(e: Event) {
@@ -28,6 +29,7 @@ export function AutoTextarea({ value, onInput, placeholder, required, disabled }
 
   return (
     <textarea
+      id={id}
       ref={ref}
       class="auto-textarea"
       value={value}

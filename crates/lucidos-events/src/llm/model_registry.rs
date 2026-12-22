@@ -23,6 +23,7 @@ impl RouteEntry {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelRouting {
+    pub builtin: Option<Arc<ModelRouting>>,
     pub label: String,
     pub sort_order: i32,
     pub enabled: bool,
@@ -36,6 +37,15 @@ pub struct ModelRouting {
 }
 
 impl ModelRouting {
+    pub fn native(&self) -> &Self {
+        self.builtin.as_deref().unwrap_or(self)
+    }
+
+    /// A collision can leave the saved dispatch chain shorter than the shipped one.
+    pub fn current(&self) -> bool {
+        self.successor.is_none() && self.native().successor.is_none()
+    }
+
     pub fn single(provider: ProviderKind, wire_id: impl Into<String>) -> Self {
         Self {
             routes: vec![RouteEntry::new(provider, wire_id)],
@@ -123,22 +133,45 @@ pub fn routes_from_models(models: Vec<Model>) -> HashMap<String, ModelRouting> {
     models
         .into_iter()
         .map(|m| {
-            let routes = m
-                .routes
-                .iter()
-                .filter_map(|r| {
-                    Some(RouteEntry {
-                        provider: ProviderKind::from_name(&r.provider)?,
-                        wire_id: r.wire_id(&m.id).to_string(),
-                        context_window: declared_window(r.context_window),
+            let entries = |routes: &[crate::core::model_types::Route]| {
+                routes
+                    .iter()
+                    .filter_map(|r| {
+                        Some(RouteEntry {
+                            provider: ProviderKind::from_name(&r.provider)?,
+                            wire_id: r.wire_id(&m.id).to_string(),
+                            context_window: declared_window(r.context_window),
+                        })
                     })
+                    .collect()
+            };
+            let routes = entries(&m.routes);
+            let builtin = m.builtin_defaults.as_ref().map(|d| {
+                Arc::new(ModelRouting {
+                    builtin: None,
+                    is_builtin: true,
+                    label: d.label.clone(),
+                    sort_order: d.sort_order,
+                    enabled: m.enabled,
+                    routes: entries(&d.routes),
+                    preferred: d
+                        .preferred_provider
+                        .as_deref()
+                        .and_then(ProviderKind::from_name),
+                    vision: d.vision,
+                    default_effort: d
+                        .default_effort
+                        .as_deref()
+                        .and_then(crate::llm::reasoning::tier),
+                    successor: d.successor.clone(),
                 })
-                .collect();
+            });
             let preferred = m
                 .preferred_provider
                 .as_deref()
                 .and_then(ProviderKind::from_name);
             let routing = ModelRouting {
+                builtin,
                 is_builtin: m.is_builtin(),
                 label: m.label,
                 sort_order: m.sort_order,
@@ -633,6 +666,8 @@ mod tests {
         use crate::core::model_types::Route;
 
         let model = |id: &str, providers: &[&str]| Model {
+            builtin_defaults: None,
+            override_revision: None,
             id: id.into(),
             label: id.into(),
             routes: providers

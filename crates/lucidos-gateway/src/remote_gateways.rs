@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::middleware;
@@ -157,6 +159,19 @@ pub struct RemoteGateways {
     pub gateways: Vec<RemoteGateway>,
 }
 
+/// How many of this gateway's own revocations each serving peer has
+/// acknowledged, keyed by pairing id. Kept apart from the pairing records,
+/// which callers compare whole, so a cursor step never looks like a re-pair.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct RevocationCursors {
+    #[serde(default)]
+    acknowledged: BTreeMap<String, usize>,
+}
+
+pub fn revocation_cursors_path(remote_store: &Path) -> PathBuf {
+    remote_store.with_file_name("remote-gateway-revocations.json")
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct StoredRemoteGateways {
     #[serde(default)]
@@ -176,6 +191,9 @@ pub struct RemoteGatewayStore {
     generation: std::sync::atomic::AtomicU64,
     changes_tx: tokio::sync::watch::Sender<u64>,
     badge_events: std::sync::OnceLock<crate::badge_events::BadgeEvents>,
+    revocations_path: PathBuf,
+    revocations: Mutex<RevocationCursors>,
+    revocations_due: tokio::sync::Notify,
 }
 
 impl RemoteGatewayStore {
@@ -242,6 +260,15 @@ impl RemoteGatewayStore {
         }
         register_secrets(&data);
         let (changes_tx, _) = tokio::sync::watch::channel(0u64);
+        let revocations_path = revocation_cursors_path(&path);
+        // A replay is idempotent, so an unreadable cursor file only costs a
+        // resend from the start. It never stops the gateway booting.
+        let revocations = auth::load_store(&revocations_path).unwrap_or_else(|e| {
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] could not read the revocation cursors, so every peer gets a full replay: {e}"
+            );
+            RevocationCursors::default()
+        });
         let store = Self {
             path,
             key_store,
@@ -253,6 +280,9 @@ impl RemoteGatewayStore {
             generation: Default::default(),
             changes_tx,
             badge_events: std::sync::OnceLock::new(),
+            revocations_path,
+            revocations: Mutex::new(revocations),
+            revocations_due: tokio::sync::Notify::new(),
         };
         if migrate {
             store.save_sealed(&data)?;
@@ -597,6 +627,45 @@ impl RemoteGatewayStore {
         let _ = self.badge_events.set(events);
     }
 
+    pub(crate) fn revocations_acknowledged(&self, pairing_id: &str) -> usize {
+        self.revocations
+            .lock()
+            .ok()
+            .and_then(|cursors| cursors.acknowledged.get(pairing_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// Advance a peer's cursor and drop the cursors of pairings that are gone.
+    /// A failed save keeps the step in memory: the worst a restart then costs
+    /// is a resend the peer ignores.
+    fn acknowledge_revocations(&self, pairing_id: &str, through: usize) {
+        let present: std::collections::BTreeSet<String> =
+            self.list().into_iter().map(|g| g.pairing_id).collect();
+        let Ok(mut cursors) = self.revocations.lock() else {
+            return;
+        };
+        let mut next = cursors.clone();
+        next.acknowledged.retain(|id, _| present.contains(id));
+        if present.contains(pairing_id) {
+            let cursor = next.acknowledged.entry(pairing_id.to_owned()).or_default();
+            *cursor = (*cursor).max(through);
+        }
+        if next == *cursors {
+            return;
+        }
+        if let Err(e) = auth::save_store(&next, &self.revocations_path) {
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] could not save the revocation cursors: {e}"
+            );
+        }
+        *cursors = next;
+    }
+
+    /// Ask the revocation loop for another pass, after a device is revoked.
+    pub(crate) fn wake_revocations(&self) {
+        self.revocations_due.notify_one();
+    }
+
     fn notify_remote(&self) {
         if let Some(events) = self.badge_events.get() {
             events.notify_remote();
@@ -748,6 +817,8 @@ pub struct RemoteGatewayRow {
     pub name: String,
     pub address: String,
     pub pairing_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_id: Option<String>,
     pub gateway_protocol: u32,
     pub added_at: String,
     pub last_rotated_at: Option<String>,
@@ -765,6 +836,7 @@ impl From<RemoteGateway> for RemoteGatewayRow {
             name: g.name,
             address: g.address,
             pairing_id: g.pairing_id,
+            gateway_id: g.gateway_id,
             gateway_protocol: g.gateway_protocol,
             added_at: g.added_at,
             last_rotated_at: g.rotation.last_rotated_at,
@@ -1482,6 +1554,127 @@ async fn leave_pairing(state: &GatewayState, gateway: &RemoteGateway) -> Result<
         }
     }
     state.peer_connection().leave(gateway).await
+}
+
+const REVOCATION_RETRY_FIRST: Duration = Duration::from_secs(5);
+const REVOCATION_RETRY_MAX: Duration = Duration::from_secs(600);
+const REVOCATION_RECHECK: Duration = Duration::from_secs(3600);
+
+/// Deliver this gateway's revocations to every peer it relays to, for as long
+/// as the gateway runs. A peer that cannot take them is retried with backoff,
+/// and again whenever a device is revoked or a pairing changes.
+pub async fn propagate_revocations(state: GatewayState) {
+    let store = state.remote_gateways();
+    let mut pairings = store.subscribe_changes();
+    let mut retry = REVOCATION_RETRY_FIRST;
+    let mut behind = false;
+    loop {
+        let wait = match deliver_revocations(&state).await {
+            Ok(()) => {
+                behind = false;
+                retry = REVOCATION_RETRY_FIRST;
+                REVOCATION_RECHECK
+            }
+            Err(reason) => {
+                if !behind {
+                    lucidos_gateway_base::log_legacy!(
+                        "[Gateway] a revocation is waiting for a peer, retrying: {reason}"
+                    );
+                }
+                behind = true;
+                let wait = retry;
+                retry = (retry * 2).min(REVOCATION_RETRY_MAX);
+                wait
+            }
+        };
+        tokio::select! {
+            () = store.revocations_due.notified() => {}
+            Ok(()) = pairings.changed() => {}
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+/// Post each peer the revocations past its acknowledged cursor. The cursor
+/// moves only on the peer's success answer, sent after a durable append.
+/// So a peer that was offline gets them once it answers again.
+pub(crate) async fn deliver_revocations(state: &GatewayState) -> Result<(), String> {
+    let revoked = own_revocations(&state.directory());
+    let store = state.remote_gateways();
+    let mut failure = None;
+    for remote in store.list() {
+        if let Err(reason) = deliver_to(state.peer_connection(), store, &remote, &revoked).await {
+            failure.get_or_insert(reason);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// The devices revoked here, in the order the event log recorded them. The
+/// tombstone list only grows, so a position in it is a stable cursor.
+fn own_revocations(directory: &lucidos_gateway_base::gateway_event_log::Directory) -> Vec<String> {
+    use lucidos_gateway_base::gateway_event_log::Tombstone;
+    directory
+        .tombstones
+        .iter()
+        .filter_map(|t| match t {
+            Tombstone::PairedHere { id } => Some(id.clone()),
+            Tombstone::Relayed { .. } | Tombstone::PairingForgotten { .. } => None,
+        })
+        .collect()
+}
+
+async fn deliver_to(
+    client: &PeerConnection,
+    store: &RemoteGatewayStore,
+    remote: &RemoteGateway,
+    revoked: &[String],
+) -> Result<(), String> {
+    use crate::gateway_protocol::MAX_REVOCATIONS_PER_CALL;
+    while store.contains_pairing(remote) {
+        let from = store.revocations_acknowledged(&remote.pairing_id);
+        let pending = revoked.get(from..).unwrap_or_default();
+        if pending.is_empty() {
+            break;
+        }
+        let batch = &pending[..pending.len().min(MAX_REVOCATIONS_PER_CALL)];
+        post_revocations(client, remote, batch).await?;
+        store.acknowledge_revocations(&remote.pairing_id, from + batch.len());
+    }
+    Ok(())
+}
+
+async fn post_revocations(
+    client: &PeerConnection,
+    remote: &RemoteGateway,
+    device_ids: &[String],
+) -> Result<(), String> {
+    use crate::gateway_protocol::{Revocations, GATEWAY_API_PREFIX, REVOCATIONS_PATH};
+    let body = serde_json::to_vec(&Revocations {
+        device_ids: device_ids.to_vec(),
+    })
+    .map_err(|e| e.to_string())?;
+    let response = client
+        .request(
+            remote,
+            reqwest::Method::POST,
+            &format!("{GATEWAY_API_PREFIX}{REVOCATIONS_PATH}"),
+        )?
+        .timeout(crate::peer_connection::PEER_TIMEOUT)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("could not reach '{}': {e}", remote.name))?;
+    if response.status() == reqwest::StatusCode::NO_CONTENT {
+        Ok(())
+    } else {
+        Err(format!(
+            "'{}' answered HTTP {} instead of acknowledging revocations",
+            remote.name,
+            response.status().as_u16()
+        ))
+    }
 }
 
 fn register_secrets(data: &RemoteGateways) {

@@ -306,6 +306,8 @@ async fn repeated_stops_preserve_unread_waits_and_child_cards() {
             &bus,
             tid,
             ThreadEvent::ChildThreadCompleted {
+                never_started: false,
+                child_terminal_event_id: None,
                 child_thread_id: Uuid::new_v4(),
                 child_thread_title: Some("Build".into()),
                 status: crate::engine::thread_events::ChildCompletionStatus::Success,
@@ -642,6 +644,8 @@ async fn a_child_report_the_agent_took_is_never_held() {
         &bus,
         tid,
         ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: Some("Build".into()),
             status: crate::engine::thread_events::ChildCompletionStatus::Success,
@@ -684,6 +688,8 @@ async fn owed_offered_child_reports_tracks_offer_and_every_settlement() {
                 bus,
                 tid,
                 ThreadEvent::ChildThreadCompleted {
+                    never_started: false,
+                    child_terminal_event_id: None,
                     child_thread_id: Uuid::new_v4(),
                     child_thread_title: Some("Build".into()),
                     status: crate::engine::thread_events::ChildCompletionStatus::Success,

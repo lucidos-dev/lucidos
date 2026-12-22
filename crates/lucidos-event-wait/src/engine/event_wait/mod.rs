@@ -627,7 +627,10 @@ fn reentry_origin(wait: &LiveWait, delivered: bool) -> MessageOrigin {
 /// are skipped both ways, since none of them is a turn. `emit_resolution`
 /// writes exactly one anchor shape, so that is the whole exclusion list.
 /// Anything else after the resolution means the re-entry WAS consumed, and
-/// re-driving it would double-run a turn.
+/// re-driving it would double-run a turn. The one exception is the child's
+/// completion card for the very event the wait delivered. The fan-in can
+/// commit it after the wait matched the child's terminal, and boot replay
+/// leaves that card to this re-entry.
 ///
 /// A legacy attached delivery anchored on the paired `ToolResult` instead, and
 /// is deliberately NOT selected: an old-world re-entry has no slot in a turn to
@@ -639,15 +642,14 @@ pub async fn lost_wait_reentries(
 ) -> Result<Vec<WaitReentryRequest>, Box<dyn std::error::Error + Send + Sync>> {
     // INVARIANT: A later resolution on the same thread is itself a turn
     // event, so only each thread's newest resolution can qualify.
-    let rows: Vec<(String, Uuid, Option<String>)> = sqlx::query_as(concat!(
+    let rows: Vec<(String, Uuid, Option<String>)> = sqlx::query_as(&format!(
         "SELECT e.aggregate_id, anchor.id, anchor.payload->>'text' \
          FROM ( \
-             SELECT DISTINCT ON (aggregate_id) aggregate_id, sequence FROM events \
+             SELECT DISTINCT ON (aggregate_id) aggregate_id, thread_id, sequence, event_type, payload \
+             FROM events \
              WHERE aggregate = 'thread' \
                AND event_type IN ('EventWaitDelivered','EventWaitExpired') \
-               AND sequence > ",
-        crate::core::snapshot::boundary::restore_floor_sql!(),
-        " \
+               AND sequence > {floor} \
              ORDER BY aggregate_id, sequence DESC \
          ) e \
          JOIN thread_summaries t ON t.thread_id = e.aggregate_id::uuid \
@@ -667,8 +669,11 @@ pub async fn lost_wait_reentries(
                  AND later.aggregate_id = e.aggregate_id \
                  AND later.sequence > anchor.sequence \
                  AND later.event_type <> ALL($1) \
+                 AND NOT COALESCE(later.event_type = 'ChildThreadCompleted' AND {delivered}, FALSE) \
            ) \
-         ORDER BY e.sequence"
+         ORDER BY e.sequence",
+        floor = crate::core::snapshot::boundary::restore_floor_sql!(),
+        delivered = crate::engine::event_bus::wait_delivered_report_sql("e", "later"),
     ))
     .bind(crate::engine::thread_events::ThreadEvent::TRANSCRIPT_ONLY_EVENT_TYPES)
     .fetch_all(pool)

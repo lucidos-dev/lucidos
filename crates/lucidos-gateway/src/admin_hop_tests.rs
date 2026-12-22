@@ -484,9 +484,11 @@ async fn protocol_7_remote_allows_admin_status_but_refuses_remote_diagnostics() 
 #[tokio::test]
 async fn diagnostic_options_download_and_send_work_across_the_admin_hop() {
     use crate::gateway_protocol::{ADMIN_PATH, GATEWAY_API_PREFIX, GATEWAY_PROTOCOL};
+    use futures::StreamExt;
     use lucidos_diagnostic_log::sent::SentReports;
     use lucidos_gateway_base::engine_hop::test_engine;
     use lucidos_gateway_stamp::StampKey;
+    use std::sync::Arc;
 
     let _serial = crate::diagnostic_report::ENABLED_REPORT_TESTS.lock().await;
 
@@ -514,9 +516,14 @@ async fn diagnostic_options_download_and_send_work_across_the_admin_hop() {
         StampKey::read_handover(key.handover_line().as_bytes()).unwrap(),
     );
     let engine = test_engine::scratch();
+    let allow_delivery = Arc::new(tokio::sync::Notify::new());
+    let gated_delivery = allow_delivery.clone();
     let engine_app = Router::new().route(
         "/api/v1/diagnostic-bundles",
-        axum::routing::post(|| async { StatusCode::OK }),
+        axum::routing::post(move || async move {
+            gated_delivery.notified().await;
+            StatusCode::OK
+        }),
     );
     b_state.set_route_for_test("inbox", test_engine::serve(&engine, engine_app));
 
@@ -621,7 +628,9 @@ async fn diagnostic_options_download_and_send_work_across_the_admin_hop() {
             let payload = match body {
                 Some(json) => {
                     let raw = json.to_string();
-                    b = b.header(header::CONTENT_TYPE, "application/json");
+                    b = b
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ACCEPT, "application/x-ndjson");
                     if let Some(scope) = signed_scope {
                         let (card_kind, decision) = match rest_owned.as_str() {
                             "/send" => (OwnerApprovalCardKind::DiagnosticSend, "send"),
@@ -734,9 +743,46 @@ async fn diagnostic_options_download_and_send_work_across_the_admin_hop() {
     let bundle: lucidos_diagnostic_log::bundle::Bundle = serde_json::from_slice(&decoded).unwrap();
     assert_eq!(bundle.manifest.format_version, 1);
 
-    // 3. Signed send delivers and records a receipt with the namespaced HopCaller device_id.
-    let res = send_req("POST", "/send", Some(draft), Some(&expected_scope)).await;
+    let deadline = Duration::from_secs(5);
+    let res = tokio::time::timeout(
+        deadline,
+        send_req("POST", "/send", Some(draft), Some(&expected_scope)),
+    )
+    .await
+    .expect("A must not buffer B's response until delivery completes");
     assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/x-ndjson");
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let mut bytes = Vec::new();
+    let mut stream = res.into_body().into_data_stream();
+    tokio::time::timeout(deadline, async {
+        while !bytes.contains(&b'\n') {
+            bytes.extend_from_slice(&stream.next().await.unwrap().unwrap());
+        }
+    })
+    .await
+    .expect("the first stage arrives before delivery completes");
+    assert!(bytes.starts_with(br#"{"type":"stage","stage":"collecting"}"#));
+
+    allow_delivery.notify_one();
+    tokio::time::timeout(deadline, async {
+        while let Some(chunk) = stream.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+    })
+    .await
+    .expect("the stream closes after delivery completes");
+    let frames: Vec<Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[1], json!({"type":"stage","stage":"uploading"}));
+    assert_eq!(frames[2], json!({"type":"stage","stage":"recording"}));
+    assert_eq!(frames[3]["type"], "done");
+    assert_eq!(frames[3]["result"]["recording"], "pending");
     let receipts = SentReports::new(&workspace_path);
     let pending = receipts.pending(|_| {}).unwrap();
     assert_eq!(pending.len(), 1);
@@ -1008,7 +1054,7 @@ async fn binary_attachment_passthrough_is_limited_to_diagnostic_download_and_ref
                             )
                             .body(Body::from(vec![1u8, 2, 3]))
                             .unwrap(),
-                        _ => axum::response::Response::builder()
+                        2 => axum::response::Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "text/plain")
                             .header(
@@ -1016,6 +1062,11 @@ async fn binary_attachment_passthrough_is_limited_to_diagnostic_download_and_ref
                                 "attachment; filename=unexpected.txt",
                             )
                             .body(Body::from("hello"))
+                            .unwrap(),
+                        _ => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/x-ndjson")
+                            .body(Body::from("{}\n"))
                             .unwrap(),
                     }
                 }
@@ -1123,7 +1174,8 @@ async fn binary_attachment_passthrough_is_limited_to_diagnostic_download_and_ref
                 .header(
                     header::COOKIE,
                     format!("{}=cred-abc", a.device_cookie_name()),
-                );
+                )
+                .header(header::ACCEPT, "application/x-ndjson");
             let body = if is_download {
                 let raw = r#"{"source":"broken","destination":{"kind":"workspace","workspace":"broken"}}"#;
                 let nonce = format!(
@@ -1165,8 +1217,8 @@ async fn binary_attachment_passthrough_is_limited_to_diagnostic_download_and_ref
         }
     };
 
-    // Typed, untyped, and text attachments on a non-download admin route are refused.
-    for _ in 0..3 {
+    // Attachments and NDJSON on an unrelated admin route are refused.
+    for _ in 0..4 {
         let (status, body) = call("GET", "/control/gateway/status").await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert_eq!(body["reason_kind"], REASON_UNEXPECTED_ANSWER);

@@ -77,6 +77,13 @@ describe('rulesTargeting picks the rules that style the element itself', () => {
     expect(selectorsMatching('.owner:has(.a .t) .child { a: 1; }', 'child')).toEqual(['.owner:has(.a .t) .child']);
   });
 
+  it('ignores negated classes even within another functional pseudo-class', () => {
+    const selector = 'button:where(:not(.action-btn, :is(.icon-btn, .surface-close)))';
+    expect(selectorsMatching(`${selector} { a: 1; }`, 'action-btn')).toEqual([]);
+    expect(selectorsMatching(`${selector} { a: 1; }`, 'surface-close')).toEqual([]);
+    expect(selectorsMatching('.action-btn:not(.active) { a: 1; }', 'action-btn')).toEqual(['.action-btn:not(.active)']);
+  });
+
   it('leaves combinators inside a functional pseudo-class alone', () => {
     expect(selectorsMatching('.t:is(.a > .b) { a: 1; }', 't')).toEqual(['.t:is(.a > .b)']);
     expect(selectorsMatching('[class~="x"].t { a: 1; }', 't')).toEqual(['[class~="x"].t']);

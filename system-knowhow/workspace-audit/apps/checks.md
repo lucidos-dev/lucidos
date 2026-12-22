@@ -7,16 +7,16 @@ One part of the `system-knowhow/workspace-audit/apps` audit section. Load every 
 
 ## Checks (continued)
 
-- **A control the app draws itself that the SDK provides.** The host draws the
-  SDK's helpers, so they pick up every later fix and theme change. An app's own
-  copy stays as it was the day someone wrote it. The `hand-rolled-ui` scan finds
-  the copies. Judge each hit:
+- **A control the app draws itself that the SDK provides.** SDK controls pick up
+  Lucidos fixes and theme changes. The `hand-rolled-ui` scan finds app-local
+  replacements. Judge each hit:
   - **drift**: the browser's own `alert()`, `confirm()` or `prompt()`. They
     still work in the frame, unthemed.
   - **drift**: the app's own toast or snackbar, meaning a `toast()` function or
     a `.toast` element with its own CSS.
-  - **drift**: a `<select>` in an app that never calls `lucidos.ui.Select` or
-    `lucidos.ui.enhanceSelects`.
+  - **drift**: a single-choice dropdown that does not use `lucidos.ui.Select` or
+    `lucidos.ui.enhanceSelects(container)`. Check that enhancement runs after the
+    owning form or dialog mounts. Leave native `multiple` and `size > 1` listboxes.
   - **drift**: a `title="…"` attribute used as a tooltip. It never shows on a
     touch device.
   - **drift**: an on/off switch the app draws itself, such as a `role="switch"`
@@ -39,6 +39,16 @@ One part of the `system-knowhow/workspace-audit/apps` audit section. Load every 
   - **drift**: a bare `input`/`textarea` CSS rule giving it its own border or
     background. The `.text-input` class already is correct and is not a hit.
 
+  The `search-field` scan finds native search inputs and local CSS rules for
+  the shared search field. Flag hand-drawn controls or restyled control chrome
+  as **drift** in themed pages, not a correctly used `.search-field` or its
+  app-owned wrapper. Owns the rule: `system-knowhow/js-sdk/setup-2.md` § Component classes.
+
+  The `hand-rolled-ui` scan also finds expand/collapse candidates. Flag hand-drawn
+  disclosure behavior as **drift** in themed pages. Verify dynamically mounted
+  sections use `lucidos.ui.Disclosure` or `lucidos.ui.enhanceDisclosures(container)`.
+  Do not flag `aria-expanded` on menus or other non-disclosure controls.
+
   Read the call site before you report a hit. An app can define its own
   `confirm()` method, and a `title` on an `<iframe>` or `<abbr>` is an
   accessible name, not a tooltip. Leave those.
@@ -46,7 +56,8 @@ One part of the `system-knowhow/workspace-audit/apps` audit section. Load every 
   **A pattern with no SDK counterpart is not a finding.** Cards and custom
   modals have none yet, so an app that draws its own is correct. Owns the rule:
   `system-knowhow/js-sdk/lucidos-ui-ui-control-2.md` § Toasts, § Confirmation dialogs, § Prompts,
-  § Tooltips, § lucidos.ui.Select and `system-knowhow/js-sdk/setup-2.md` § Component classes. § Remediation below
+  § Tooltips, § lucidos.ui.Select, § lucidos.ui.Disclosure, and
+  `system-knowhow/js-sdk/setup-2.md` § Component classes. § Remediation below
   carries the replacements.
 
 - **A choice drawn as a button, a hover that sticks on touch.** The
@@ -211,11 +222,7 @@ the rule under it:
 
 ### Replacing a control the app draws itself
 
-Each row names its route. The inline rows swap one pattern for another. The
-`:hover` and lone-variant rows are also what `[APP LINT]` reports, so each
-write's result confirms its fix. The coding-agent rows change control flow, or
-delete CSS the app may still use elsewhere. Hand a fix this table and the rules
-under it:
+Each row names its route. Chat file writes can return `[APP LINT]` notes with the source file and line. The lint covers hover and action-button mistakes, and checks themed pages for bare controls and overrides. It scans a bounded set of local sources, not every style an app can load at runtime. App worktree edits need a manual markup, style, and rendering check.
 
 | Old | New | Route |
 |---|---|---|
@@ -223,7 +230,10 @@ under it:
 | the app's own `toast(message)` and its element | `lucidos.ui.toast(message, type)`, then delete the element and its CSS | coding agent |
 | `if (confirm(message))` | `if (await lucidos.ui.confirm({ message }))`, with `danger: true` for a destructive action | coding agent |
 | `const value = prompt(message)` | `const value = await lucidos.ui.prompt({ message })`. It also returns `null` on cancel | coding agent |
-| a plain `<select>` | `lucidos.ui.enhanceSelects()` once the markup is on the page | coding agent |
+| a plain single-choice `<select>` | `class="lucidos-select"` and `lucidos.ui.enhanceSelects(container)` after the form or dialog mounts | coding agent |
+| a bare button in a themed page | choose its shared button class from `system-knowhow/js-sdk/setup-2.md` § Component classes | inline |
+| CSS or inline styles that replace shared control chrome or sizing | remove the override and keep only placement; put layout and spacing on a wrapper where needed | coding agent |
+| a hand-drawn expand/collapse section | `lucidos.ui.Disclosure.create(...)` or `lucidos.ui.enhanceDisclosures(container)` | coding agent |
 | `title="…"` as a tooltip | `data-tooltip="…"` | inline |
 | a switch the app draws itself | `<label class="toggle-switch"><input type="checkbox" role="switch"><span class="toggle-slider"></span></label>`, then delete the app's own switch CSS | coding agent |
 | a spinner the app draws itself | `<span class="mini-spinner" aria-hidden="true"></span>` beside its text, then delete the app's own spinner CSS and keyframes | coding agent |

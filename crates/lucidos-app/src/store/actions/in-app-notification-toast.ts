@@ -1,12 +1,15 @@
 
 import { confirmSnapshotRestore } from './restore-snapshot';
 import { confirmConfigUndo } from './undo-config-change';
+import { openWaitingJudgeGate } from './judge-gate';
 import { effect, untracked } from '@preact/signals';
 import type { PresenceOutcome } from '@lucidos/event-stream';
 import type { Loadable, Notification } from '../types';
 import { markReadOptimistic, viewNotification } from './notifications';
 import { switchMenuItem } from './menu';
 import { handleNavigationRequest } from './navigation-dispatch';
+import { exitAppFullscreen } from './apps';
+import { focusNotificationThread } from './threads';
 import {
   resolveDeepLink,
   type DeepLinkTarget,
@@ -31,6 +34,7 @@ import { repaintLandedContent } from '../../utils/pageResume';
 import { cancelNotificationNavigation, trackNotificationNavigation } from '../../utils/notificationNavigation';
 import { errorDetail } from '../../utils/errorDetail';
 import { postClientLog } from '../../utils/liveness';
+import { bindBootNotificationNavigation, supersedeBootNotificationNavigation } from '../../utils/bootTiming';
 
 const NOTIFICATION_TOAST_PREFIX = 'notification-';
 const OVERFLOW_TOAST_KEY = 'notifications-overflow';
@@ -71,9 +75,19 @@ export function classifyInAppRow(target: DeepLinkTarget): InAppRow {
   return 'row2_or_3_toast_and_badge';
 }
 
-export function dispatchDeepLink(target: DeepLinkTarget, source?: 'os-notification'): boolean {
-  const withCover = source === 'os-notification';
+export function dispatchDeepLink(target: DeepLinkTarget, source?: 'os-notification' | 'cold-start-notification'): boolean {
+  const withCover = source !== undefined;
   const action = resolveDeepLink(target);
+  const coldStart = source === 'cold-start-notification';
+  if (!coldStart && action.type !== 'noop') supersedeBootNotificationNavigation();
+  const openWithProgress = (land: (signal: AbortSignal) => Promise<unknown> | void) => {
+    void trackNotificationNavigation(signal => {
+      if (coldStart) bindBootNotificationNavigation(target.notification, signal);
+      return land(signal);
+    }).catch(error => {
+      showToast(`Could not open notification: ${errorDetail(error)}`, 'error');
+    });
+  };
   postClientLog('deeplink', 'dispatch', {
     action: action.type,
     target: action.type === 'navigate' ? action.to.target : null,
@@ -87,7 +101,15 @@ export function dispatchDeepLink(target: DeepLinkTarget, source?: 'os-notificati
     case 'navigate':
       if (action.notification) markReadOptimistic(action.notification, target.restoreGeneration);
       if (withCover) {
-        openWithProgress(signal => handleNavigationRequest(action.to, { notificationSignal: signal }));
+        const { target: destination, id, event_id: eventId } = action.to;
+        if (coldStart && destination === 'thread' && id) {
+          openWithProgress(signal => {
+            exitAppFullscreen();
+            return focusNotificationThread(id, eventId, undefined, signal, { coldStart: true });
+          });
+        } else {
+          openWithProgress(signal => handleNavigationRequest(action.to, { notificationSignal: signal }));
+        }
         return true;
       }
       void handleNavigationRequest(action.to);
@@ -102,6 +124,16 @@ export function dispatchDeepLink(target: DeepLinkTarget, source?: 'os-notificati
       if (action.notification) markReadOptimistic(action.notification, target.restoreGeneration);
       void confirmConfigUndo(action.tap);
       return dispatched();
+    case 'judge-gate':
+      if (action.notification) markReadOptimistic(action.notification, target.restoreGeneration);
+      if (withCover) {
+        openWithProgress(signal => openWaitingJudgeGate(signal));
+        return true;
+      }
+      void openWaitingJudgeGate().catch(error => {
+        showToast(`Could not open the waiting card: ${errorDetail(error)}`, 'error');
+      });
+      return dispatched();
     case 'view-notification':
       if (withCover) {
         openWithProgress(signal => viewNotification(action.id, target.restoreGeneration, signal));
@@ -112,14 +144,6 @@ export function dispatchDeepLink(target: DeepLinkTarget, source?: 'os-notificati
     case 'noop':
       return false;
   }
-}
-
-function openWithProgress(
-  land: (signal: AbortSignal) => Promise<unknown> | void,
-): void {
-  void trackNotificationNavigation(land).catch(error => {
-    showToast(`Could not open notification: ${errorDetail(error)}`, 'error');
-  });
 }
 
 function dispatched(): boolean {

@@ -105,15 +105,15 @@ REFERENCE = ("claude-opus-5-5", "medium")
 # Each surface's default on a fresh workspace. Engine tests fail when one drifts:
 # the_chat_ladder_loads_with_the_account_default_marked and the_shipped_*_default_*.
 SHIPPED_DEFAULTS = {
-    "chat": REFERENCE,
-    "claude_code": REFERENCE,
+    "chat": ("claude-opus-5-6", "medium"),
+    "claude_code": ("claude-opus-5-6", "medium"),
     "codex": ("gpt-6.2-sol", "medium"),
     "pi": pi_default(),
     "copilot": copilot_default(),
 }
 # Models whose coding index rows are ignored: the index measured them at one
 # effort only, so they take general, and max reads as xhigh. docs/temporary-measures.md.
-CODING_UNMEASURED = {"claude-opus-5-5"}
+CODING_UNMEASURED = set()
 COST_STEPS_PER_DOUBLING = 6
 TIME_STEPS_PER_DOUBLING = 3
 SCORE_POINTS_PER_STEP = 2
@@ -130,6 +130,8 @@ MODELS = {
     "gemini-4-neon": ("Gemini 4 Neon", [*THROUGH_HIGH, "xhigh"]),
     "gemini-4-hydrogen": ("Gemini 4 Hydrogen", [*THROUGH_HIGH, "xhigh"]),
     "claude-haiku-5-5": ("Claude Haiku 5.5", CODING_EFFORTS),
+    "claude-sonnet-5-6": ("Claude Sonnet 5.6", CODING_EFFORTS),
+    "claude-opus-5-6": ("Claude Opus 5.6", CODING_EFFORTS),
     "claude-sonnet-5-5": ("Claude Sonnet 5.5", CODING_EFFORTS),
     "claude-opus-5-5": ("Claude Opus 5.5", CODING_EFFORTS),
     "gpt-6.3-astra": ("GPT-6.3 Astra", CODING_EFFORTS),
@@ -158,17 +160,16 @@ SURFACES = {
     "copilot": "coding",
 }
 
-# The models the independent view fits against: AA's current index measures
-# each at every coding effort.
+# The time fit uses models with general evidence at every coding effort.
 FIT_MODELS = [
     "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5",
-    "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna",
+    "claude-fable-5-2", "gpt-6.2-sol", "gpt-6-luna",
 ]
 
 # Keep the established coding scale fixed on additive model releases, just as
 # FIT_MODELS anchors the independent view. A deliberate full recalibration can
 # revise this cohort; a newly measured model must not rescale existing bands.
-CODING_SCALE_MODELS = set(FIT_MODELS) | {"gemini-3.8-flash"}
+CODING_SCALE_MODELS = set(FIT_MODELS)
 
 
 def read_csv(path):

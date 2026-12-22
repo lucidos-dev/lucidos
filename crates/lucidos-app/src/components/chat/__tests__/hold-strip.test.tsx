@@ -1,14 +1,17 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'preact';
+import { act } from 'preact/test-utils';
 
 vi.mock('../../../store/actions/threadHold', () => ({ resumeHeldThread: vi.fn() }));
 vi.mock('../../../store/actions/threads', () => ({ focusThread: vi.fn() }));
+vi.mock('../../../store/actions/chat-changes', () => ({ ensureChangesHistoryLoaded: vi.fn() }));
 
 import { HoldStrip, holdPlacer, holdWaiting } from '../HoldStrip';
+import { ensureChangesHistoryLoaded } from '../../../store/actions/chat-changes';
 import { resumeHeldThread } from '../../../store/actions/threadHold';
 import { focusThread } from '../../../store/actions/threads';
-import { focusedThreadId, threadMap } from '../../../store/store';
+import { focusedThreadId, setAsideChanges, threadMap, toasts } from '../../../store/store';
 import { makeThreadState } from '../../../store/actions/threads-test-helpers';
 import type { ThreadHoldSummary } from '../../../api/threads';
 import type { ThreadState } from '../../../store/thread-events';
@@ -58,6 +61,8 @@ describe('HoldStrip', () => {
     if (host) render(null, host);
     host?.remove();
     host = null;
+    setAsideChanges.value = { status: 'not-loaded' };
+    toasts.value = [];
     vi.clearAllMocks();
   });
 
@@ -73,6 +78,25 @@ describe('HoldStrip', () => {
   it('draws nothing for a thread that is not on hold', () => {
     const el = mount('t1', threads(makeThreadState('t1')));
     expect(el.querySelector('[data-role="hold-strip"]')).toBeNull();
+  });
+
+  it('requests history when a held thread becomes focused', async () => {
+    await act(() => { mount('t1', threads(makeThreadState('t1'), makeThreadState('root', { meta: { hold: heldOn('root') } }))); });
+    expect(ensureChangesHistoryLoaded).not.toHaveBeenCalled();
+    await act(() => { focusedThreadId.value = 'root'; });
+    expect(ensureChangesHistoryLoaded).toHaveBeenCalledOnce();
+  });
+
+  it('only says nothing waits after the set-aside list confirms it', async () => {
+    setAsideChanges.value = { status: 'not-loaded' };
+    await act(() => { mount('root', threads(makeThreadState('root', { meta: { hold: heldOn('root') } }))); });
+    const clickReason = () => host!.querySelector<HTMLButtonElement>('.hold-strip-reason')!.click();
+    clickReason();
+    expect(toasts.value[0]?.message).toContain('Set-aside change counts are unavailable.');
+
+    await act(() => { setAsideChanges.value = { status: 'loaded', data: [] }; });
+    clickReason();
+    expect(toasts.value[0]?.message).toContain('Nothing else waits with it.');
   });
 
   it('shows the reason and offers Resume on the thread the hold was placed on', () => {

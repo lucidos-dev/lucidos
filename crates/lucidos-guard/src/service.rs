@@ -222,6 +222,18 @@ impl GuardService for LiveGuardService {
         mcp_permission::trigger_of_thread(self.host.as_ref(), thread_id).await
     }
 
+    async fn recheck_parked_commands(&self) {
+        crate::engine::command_recheck::recheck_parked_commands(
+            self.host.as_ref(),
+            crate::engine::command_recheck::RecheckCause::Scheduled,
+        )
+        .await;
+    }
+
+    async fn recheck_after_judge_change(&self) {
+        crate::engine::judge_recheck::recheck_after_judge_change(self.host.as_ref()).await;
+    }
+
     async fn notify_unlisted_trigger_mcp_call(
         &self,
         thread_id: Uuid,

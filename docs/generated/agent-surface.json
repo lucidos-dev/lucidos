@@ -3022,6 +3022,35 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "check-start"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "mode"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "ready"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "integration"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "remove-model"
               },
               {
@@ -4414,6 +4443,81 @@
         ],
         "hidden": false,
         "name": "hooks"
+      },
+      {
+        "aliases": [],
+        "commands": [
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help"
+            ],
+            "hidden": false,
+            "name": "check-start"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "check-start"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "help"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "mode"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "ready"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "help"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help"
+            ],
+            "hidden": false,
+            "name": "mode"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "attempt-id",
+              "head-sha",
+              "help"
+            ],
+            "hidden": false,
+            "name": "ready"
+          }
+        ],
+        "flags": [
+          "help"
+        ],
+        "hidden": false,
+        "name": "integration"
       },
       {
         "aliases": [],
@@ -7355,6 +7459,7 @@
         "aliases": [],
         "commands": [],
         "flags": [
+          "decision",
           "help"
         ],
         "hidden": false,
@@ -8041,6 +8146,9 @@
       "ModelSpendCapReached",
       "ModelSpendCapHoldEnded",
       "ModelNotServedObserved",
+      "CommandJudgeFailureObserved",
+      "CommandJudgeRetired",
+      "CommandJudgeChanged",
       "ThreadsDeleted",
       "RecoveryProgress",
       "MemoryCorrected",
@@ -8078,12 +8186,15 @@
       "FrontendPreviewStopped",
       "EngineBuildCompleted",
       "EngineBootCompleted",
+      "StraySignalReceived",
       "EngineVersionActivated",
       "ServedFrontendCommitChanged",
       "EngineBuildStateChanged",
       "EngineVersionStatusChanged",
       "FrontendRefreshStateChanged",
       "FrontendBuildWatchStateChanged",
+      "FrontendBuildWatchNoticeAcknowledged",
+      "FrontendBuildWatchRestartRequested",
       "DomainEvent",
       "ArtifactCreated",
       "ArtifactUpdated",
@@ -8117,6 +8228,7 @@
       "PinnedAppUnpinned",
       "DeviceRegistered",
       "DeviceRenamed",
+      "DeviceAccessChanged",
       "DevicePushChanged",
       "DeviceDeleted",
       "DeviceHandedOver",
@@ -8293,6 +8405,7 @@
       "PermissionRevoked",
       "PermissionRequestPrepared",
       "QuestionCardPrepared",
+      "CommandJudgeRechecked",
       "BatchItemRan",
       "ThreadStarted",
       "ThreadDiscarded",
@@ -8314,6 +8427,8 @@
       "ChangeSetAside",
       "ChangeBroughtBack",
       "ChangeWithdrawn",
+      "IntegrationCheckStarted",
+      "IntegrationReadyRecorded",
       "ProposalWithheld",
       "ChangeQueued",
       "ChangeHandoffStarted",

@@ -847,7 +847,76 @@ async fn insert_thread_event_at_seq(
 }
 
 #[tokio::test]
-async fn thread_events_page_returns_the_newest_rows_oldest_first() {
+async fn get_thread_events_page_skips_the_auxiliary_tail_in_a_generic_plan() {
+    let (pool, db) = setup_test_db().await;
+    let thread = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO events (id, thread_id, event_type, created, payload)
+         SELECT gen_random_uuid(), $1,
+                CASE WHEN n <= 150 THEN 'TextStreamed'
+                     WHEN n % 10 = 0 THEN 'ModelCallFailed'
+                     ELSE 'ContextCaptured' END,
+                now() + n * interval '1 second',
+                jsonb_build_object('purpose', 'cache_keep_alive', 'summary', n)
+         FROM generate_series(1, 12000) n",
+    )
+    .bind(thread)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, thread_id, event_type, payload)
+         SELECT gen_random_uuid(), t.id, 'TextStreamed', '{}'::jsonb
+         FROM (SELECT gen_random_uuid() AS id FROM generate_series(1, 1000)) t
+         CROSS JOIN generate_series(1, 10)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE events").execute(&pool).await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "PREPARE drawable_page(uuid, timestamptz, bigint, bigint) AS {}",
+        thread_events_page_sql(),
+    ))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let plan = sqlx::query_scalar::<_, String>(&format!(
+        "EXPLAIN (ANALYZE, BUFFERS) EXECUTE drawable_page('{thread}', NULL, NULL, 31)",
+    ))
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap()
+    .join("\n");
+    sqlx::query("DEALLOCATE drawable_page")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    teardown_test_db(&db).await;
+
+    assert!(
+        plan.contains("$2 IS NULL"),
+        "expected a generic plan:\n{plan}"
+    );
+    assert!(
+        plan.contains("idx_events_thread_drawable_created_seq"),
+        "the actual page query must use the drawable index:\n{plan}"
+    );
+    assert!(
+        !plan.contains("Rows Removed by Filter"),
+        "the first page must not scan any discarded tail rows:\n{plan}"
+    );
+}
+
+#[tokio::test]
+async fn get_thread_events_page_returns_the_newest_rows_oldest_first() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let thread = Uuid::new_v4();
@@ -876,7 +945,7 @@ async fn thread_events_page_returns_the_newest_rows_oldest_first() {
 }
 
 #[tokio::test]
-async fn thread_events_page_serves_a_short_thread_whole() {
+async fn get_thread_events_page_serves_a_short_thread_whole() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let thread = Uuid::new_v4();
@@ -904,7 +973,7 @@ async fn thread_events_page_serves_a_short_thread_whole() {
 }
 
 #[tokio::test]
-async fn thread_events_page_walks_backwards_without_overlap_or_gap() {
+async fn get_thread_events_page_walks_backwards_without_overlap_or_gap() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let thread = Uuid::new_v4();
@@ -945,7 +1014,7 @@ async fn thread_events_page_walks_backwards_without_overlap_or_gap() {
 }
 
 #[tokio::test]
-async fn thread_events_page_is_correct_when_sequence_runs_against_the_clock() {
+async fn get_thread_events_page_is_correct_when_sequence_runs_against_the_clock() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let thread = Uuid::new_v4();
@@ -981,7 +1050,7 @@ async fn thread_events_page_is_correct_when_sequence_runs_against_the_clock() {
 }
 
 #[tokio::test]
-async fn thread_events_page_is_scoped_to_its_thread() {
+async fn get_thread_events_page_is_scoped_to_its_thread() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let mine = Uuid::new_v4();
@@ -1007,7 +1076,7 @@ async fn thread_events_page_is_scoped_to_its_thread() {
 }
 
 #[tokio::test]
-async fn thread_events_page_reports_the_threads_true_max_sequence() {
+async fn get_thread_events_page_reports_the_threads_true_max_sequence() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let thread = Uuid::new_v4();
@@ -1040,7 +1109,7 @@ async fn thread_events_page_reports_the_threads_true_max_sequence() {
 }
 
 #[tokio::test]
-async fn thread_events_page_reports_no_max_sequence_for_an_empty_thread() {
+async fn get_thread_events_page_reports_no_max_sequence_for_an_empty_thread() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
 
@@ -1115,7 +1184,7 @@ async fn insert_auxiliary_capture(pool: &PgPool, thread_id: Uuid, seq: i64) {
 }
 
 #[tokio::test]
-async fn thread_events_page_skips_auxiliary_captures_and_keeps_turn_captures() {
+async fn get_thread_events_page_skips_auxiliary_captures_and_keeps_turn_captures() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let thread = Uuid::new_v4();
@@ -1158,7 +1227,7 @@ async fn thread_events_page_skips_auxiliary_captures_and_keeps_turn_captures() {
 }
 
 #[tokio::test]
-async fn thread_events_page_classifies_every_purpose_like_the_transcript() {
+async fn get_thread_events_page_classifies_every_purpose_like_the_transcript() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let thread = Uuid::new_v4();
@@ -1184,7 +1253,7 @@ async fn thread_events_page_classifies_every_purpose_like_the_transcript() {
 }
 
 #[tokio::test]
-async fn thread_events_page_has_no_more_when_only_auxiliary_captures_remain() {
+async fn get_thread_events_page_has_no_more_when_only_auxiliary_captures_remain() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let thread = Uuid::new_v4();
@@ -1206,7 +1275,7 @@ async fn thread_events_page_has_no_more_when_only_auxiliary_captures_remain() {
 }
 
 #[tokio::test]
-async fn thread_events_page_skips_failed_model_calls() {
+async fn get_thread_events_page_skips_failed_model_calls() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let thread = Uuid::new_v4();
@@ -1231,7 +1300,7 @@ async fn thread_events_page_skips_failed_model_calls() {
 }
 
 #[tokio::test]
-async fn an_empty_drawable_page_still_reports_the_threads_max_sequence() {
+async fn get_thread_events_page_reports_max_sequence_when_no_rows_are_drawable() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let thread = Uuid::new_v4();
@@ -1252,7 +1321,7 @@ async fn an_empty_drawable_page_still_reports_the_threads_max_sequence() {
 }
 
 #[tokio::test]
-async fn thread_events_page_reports_the_latest_coding_agent_started_behind_the_page() {
+async fn get_thread_events_page_reports_the_latest_coding_agent_started_behind_the_page() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
     let thread = Uuid::new_v4();

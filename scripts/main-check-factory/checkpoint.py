@@ -10,7 +10,7 @@ from ancestry import FoldDependencies
 from state import State
 
 
-VERSION = 1
+VERSION = 2
 FILE_NAME = "fold-checkpoint.json"
 STAMP_FIELDS = ("generation", "restore_id", "restore_boundary_sequence")
 SET_FIELDS = ("apply_resolved", "deleted", "archived", "seen_targets", "checked_targets")

@@ -238,11 +238,19 @@ fn resolved_family_route(
         }
     }
     model_registry::routing_for(model_registry, model).and_then(|entry| {
-        entry.routes.into_iter().find(|candidate| {
-            configured_providers.contains(&candidate.provider)
-                && PiWireFamily::for_provider_model(candidate.provider, &candidate.wire_id)
-                    == family
-        })
+        if entry.preferred.is_some() {
+            return None;
+        }
+        entry
+            .routes
+            .iter()
+            .find(|candidate| {
+                crate::models::matches_model(&entry, model, candidate.provider, &candidate.wire_id)
+                    && configured_providers.contains(&candidate.provider)
+                    && PiWireFamily::for_provider_model(candidate.provider, &candidate.wire_id)
+                        == family
+            })
+            .cloned()
     })
 }
 
@@ -273,6 +281,10 @@ fn custom_models_for(
             model_registry::routing_for(model_registry, &opt.value).is_some_and(|routing| {
                 routing.routes.iter().any(|r| {
                     r.provider == ProviderKind::Vertex
+                        && routing.preferred.is_none_or(|p| p == r.provider)
+                        && crate::models::matches_model(
+                            &routing, &opt.value, r.provider, &r.wire_id,
+                        )
                         && PiWireFamily::for_provider_model(r.provider, &r.wire_id)
                             == PiWireFamily::Vertex
                 })

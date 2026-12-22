@@ -348,16 +348,6 @@ pub async fn read_proposal_floor(
     floor
 }
 
-fn integrated_hold(fresh_marker: bool, files: &[String]) -> Option<ProposalHold> {
-    if lands_plan_files_only(files) {
-        None
-    } else if fresh_marker {
-        Some(ProposalHold::IntegratedIntoParent)
-    } else {
-        Some(ProposalHold::HardeningMissing)
-    }
-}
-
 pub async fn read_proposal_hold(
     pool: &sqlx::PgPool,
     bus: &EventBus,
@@ -401,10 +391,34 @@ pub async fn read_proposal_readiness(
                 head_sha
                     .is_some_and(|sha| certificate.as_ref().is_some_and(|c| c.covers(sha, tier)))
             };
-            if crate::engine::integrated::thread_is_integrated(pool, thread_id).await {
-                if let Some(hold) = integrated_hold(covers(HardenTier::Fast), files) {
-                    return Err(hold);
-                }
+            if crate::engine::integrated::thread_is_integrated(pool, thread_id).await
+                && crate::engine::integrated::expected_harden_tier(pool, branch_name).await
+                    == HardenTier::Fast
+                && !lands_plan_files_only(files)
+            {
+                let ready = match head_sha {
+                    Some(head) => {
+                        crate::core::store::integrated::integration_attempt(pool, thread_id, None)
+                            .await
+                            .unwrap_or_else(|e| {
+                                crate::log_legacy!(
+                                    "[Integrated] Could not read attempt for {thread_id}: {e}"
+                                );
+                                None
+                            })
+                            .is_some_and(|a| {
+                                a.current
+                                    && a.branch_name == branch_name
+                                    && a.ready_head.as_deref() == Some(head)
+                            })
+                    }
+                    None => false,
+                };
+                return Err(if ready || covers(HardenTier::Fast) {
+                    ProposalHold::IntegratedIntoParent
+                } else {
+                    ProposalHold::HardeningMissing
+                });
             }
             let hardened = covers(HardenTier::Full);
             if needs_hardening(hardened, files) {
@@ -494,7 +508,7 @@ pub async fn emit_proposal_withheld(
     reason: UnproposedReason,
     agent_returns: bool,
 ) {
-    emit_held_proposal(
+    emit_proposal_withheld_at_head(
         bus,
         thread_id,
         branch_name,
@@ -502,6 +516,30 @@ pub async fn emit_proposal_withheld(
         reason,
         agent_returns,
         None,
+    )
+    .await;
+}
+
+pub async fn emit_proposal_withheld_at_head(
+    bus: &EventBus,
+    thread_id: Uuid,
+    branch_name: &str,
+    files: &[String],
+    reason: UnproposedReason,
+    agent_returns: bool,
+    head_sha: Option<&str>,
+) {
+    emit_held_proposal(
+        bus,
+        thread_id,
+        ThreadEvent::ProposalWithheld {
+            branch_name: branch_name.to_owned(),
+            files: files.to_vec(),
+            reason,
+            agent_returns,
+            head_sha: head_sha.map(str::to_owned),
+            hook_refusal: None,
+        },
     )
     .await;
 }
@@ -516,34 +554,23 @@ pub async fn emit_refused_proposal(
     emit_held_proposal(
         bus,
         thread_id,
-        branch_name,
-        files,
-        UnproposedReason::HookRefused,
-        false,
-        Some(refusal.proposal_refusal()),
+        ThreadEvent::ProposalWithheld {
+            branch_name: branch_name.to_owned(),
+            files: files.to_vec(),
+            reason: UnproposedReason::HookRefused,
+            agent_returns: false,
+            head_sha: None,
+            hook_refusal: Some(refusal.proposal_refusal()),
+        },
     )
     .await;
 }
 
-async fn emit_held_proposal(
-    bus: &EventBus,
-    thread_id: Uuid,
-    branch_name: &str,
-    files: &[String],
-    reason: UnproposedReason,
-    agent_returns: bool,
-    hook_refusal: Option<crate::core::event_hooks::ProposalHookRefusal>,
-) {
+async fn emit_held_proposal(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) {
     bus.emit_or_log(
         BusEvent::Thread {
             thread_id,
-            event: ThreadEvent::ProposalWithheld {
-                hook_refusal,
-                agent_returns,
-                branch_name: branch_name.to_string(),
-                files: files.to_vec(),
-                reason,
-            },
+            event,
             meta: EventMeta {
                 channel: Some(EventChannel::CODING_AGENT),
                 ..EventMeta::NONE

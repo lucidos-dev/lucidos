@@ -48,7 +48,7 @@ pub const MODEL_CLAUDE_CODE: Pref<Text> = Pref::text(PrefSpec {
     value: PrefValue::AgentModel {
         allowed_hint: "a model id Claude Code offers",
     },
-    default: PrefDefault::Value("claude-opus-5-5"),
+    default: PrefDefault::Value("claude-opus-5-6"),
     description: "The model a Claude Code thread runs on when nobody picked one, beside reasoning_claude_code. Lucidos pins it at spawn, so Claude Code's own settings file never decides a Lucidos thread's model. A thread's own earlier pick still wins on its later sessions.",
     side_effect: PrefSideEffect::None,
 });

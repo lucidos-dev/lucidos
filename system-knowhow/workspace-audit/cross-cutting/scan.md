@@ -119,6 +119,7 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 
   Check intelligence fit before backend preference and keep backend, model and effort flags together.
   Compare estimates only against equal, present references.
+  Handoff estimates read sample history cached for up to a minute, so a sample that just finished may not move them yet.
   Check generated model fallbacks against `system-knowhow/js-sdk/lucidos-preferences-user-settings.md` § Common keys before proposing changes to stored model pins.
 
 - **Event query boundaries treated as inclusive.** CLI `events query` and `events count` use exclusive `since` and `until` bounds.

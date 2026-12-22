@@ -9,10 +9,12 @@ import { dirname, resolve } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const src: string = readFileSync(resolve(here, '../main.tsx'), 'utf8');
-const gate: string = readFileSync(
-  resolve(here, '../components/picker/PairingGate.tsx'),
-  'utf8',
-);
+const readPicker = (name: string): string =>
+  readFileSync(resolve(here, `../components/picker/${name}`), 'utf8');
+const gate: string = readPicker('PairingGate.tsx');
+const uncoverHook: string = readPicker('useUncoverOnPaint.ts');
+const approvalSetup: string = readPicker('PairingApprovalSetup.tsx');
+const pairingScreens: string = [gate, uncoverHook, approvalSetup].join('\n');
 
 const codeLines: string[] = src
   .split('\n')
@@ -88,24 +90,25 @@ describe('the pairing screen owns its own boot', () => {
 
   it('dismisses the boot splash, which otherwise covers the form', () => {
     expect(
-      /dismissBootSplash\(\)/.test(gate),
+      /dismissBootSplash\(\)/.test(pairingScreens),
       'nothing else dismisses the splash on this path',
     ).toBe(true);
   });
 
   it('leaves no screen it can paint under the cover', () => {
-    const uses = gate.match(/useUncoverOnPaint\(/g) ?? [];
-    expect(uses, 'one per screen the gate can paint, plus the definition').toHaveLength(5);
+    const uses = pairingScreens.match(/useUncoverOnPaint\(/g) ?? [];
+    expect(uses, 'one per screen the gate can paint, plus the definition').toHaveLength(6);
     expect(
-      /dismissBootSplash\(\)/.test(gate.slice(gate.indexOf('function useUncoverOnPaint'))),
+      /dismissBootSplash\(\)/.test(uncoverHook.slice(uncoverHook.indexOf('function useUncoverOnPaint'))),
       'the hook is the only thing that lifts the cover',
     ).toBe(true);
-    const raw = gate.match(/dismissBootSplash\(\)/g) ?? [];
+    const raw = pairingScreens.match(/dismissBootSplash\(\)/g) ?? [];
     expect(raw, 'no screen may call it around the hook').toHaveLength(1);
   });
 
   it('uncovers on paint, not on mount, wherever a branch can draw nothing', () => {
     expect(gate).toMatch(/useUncoverOnPaint\(auto === 'running' && showBusy\);/);
     expect(gate).toMatch(/useUncoverOnPaint\(autoPair === 'done' \|\| showAutoPair\);/);
+    expect(approvalSetup).toMatch(/useUncoverOnPaint\(Boolean\(prompt\)\);\s+return prompt &&/);
   });
 });

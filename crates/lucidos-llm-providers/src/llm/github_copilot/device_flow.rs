@@ -108,7 +108,11 @@ pub async fn start(endpoints: &GitHubDeviceEndpoints) -> Result<DeviceAuthorizat
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("GitHub refused to start device sign-in ({status}): {body}").into());
+        return Err(format!(
+            "GitHub refused to start device sign-in at {} ({status}): {body}",
+            endpoints.device_code_url
+        )
+        .into());
     }
     let answer: DeviceCodeResponse = resp
         .json()

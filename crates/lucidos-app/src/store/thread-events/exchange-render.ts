@@ -1138,7 +1138,9 @@ function isRecoveryInterruptMarker(event: ThreadEvent): boolean {
 }
 
 
-export function resumeEngineNote(exchange: Exchange): { text: string; toolCount: number } | null {
+export const PERMISSION_CARD_ANSWERED_NOTE_PREFIX = '[Engine note: permission card answered]';
+
+export function resumeEngineNote(exchange: Exchange): { text: string; toolCount: number; isRerunSummary: boolean } | null {
   for (const { event } of exchange.steps) {
     if (event.type === 'PromptInjected' && (event as { mode?: ActorMode }).mode === 'engine') {
       const text = (event as { text: string }).text || '';
@@ -1147,7 +1149,8 @@ export function resumeEngineNote(exchange: Exchange): { text: string; toolCount:
         const trimmed = line.trim();
         if (trimmed.startsWith('- ') && trimmed.includes(' → ')) toolCount++;
       }
-      return { text, toolCount };
+      const isRerunSummary = toolCount > 0 || text.startsWith('[Engine note — this is a rerun]');
+      return { text, toolCount, isRerunSummary };
     }
   }
   return null;

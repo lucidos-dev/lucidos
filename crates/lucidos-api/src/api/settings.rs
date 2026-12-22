@@ -700,7 +700,6 @@ fn apply_model_update(
     existing: &crate::core::Model,
     request: UpdateModelRequest,
 ) -> Result<ModelFields, String> {
-    let builtin = existing.is_builtin();
     let mut routes = request.routes.unwrap_or_else(|| existing.routes.clone());
     if request.provider.is_some() || request.context_window.is_some() {
         let Some(first) = routes.first_mut() else {
@@ -724,20 +723,12 @@ fn apply_model_update(
     if let Some(err) = preferred_provider_error(preferred_provider.as_deref(), &routes) {
         return Err(err);
     }
-    let label = match builtin {
-        true => existing.label.clone(),
-        false => request.label.unwrap_or_else(|| existing.label.clone()),
-    };
-    let sort_order = match builtin {
-        true => existing.sort_order,
-        false => request.sort_order.unwrap_or(existing.sort_order),
-    };
     Ok(ModelFields {
-        label,
+        label: request.label.unwrap_or_else(|| existing.label.clone()),
+        sort_order: request.sort_order.unwrap_or(existing.sort_order),
         routes,
         preferred_provider,
         vision: request.vision.unwrap_or(existing.vision),
-        sort_order,
     })
 }
 
@@ -774,6 +765,66 @@ pub(super) async fn read_models(
     Ok(ModelsListResponse { models })
 }
 
+fn restore_preview(model: &crate::core::Model) -> Option<ModelRestore> {
+    let defaults = model.builtin_defaults.as_ref()?;
+    let revision = model.override_revision.as_ref()?;
+    if model.label == defaults.label
+        && model.routes.len() == defaults.routes.len()
+        && model.routes.iter().zip(&defaults.routes).all(|(a, b)| {
+            a.provider == b.provider
+                && a.wire_id(&model.id) == b.wire_id(&model.id)
+                && a.context_window == b.context_window
+        })
+        && model.vision == defaults.vision
+        && model.sort_order == defaults.sort_order
+        && model.preferred_provider == defaults.preferred_provider
+        && model.default_effort == defaults.default_effort
+    {
+        return None;
+    }
+    // A thread or trigger can pin a route independently of the workspace preference.
+    let removes_route = model
+        .routes
+        .iter()
+        .any(|old| !defaults.routes.iter().any(|r| r.provider == old.provider));
+    let mut metered = Vec::new();
+    for (index, route) in defaults.routes.iter().enumerate() {
+        let provider = &route.provider;
+        if matches!(
+            ProviderKind::from_name(provider),
+            Some(
+                ProviderKind::Local
+                    | ProviderKind::OpenCodeFree
+                    | ProviderKind::ChatGptPlan
+                    | ProviderKind::GitHubCopilot
+            )
+        ) {
+            continue;
+        }
+        let earlier = &defaults.routes[..index];
+        let promoted = match model.routes.iter().position(|r| r.provider == *provider) {
+            None => true,
+            Some(old) => {
+                model.routes[old].wire_id(&model.id) != route.wire_id(&model.id)
+                    || model.routes[..old]
+                        .iter()
+                        .any(|r| !earlier.iter().any(|e| e.provider == r.provider))
+                    || (model.preferred_provider != defaults.preferred_provider
+                        && (defaults.preferred_provider.as_ref() == Some(provider)
+                            || defaults.preferred_provider.is_none()))
+            }
+        };
+        if removes_route || promoted {
+            metered.push(provider.clone());
+        }
+    }
+    Some(ModelRestore {
+        revision: revision.clone(),
+        defaults: defaults.clone(),
+        metered,
+    })
+}
+
 fn model_info(
     model: crate::core::Model,
     on_chat_ladder: bool,
@@ -788,13 +839,18 @@ fn model_info(
         })
         .collect();
     ModelInfo {
+        restore: restore_preview(&model),
+        successor: model
+            .builtin_defaults
+            .as_ref()
+            .and_then(|d| d.successor.clone())
+            .or(model.successor),
         id: model.id,
         label: model.label,
         routes,
         preferred_provider: model.preferred_provider,
         vision: model.vision,
         default_effort: model.default_effort,
-        successor: model.successor,
         sort_order: model.sort_order,
         source: model.source,
         on_chat_ladder,
@@ -875,12 +931,41 @@ pub(super) async fn create_model(
     }
 }
 
+fn require_model_restore_owner(headers: &HeaderMap) -> Result<(), ApiError> {
+    super::actor::require_attested_owner(
+        headers,
+        "Only the owner can restore model defaults in Settings.",
+    )
+}
+
 pub(super) async fn update_model(
     State(state): State<AppState>,
     Query(query): Query<ModelIdQuery>,
     headers: HeaderMap,
     Json(request): Json<UpdateModelRequest>,
 ) -> Result<Response, ApiError> {
+    if let Some(ref revision) = request.restore_revision {
+        require_model_restore_owner(&headers)?;
+        let actor = crate::api::actor::require_user_actor(&headers, &state.pool, None).await?;
+        let result = ModelStore::restore_then(
+            &state.pool,
+            &state.engine.event_bus,
+            &query.id,
+            revision,
+            Some(actor),
+            || crate::llm::model_registry::reload(state.engine.model_registry(), &state.pool),
+        )
+        .await;
+        return Ok(match result {
+            Ok(true) => ApiResult::ok(),
+            Ok(false) => ApiResult::err(
+                "Model settings changed. Review the refreshed defaults before restoring."
+                    .to_string(),
+            ),
+            Err(e) => ApiResult::err(format!("Failed to restore model defaults: {e}")),
+        }
+        .into_response());
+    }
     let on_chat_ladder = request.on_chat_ladder;
     let spent = match on_chat_ladder {
         None => None,
@@ -1499,11 +1584,7 @@ pub(super) async fn register_device(
 }
 
 fn asserted_device_id(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(crate::core::subprocess_origin::HEADER_DEVICE_ID)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    super::actor::authenticated_device_id(None, headers)
 }
 
 pub(super) async fn caller_device(headers: HeaderMap) -> Json<serde_json::Value> {
@@ -1551,14 +1632,26 @@ pub(super) async fn hand_over_device(
 
 pub(super) async fn list_devices(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<Json<DevicesListResponse>, (StatusCode, Json<serde_json::Value>)> {
-    read_devices(&state).await.map(Json)
+    read_devices(&state, asserted_device_id(&headers))
+        .await
+        .map(Json)
 }
 
 pub(super) async fn read_devices(
     state: &AppState,
+    caller: Option<&str>,
 ) -> Result<DevicesListResponse, (StatusCode, Json<serde_json::Value>)> {
-    match crate::core::DeviceStore::list(&state.pool).await {
+    let directory =
+        match crate::gateway_devices::refresh(&state.pool, &state.engine.event_bus).await {
+            Ok(directory) => directory,
+            Err(error) => {
+                log_legacy!("[Devices] Could not revalidate device access: {error}");
+                crate::gateway_devices::current().names_only().into()
+            }
+        };
+    match crate::core::DeviceStore::list_joined(&state.pool, &directory, caller).await {
         Ok(devices) => Ok(DevicesListResponse { devices }),
         Err(e) => {
             log_legacy!("[Settings] Failed to list devices: {}", e);
@@ -1583,6 +1676,7 @@ pub(super) async fn rename_device(
         &device_id,
         request.name.as_deref(),
         actor,
+        asserted_device_id(&headers),
     )
     .await
     {
@@ -1612,6 +1706,60 @@ pub(super) async fn set_device_push(
         Ok(false) => Json(serde_json::json!({ "success": false, "error": "Device not found" })),
         Err(e) => Json(serde_json::json!({ "success": false, "error": e.to_string() })),
     }
+}
+
+#[derive(Deserialize)]
+struct ForgetOldRecords {
+    ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ForgetOldRecordsQuery {
+    // The newest last_seen_at among the displayed rows being forgotten.
+    observed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+async fn forget_old_records(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ForgetOldRecordsQuery>,
+    Json(request): Json<ForgetOldRecords>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let unavailable = || {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The device directory is unknown",
+        )
+    };
+    if !crate::gateway_devices::configured() {
+        return Err(unavailable());
+    }
+    super::actor::require_attested_owner(
+        &headers,
+        "Only the owner can forget old device records.",
+    )?;
+    let caller = asserted_device_id(&headers);
+    let directory = crate::gateway_devices::refresh(&state.pool, &state.engine.event_bus)
+        .await
+        .map_err(|error| {
+            log_legacy!("[Devices] Could not revalidate old records: {error}");
+            unavailable()
+        })?;
+    if !directory.authoritative() {
+        return Err(unavailable());
+    }
+    let deleted = crate::core::DeviceStore::forget_old_records(
+        &state.pool,
+        &state.engine.event_bus,
+        &directory,
+        caller,
+        &request.ids,
+        query.observed_at,
+        super::actor::user_actor(&headers, None),
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("Failed to forget old device records: {e}")))?;
+    Ok(Json(serde_json::json!({"deleted": deleted})))
 }
 
 pub(super) async fn delete_device(
@@ -2106,6 +2254,10 @@ pub(super) fn router() -> Router<AppState> {
         .route("/devices", get(list_devices))
         .route("/devices/:device_id/name", put(rename_device))
         .route("/devices/:device_id/push", put(set_device_push))
+        .route(
+            "/devices/old-records",
+            axum::routing::delete(forget_old_records),
+        )
         .route("/devices/:device_id", axum::routing::delete(delete_device))
         .route(
             "/pinned-apps",
@@ -2210,6 +2362,8 @@ mod model_picker_metadata_tests {
     #[test]
     fn registry_alias_is_resolved_before_capabilities_are_derived() {
         let model = crate::core::Model {
+            builtin_defaults: None,
+            override_revision: None,
             id: "my-model".into(),
             label: "My model".into(),
             routes: vec![crate::core::Route {
@@ -2454,6 +2608,8 @@ mod model_update_tests {
 
     fn stored(source: &str, vision: bool) -> crate::core::Model {
         crate::core::Model {
+            builtin_defaults: None,
+            override_revision: None,
             id: "some-model".to_string(),
             label: "Some model".to_string(),
             routes: vec![Route::bare("vertex")],
@@ -2470,6 +2626,42 @@ mod model_update_tests {
 
     fn edit(body: serde_json::Value) -> UpdateModelRequest {
         serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn restore_preview_tracks_effort_and_retirement() {
+        let mut m = stored("builtin", true);
+        m.override_revision = Some("reviewed".into());
+        m.builtin_defaults =
+            Some(serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap());
+        assert!(model_info(m.clone(), false, None).restore.is_none());
+        m.routes[0].id = Some(m.id.clone());
+        assert!(model_info(m.clone(), false, None).restore.is_none());
+        let d = m.builtin_defaults.as_mut().unwrap();
+        d.default_effort = Some("high".into());
+        d.successor = Some("next".into());
+        d.routes.push(Route::bare("openai"));
+        let info = model_info(m, false, None);
+        assert_eq!(info.successor.as_deref(), Some("next"));
+        let review = info.restore.unwrap();
+        assert_eq!(review.defaults.default_effort.as_deref(), Some("high"));
+        assert_eq!(review.metered, ["openai"]);
+    }
+
+    #[test]
+    fn restore_warns_about_route_pins_and_accepts_first_overrides() {
+        let mut m = stored("builtin", true);
+        m.override_revision = Some("reviewed".into());
+        m.builtin_defaults =
+            Some(serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap());
+        m.routes.push(Route::bare("local"));
+        assert_eq!(restore_preview(&m).unwrap().metered, ["vertex"]);
+        let fields = apply_model_update(
+            &m,
+            edit(serde_json::json!({"label":"Mine","sort_order":12})),
+        )
+        .unwrap();
+        assert_eq!((fields.label.as_str(), fields.sort_order), ("Mine", 12));
     }
 
     #[test]
@@ -2888,6 +3080,17 @@ mod credential_door_tests {
             require_owner_for_scope_change(&stamped_device_headers("owner-phone"), "github")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn only_the_owner_restores_model_defaults() {
+        for headers in [agent(), HeaderMap::new()] {
+            assert_eq!(
+                require_model_restore_owner(&headers).unwrap_err().status,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert!(require_model_restore_owner(&stamped_device_headers("owner-phone")).is_ok());
     }
 
     #[test]

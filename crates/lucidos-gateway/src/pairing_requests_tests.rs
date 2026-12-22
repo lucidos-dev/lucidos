@@ -243,8 +243,13 @@ async fn the_engines_hear_a_started_wait_and_its_answer() {
         axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
             let sent = sent.clone();
             async move {
+                let raised = body.get("raised").is_some();
                 sent.send(body).unwrap();
-                StatusCode::ACCEPTED
+                if raised {
+                    StatusCode::BAD_GATEWAY
+                } else {
+                    StatusCode::ACCEPTED
+                }
             }
         }),
     );
@@ -267,6 +272,12 @@ async fn the_engines_hear_a_started_wait_and_its_answer() {
     assert_eq!(
         next(&mut received).await,
         json!({ "raised": { "kind": "device", "label": "New phone" } })
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(1500), received.recv())
+            .await
+            .is_err(),
+        "a notification whose acknowledgement is lost must not be sent twice"
     );
 
     assert_eq!(

@@ -27,6 +27,7 @@ export interface RestoreAdmission {
   wait(): Promise<void>;
   ready(): boolean;
   phase(): RestoreAdmissionPhase;
+  epoch?(): number;
   provisional?(): boolean;
 }
 
@@ -60,6 +61,10 @@ export function restoreAdmissionReady(): boolean {
 
 export function restoreAdmissionPhase(): RestoreAdmissionPhase {
   return admission?.phase() ?? 'admitted';
+}
+
+export function restoreAdmissionEpoch(): number {
+  return admission?.epoch?.() ?? 0;
 }
 
 export function restoreAdmissionProvisional(): boolean {

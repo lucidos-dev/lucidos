@@ -1436,6 +1436,133 @@ async fn drop_entry_deletes_row_and_resolves_completion() {
     teardown_test_db(&f.db).await;
 }
 
+fn queued_review(thread: Uuid, parent: Uuid) -> ThreadQueueRequest {
+    serde_json::from_value(serde_json::json!({
+        "type": "agent-chat", "message": "Review the slice", "thread_id": thread,
+        "parent_thread_id": parent, "mode": "agent", "wake_mode": "wake-when-all-done",
+        "title": "Pi review, round 1", "use_coding_agent": true, "coding_agent": "pi",
+        "review": {"base_sha": "base", "head_sha": "head", "cycle": "harden", "round": 1}
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn dropping_queued_review_requests_settles_the_batch_and_replays_the_last_wake() {
+    let f = fixture(1).await;
+    let running = f
+        .queue
+        .submit(sub_thread_request(Uuid::new_v4()), None)
+        .await;
+    assert!(running.admitted);
+    let parent = crate::test_support::seed_idle_coding_thread(&f.bus, None).await;
+    let (first, last) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut entries = Vec::new();
+    for thread in [first, last] {
+        let queued = f.queue.submit(queued_review(thread, parent), None).await;
+        assert!(!queued.admitted);
+        entries.push(queued.entry_id);
+    }
+    for refused in ["ChildReportFiled", "ThreadQueueDropped"] {
+        crate::test_support::refuse_event_type(&f.pool, refused).await;
+        assert!(f
+            .queue
+            .drop_entry(entries[0], "canceled by the user", None)
+            .await
+            .is_err());
+        assert_eq!(
+            row_status(&f.pool, entries[0]).await.as_deref(),
+            Some("queued")
+        );
+        assert_eq!(
+            entry_event_count(&f.pool, entries[0], "ThreadQueueDropped").await,
+            0
+        );
+        sqlx::raw_sql("DROP TRIGGER refuse_event ON events; DROP FUNCTION refuse_event();")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    for entry in entries {
+        f.queue
+            .drop_entry(entry, "canceled by the user", None)
+            .await
+            .unwrap();
+        assert_eq!(row_status(&f.pool, entry).await, None);
+    }
+    let reports: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT event_type, payload FROM events WHERE thread_id = $1 \
+           AND event_type IN ('ChildReportFiled','ChildThreadCompleted') ORDER BY sequence",
+    )
+    .bind(parent)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(reports.len(), 2);
+    for ((kind, payload), (expected_kind, child)) in reports
+        .iter()
+        .zip([("ChildReportFiled", first), ("ChildThreadCompleted", last)])
+    {
+        assert_eq!(kind, expected_kind);
+        assert_eq!(payload["child_thread_id"], child.to_string());
+        assert_eq!(payload["never_started"], true);
+        assert_eq!(payload["status"], "canceled");
+    }
+    let (rebooted, mut callbacks) = EventBus::new(f.pool.clone());
+    assert_eq!(rebooted.refire_unprocessed_child_completions().await, 1);
+    assert_eq!(callbacks.try_recv().unwrap().child_thread_id, last);
+    assert!(callbacks.try_recv().is_err());
+    f.executor.release_one();
+    running.completion.await.unwrap();
+    f.pool.close().await;
+    teardown_test_db(&f.db).await;
+}
+
+#[tokio::test]
+async fn a_queued_drop_racing_a_batch_finish_persists_one_final_wake() {
+    let f = fixture(1).await;
+    let running = f
+        .queue
+        .submit(sub_thread_request(Uuid::new_v4()), None)
+        .await;
+    let parent = crate::test_support::seed_idle_coding_thread(&f.bus, None).await;
+    let started = crate::test_support::seed_coding_thread(&f.bus, Some(parent)).await;
+    sqlx::query(
+        "UPDATE thread_summaries SET wake_mode = 'wake-when-all-done' WHERE thread_id = $1",
+    )
+    .bind(started)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let queued = f
+        .queue
+        .submit(queued_review(Uuid::new_v4(), parent), None)
+        .await;
+    assert!(running.admitted && !queued.admitted);
+    let (drop, ()) = tokio::join!(
+        f.queue
+            .drop_entry(queued.entry_id, "canceled by the user", None),
+        crate::test_support::end_coding_turn(&f.bus, started),
+    );
+    drop.unwrap();
+    let reports: Vec<String> = sqlx::query_scalar(
+        "SELECT event_type FROM events WHERE thread_id = $1 \
+         AND event_type IN ('ChildReportFiled', 'ChildThreadCompleted') ORDER BY sequence",
+    )
+    .bind(parent)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(reports, ["ChildReportFiled", "ChildThreadCompleted"]);
+    let (rebooted, mut callbacks) = EventBus::new(f.pool.clone());
+    assert_eq!(rebooted.refire_unprocessed_child_completions().await, 1);
+    assert_eq!(callbacks.try_recv().unwrap().parent_thread_id, parent);
+    assert!(callbacks.try_recv().is_err());
+    f.executor.release_one();
+    running.completion.await.unwrap();
+    f.pool.close().await;
+    teardown_test_db(&f.db).await;
+}
+
 #[tokio::test]
 async fn run_now_force_admits_ignoring_caps() {
     let f = fixture(1).await;

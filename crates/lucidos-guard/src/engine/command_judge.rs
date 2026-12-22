@@ -1,12 +1,14 @@
 use std::time::Duration;
 
-use crate::engine::aux_purpose::{judge_unresolved, recommended, AuxCall};
+use crate::engine::aux_purpose::{judge_suggestion, judge_unresolved, recommended, AuxCall, Reach};
 use crate::engine::command_guard::{JudgeInput, RiskLane, SideEffectCategory};
 use crate::engine::command_judge_questions;
+use crate::engine::event_bus::{BusEvent, SystemEvent};
+use crate::engine::thread_events::notification::Tap;
 use crate::engine::thread_events::permission::JudgeFailureInfo;
 use crate::engine::{AuxCapture, ContextPurpose};
 use crate::llm::judgment::{
-    for_site, system_one_for, ChatJudgmentProvider, JudgmentProvider, JudgmentSite,
+    system_one_pick_for, ChatJudgmentProvider, JudgmentProvider, JudgmentSite, SystemOnePick,
 };
 use crate::llm::not_served;
 use crate::llm::provider_error::{ProviderError, ProviderErrorKind};
@@ -20,6 +22,8 @@ pub struct JudgeVerdict {
     pub summary: String,
     pub reason: String,
     pub judge_failure: Option<JudgeFailureInfo>,
+    /// The judge that answered: "System One" or the model id. `None` when none did.
+    pub judged_by: Option<String>,
 }
 
 impl JudgeVerdict {
@@ -30,15 +34,16 @@ impl JudgeVerdict {
             summary: "Could not classify this command; treating it as a possible irreversible side-effect.".to_string(),
             reason: "the judge gave no readable lane".to_string(),
             judge_failure: None,
+            judged_by: None,
         }
     }
 
     /// INVARIANT: A judge failure must still gate the command. Provider text may echo secrets.
     pub(crate) fn judge_failed(err: &(dyn std::error::Error + Send + Sync + 'static)) -> Self {
-        let unresolved = err.downcast_ref::<JudgeUnresolved>();
-        let permanent = unresolved.is_some() || is_permanent_judge_failure(err);
-        let reason = if let Some(JudgeUnresolved(reason)) = unresolved {
-            reason.clone()
+        let engine_reason = engine_written_reason(err);
+        let permanent = engine_reason.is_some() || is_permanent_judge_failure(err);
+        let reason = if let Some(reason) = engine_reason {
+            reason
         } else if permanent {
             "The selected model is no longer served by its provider.".into()
         } else if err.is::<tokio::time::error::Elapsed>() {
@@ -58,7 +63,13 @@ impl JudgeVerdict {
             category: Some(SideEffectCategory::Other),
             summary: "The command guard could not classify this command.".into(),
             reason: JUDGE_FAILED_REASON.into(),
-            judge_failure: Some(JudgeFailureInfo { reason, permanent }),
+            judge_failure: Some(JudgeFailureInfo {
+                reason,
+                permanent,
+                suggestion: None,
+                command: None,
+            }),
+            judged_by: None,
         }
     }
 }
@@ -74,6 +85,28 @@ impl std::fmt::Display for JudgeUnresolved {
 }
 
 impl std::error::Error for JudgeUnresolved {}
+
+/// System One is picked but cannot start, for example with no key stored.
+/// The engine writes the message, so the card may show it.
+#[derive(Debug)]
+struct SystemOneUnavailable(String);
+
+impl std::fmt::Display for SystemOneUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "System One could not start: {}.", self.0)
+    }
+}
+
+impl std::error::Error for SystemOneUnavailable {}
+
+/// The reason of a failure the engine wrote itself, which needs the owner to change a setting.
+fn engine_written_reason(err: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<String> {
+    if let Some(JudgeUnresolved(reason)) = err.downcast_ref() {
+        return Some(reason.clone());
+    }
+    err.downcast_ref::<SystemOneUnavailable>()
+        .map(ToString::to_string)
+}
 
 fn is_permanent_judge_failure(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     err.is::<ModelNotServed>()
@@ -167,11 +200,14 @@ pub async fn classify_for_eval(
     })
 }
 
+/// INVARIANT: The judge that answers is the one the owner configured: System One when
+/// picked, else the resolved judge model. A failing one is never replaced by the other,
+/// and every failure comes back as a gating verdict, never as a skipped check.
 pub(crate) async fn judge_command(
     host: &dyn GuardHost,
     input: &JudgeInput,
     thread_id: uuid::Uuid,
-) -> Result<JudgeVerdict, Box<dyn std::error::Error + Send + Sync>> {
+) -> JudgeVerdict {
     let call = AuxCall::resolve(
         host.pool(),
         host.model_registry(),
@@ -181,23 +217,167 @@ pub(crate) async fn judge_command(
     .await;
     let recommended = recommended(ContextPurpose::CommandJudge, host.model_registry());
     let unresolved = judge_unresolved(call.selection(), &recommended);
-    let system_one = system_one_for(
+    let system_one = system_one_pick_for(
         host.pool(),
         JudgmentSite::CommandGuard,
         call.attempt_timeout(),
+        &[],
     )
     .await;
-    let provider = match (system_one, unresolved) {
-        (Some(system_one), Some(_)) => system_one,
-        (None, Some(reason)) => return Err(Box::new(JudgeUnresolved(reason))),
-        (system_one, None) => for_site(
-            system_one,
-            ChatJudgmentProvider::new(call.provider(), call.reasoning().map(str::to_string)),
-        ),
-    };
+    let (provider, judge): (Box<dyn JudgmentProvider>, FailingJudge) =
+        match (system_one, unresolved) {
+            (SystemOnePick::Ready(system_one), _) => (system_one, FailingJudge::SystemOne),
+            (SystemOnePick::Failed(reason), _) => {
+                let failure = SystemOneUnavailable(reason);
+                return failed(host, thread_id, &call, FailingJudge::SystemOne, &failure).await;
+            }
+            (SystemOnePick::Unpicked, Some(reason)) => {
+                let failure = JudgeUnresolved(reason);
+                return failed(host, thread_id, &call, FailingJudge::None, &failure).await;
+            }
+            (SystemOnePick::Unpicked, None) => (
+                Box::new(ChatJudgmentProvider::new(
+                    call.provider(),
+                    call.reasoning().map(str::to_string),
+                )),
+                FailingJudge::Model,
+            ),
+        };
     let deadline = call.deadline();
     let capture = AuxCapture::new(host.event_bus(), thread_id, ContextPurpose::CommandJudge);
-    judge_with(provider.as_ref(), input, deadline, &capture).await
+    match judge_with(provider.as_ref(), input, deadline, &capture).await {
+        Ok(verdict) => JudgeVerdict {
+            judged_by: Some(match judge {
+                FailingJudge::SystemOne => SYSTEM_ONE_LABEL.to_string(),
+                FailingJudge::Model | FailingJudge::None => call.running_model().to_string(),
+            }),
+            ..verdict
+        },
+        Err(e) => failed(host, thread_id, &call, judge, e.as_ref()).await,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FailingJudge {
+    None,
+    SystemOne,
+    Model,
+}
+
+const SYSTEM_ONE_LABEL: &str = "System One";
+
+const JUDGE_FAILURE_NOTICE_WINDOW: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// INVARIANT: Serializes the window check and the emit, so two judge calls failing at
+/// once send one notification. One engine serves a workspace.
+static REPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn failed(
+    host: &dyn GuardHost,
+    thread_id: uuid::Uuid,
+    call: &AuxCall,
+    judge: FailingJudge,
+    err: &(dyn std::error::Error + Send + Sync + 'static),
+) -> JudgeVerdict {
+    let mut verdict = JudgeVerdict::judge_failed(err);
+    let registry = host.model_registry();
+    let reach = Reach::configured_on(host.current_provider().as_ref());
+    let model = match judge {
+        FailingJudge::Model => Some(call.running_model().to_string()),
+        FailingJudge::None | FailingJudge::SystemOne => None,
+    };
+    let provider = model
+        .as_deref()
+        .and_then(|m| reach.route(registry, m))
+        .map(|route| route.provider);
+    let suggestion = judge_suggestion(registry, &reach, model.as_deref());
+    let Some(failure) = verdict.judge_failure.as_mut() else {
+        return verdict;
+    };
+    if let Some(offer) = &suggestion {
+        failure.reason = format!(
+            "{} Suggested: {} on {}.",
+            failure.reason,
+            offer.model,
+            offer.provider.label()
+        );
+    }
+    failure.suggestion = suggestion.clone();
+    let failure = failure.clone();
+    let label = match judge {
+        FailingJudge::SystemOne => SYSTEM_ONE_LABEL.to_string(),
+        FailingJudge::Model | FailingJudge::None => {
+            model.clone().unwrap_or_else(|| "none".to_string())
+        }
+    };
+    let _serialized = REPORTING.lock().await;
+    let notify = !failure_observed_recently(host.pool(), &label).await;
+    host.event_bus()
+        .emit_or_log(
+            BusEvent::System(SystemEvent::CommandJudgeFailureObserved {
+                thread_id,
+                judge: label.clone(),
+                provider,
+                reason: failure.reason.clone(),
+                permanent: failure.permanent,
+                suggestion,
+            }),
+            "[CommandJudge] CommandJudgeFailureObserved",
+        )
+        .await;
+    if notify {
+        notify_judge_failing(host, thread_id, &label, &failure.reason).await;
+    }
+    verdict
+}
+
+/// INVARIANT: A failed read counts as yes. A missed notification costs one window's
+/// visibility, while a duplicate costs the owner a second interruption.
+async fn failure_observed_recently(pool: &sqlx::PgPool, label: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE event_type = 'CommandJudgeFailureObserved' \
+         AND created >= now() - make_interval(secs => $1) \
+         AND payload->'data'->>'judge' = $2)",
+    )
+    .bind(JUDGE_FAILURE_NOTICE_WINDOW.as_secs() as f64)
+    .bind(label)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| {
+        crate::log_legacy!(
+            "[CommandJudge] could not check recent judge failures: {}",
+            e
+        );
+        true
+    })
+}
+
+async fn notify_judge_failing(
+    host: &dyn GuardHost,
+    thread_id: uuid::Uuid,
+    label: &str,
+    reason: &str,
+) {
+    host.event_bus()
+        .emit_or_log(
+            BusEvent::System(SystemEvent::NotificationCreated {
+                id: uuid::Uuid::new_v4().to_string(),
+                title: format!("Command judge {label} is not answering"),
+                message: format!(
+                    "{reason} Commands that need the judge wait for you. Tap to review."
+                ),
+                task_id: None,
+                app_id: None,
+                thread_id: Some(thread_id.to_string()),
+                event_id: None,
+                tap: Tap::JudgeGate,
+                actor: None,
+                audience: None,
+                push_group: None,
+            }),
+            "[CommandJudge] judge-failing NotificationCreated",
+        )
+        .await;
 }
 
 #[cfg(test)]
@@ -624,11 +804,18 @@ mod tests {
         let unresolved: Box<dyn std::error::Error + Send + Sync> = Box::new(JudgeUnresolved(
             "No configured provider serves a command judge model (gpt-6-luna).".into(),
         ));
+        let system_one: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(SystemOneUnavailable("no TypeSafe key is set".into()));
         for (err, permanent, reason) in [
             (
                 unresolved.as_ref(),
                 true,
                 "command judge model (gpt-6-luna)",
+            ),
+            (
+                system_one.as_ref(),
+                true,
+                "System One could not start: no TypeSafe key is set.",
             ),
             (retired.as_ref(), true, "no longer served"),
             (&deprecated, true, "no longer served"),
@@ -769,6 +956,116 @@ mod tests {
             1
         );
 
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    struct DownRouter {
+        asked: std::sync::Mutex<Vec<Option<String>>>,
+        providers: Vec<crate::llm::ProviderKind>,
+    }
+
+    impl DownRouter {
+        fn on(providers: &[crate::llm::ProviderKind]) -> Arc<Self> {
+            Arc::new(Self {
+                asked: std::sync::Mutex::default(),
+                providers: providers.to_vec(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::LlmProvider for DownRouter {
+        async fn chat(
+            &self,
+            _messages: Vec<crate::llm::Message>,
+            _tools: Vec<crate::llm::provider::ToolDefinition>,
+            selection: crate::llm::ModelSelection<'_>,
+            _system_prompt: Option<&str>,
+            _on_token: Option<crate::llm::TokenCallback>,
+            _call: crate::llm::metered::CallToken,
+        ) -> Result<crate::llm::provider::LlmResponse, Box<dyn std::error::Error + Send + Sync>>
+        {
+            self.asked
+                .lock()
+                .unwrap()
+                .push(selection.model.map(str::to_string));
+            Err("503 upstream unavailable".into())
+        }
+
+        fn default_model(&self) -> &str {
+            "claude-opus-5-5"
+        }
+
+        fn configured_providers(&self) -> Option<Vec<crate::llm::ProviderKind>> {
+            Some(self.providers.clone())
+        }
+    }
+
+    async fn count(pool: &sqlx::PgPool, event_type: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = $1")
+            .bind(event_type)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failing_judge_is_asked_again_and_notifies_once() {
+        let (pool, db_name) = setup_test_db().await;
+        let router = DownRouter::on(&crate::llm::ProviderKind::ALL);
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::test_host::TestGuardHost::routing_to(
+            pool.clone(),
+            dir.path().to_path_buf(),
+            router.clone(),
+        );
+        let input = ji(tn::RUN_BASH, "make deploy", false);
+        for _ in 0..3 {
+            let verdict = judge_command(host.as_ref(), &input, Uuid::new_v4()).await;
+            assert_eq!(verdict.lane, RiskLane::IrreversibleDanger);
+            let failure = verdict
+                .judge_failure
+                .expect("a failed judge explains itself");
+            let offer = failure
+                .suggestion
+                .expect("another measured model is served");
+            assert!(failure.reason.contains(&offer.model), "{}", failure.reason);
+            assert!(
+                failure.reason.contains(offer.provider.label()),
+                "{}",
+                failure.reason
+            );
+        }
+        let asked = router.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 3);
+        assert!(asked.windows(2).all(|pair| pair[0] == pair[1]), "{asked:?}");
+        assert_eq!(count(&pool, "CommandJudgeFailureObserved").await, 3);
+        assert_eq!(count(&pool, "NotificationCreated").await, 1);
+        assert_eq!(count(&pool, "ModelNotServedObserved").await, 0);
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_judge_gates_the_command_and_calls_no_model() {
+        let (pool, db_name) = setup_test_db().await;
+        let router = DownRouter::on(&[crate::llm::ProviderKind::XAi]);
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::test_host::TestGuardHost::routing_to(
+            pool.clone(),
+            dir.path().to_path_buf(),
+            router.clone(),
+        );
+        let input = ji(tn::RUN_BASH, "make deploy", false);
+        let verdict = judge_command(host.as_ref(), &input, Uuid::new_v4()).await;
+        assert_eq!(verdict.lane, RiskLane::IrreversibleDanger);
+        assert!(
+            verdict.judge_failure.is_some(),
+            "an unresolved judge explains itself"
+        );
+        assert!(router.asked.lock().unwrap().is_empty(), "no model is asked");
+        assert_eq!(count(&pool, "CommandJudgeFailureObserved").await, 1);
         pool.close().await;
         teardown_test_db(&db_name).await;
     }

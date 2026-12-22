@@ -1512,6 +1512,7 @@ async fn interrupted_response_continue_still_emits_boundary_and_reminder() {
             ChatResumeAnchor::NewBoundary {
                 interrupted_turn: None,
                 resumed_abort: None,
+                reason: None,
             },
             note,
             EventChannel::Chat,
@@ -1566,6 +1567,7 @@ async fn ask_call_without_request_event_id_falls_back_to_boundary() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: None,
             resumed_abort: None,
+            reason: None,
         },
     );
 
@@ -1574,6 +1576,7 @@ async fn ask_call_without_request_event_id_falls_back_to_boundary() {
         ChatResumeAnchor::NewBoundary {
             interrupted_turn: None,
             resumed_abort: None,
+            reason: None,
         },
     );
 

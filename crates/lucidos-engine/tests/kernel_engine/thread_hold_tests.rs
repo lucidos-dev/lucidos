@@ -319,6 +319,8 @@ async fn resume_hold_delivers_pre_hold_offered_child_reports_for_idle_and_live_t
             bus,
             thread_id,
             ThreadEvent::ChildThreadCompleted {
+                never_started: false,
+                child_terminal_event_id: None,
                 child_thread_id: Uuid::new_v4(),
                 child_thread_title: Some("child".into()),
                 status: ChildCompletionStatus::Success,

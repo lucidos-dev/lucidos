@@ -1,3 +1,4 @@
+use crate::engine::build_watch_tracking::BuildWatchExt;
 use crate::engine::engine_version::EngineVersionExt;
 use crate::engine::frontend_preview::{reap_orphaned_preview, FrontendPreviewExt};
 use crate::engine::frontend_refresh::{BuildWatchTracker, FrontendRefreshExt};
@@ -7,6 +8,8 @@ use std::time::Duration;
 
 const SERVED_FRONTEND_SYNC_INTERVAL: Duration = Duration::from_secs(10);
 
+const BUILD_WATCH_TRACKING_INTERVAL: Duration = Duration::from_secs(10);
+
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(60);
 
 pub fn spawn_served_frontend_sync(engine: Arc<LucidosEngine>) -> tokio::task::JoinHandle<()> {
@@ -14,15 +17,30 @@ pub fn spawn_served_frontend_sync(engine: Arc<LucidosEngine>) -> tokio::task::Jo
         if runtime::is_packaged() {
             return;
         }
-        let mut build_watch = BuildWatchTracker::default();
         let mut ticker = tokio::time::interval(SERVED_FRONTEND_SYNC_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            engine.track_frontend_build_watch(&mut build_watch).await;
             engine.sync_served_frontend_if_safe().await;
             engine.start_deferred_build_if_admitted().await;
             engine.self_heal_engine_version_if_needed().await;
+        }
+    })
+}
+
+/// Track the shared build-watch on its own task, so a slow served-frontend
+/// sync never delays a restart's settle. No version gate applies here.
+pub fn spawn_build_watch_tracking(engine: Arc<LucidosEngine>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if runtime::is_packaged() {
+            return;
+        }
+        let mut tracker = BuildWatchTracker::default();
+        let mut ticker = tokio::time::interval(BUILD_WATCH_TRACKING_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            engine.track_build_watch(&mut tracker).await;
         }
     })
 }

@@ -26,21 +26,28 @@ vi.hoisted(() => {
 
 import { makeThreadState } from './threads-test-helpers';
 import { connectionStatus, focusedThreadId, threadMap, toasts } from '../store';
-import { _resetComposeDraftsForTesting } from '../composeDrafts';
+import { _resetComposeDraftsForTesting, getDraft } from '../composeDrafts';
+import { installRestoreAdmission } from '../../utils/restoreAdmission';
 import {
   _resetStaleThreadEventsForTesting,
   _resetThreadEventsFailuresForTesting,
+  clearPrefetchedThreadEvents,
   clearThreadFetchGuards,
+  ensureThreadByIdInMap,
+  loadAllThreads,
   loadOlderThreadEvents,
   loadThreadEvents,
   markLoadedThreadsStale,
+  prefetchThreadEvents,
   refreshStaleThreadEvents,
   refreshThreadEvents,
+  refreshThreadSummaryById,
   threadEventsStillArriving,
   threadLoadInFlightMs,
+  threadNeedsFamilyRefresh,
 } from './thread-loading';
 import { focusThread } from './threads';
-import { fetchThreadEvents } from '../../api/threads';
+import { fetchThreadById, fetchThreadEvents, fetchThreads } from '../../api/threads';
 
 vi.mock('../../api/threads', () => ({
   fetchThreads: vi.fn(),
@@ -509,5 +516,106 @@ describe('refreshThreadEvents: its claim, coalescing and verdicts', () => {
     expect(fetchEvents).toHaveBeenCalledTimes(2);
     releaseNew({ events: [], currentAggregate: null });
     await fresh;
+  });
+
+  it('refreshThreadSummaryById restores compose state rejected before admission for an off-page target', async () => {
+    const fetchById = fetchThreadById as unknown as ReturnType<typeof vi.fn>;
+    const targetId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const summaryWithDraft = {
+      thread_id: targetId,
+      title: 'Older notification thread',
+      source: 'chat',
+      message_count: 2,
+      created_at: '2026-01-01T00:00:00Z',
+      last_activity: '2026-01-01T00:00:00Z',
+      has_response: true,
+      saved: false,
+      summary_version: 2,
+      compose_text: 'server draft text',
+      compose_images: [],
+    };
+    fetchById.mockResolvedValueOnce(summaryWithDraft).mockResolvedValueOnce(summaryWithDraft);
+
+    let admitted = false;
+    installRestoreAdmission({
+      wait: () => Promise.resolve(),
+      ready: () => admitted,
+      phase: () => (admitted ? 'admitted' : 'awaiting-hello'),
+      provisional: () => !admitted,
+    });
+    expect(await ensureThreadByIdInMap(targetId)).toBe(true);
+    expect(getDraft(targetId).text).toBe('');
+
+    admitted = true;
+    expect(await refreshThreadSummaryById(targetId)).toBe(true);
+    expect(getDraft(targetId).text).toBe('server draft text');
+  });
+
+  it('clearPrefetchedThreadEvents discards a pre-hello prefetch so first load fetches fresh admitted events', async () => {
+    const targetId = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+    putThreads([[targetId, makeThreadState(targetId, { eventsLoaded: false })]]);
+
+    const preHelloSnapshot = {
+      events: [{ id: 'e1', sequence: 1, event_type: 'MessageReceived', payload: { text: 'old', sender: 'user' }, created_at: '2026-01-01T00:00:00Z' }],
+      currentAggregate: null,
+    };
+    const postHelloSnapshot = {
+      events: [
+        ...preHelloSnapshot.events,
+        { id: 'e2', sequence: 2, event_type: 'MessageReceived', payload: { text: 'new before hello', sender: 'assistant' }, created_at: '2026-01-01T00:01:00Z' },
+      ],
+      currentAggregate: null,
+    };
+    fetchEvents.mockResolvedValueOnce(preHelloSnapshot).mockResolvedValueOnce(postHelloSnapshot);
+
+    prefetchThreadEvents(targetId);
+    expect(fetchEvents).toHaveBeenCalledTimes(1);
+
+    clearPrefetchedThreadEvents();
+
+    await loadThreadEvents(targetId);
+    expect(fetchEvents).toHaveBeenCalledTimes(2);
+    const loadedEvents = Array.from(threadMap.value.get(targetId)!.events.values());
+    expect(loadedEvents).toHaveLength(2);
+  });
+
+  it('threadNeedsFamilyRefresh detects a newly created child even when the previous list focused the same parent', async () => {
+    const fetchList = fetchThreads as unknown as ReturnType<typeof vi.fn>;
+    const parentId = 'cccccccc-dddd-4eee-8fff-111111111111';
+    const childId = 'dddddddd-eeee-4fff-8aaa-222222222222';
+    focusedThreadId.value = parentId;
+    fetchList.mockResolvedValueOnce({
+      saved: [],
+      active: [],
+      active_threads: [{
+        thread_id: parentId,
+        title: 'Parent',
+        source: 'chat',
+        message_count: 1,
+        created_at: '2026-01-01T00:00:00Z',
+        last_activity: '2026-01-01T00:00:00Z',
+        has_response: true,
+        saved: false,
+        total_children_count: 0,
+      }],
+      archive: [],
+      composing: [],
+      family_threads: [],
+      has_more_archive: false,
+    });
+
+    await loadAllThreads();
+    expect(threadNeedsFamilyRefresh(parentId)).toBe(false);
+
+    const parent = threadMap.value.get(parentId)!;
+    parent.meta.totalChildrenCount = 1;
+    expect(threadNeedsFamilyRefresh(parentId)).toBe(true);
+
+    const child = makeThreadState(childId);
+    child.meta.parentThreadId = parentId;
+    const nextMap = new Map(threadMap.value);
+    nextMap.set(childId, child);
+    threadMap.value = nextMap;
+    expect(threadNeedsFamilyRefresh(parentId)).toBe(false);
   });
 });

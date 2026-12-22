@@ -92,6 +92,30 @@ pub enum BatchItem {
         #[serde(alias = "failed_thread_id")]
         run_thread_id: Uuid,
     },
+    /// The engine's command card for one parked trigger intent run. No single
+    /// program grant covers `command`, or the judge failed on it. Allow once
+    /// lets this run issue the same command again. A lasting Allow adds every
+    /// `covering` grant, and is offered only when that list is not empty.
+    TriggerCommandGrant {
+        trigger_id: String,
+        definition_digest: String,
+        command: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        covering: Vec<String>,
+        run_thread_id: Uuid,
+    },
+    /// The engine's card for one trigger intent run parked because its own
+    /// model call failed. A once Allow tries `model` again. A lasting Allow
+    /// first writes `switch_to` as the trigger's model, and is offered only
+    /// when a suggestion exists.
+    TriggerModelRetry {
+        trigger_id: String,
+        definition_digest: String,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        switch_to: Option<TriggerModelPick>,
+        run_thread_id: Uuid,
+    },
     /// The engine's folder grant card for one blocked trigger run, read as
     /// [`Self::TriggerProgramGrant`].
     TriggerFolderGrant {
@@ -129,6 +153,15 @@ pub enum BatchItem {
     },
     /// Move the named machine-made workspaces to Trash after one confirm.
     WorkspaceDeletion { workspaces: Vec<String> },
+}
+
+/// The model a trigger's card offers to switch it to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerModelPick {
+    pub model: String,
+    pub provider: crate::llm::model_registry::ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 impl BatchItem {

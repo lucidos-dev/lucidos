@@ -29,6 +29,7 @@ import { adoptRoutedDeviceId, reconcileDesktopDeviceId, type DeviceRoute } from 
 import { takePairingCodeFromUrl } from './utils/pairingCodeSeed';
 import { openAppById } from './store/actions/apps';
 import { startClient } from './store/startup';
+import { preloadBootstrapHandlers } from './store/bootstrap';
 import { installMainThreadStallProbe } from './utils/mainThreadStall';
 import { OUTBOX_IMPORT_PATH } from './handoff/outboxHandoff';
 import { importNativeOutbox, indexedDbImportTarget, startOutboxImportPage } from './handoff/outboxImport';
@@ -74,6 +75,7 @@ const StandaloneAppHost = lazyComponent<{ appId: string }>(() =>
 const markdownEngine = lazyModule(() => import('./utils/markdownEngine'));
 if (!IS_PICKER && !isTauriPreGatewayEntry() && STANDALONE_APP_ID === null) {
   void App.preload();
+  void preloadBootstrapHandlers();
   void markdownEngine.preload().then(async (loaded) => {
     if (loaded && await markdownEngine.get().loadMarkdownLibraries()) {
       provideMarkdownEngine(markdownEngine.get());
@@ -202,6 +204,7 @@ async function boot() {
         .catch((e: unknown) => console.warn('[perf] probe chunk failed to load', e));
       installMainThreadStallProbe();
       hmrTeardowns.push(startClient());
+      await preloadBootstrapHandlers();
     }
     render(
       IS_PICKER ? (

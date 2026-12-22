@@ -60,6 +60,7 @@ export * from './appStorage';
 
 export { CODING_AGENT_TARGETS, NAVIGATE_TARGETS, SETTINGS_VIEW_TARGETS } from './generated/navigate-targets';
 
+export { Disclosure, enhanceDisclosures } from './disclosure';
 export type { ModelPickerValue, ModelPickerFilter, ModelPickerOptions, ModelPickerInstance } from './modelPicker';
 export type { ModelMessage, ModelRequestOptions, ModelRequest } from './modelRequest';
 

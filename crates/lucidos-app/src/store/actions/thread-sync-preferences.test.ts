@@ -90,6 +90,7 @@ const { loadReleaseNotices } = await import('./releaseNotices');
 const { loadGatewayUsers } = await import('./gatewayUsers');
 const { loadReaderDevices } = await import('./reader-devices');
 const { CHAT_LADDER_PREF, LADDER_PREFS } = await import('../intelligenceLadderPrefs');
+const { intelligenceLadderVersion } = await import('../store');
 
 describe('handleGlobalEvent — preference events refresh the preferences cache', () => {
   beforeEach(() => {
@@ -135,6 +136,15 @@ it('refreshes only the coding-agent picker whose ladder preference changed', () 
   expect(codex.version.peek()).toBe(before[0] + 1);
   expect(claude.version.peek()).toBe(before[1]);
 });
+
+it.each(['ladder', 'model', 'effort'] as const)(
+  'a coding-agent %s preference also bumps the shared ladder version command reads key on',
+  (field) => {
+    const before = intelligenceLadderVersion.peek();
+    handleGlobalEvent('PreferencesChanged', { key: LADDER_PREFS.pi[field], value: null });
+    expect(intelligenceLadderVersion.peek()).toBe(before + 1);
+  },
+);
 
 describe('handleGlobalEvent: a preference change re-reads the release notices', () => {
   beforeEach(() => {

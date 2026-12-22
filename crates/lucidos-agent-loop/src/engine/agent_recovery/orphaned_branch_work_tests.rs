@@ -969,6 +969,39 @@ async fn work_awaits_hardening_follows_the_recorded_reason() {
 }
 
 #[tokio::test]
+async fn a_previous_move_to_top_level_exposes_the_old_hand_up_hold_to_hardening() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread_id = Uuid::new_v4();
+    start_cc_session(&bus, thread_id, "claude-code/moved-hold", None).await;
+    bus.emit(BusEvent::Thread {
+        thread_id,
+        event: generated(),
+        meta: cc_meta(),
+    })
+    .await
+    .expect("end the turn");
+    seed_change_state(
+        &pool,
+        thread_id,
+        CodingAgentChangeState::Unproposed {
+            reason: Some(UnproposedReason::IntegratedIntoParent),
+        },
+    )
+    .await;
+    assert!(!work_awaits_hardening_in(&pool, thread_id).await);
+    sqlx::query("UPDATE thread_summaries SET coding_agent_integrated = TRUE WHERE thread_id = $1")
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(work_awaits_hardening_in(&pool, thread_id).await);
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn moments_lost_to_a_lag_still_reach_the_net() {
     use crate::engine::thread_events::EventMeta;
     use crate::test_support::{flood_past_bus_capacity, seed_chat_thread, seed_thread_event};

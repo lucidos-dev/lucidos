@@ -9,7 +9,14 @@ vi.mock('./documentNavigation', async (original) => ({
   replaceDocument,
 }));
 
-const { openRemoteInPlace } = await import('./remoteWorkspaceOpen');
+const { abortWarmRemoteWorkspaces, openRemoteInPlace, warmRemoteWorkspaces } = await import('./remoteWorkspaceOpen');
+const quietKey = 'ws:dev@cloud:lucidos-splash-quiet';
+
+function warm() {
+  warmRemoteWorkspaces([{ gateway: 'cloud', unreachable: null, workspaces: [{
+    id: 'dev', name: 'Dev', health: 'healthy',
+  }] }]);
+}
 
 let attempt: WorkspaceOpening;
 
@@ -20,9 +27,87 @@ function open(onReveal: () => void) {
 
 afterEach(() => {
   attempt?.cancel();
+  abortWarmRemoteWorkspaces();
+  sessionStorage.clear();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+});
+
+describe('completed background preflights', () => {
+  it.each([14_999, 15_000])('opens at %dms without waiting, re-probing only after expiry', async (age) => {
+    vi.useFakeTimers();
+    const fetchHealth = vi.fn(async () => new Response('ok'));
+    vi.stubGlobal('fetch', fetchHealth);
+    warm();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(age);
+    expect(fetchHealth).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(quietKey)).toBeNull();
+
+    const onReveal = vi.fn();
+    replaceDocument.mockImplementationOnce(() => {
+      expect(sessionStorage.getItem(quietKey)).toBe('1');
+      expect(sessionStorage.getItem(`${quietKey}-at`)).toBe(String(Date.now()));
+    });
+    const openedAt = Date.now();
+    await open(onReveal);
+    expect(Date.now()).toBe(openedAt);
+    expect(fetchHealth).toHaveBeenCalledTimes(age < 15_000 ? 1 : 2);
+    expect(onReveal).not.toHaveBeenCalled();
+    expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev@cloud/?preflight=1');
+  });
+
+  it.each([503, 426])('does not retain a failed warm result (%d)', async (status) => {
+    vi.useFakeTimers();
+    const mismatch = JSON.stringify({
+      error: 'workspace_client_mismatch', incompatible: 'dev@cloud', behind: 'remote-gateway', ours: 2,
+    });
+    const fetchHealth = vi.fn(async () => new Response('ok'))
+      .mockImplementationOnce(async () => new Response(mismatch, { status }));
+    vi.stubGlobal('fetch', fetchHealth);
+    warm();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionStorage.getItem(quietKey)).toBeNull();
+
+    await open(vi.fn());
+    expect(fetchHealth).toHaveBeenCalledTimes(2);
+    expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev@cloud/?preflight=1');
+  });
+
+  it('fetches again on a retry after a warmed navigation is refused', async () => {
+    vi.useFakeTimers();
+    const mismatch = {
+      error: 'workspace_client_mismatch', incompatible: 'dev@cloud', behind: 'remote-gateway', ours: 2,
+    };
+    const fetchHealth = vi.fn<typeof fetch>()
+      .mockImplementationOnce(async () => new Response('ok'))
+      .mockImplementationOnce(async () => new Response(JSON.stringify(mismatch), { status: 426 }));
+    vi.stubGlobal('fetch', fetchHealth);
+    warm();
+    await vi.advanceTimersByTimeAsync(0);
+    await open(vi.fn());
+    expect(fetchHealth).toHaveBeenCalledTimes(1);
+
+    attempt.cancel();
+    sessionStorage.clear();
+    await expect(open(vi.fn())).resolves.toMatchObject({ route: { slug: 'dev', gateway: 'cloud' } });
+    expect(fetchHealth).toHaveBeenCalledTimes(2);
+    expect(replaceDocument).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(quietKey)).toBeNull();
+  });
+});
+
+it('preserves the notifications landing after a successful workspace preflight', async () => {
+  const fetchHealth = vi.fn(async () => new Response('ok'));
+  vi.stubGlobal('fetch', fetchHealth);
+  attempt = createWorkspaceOpening(vi.fn());
+
+  await openRemoteInPlace('dev@cloud', attempt, 'notifications');
+
+  expect(fetchHealth).toHaveBeenCalledExactlyOnceWith('/dev@cloud/api/v1/health', expect.anything());
+  expect(sessionStorage.getItem(quietKey)).toBe('1');
+  expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev@cloud/?preflight=1#notifications');
 });
 
 describe('openRemoteInPlace timing', () => {
@@ -101,6 +186,7 @@ describe('openRemoteInPlace timing', () => {
     attempt.cancel();
     await pending;
     expect(replaceDocument).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(quietKey)).toBeNull();
   });
 
   it('surfaces errors immediately without waiting for the minimum visible floor', async () => {
@@ -116,6 +202,7 @@ describe('openRemoteInPlace timing', () => {
     finish(new Response('unavailable', { status: 503 }));
     await expect(pending).rejects.toThrow();
     expect(replaceDocument).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(quietKey)).toBeNull();
   });
 
   it('completes and aborts preflights when AbortSignal.any is unavailable', async () => {
@@ -138,11 +225,13 @@ describe('openRemoteInPlace timing', () => {
       await first;
       expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev@cloud/?preflight=1');
 
+      sessionStorage.clear();
       const second = open(vi.fn());
       expect(signals).toHaveLength(2);
       attempt.cancel();
       expect(signals[1].aborted).toBe(true);
       await second;
+      expect(sessionStorage.getItem(quietKey)).toBeNull();
     } finally {
       if (originalAny) Object.defineProperty(AbortSignal, 'any', originalAny);
     }

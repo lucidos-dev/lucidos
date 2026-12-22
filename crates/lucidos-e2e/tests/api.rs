@@ -7,6 +7,9 @@ mod mailbox_test;
 #[path = "api_support/health_test.rs"]
 mod health_test;
 
+#[path = "api_support/stray_signal_test.rs"]
+mod stray_signal_test;
+
 #[path = "api_support/ws_echo_test.rs"]
 mod ws_echo_test;
 
@@ -18,6 +21,9 @@ mod terminal_test;
 
 #[path = "api_support/engine_build_log_test.rs"]
 mod engine_build_log_test;
+
+#[path = "api_support/build_watch_test.rs"]
+mod build_watch_test;
 
 #[path = "api_support/diagnostic_log_test.rs"]
 mod diagnostic_log_test;

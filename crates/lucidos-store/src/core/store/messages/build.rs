@@ -205,16 +205,19 @@ fn format_child_report_block(
 ) -> String {
     use crate::engine::thread_events::ChildCompletionStatus;
 
-    let child_thread_id = event
-        .payload
-        .get("child_thread_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("?");
     let title = event
         .payload
         .get("child_thread_title")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    if event.payload.get("never_started").and_then(|v| v.as_bool()) == Some(true) {
+        return format!("{heading}\nSub-thread: {title}\nStatus: Canceled before start{note}");
+    }
+    let child_thread_id = event
+        .payload
+        .get("child_thread_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("?");
     // INVARIANT: Exhaustive match against the typed enum so a new ChildCompletionStatus
     // variant becomes a compile error here, not a silent fall-through to
     // bare "completed".
@@ -315,10 +318,11 @@ fn integrated_branch_section(event: &EventRow) -> String {
         return String::new();
     };
     format!(
-        "\nIntegrated branch: {} at {}. This child is integrated into your branch, so it \
-         proposes nothing. Merge it now with `git merge {}`, then run `/harden` once over the \
-         merged work.",
-        branch.branch_name, branch.head_sha, branch.branch_name
+        "\nIntegrated branch: {} at {}. Merge the reported commit with `git merge {}`, not \
+         the moving branch ref. If you land the work, review and harden the combined diff \
+         after all intended slices are integrated. Otherwise, run your targeted checks and \
+         hand your combined commit up instead.",
+        branch.branch_name, branch.head_sha, branch.head_sha
     )
 }
 

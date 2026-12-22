@@ -34,6 +34,7 @@ CEILINGS = Path("crates/crate-size-ceilings.tsv")
 GRAPH_BASELINE = Path("crates/crate-graph-baseline.tsv")
 ROOT_CRATE = "lucidos-engine-bin"
 FRONT_DOOR = {"lucidos-gateway", "lucidos-cli"}
+WIRE_LEAF_CRATES = {"lucidos-wire"}
 # Narrow guard (ADR 0845): engine-tier production code outside coding_agent.rs
 # and agent_registry.rs may hold CodingAgent values, but must not branch on
 # concrete CodingAgent variants for behaviour.
@@ -491,7 +492,18 @@ def graph_errors(snapshot, packages, root):
                 and bool(allowed_foundation)
                 and existing_dependents.issubset(allowed_foundation)
             )
-            if not is_foundation_split:
+            is_wire_leaf = (
+                name in WIRE_LEAF_CRATES
+                and tier_entry == (-3, "")
+                and not any(workspace_dependencies(packages[name], packages))
+                and all(
+                    dep == ROOT_CRATE
+                    or dep in FRONT_DOOR
+                    or tiers.get(dep) == (7, "leaf")
+                    for dep in existing_dependents
+                )
+            )
+            if not is_foundation_split and not is_wire_leaf:
                 yield (f"{name}: new crate exceeds {NEW_CRATE_RADIUS_CAP} dependent lines "
                        f"({crate['blast_radius']})")
 

@@ -178,11 +178,11 @@ Record or read the hardening marker (see *Hardening* in the glossary): the HEAD 
 
 ```bash
 lucidos hardened mark              # /harden Phase 5: record HEAD as hardened, full tier
-lucidos hardened mark --tier fast  # an integrated sub-thread's /harden Phase 5
+lucidos hardened mark --tier fast  # legacy integrated hardening only
 lucidos hardened query             # FRESH (HEAD matches), STALE (commits since), MISSING, or NOT_NEEDED
 lucidos hardened sha               # the recorded SHA, fresh or stale; exit 1 with no marker
 lucidos hardened tier              # the recorded tier, fast or full; exit 1 with no marker
-lucidos hardened expected-tier     # the tier /harden runs here: fast or full
+lucidos hardened expected-tier     # marker tier expected here: fast or full
 lucidos hardened base              # diff base ref: fork_sha when branched from a parent branch, else main
 lucidos hardened reviewed-heads    # certified child ranges (<fork_sha>..<head_sha>) and bare heads, one per line
 ```
@@ -200,6 +200,12 @@ Still waiting on: the release build to finish. Ending your turn leaves this thre
 A wait still live means the session is not finished: say so, or stand it down with `lucidos event-waits cancel`. From your own shell, `mark` stops nothing.
 
 `query` prints `FRESH`, `STALE`, `MISSING` or `NOT_NEEDED`, which `/harden` Phase 0 and the `pre-push.sh` hook compare literally. `sha` feeds `/harden`'s merge-only check: is every commit since that SHA a merge of main? Apply consumes the marker, so a freshly applied branch reads `MISSING`. `/harden` drives these, so you rarely call them by hand.
+
+### `lucidos integration mode` / `check-start` / `ready --attempt-id <ID> --head-sha <SHA>`
+
+An integrated sub-thread starts an attempt before running its targeted checks. `check-start` prints the attempt ID. After all checks pass on the same clean commit, `ready` records that exact SHA for the parent. The thread needs a satisfying plan marker and an owed hand-up on its tracked branch. A newer attempt or a new instruction invalidates the older pass, even on the same SHA.
+
+`mode` selects the repository flow for the current branch: `hand-up`, `standalone`, or `legacy` when the installed engine does not support integration checks. The check commands only act on the authenticated calling thread. They never record a hardening marker or authorize Apply.
 
 ### `lucidos planned start [--kind design|implementation]`
 

@@ -7,6 +7,7 @@ import {
   migrateUnprefixedKeys,
   installWorkspaceStorage,
   markSplashQuiet,
+  clearSplashQuiet,
   rawStorageKey,
   scopedKeys,
   storageUsage,
@@ -310,17 +311,37 @@ describe('one-time migration (seed appearance, never adopt, fresh device id)', (
 });
 
 describe('installWorkspaceStorage with a peer-served client', () => {
-  it('writes the quiet handoff to the local destination and keeps refreshes in the peer', () => {
+  it('writes and clears the destination handoff without using the source peer scope', () => {
+    const localQuiet = 'ws:beta:lucidos-splash-quiet';
+    const remoteQuiet = 'ws:beta@other:lucidos-splash-quiet';
+    const peerQuiet = `peer:other:${remoteQuiet}`;
+    const currentQuiet = 'peer:cloud:ws:dev@cloud:lucidos-splash-quiet';
     const storage = makeStorage();
+    const readRaw = storage.getItem.bind(storage);
     installWorkspaceStorage(storage, 'dev@cloud', 'cloud');
     vi.stubGlobal('sessionStorage', storage);
+    vi.useFakeTimers();
     try {
-      markSplashQuiet('beta');
       markSplashQuiet();
-      expect(rawKeys(storage)).toContain('ws:beta:lucidos-splash-quiet');
-      expect(rawKeys(storage)).toContain('peer:cloud:ws:dev@cloud:lucidos-splash-quiet');
-      expect(rawKeys(storage)).not.toContain('peer:cloud:ws:beta:lucidos-splash-quiet');
+      markSplashQuiet('beta');
+      markSplashQuiet('beta@other');
+      expect(readRaw(localQuiet)).toBe('1');
+      expect(readRaw(`peer:cloud:${localQuiet}`)).toBeNull();
+      expect(readRaw(`${localQuiet}-at`)).toBeNull();
+      expect(readRaw(remoteQuiet)).toBe('1');
+      expect(readRaw(peerQuiet)).toBe('1');
+      expect(readRaw(`${remoteQuiet}-at`)).toBe(String(Date.now()));
+
+      clearSplashQuiet('beta@other');
+      expect(readRaw(remoteQuiet)).toBeNull();
+      expect(readRaw(peerQuiet)).toBeNull();
+      expect(readRaw(`${remoteQuiet}-at`)).toBeNull();
+      expect(readRaw(localQuiet)).toBe('1');
+      clearSplashQuiet('beta');
+      expect(readRaw(localQuiet)).toBeNull();
+      expect(readRaw(currentQuiet)).toBe('1');
     } finally {
+      vi.useRealTimers();
       vi.unstubAllGlobals();
     }
   });

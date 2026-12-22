@@ -39,7 +39,8 @@ set the fallback for a brand-new thread's first message.
 
 With no stored model, automatic selection checks the configured routes and known account availability.
 When Vertex is the only configured backend, it tries Gemini 4 Neon and then Carbon first.
-Otherwise it tries Opus 5.5, GPT-6.2 Sol, Sonnet, GPT-6 Luna, Neon and Carbon in that order.
+Otherwise it tries Opus 5.6, Opus 5.5, GPT-6.2 Sol, Sonnet 5.6, Sonnet 5.5, GPT-6 Luna, Neon and Carbon in that order.
+Copilot alone keeps 5.5. With a metered Claude route, automatic picks can use that route for 5.6 instead.
 Both orders end with Flash and a stable registry fallback.
 Gemini 4 Neon defaults to high and also offers xhigh.
 
@@ -114,9 +115,9 @@ decision and the compactor.
   neither, the chat model. Most tasks default to `claude-haiku-5-5`, the
   command judge to `gemini-4-hydrogen`. The compactor has its own list
   (see `model_summary_compaction`).
-- **Six tasks try a measured model before their default.** Fact extraction
+- **Six tasks try other models before their default.** Fact extraction
   tries `gpt-6-luna` first. The conversation summary tries the compactor's
-  three first. The read decision, the prose handoff check and the voice answer
+  list first. The read decision, the prose handoff check and the voice answer
   check try `gemini-4-hydrogen`, then `gpt-6-luna`.
   The wake decision tries `gemini-4-hydrogen` and `gpt-6.2-sol`, then its
   default `gpt-6-luna`. Each task has its own key, and none follows another.

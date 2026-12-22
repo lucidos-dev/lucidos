@@ -968,8 +968,8 @@ impl EventBus {
                 Vec::new()
             }
 
-            ThreadEvent::ParentWakeRequested | ThreadEvent::ParentWakeNotRequested => {
-                let requested = matches!(event, ThreadEvent::ParentWakeRequested);
+            ThreadEvent::ParentWakeRequested { .. } | ThreadEvent::ParentWakeNotRequested => {
+                let requested = matches!(event, ThreadEvent::ParentWakeRequested { .. });
                 sqlx::query(
                     "UPDATE thread_summaries SET parent_wake_requested = $2 WHERE thread_id = $1",
                 )
@@ -2114,6 +2114,7 @@ impl EventBus {
             }
             ThreadEvent::CredentialRequested { .. }
             | ThreadEvent::BatchItemRan { .. }
+            | ThreadEvent::CommandJudgeRechecked { .. }
             | ThreadEvent::PermissionRequestPrepared { .. }
             | ThreadEvent::QuestionCardPrepared { .. }
             | ThreadEvent::PluginInstallRequested { .. }
@@ -2213,6 +2214,8 @@ impl EventBus {
             | ThreadEvent::TriggerRunInterrupted { .. }
             | ThreadEvent::ScriptTriggerRetryFinished { .. }
             | ThreadEvent::HookStartParked { .. }
+            | ThreadEvent::IntegrationCheckStarted { .. }
+            | ThreadEvent::IntegrationReadyRecorded { .. }
             | ThreadEvent::CodingAgentBillingObserved { .. } => Vec::new(),
         };
 

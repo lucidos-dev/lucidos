@@ -164,6 +164,8 @@ fn adaptive_claude_models_declare_adaptive_thinking_compat_and_thinking_levels()
     }
 
     for id in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-fable-5-2",
@@ -176,7 +178,13 @@ fn adaptive_claude_models_declare_adaptive_thinking_compat_and_thinking_levels()
         assert_eq!(model["thinkingLevelMap"]["xhigh"], "xhigh", "{id}");
     }
 
-    for always_on in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+    for always_on in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-2",
+    ] {
         let model = find(anthropic_models, always_on);
         assert!(
             model["thinkingLevelMap"]["off"].is_null(),

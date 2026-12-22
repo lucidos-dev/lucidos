@@ -111,7 +111,8 @@ paths:
   - "scripts/lib/storage_root*.sh"
   - "scripts/lib/loopback_curl*.sh"
   - "scripts/lib/flock*.sh"
-  - "scripts/lib/build_watch_exec.pl"
+  - "scripts/lib/build_watch_*"
+  - "scripts/build-watch-*.sh"
   - "scripts/lib/e2e*.sh"
   - "scripts/lib/engine_manifest*.sh"
   - "scripts/lib/touched_specs*.sh"
@@ -240,7 +241,8 @@ Cargo variants overwrite that path. `build_or_find_engine` publishes engine, gat
 - **Exception: frontend-only Apply advances it in-process** (`crates/lucidos-engine-boot/src/engine/frontend_refresh.rs`), gated on `frontend_advance_is_safe`.
 - **Peers catch up on their own**, guarded by `engine_source_matches_head`, which reuses Apply's `files_require_restart`.
 - **`dist/` publishes atomically**, so a failed build keeps the last good one and cannot 404 the app.
-- **Shared build-watch: one per checkout**, under three locks in `crates/lucidos-app/.build-watch/` (ADR 0438). A running watch is reused, so stop it to pick up an edit to `dev-build-watch.mjs`. Teardown is one non-blocking try on `consumers.lock`.
+- **Shared build-watch: one per checkout**, under three locks in `crates/lucidos-app/.build-watch/` (ADR 0438). A running watch is reused, so stop it to pick up an edit to `dev-build-watch.mjs`.
+- **Start and stop the build-watch only with `scripts/build-watch-start.sh` and `scripts/build-watch-stop.sh`**, never a raw signal: the watcher ignores SIGTERM.
 - **`ensure_npm_deps` never installs under a live build-watch.** In engine-only modes it warns and returns 0. Use `npm ci` only: [Lockfile determinism](build-release.md#lockfile-determinism).
 - **`.build-watch/status.json` records the last build, and `watch.lock` says whether anything still builds.**
 - **The service worker caches `/assets/*` first and the shell network-first** (`networkFirstShell`); cache-first once blacked out the PWA.

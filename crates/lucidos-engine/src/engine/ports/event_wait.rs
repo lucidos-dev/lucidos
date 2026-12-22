@@ -2694,6 +2694,15 @@ impl LucidosEngine {
     }
 
     pub fn resubmit_orphans_of_failed_turn(&self, thread_id: Uuid, orphans: Vec<InjectedPrompt>) {
+        self.resubmit_orphans_after_unforwarded_withdraws(thread_id, orphans, Default::default());
+    }
+
+    pub fn resubmit_orphans_after_unforwarded_withdraws(
+        &self,
+        thread_id: Uuid,
+        orphans: Vec<InjectedPrompt>,
+        unforwarded_withdraws: std::sync::Arc<crate::engine::types::UnforwardedWithdraws>,
+    ) {
         if orphans.is_empty() {
             return;
         }
@@ -2706,6 +2715,10 @@ impl LucidosEngine {
             return;
         };
         tokio::spawn(async move {
+            let orphans = unforwarded_withdraws.filter_orphans(orphans).await;
+            if orphans.is_empty() {
+                return;
+            }
             engine
                 .agent_host()
                 .process_orphan_chain(&engine, thread_id, orphans)

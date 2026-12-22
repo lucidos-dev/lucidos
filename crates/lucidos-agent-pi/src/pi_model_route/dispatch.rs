@@ -23,7 +23,7 @@ use crate::llm::{
     OPENAI_API_KEY_ENV, OPENAI_DEFAULT_BASE_URL, OPENCODE_FREE_BASE_URL, OPENROUTER_API_KEY_ENV,
     OPENROUTER_BASE_URL, XAI_BASE_URL,
 };
-use crate::models::model_allowed;
+use crate::models::{allowed_row, matches_model};
 use crate::pi_session_keys::PiWireFamily;
 
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -44,6 +44,7 @@ pub(super) fn prepare_call(
     expected_family: PiWireFamily,
     raw_body: Bytes,
     pinned_model: Option<&str>,
+    approved: Option<ProviderKind>,
 ) -> Result<PreparedCall, Refusal> {
     let mut json: Value = serde_json::from_slice(&raw_body)
         .map_err(|_| refusal(StatusCode::BAD_REQUEST, "Request body must be valid JSON"))?;
@@ -55,15 +56,15 @@ pub(super) fn prepare_call(
         .ok_or_else(|| refusal(StatusCode::BAD_REQUEST, "Request body must name a model"))?
         .to_string();
 
-    if !model_allowed(registry, &model, pinned_model) {
-        return Err(refusal(
+    let row = allowed_row(registry, &model, pinned_model).ok_or_else(|| {
+        refusal(
             StatusCode::FORBIDDEN,
             format!("Pi does not offer model '{model}'"),
-        ));
-    }
+        )
+    })?;
 
     let primary_route =
-        model_registry::resolve_route(registry, &model, None, |p| configured.contains(&p))
+        model_registry::resolve_registered_route(&row, approved, |p| configured.contains(&p))
             .map_err(|error| {
                 let message = match error {
                     Unconfigured::Provider(provider) => format!(
@@ -81,14 +82,14 @@ pub(super) fn prepare_call(
         == expected_family
     {
         primary_route
-    } else if let Some(matching) = model_registry::routing_for(registry, &model).and_then(|entry| {
-        entry.routes.into_iter().find(|candidate| {
-            configured.contains(&candidate.provider)
-                && PiWireFamily::for_provider_model(candidate.provider, &candidate.wire_id)
-                    == expected_family
-        })
+    } else if let Some(matching) = row.routes.iter().find(|candidate| {
+        approved.is_none()
+            && row.preferred.is_none()
+            && configured.contains(&candidate.provider)
+            && PiWireFamily::for_provider_model(candidate.provider, &candidate.wire_id)
+                == expected_family
     }) {
-        matching
+        matching.clone()
     } else {
         let actual_family =
             PiWireFamily::for_provider_model(primary_route.provider, &primary_route.wire_id);
@@ -103,6 +104,12 @@ pub(super) fn prepare_call(
         ));
     };
 
+    if !matches_model(&row, &model, route.provider, &route.wire_id) {
+        return Err(refusal(
+            StatusCode::FORBIDDEN,
+            format!("The workspace route for '{model}' targets a different model"),
+        ));
+    }
     let (copilot_is_agent_turn, copilot_has_images) = copilot_body_signals(&json, expected_family);
 
     let body = if route.wire_id != model {
@@ -512,6 +519,7 @@ async fn dispatch_call(
         family,
         raw_body,
         admitted.pinned_model(),
+        admitted.approved_route_provider(),
     )?;
     let anthropic_auth_resolved = if prepared.route.provider == ProviderKind::Anthropic {
         Some(anthropic_auth(&state.pool).await?)

@@ -10,7 +10,7 @@ import { IframeTabExit } from '../shared/IframeTabExit';
 import { pushScaleWheelArmedToFrame } from '../shared/scaleWheelListener';
 import { APP_FRAME_READY_EVENT } from '../../store/actions/app-ready-bridge';
 import type { AppReveal } from '../../store/types';
-import { appFrameLoading, appFrameRevealed, revealFuseMs } from './appFrameReveal';
+import { appFrameLoading, appFrameReadyToPaint, appFrameRevealed, revealFuseMs } from './appFrameReveal';
 import { frameLoaded, frameUnmounted, trackFrameLoad } from './appFrameSharedLoads';
 import { announceFrameGone } from '../../store/actions/frame-swipe-bridge';
 import { startFrameLoadProbe, type FrameLabel, type FrameLoadProbe } from './appFrameLoadProbe';
@@ -29,11 +29,12 @@ export interface AppFrameProps {
   reveal: AppReveal;
   label: FrameLabel;
   onRevealed?: () => void;
+  onPaintReady?: (frame: HTMLIFrameElement) => void;
   onLoad?: (frame: HTMLIFrameElement) => void;
   onUnmount?: () => void;
 }
 
-export function AppFrame({ src, reveal, label, onRevealed, onLoad, onUnmount }: AppFrameProps) {
+export function AppFrame({ src, reveal, label, onRevealed, onPaintReady, onLoad, onUnmount }: AppFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const probeRef = useRef<FrameLoadProbe | null>(null);
   const [frameSrc, setFrameSrc] = useState(src);
@@ -45,12 +46,14 @@ export function AppFrame({ src, reveal, label, onRevealed, onLoad, onUnmount }: 
   const [fused, setFused] = useState(false);
   const [reload] = useState(() => () => {
     setFrameSrc(lastSrcRef.current);
+    setLoaded(false);
     setReady(false);
     setFused(false);
     setGeneration((g) => g + 1);
   });
   const signals = { loaded, ready, fused };
   const revealed = appFrameRevealed(reveal, signals);
+  const paintReady = appFrameReadyToPaint(reveal, signals);
   const coverMounted = useLingeringFlag(!revealed, scaledDurationMs(COVER_FADE_MS) + COVER_FADE_SLACK_MS);
   const barShown = useDelayedFlag(appFrameLoading(reveal, signals));
   const barMounted = useLingeringFlag(barShown, scaledDurationMs(COVER_FADE_MS) + COVER_FADE_SLACK_MS);
@@ -88,6 +91,10 @@ export function AppFrame({ src, reveal, label, onRevealed, onLoad, onUnmount }: 
     const frameWindow = iframeRef.current?.contentWindow ?? null;
     return () => announceFrameGone(frameWindow);
   }, [generation]);
+
+  useLayoutEffect(() => {
+    if (paintReady && iframeRef.current) onPaintReady?.(iframeRef.current);
+  }, [paintReady, generation]);
 
   useEffect(() => {
     if (revealed) {

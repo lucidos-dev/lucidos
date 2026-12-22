@@ -6,7 +6,7 @@ use axum::{
 
 use crate::api::AppState;
 use crate::engine::ports::chat::{record_wake_decision, WakeDecision};
-use crate::engine::thread_events::WakeMode;
+use crate::engine::thread_events::{ActorMode, EventMeta, MessageOrigin, ThreadEvent, WakeMode};
 use crate::llm::tools::WAKE_ARG;
 
 use super::actions::refuse_an_agent_from_another_thread;
@@ -19,6 +19,8 @@ pub(super) const WAKE_DECISION_IS_THE_CALLERS: &str = "A thread can only decide 
 #[derive(serde::Deserialize)]
 pub(in crate::api) struct WakeDecisionBody {
     wake: bool,
+    #[serde(default)]
+    decision: bool,
 }
 
 pub(in crate::api) async fn record_thread_wake_decision(
@@ -41,6 +43,15 @@ pub(in crate::api) async fn record_thread_wake_decision(
     let actor = crate::api::actor::require_user_actor(&headers, &state.pool, None)
         .await
         .map_err(|e| (e.status, e.message))?;
+    if body.decision {
+        if !body.wake {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "A decision report needs `wake: true`.".into(),
+            ));
+        }
+        return record_decision_report(&state, thread_uuid, actor).await;
+    }
     let row: Option<(Option<uuid::Uuid>, Option<String>)> = sqlx::query_as(
         "SELECT parent_thread_id, wake_mode FROM thread_summaries WHERE thread_id = $1",
     )
@@ -83,5 +94,56 @@ pub(in crate::api) async fn record_thread_wake_decision(
             WakeDecision::NotRequested => "file",
         },
         "message": decision.ack(),
+    })))
+}
+
+async fn record_decision_report(
+    state: &AppState,
+    thread_id: uuid::Uuid,
+    actor: MessageOrigin,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !matches!(actor, MessageOrigin::Api { mode: ActorMode::Agent, source_thread_id: Some(id), .. } if id == thread_id)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only an authenticated integrated sub-thread can report its own decision.".into(),
+        ));
+    }
+    const REFUSAL: &str = "A decision report needs an active integrated sub-thread owing a report in `wake` or `wake-when-all-done` mode.";
+    let recorded = state.engine.event_bus.emit_with_meta_and_mutation(
+        thread_id,
+        ThreadEvent::ParentWakeRequested { decision: true },
+        EventMeta::with_actor(Some(actor)),
+        move |tx| Box::pin(async move {
+            let allowed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM thread_summaries WHERE thread_id = $1 \
+                   AND is_coding_agent AND coding_agent_integrated AND parent_callback_pending \
+                   AND parent_thread_id IS NOT NULL AND successor_thread_id IS NULL \
+                   AND NOT is_stopped_child AND wake_mode IN ($2, $3) AND status = ANY($4))"
+            )
+            .bind(thread_id)
+            .bind(WakeMode::Wake.as_str())
+            .bind(WakeMode::WakeWhenAllDone.as_str())
+            .bind(crate::core::store::active_thread_statuses())
+            .fetch_one(tx)
+            .await?;
+            if !allowed {
+                return Err(sqlx::Error::InvalidArgument(REFUSAL.into()));
+            }
+            Ok(())
+        }),
+    ).await.map_err(|error| {
+        if matches!(error.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::InvalidArgument(message)) if message == REFUSAL) {
+            (StatusCode::CONFLICT, REFUSAL.into())
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        }
+    })?;
+    if !recorded {
+        return Err((StatusCode::CONFLICT, REFUSAL.into()));
+    }
+    Ok(Json(serde_json::json!({
+        "status": "decision",
+        "message": "Recorded a decision report for this turn. End with the choice and options. The report does not hand up a commit. An event wait still takes precedence.",
     })))
 }

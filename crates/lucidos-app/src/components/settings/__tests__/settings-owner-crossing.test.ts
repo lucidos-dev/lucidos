@@ -13,8 +13,8 @@ const VIEW = readFileSync(resolve(SETTINGS_DIR, 'SettingsView.tsx'), 'utf8');
 
 type Owner = 'gateway' | 'workspace';
 
-// INVARIANT: shrink-only. Devices still merges the workspace `devices` table until
-// phase 5 of the gateway and workspace settings split moves identity to the gateway.
+// INVARIANT: The serving pill reads the engine's device directory with workspace push state.
+// The other pills only read their own gateway.
 const CROSSING_UNTIL_LATER_PHASE: ReadonlySet<SettingsNavKey> = new Set(['devices']);
 
 const ENGINE_ONLY_CLIENT = /\$\{API\}/;

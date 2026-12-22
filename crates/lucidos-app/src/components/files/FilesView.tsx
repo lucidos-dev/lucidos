@@ -1,7 +1,7 @@
 import type { VNode } from 'preact';
 import { useEffect, useRef } from 'preact/hooks';
 import { artifacts, repositories, repoSource, repoFiles, repoDiff, repoViewMode, revealedFolder, visibleWorkspaceName } from '../../store/store';
-import { loadArtifacts, uploadFiles } from '../../store/actions/artifacts';
+import { ensureArtifactsLoaded, loadArtifacts, uploadFiles } from '../../store/actions/artifacts';
 import { loadRepositories } from '../../store/actions/chat';
 import { refreshRepositories } from '../../store/actions/repositoriesLoader';
 import { refreshRepoView, switchRepoSource } from '../../store/actions/repositories';
@@ -144,6 +144,7 @@ function ImportDropzone() {
 }
 
 function WorkspaceFilesView() {
+  useEffect(ensureArtifactsLoaded, []);
   const loadable = artifacts.value;
   const showLoading = useDelayedLoading(loadable);
 

@@ -20,7 +20,8 @@ scan web-share "navigator\.share" $inc apps
 scan url-mutation "history\.(replaceState|pushState)|location\.(href|assign|replace)[[:space:]]*=|location\.(assign|replace)\(|window\.location[[:space:]]*=" $inc apps
 scan theme-rename "data-theme([^-]|\$)|data-look-|look-effects|lucidos-look|/looks?[/?'\"\`]|preferences\.(set|get)\(['\"](look|theme)['\"]" $inc --include=*.css apps
 scan dashboard-rename "data-widget-place[^=]*=[[:space:]]*['\"]?home[]'\"]|(place\(\)|widgetPlace)[[:space:]]*[!=]==?[[:space:]]*['\"\`]home['\"\`]|['\"\`]home-board['\"\`]" $inc --include=*.css apps
-scan hand-rolled-ui "(^|[^.[:alnum:]_])(alert|confirm|prompt)\(|window\.(alert|confirm|prompt)\(|function[[:space:]]+(toast|showToast|snackbar)[[:space:]]*\(|class=[\"'][^\"']*(toast|snackbar)|^[[:space:]]*\.(toast|snackbar)[[:space:]{.,:]|<select[[:space:]>]|[[:space:]]title=[\"']|role=[\"']switch|(toggle|switch)[[:alnum:]_-]*(thumb|knob)|^[[:space:]]*\.[[:alnum:]_-]*(spinner|loader|badge|chip|pill|tabs?)[[:space:]{.,:]|role=[\"']tab[\"']|^[[:space:]]*(input|textarea)[[:space:]{.,:[]" $inc --include=*.css --exclude-dir=tests apps
+scan hand-rolled-ui "(^|[^.[:alnum:]_])(alert|confirm|prompt)\(|window\.(alert|confirm|prompt)\(|function[[:space:]]+(toast|showToast|snackbar)[[:space:]]*\(|class=[\"'][^\"']*(toast|snackbar)|^[[:space:]]*\.(toast|snackbar)[[:space:]{.,:]|<select[[:space:]>]|<details[[:space:]>]|aria-expanded|data-lucidos-disclosure|[[:space:]]title=[\"']|role=[\"']switch|(toggle|switch)[[:alnum:]_-]*(thumb|knob)|^[[:space:]]*\.[[:alnum:]_-]*(spinner|loader|badge|chip|pill|tabs?)[[:space:]{.,:]|role=[\"']tab[\"']|^[[:space:]]*(input|textarea)[[:space:]{.,:[]" $inc --include=*.css --exclude-dir=tests apps
+scan search-field "<input[^>]*type[[:space:]]*=[[:space:]]*['\"]search['\"]|\\.search-field(-input|-clear)?[[:space:]{.,:]" $inc --include=*.css --exclude-dir=tests apps
 scan attr-escape "=[[:space:]]*[\"'](\\\$\{|[\"'][[:space:]]*\+)[^}]*escapeHtml\(" $inc apps
 scan ready-signal "\"reveal\"[[:space:]]*:|lucidos\.ui\.ready\(" --include=manifest.json $inc apps
 scan app-icon "\"icon\"[[:space:]]*:" --include=manifest.json apps
@@ -85,6 +86,7 @@ Per `system-knowhow/js-sdk.md`:
   `lucidos.modelRequest` before sending through `lucidos.proxy`.
   Check that apps await readiness, surface load failures and destroy removed fields.
 - `index.html` matches the current boilerplate (script order, which pieces are required vs optional).
+- For a page that loads `sdk-iframe.css`, inspect shared controls and its local styles together. Check for bare buttons or single-choice selects, and for control chrome or sizing set in CSS or inline styles. Include app-specific classes applied to the control itself. Leave placement rules, wrappers, and standalone pages alone.
 - Every `lucidos.*` call used in app code appears in the SDK reference. Calls not listed are either deprecated or invented.
 - For thread roles, recommend `lucidos.threads.users` and its `user` result.
   The older alias still works; mark it **stale**, per `system-knowhow/js-sdk.md`

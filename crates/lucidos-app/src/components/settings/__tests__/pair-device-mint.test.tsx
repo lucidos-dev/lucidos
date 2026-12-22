@@ -11,7 +11,7 @@ let host: HTMLDivElement;
 const origin = 'https://gateway.example.test';
 const pairUrl = `${origin}/pair?code=12345678`;
 const svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>';
-const reply = { code: '12345678', expires_in_secs: 300, pair_url: pairUrl, qr_svg: svg };
+const reply = { code: '12345678', expires_in_secs: 300, pair_url: pairUrl, qr_svg: svg, unsigned: false };
 
 beforeEach(() => {
   vi.useFakeTimers();

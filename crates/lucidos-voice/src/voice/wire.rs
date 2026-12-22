@@ -104,6 +104,9 @@ mod tests {
     fn the_client_can_cut_report_quiet_start_and_hang_up() {
         let barge: ClientControl = serde_json::from_str(r#"{"type":"barge_in"}"#).unwrap();
         assert_eq!(barge, ClientControl::BargeIn { reply: None });
+        let window: ClientControl =
+            serde_json::from_str(r#"{"type":"capture_window","active":true}"#).unwrap();
+        assert_eq!(window, ClientControl::CaptureWindow { active: true });
         let started: ClientControl =
             serde_json::from_str(r#"{"type":"caller_started_speaking"}"#).unwrap();
         assert_eq!(

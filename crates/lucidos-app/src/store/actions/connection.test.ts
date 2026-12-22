@@ -4,6 +4,19 @@ import type { CredentialRequest, EmailConfirmRequest } from '../types';
 import { makeThreadState } from './threads-test-helpers';
 import { ApiError } from '../../api/client';
 import { gapRefreshedVersion } from '../eventGap';
+import { effect } from '@preact/signals';
+import { joinSliceLoadsDuring, startSliceLoad } from '../bootstrapSliceLoads';
+import type { BootstrapRequestOptions } from '../bootstrapRequester';
+
+vi.mock('../bootstrap', () => ({
+  requestBootstrap: vi.fn((options?: BootstrapRequestOptions) => {
+    const snapshot = Promise.resolve();
+    if (options?.gapRepair) joinSliceLoadsDuring(snapshot, options.gapRepair);
+    return snapshot;
+  }),
+  reportBootstrapError: vi.fn(),
+  holdGlobalFrame: (apply: () => void) => apply(),
+}));
 
 vi.mock('../../api/client', async (importActual) => ({
   ...(await importActual<typeof import('../../api/client')>()),
@@ -30,9 +43,9 @@ vi.mock('./thread-loading', () => ({
   markLoadedThreadsStale: vi.fn(),
 }));
 vi.mock('./chat-changes', () => ({
-  refreshChangesState: vi.fn(),
   clearRestartInFlight: vi.fn(),
-  RESTART_LS_KEY: 'restart-required',
+  RESTART_LS_KEY: 'lucidos-restart-required',
+  RESTART_FAILURE_TOAST_KEY: 'restart-required',
 }));
 vi.mock('./notifications', () => ({
   loadUnreadNotifications: vi.fn(),
@@ -48,6 +61,8 @@ vi.mock('./whatsNew', () => ({
 }));
 
 const { handleResume, handleRestartTimeout, checkConnection } = await import('./connection');
+const { requestBootstrap, reportBootstrapError } = await import('../bootstrap');
+const { loadAllThreads } = await import('./thread-loading');
 const { checkHealth } = await import('../../api/client');
 const { flushUndeliveredComposeDrafts } = await import('./compose');
 const { reviveThreadEvents } = await import('./thread-stream');
@@ -130,11 +145,43 @@ describe('handleResume preserves credential request form', () => {
   });
 });
 
-describe('handleResume reloads preferences', () => {
-  it('calls loadPreferences on every resume', async () => {
+describe('handleResume refreshes shell state', () => {
+  beforeEach(() => { threadsLoaded.value = true; });
+
+  it('joins gap invalidations to one snapshot without narrow preferences, release or facet reads', async () => {
+    vi.clearAllMocks();
+    const version = gapRefreshedVersion();
+    const narrowRead = vi.fn();
+    let seen = version.peek();
+    const dispose = effect(() => {
+      const current = version.value;
+      if (current === seen) return;
+      seen = current;
+      if (!startSliceLoad('plugin_catalog')) narrowRead();
+    });
+    try {
+      await handleResume();
+
+      expect(requestBootstrap).toHaveBeenCalledExactlyOnceWith({ gapRepair: expect.any(Function) });
+      expect(version.value).toBe(1);
+      expect(narrowRead).not.toHaveBeenCalled();
+      expect(loadPreferences).not.toHaveBeenCalled();
+      expect(loadReleaseNotices).not.toHaveBeenCalled();
+      expect(loadAllThreads).toHaveBeenCalledExactlyOnceWith({ skipFilterFacets: true });
+    } finally {
+      dispose();
+    }
+  });
+
+  it('reports a rejected snapshot without skipping thread refresh', async () => {
+    vi.clearAllMocks();
+    const error = new Error('bootstrap rejected');
+    vi.mocked(requestBootstrap).mockRejectedValueOnce(error);
+
     await handleResume();
 
-    expect(loadPreferences).toHaveBeenCalled();
+    expect(reportBootstrapError).toHaveBeenCalledExactlyOnceWith(error);
+    expect(loadAllThreads).toHaveBeenCalledExactlyOnceWith({ skipFilterFacets: true });
   });
 });
 
@@ -156,14 +203,6 @@ describe('handleResume repairs the state a gap leaves behind', () => {
     await handleResume();
 
     expect(version.value).toBe(before + 1);
-  });
-});
-
-describe('handleResume re-reads the release notices', () => {
-  it('asks the engine again, because a restart can have brought a new notice', async () => {
-    await handleResume();
-
-    expect(loadReleaseNotices).toHaveBeenCalled();
   });
 });
 
@@ -308,11 +347,23 @@ describe('handleResume resets the per-thread fetch guards', () => {
 
 describe('overlapping handleResume calls run one resume sync', () => {
   it('runs the sync once for a burst of resumes', async () => {
-    vi.mocked(loadPreferences).mockClear();
+    vi.mocked(requestBootstrap).mockClear();
 
     await Promise.all([handleResume(), handleResume(), handleResume()]);
 
-    expect(loadPreferences).toHaveBeenCalledTimes(1);
+    expect(requestBootstrap).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs the sync once when its health check discovers an engine restart', async () => {
+    await checkConnection();
+    vi.mocked(requestBootstrap).mockClear();
+    vi.mocked(checkHealth).mockResolvedValueOnce({
+      status: 'loaded', data: { workspace: 'test', started_at: '2000-01-01T00:00:00Z' },
+    } as Awaited<ReturnType<typeof checkHealth>>);
+
+    await handleResume();
+
+    expect(requestBootstrap).toHaveBeenCalledExactlyOnceWith({ gapRepair: expect.any(Function) });
   });
 });
 
@@ -360,6 +411,7 @@ describe('the poll does not raise the thread-list card on a failed load', () => 
     await checkConnection();
     for (let i = 0; i < 10; i++) await Promise.resolve();
 
+    expect(load).toHaveBeenLastCalledWith({ skipFilterFacets: true, ifIdle: true });
     expect(toasts.value.find(t => t.key === THREAD_LIST_REFRESH_TOAST_KEY)).toBeUndefined();
   });
 });

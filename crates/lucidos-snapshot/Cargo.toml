@@ -19,7 +19,9 @@ lucidos-owner-lock = { path = "../lucidos-owner-lock" }
 lucidos-pg-url = { path = "../lucidos-pg-url" }
 lucidos-secret-store = { path = "../lucidos-secret-store" }
 aes-gcm = "0.10"
-age = "0.12"
+# Seals backup archives to the workspace's backup recipient (age PQ hybrid and X25519).
+# Default features only: no plugins, no ssh keys, no armor.
+age = "0.13"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"

@@ -1,7 +1,6 @@
 import { useState } from 'preact/hooks';
 import { appFileUrl } from '../../api/client/apps';
 import { appsList } from '../../store/store';
-import type { App } from '../../store/types';
 
 export const MONOGRAM_HUES = [
   '--accent',
@@ -55,18 +54,6 @@ export function AppIcon({ appId, name, icon, src: given, class: extra }: AppIcon
       {monogramLetter(name)}
     </span>
   );
-}
-
-const warmedIcons = new Set<string>();
-
-export function warmAppIcons(apps: App[]): void {
-  for (const app of apps) {
-    if (!app.icon) continue;
-    const src = appFileUrl(app.id, app.icon);
-    if (warmedIcons.has(src)) continue;
-    warmedIcons.add(src);
-    new Image().src = src;
-  }
 }
 
 export function ListedAppIcon({ appId, name, class: extra }: Omit<AppIconProps, 'icon'>) {

@@ -1,6 +1,7 @@
 mod compactor;
 mod default;
 mod judge_model;
+mod judge_retired;
 mod not_served_report;
 mod reach;
 
@@ -11,7 +12,9 @@ use sqlx::PgPool;
 
 use crate::core::prefs::{self, Optional, Pref, Text};
 use crate::engine::thread_events::ContextPurpose;
-use crate::llm::model_registry::{default_effort, Generation, ModelRegistry, ProviderKind};
+use crate::llm::model_registry::{
+    default_effort, Generation, GenerationRule, ModelRegistry, ProviderKind,
+};
 use crate::llm::not_served::NotServedLedger;
 use crate::llm::LlmProvider;
 
@@ -23,11 +26,12 @@ pub use compactor::{
 pub use default::select as select_model;
 pub use default::ModelSource;
 pub use judge_model::unresolved_reason as judge_unresolved;
+pub use judge_model::{judge_suggestion, unresolved_judge};
+pub use judge_retired::notify_judge_retirements;
 use lucidos_events::engine::event_bus::EventEmitter;
 use not_served_report::NotServedRecorder;
 pub use reach::{seed_not_served, Reach};
 pub use {default::asks_no_model, default::recommended, default::recommended_effort};
-pub use {judge_model::guarded_turn_refusal, judge_model::unresolved_judge};
 
 pub(crate) struct AuxModelPrefs {
     pub(crate) model: &'static Pref<Text>,
@@ -58,9 +62,9 @@ impl GenerationStep {
         registry: &ModelRegistry,
         reach: &Reach,
         model: &str,
-        source: ModelSource,
+        rule: GenerationRule,
     ) -> Option<Self> {
-        let resolved = reach.resolve(registry, model, source.generation_rule());
+        let resolved = reach.resolve(registry, model, rule);
         match resolved.generation {
             Generation::Named => None,
             Generation::Successor => Some(Self::Successor {
@@ -79,6 +83,7 @@ pub struct AuxSelection {
     pub model: String,
     pub reasoning: Option<String>,
     pub source: ModelSource,
+    pub generation_rule: GenerationRule,
     pub reachable: bool,
     pub generation: Option<GenerationStep>,
     pub(crate) fallback: Option<String>,
@@ -256,7 +261,10 @@ pub(crate) async fn resolve_selection(
     router: &dyn LlmProvider,
     purpose: ContextPurpose,
 ) -> AuxSelection {
-    let reach = Reach::of(pool, router).await;
+    let reach = match ignores_past_failures(purpose) {
+        true => Reach::configured_on(router),
+        false => Reach::of(pool, router).await,
+    };
     let recommended = recommended(purpose, registry);
     let chat_model = prefs::CHAT_MODEL
         .stored(pool)
@@ -301,6 +309,7 @@ pub(crate) async fn resolve_selection(
             model: crate::llm::MOCK_MODEL.to_string(),
             reasoning,
             source: ModelSource::ChatModel,
+            generation_rule: generation_rule(purpose, ModelSource::ChatModel),
             reachable: true,
             generation: None,
             fallback: None,
@@ -310,14 +319,17 @@ pub(crate) async fn resolve_selection(
         };
     }
     let fallback = match (source, model_source(purpose)) {
+        _ if ignores_past_failures(purpose) => None,
         (ModelSource::Default, AuxModelSource::Preferences(_)) => {
             default::next_reachable(&model, &recommended, registry, &reach)
         }
         _ => None,
     };
+    let rule = generation_rule(purpose, source);
     AuxSelection {
-        reachable: reach.serves(registry, &model, source.generation_rule()),
-        generation: GenerationStep::of(registry, &reach, &model, source),
+        reachable: reach.serves(registry, &model, rule),
+        generation: GenerationStep::of(registry, &reach, &model, rule),
+        generation_rule: rule,
         not_served: default::passed_over(&model, source, &recommended, registry, &reach),
         fallback,
         needs_vision: needs_vision(purpose),
@@ -325,6 +337,27 @@ pub(crate) async fn resolve_selection(
         model,
         reasoning,
         source,
+    }
+}
+
+/// INVARIANT: The command judge calls exactly the model it resolved. It never skips a
+/// model after a failure, never retries on the next one, and never steps back to a
+/// predecessor. A retired model's named successor stays allowed, as a catalog move.
+/// Plan: `docs/plans/2026-12-18-command-judge-failures-never-break-work.md`, decision 8.
+fn ignores_past_failures(purpose: ContextPurpose) -> bool {
+    purpose == ContextPurpose::CommandJudge
+}
+
+/// INVARIANT: The command judge sends its own judge-failing notification, so a refused
+/// judge model notifies the owner once, not twice (plan decision 13).
+fn notifies_when_not_served(purpose: ContextPurpose) -> bool {
+    purpose != ContextPurpose::CommandJudge
+}
+
+fn generation_rule(purpose: ContextPurpose, source: ModelSource) -> GenerationRule {
+    match ignores_past_failures(purpose) {
+        true => GenerationRule::NamedOrNewer,
+        false => source.generation_rule(),
     }
 }
 
@@ -492,6 +525,7 @@ impl AuxCall {
                 model: provider.default_model().to_string(),
                 reasoning,
                 source: ModelSource::Default,
+                generation_rule: generation_rule(purpose, ModelSource::Default),
                 reachable: true,
                 generation: None,
                 fallback: None,
@@ -511,7 +545,7 @@ impl AuxCall {
             self.selection.model.clone(),
             self.budget.attempt_timeout,
         )
-        .with_generation_rule(self.selection.source.generation_rule());
+        .with_generation_rule(self.selection.generation_rule);
         Arc::new(match &self.report {
             Some(report) => provider.reporting(report.clone(), self.selection.fallback.clone()),
             None => provider,

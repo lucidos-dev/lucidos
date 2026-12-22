@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
 import type { BootstrapRead, BootstrapSliceKey, BootstrapSnapshot } from '../api/client/bootstrap';
+import { installRestoreAdmission } from '../utils/restoreAdmission';
 import { loadSlice, type BootstrapSlice } from './bootstrapSliceLoads';
 import { createBootstrapRequester, sliceEntry, type BootstrapSliceTable } from './bootstrapRequester';
 
@@ -12,6 +13,14 @@ let narrowReads: Record<Key, ReturnType<typeof vi.fn>>;
 let slices: Record<Key, BootstrapSlice<unknown, number>>;
 let reads: Array<{ etag: string | null; settle: (read: BootstrapRead) => void; reject: (error: unknown) => void }>;
 let bootstrap: ReturnType<typeof createBootstrapRequester>;
+let admissionEpoch: number;
+let admission: Promise<void> | null;
+
+function holdAdmission(): () => void {
+  let release!: () => void;
+  admission = new Promise<void>((resolve) => { release = resolve; });
+  return () => { admissionEpoch++; admission = null; release(); };
+}
 
 const loadNarrow = (key: Key) => loadSlice(key, slices[key] as never, narrowReads[key] as never);
 
@@ -22,6 +31,15 @@ function snapshotOf(results: Record<Key, unknown>): BootstrapSnapshot {
 const DATA = snapshotOf({ preferences: { data: 'p1' }, users: { data: 'u1' }, devices: { data: 'd1' } });
 
 beforeEach(() => {
+  admissionEpoch = 0;
+  admission = null;
+  const gate = {
+    ready: () => admission === null,
+    wait: async () => { await admission; },
+    phase: () => admission === null ? 'admitted' as const : 'awaiting-hello' as const,
+    epoch: () => admissionEpoch,
+  };
+  installRestoreAdmission(gate);
   log = [];
   reads = [];
   narrowReads = { preferences: vi.fn(), users: vi.fn(), devices: vi.fn() };
@@ -47,6 +65,88 @@ beforeEach(() => {
 });
 
 describe('requestBootstrap', () => {
+  it.each(['in flight', 'complete'])('uses a successful %s startup snapshot for the first admitted open', async (state) => {
+    const admit = holdAdmission();
+    const begin = vi.spyOn(slices.preferences, 'begin');
+    const startup = bootstrap.requestBootstrap();
+    expect(begin).toHaveBeenCalledOnce();
+    expect(reads).toHaveLength(0);
+    admit();
+    await vi.waitFor(() => expect(reads).toHaveLength(1));
+    if (state === 'complete') {
+      reads[0].settle({ kind: 'snapshot', snapshot: DATA, etag: null });
+      await startup;
+    }
+    const open = bootstrap.requestBootstrap({ forAdmissionEpoch: admissionEpoch });
+    if (state === 'in flight') reads[0].settle({ kind: 'snapshot', snapshot: DATA, etag: null });
+    await Promise.all([startup, open]);
+    expect(reads).toHaveLength(1);
+  });
+
+  it.each(['before open', 'after open'])('retries a startup snapshot failure %s only once', async (timing) => {
+    const admit = holdAdmission();
+    const startup = bootstrap.requestBootstrap();
+    admit();
+    await vi.waitFor(() => expect(reads).toHaveLength(1));
+    if (timing === 'before open') {
+      reads[0].reject(new Error('first read failed'));
+      await startup;
+    }
+    const open = bootstrap.requestBootstrap({ forAdmissionEpoch: admissionEpoch });
+    if (timing === 'after open') reads[0].reject(new Error('first read failed'));
+    await vi.waitFor(() => expect(reads).toHaveLength(2));
+    reads[1].reject(new Error('retry failed'));
+    await Promise.all([startup, open]);
+    expect(reads).toHaveLength(2);
+    expect(log.filter((entry) => entry.startsWith('fail preferences'))).toEqual([
+      'fail preferences#1 first read failed', 'fail preferences#2 retry failed',
+    ]);
+  });
+
+  it.each(['before open', 'after open'])('retries a snapshot with a failed slice %s without reusing its ETag', async (timing) => {
+    const admit = holdAdmission();
+    const startup = bootstrap.requestBootstrap();
+    admit();
+    await vi.waitFor(() => expect(reads).toHaveLength(1));
+    const partial: BootstrapRead = {
+      kind: 'snapshot',
+      etag: 'W/"partial"',
+      snapshot: snapshotOf({
+        preferences: { error: { message: 'db busy', http_code: 500 } },
+        users: { data: 'u1' },
+        devices: { data: 'd1' },
+      }),
+    };
+    if (timing === 'before open') {
+      reads[0].settle(partial);
+      await startup;
+    }
+    const open = bootstrap.requestBootstrap({ forAdmissionEpoch: admissionEpoch });
+    if (timing === 'after open') reads[0].settle(partial);
+    await vi.waitFor(() => expect(reads).toHaveLength(2));
+    expect(reads[1].etag).toBeNull();
+    reads[1].settle({ kind: 'snapshot', snapshot: DATA, etag: 'W/"2"' });
+    await Promise.all([startup, open]);
+    expect(reads).toHaveLength(2);
+    expect(log).toContain('apply preferences#2 p1');
+  });
+
+  it('retries a route-missing startup pass when a narrow fallback loader records a slice failure', async () => {
+    const admit = holdAdmission();
+    narrowReads.preferences.mockRejectedValueOnce(new Error('prefs unavailable'));
+    const startup = bootstrap.requestBootstrap();
+    admit();
+    await vi.waitFor(() => expect(reads).toHaveLength(1));
+    reads[0].settle({ kind: 'route-missing' });
+    await startup;
+    const open = bootstrap.requestBootstrap({ forAdmissionEpoch: admissionEpoch });
+    await vi.waitFor(() => expect(reads).toHaveLength(2));
+    reads[1].settle({ kind: 'snapshot', snapshot: DATA, etag: null });
+    await open;
+    expect(reads).toHaveLength(2);
+    expect(log).toContain('apply preferences#3 p1');
+  });
+
   it('applies every slice, in table order, with the context its begin returned', async () => {
     const done = bootstrap.requestBootstrap();
     reads[0].settle({ kind: 'snapshot', snapshot: DATA, etag: 'W/"1"' });
@@ -300,19 +400,14 @@ describe('requestBootstrap', () => {
     expect(log).toEqual(['frame']);
   });
 
-  it('starts every apply together, so a slice whose apply awaits delays no other', async () => {
-    let finishUsers = () => {};
-    slices.users.apply = (body, ctx) => new Promise<void>((resolve) => {
-      finishUsers = () => { log.push(`apply users#${ctx} ${String(body)}`); resolve(); };
-    });
+  it('reports an invalid async apply without delaying any other slice', async () => {
+    slices.users.apply = () => Promise.resolve() as unknown as undefined;
     const done = bootstrap.requestBootstrap();
     reads[0].settle({ kind: 'snapshot', snapshot: DATA, etag: null });
-    await vi.waitFor(() => expect(log).toEqual(['apply preferences#1 p1', 'apply devices#1 d1']));
-
-    await loadNarrow('devices');
-    finishUsers();
     await done;
-    expect(log).toEqual(['apply preferences#1 p1', 'apply devices#1 d1', 'apply devices#2 devices-narrow', 'apply users#1 u1']);
+    expect(log).toEqual([
+      'apply preferences#1 p1', 'fail users#1 Bootstrap slice apply must be synchronous', 'apply devices#1 d1',
+    ]);
   });
 
   it('still runs the later loaders when one throws before its promise, when the route is missing', async () => {
@@ -346,16 +441,13 @@ describe('requestBootstrap', () => {
   });
 
   it('leaves a slice the snapshot lacks to a narrow read that started while the rest applied', async () => {
-    let finishPreferences = () => {};
-    slices.preferences.apply = () => new Promise<void>((resolve) => { finishPreferences = resolve; });
+    let narrow: Promise<void> | undefined;
+    slices.preferences.apply = () => { narrow = loadNarrow('users'); };
     slices.users.abandon = (ctx) => { log.push(`abandon users#${ctx}`); };
     const done = bootstrap.requestBootstrap();
     reads[0].settle({ kind: 'snapshot', snapshot: snapshotOf({ preferences: { data: 'p1' }, devices: { data: 'd1' } } as never), etag: null });
-    await vi.waitFor(() => expect(log).toEqual(['apply devices#1 d1']));
-
-    await loadNarrow('users');
-    finishPreferences();
     await done;
+    await narrow;
     expect(log).toEqual(['apply devices#1 d1', 'apply users#2 users-narrow', 'abandon users#1']);
     expect(narrowReads.users).toHaveBeenCalledTimes(1);
   });

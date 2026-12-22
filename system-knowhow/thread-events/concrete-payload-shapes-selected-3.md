@@ -132,8 +132,7 @@ UnproposedReason wire values:
 `plan_only_code` means approval for later covers plan files alone, while the branch also changes code.
 The agent must remove those code changes or obtain implementation approval.
 
-`integrated_into_parent` marks an *integrated sub-thread*'s hardened work, which its parent's agent merges.
-The child's work is never proposed on its own.
+`integrated_into_parent` marks an *integrated sub-thread*'s checked work. Its parent merges the exact SHA in the successful report, not the live branch. The proposal does not appear on the child.
 `carried_by_successor` marks the thread that handed off to a *legacy successor thread*, whose change carries the work.
 `awaiting_landing` means the thread's change waits in the landing lane.
 `hook_refused` means an *event hook* refused the proposal, and `EventHookRefused` records why.
@@ -213,6 +212,8 @@ A change the landing lane landed has `post_merge_sha` equal to `landing_merge_sh
 
 `status` is `success` / `failure` / `no_changes` / `canceled` / `interrupted`. `canceled` means the user ended the child: they archived it, discarded its change, or an Apply, Discard or Archive cut its running turn short. A user Stop is never `canceled`: it sends `ChildThreadStopped`. `summary` is truncated to 2000 chars. `pending_change_ids` is empty for chat children and for coding-agent children that proposed nothing.
 
+Both report types may carry `never_started: true` when the Thread Queue dropped a request before it created a thread. The report says `Canceled before start` and displays its title as text. The reserved `child_thread_id` is for batch accounting, not a thread address. A waking report can also carry `child_terminal_event_id`, so an event wait on the exact terminal and the completion card cannot drive duplicate turns.
+
 `interrupted` means an engine restart cut the child's turn and nothing will resume it: a crash, or a shutdown the user did not ask for. The child's work is kept, and a follow-up continues it. The user's own *Switch to new version* sends no card: the engine resumes the child, and the resumed turn reports.
 
 **Two lists, kept apart: the child's own changes and its sub-threads' changes.** `pending_change_ids` names only the child's own branch. An orchestrating child whose children did the work holds none, so that list is empty while work waits below. `sub_thread_pending_changes` lists every change pending anywhere below the child, whatever its status. Each entry names its owner (`thread_id`, `thread_title`) and `thread_unsettled`, as in the `changes` list: `true` if that sub-thread was still working when the card was sent. It is a snapshot, so read the `changes` list before you apply.
@@ -235,6 +236,7 @@ These are **not completions**, and fire no card:
 - **A terminal the engine is about to resume.** A coding-agent turn that dies on a transient upstream `API Error` emits a real `ResponseFailed`, and the engine resumes the session seconds later. That `ResponseFailed` and its `CodingAgentIdled` fire no parent callback, so the parent sees ONE card for the episode. The suppression depends on the resume being scheduled, never on the error. Past `MAX_API_ERROR_AUTO_RESUMES` the thread parks for good and the `failure` card fires (ADR 0199).
 - **A user Stop.** A Stop on the child's running turn, or Cancel on its question card, ends the turn but not the child. The parent gets a `ChildThreadStopped` note instead, and no turn runs. The child's next finished turn sends this card as usual.
 - **A turn that ends holding an event wait.** The wait wakes the child for another turn, and that turn reports.
+- **An integrated sub-thread yielding to an awaited descendant.** The descendant's report can resume it. An explicit decision report can wake the parent first without handing up a commit, unless the child holds a live event wait.
 
 If the user archives, deletes, or discards the child's change, this card arrives with status `canceled`. Until then the child counts toward the user's attention. A cancel you issue on your own child is not the user's Stop, and still arrives as a `canceled` card (ADR 0252).
 
@@ -244,11 +246,11 @@ Stop waiting and an agent standing its wait down wake nothing. So when an idle c
 
 ### `ChildReportFiled`
 
-An integrated sub-thread's repeat report can also file when its hardened head
-and report content match its last report to the parent. An explicit wake
-request and the final wake for a batch take precedence.
+An integrated sub-thread's repeat report can also file when its checked head
+and report content match its last report to the parent. An explicit decision
+report and the final wake for a batch take precedence.
 
-Same payload as `ChildThreadCompleted`, under its own type:
+Same report fields as `ChildThreadCompleted`, without `child_terminal_event_id`:
 
 ```json
 {
@@ -264,7 +266,7 @@ Same payload as `ChildThreadCompleted`, under its own type:
 
 A child's *wake mode* filed its report here instead of waking this thread. A `no-wake` child files every report, whatever its `status`: a failure, a cancel and an `interrupted` turn too, since the child shows those itself (ADR 0545). A `wake-when-all-done` child files a clean report while a sibling of its batch still works. A child with no mode files a clean report when its *wake decision* said no. A parent that needs the result spawns with `wake`. Under every other mode, a failure, a cancel, an `interrupted` turn, a cut-short turn and an empty reply send a waking `ChildThreadCompleted`.
 
-An integrated child held for missing hardening sends a waking failure report with retry instructions in every wake mode. If the parent is held, the engine files the report for its next turn. An ordinary (non-integrated) child resting on `hardening_missing` keeps its `success` status and normal wake-mode delivery. Its summary opens with a note that its work is held, unproposed, for missing hardening. The note points the parent to ask the child to run `/harden` or spawn merged children with `--integrated`.
+An integrated child held for missing hardening or check readiness reports failure. A queued request canceled before it starts follows its batch delivery: it files while another member still works and wakes the parent if it is last. If the parent is held, the engine files the report for its next turn. An ordinary (non-integrated) child resting on `hardening_missing` keeps its `success` status and normal wake-mode delivery. Its summary opens with a note that its work is held, unproposed, for missing hardening. The note points the parent to ask the child to run `/harden` or spawn merged children with `--integrated`.
 
 It never re-opens the parent, moves no status and no drawer row, and the boot sweep never re-fires it. It does settle what the child owed, as the card would. A chat parent reads it as a `[CHILD THREAD REPORT FILED]` block in its history, with a note that it woke nothing. A coding-agent parent reads it whole in the turn-gap note at the front of its next prompt, once.
 

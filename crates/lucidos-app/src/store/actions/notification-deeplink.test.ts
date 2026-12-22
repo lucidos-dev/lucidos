@@ -464,6 +464,20 @@ describe('config undo notification taps', () => {
   });
 });
 
+describe('judge-failing notification taps', () => {
+  const tap = { kind: 'judge-gate' as const };
+  it('keeps the judge-gate tap from a URL, push, or the Notifications panel', () => {
+    const targets = [
+      parseDeepLinkFromUrl(new URL('https://example.com/?notification=n&tap=' + encodeURIComponent(JSON.stringify(tap)))),
+      parseDeepLinkFromSwMessage({ notification_id: 'n', tap })!,
+      parseDeepLinkFromInboxRow({ id: 'n', tap }),
+    ];
+    for (const target of targets) {
+      expect(resolveDeepLink(target)).toEqual({ type: 'judge-gate', notification: 'n' });
+    }
+  });
+});
+
 describe('push source provenance', () => {
   it('preserves UUID, original and unknown provenance in both transports', () => {
     for (const source of ['11111111-1111-4111-8111-111111111111', 'none', 'unknown']) {

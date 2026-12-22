@@ -1,6 +1,6 @@
 import { test, expect, Page, Locator } from './fixtures';
 import { randomUUID } from 'crypto';
-import { apiRequest, assertHealthy, ensureOnThreadPane, isMobileViewport, navigateToApp, openWidgetCardMenu, waitForDashboardReady } from './helpers';
+import { apiRequest, assertHealthy, ensureOnThreadPane, isMobileViewport, navigateToApp, openWidgetCardMenu, patchBootstrap, waitForDashboardReady } from './helpers';
 import { psql } from './db-helpers';
 
 
@@ -8,7 +8,7 @@ const SIZES = ['small', 'medium', 'large'] as const;
 type Size = typeof SIZES[number];
 
 const OLD_CONTRACT_WIDGET = '<!doctype html><html><head><script src="/api/v1/sdk.js"></script>'
-  + '<style>body{margin:0;padding:0.75rem;font-size:1rem}'
+  + '<style>body{margin:0;padding:0.75rem;font-size:1rem;min-height:20rem}'
   + '.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(7rem,1fr));gap:0.5rem}'
   + '.day{border:1px solid currentColor;padding:0.5rem}h2{margin:0 0 0.25rem;font-size:1.125rem}</style></head>'
   + '<body><div class="row">'
@@ -45,11 +45,11 @@ async function bootAtScale(page: Page, scale: number): Promise<void> {
     if (window.parent !== window) return;
     localStorage.setItem('lucidos-ui-scale', String(s));
   }, scale);
-  await page.route('**/api/v1/preferences', async (route) => {
-    if (route.request().method() !== 'GET') return route.continue();
-    const resp = await route.fetch();
-    const body = await resp.json() as Record<string, unknown>;
-    return route.fulfill({ response: resp, json: { ...body, 'ui-scale': String(scale) } });
+  await patchBootstrap(page, snapshot => {
+    if ('data' in snapshot.preferences) {
+      snapshot.preferences.data.preferences['ui-scale'] = String(scale);
+      snapshot.preferences.data.preferences.backup_reminder_dismissed = 'forever';
+    }
   });
 }
 
@@ -197,6 +197,7 @@ test.describe('One widget box', () => {
 
   for (const scale of [100, 175]) {
     test(`the thread card draws the dashboard tile's box at every size, at ${scale}% UI scale`, async ({ page }) => {
+      if (!isMobileViewport(page)) await page.setViewportSize({ width: 1800, height: 1000 });
       await page.goto('/');
       await writeFile(page, `apps/${appId}/index.html`, OLD_CONTRACT_WIDGET);
       await writeFile(page, `apps/${appId}/manifest.json`, JSON.stringify({
@@ -214,6 +215,7 @@ test.describe('One widget box', () => {
       await navigateToApp(page);
       if (isMobileViewport(page)) await ensureOnThreadPane(page);
       await expect(card(page)).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator('html')).toHaveCSS('--user-ui-scale', `${scale}%`);
 
       for (const s of SIZES) {
         await pickCardSize(page, s);

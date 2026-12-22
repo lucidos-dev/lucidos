@@ -34,6 +34,7 @@ lucidos-home = { path = "../lucidos-home" }
 lucidos-local-token = { path = "../lucidos-local-token", features = ["client"] }
 lucidos-owner-lock = { path = "../lucidos-owner-lock" }
 lucidos-tailscale = { path = "../lucidos-tailscale" }
+lucidos-wire = { path = "../lucidos-wire" }
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }

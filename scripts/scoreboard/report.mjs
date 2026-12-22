@@ -403,6 +403,13 @@ export function formatText(r) {
   section('Rework after landing');
   out.push(`reverted ${r.rework.reverted}, apply failed ${r.rework.apply_failed}, main check failed ${r.rework.main_check_failed}`);
 
+  section('Main check coverage, full rounds');
+  const { by_mode, unrecorded: unrecordedRounds } = r.harden_suites.main_check_coverage;
+  const coverageRows = Object.keys(by_mode).sort().flatMap((mode) =>
+    Object.keys(by_mode[mode]).sort().map((reason) => [mode, reason, by_mode[mode][reason]]),
+  );
+  out.push(table(['mode', 'reason', 'rounds'], [...coverageRows, ['unrecorded', '-', unrecordedRounds]]));
+
   section('Harden round span by shape, full rounds (minutes)');
   out.push(table(['shape', 'span', 'failing', 'first fail to verdict'], Object.entries(r.harden_suites.shapes).map(([s, v]) => [s, cell(v.span_s, fromSeconds), v.failing, cell(v.first_fail_to_verdict_s, fromSeconds)])));
 

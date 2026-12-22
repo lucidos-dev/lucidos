@@ -3,7 +3,7 @@ import { computed, signal } from '@preact/signals';
 import { listUsers, type UsersResponse, type UserListing, type ThreadUsers } from '../../api/client';
 import { gapRefreshedVersion } from '../eventGap';
 import type { Loadable } from '../types';
-import { setLoadingIfFresh, toFailed } from '../types';
+import { setLoadingIfFresh, failedIfFresh } from '../types';
 import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 
 export const users = signal<Loadable<UsersResponse>>({ status: 'not-loaded' });
@@ -43,7 +43,7 @@ export const myUserId = computed(() => {
 export const usersSlice: SliceOf<'users'> = {
   begin: () => setLoadingIfFresh(users),
   apply: (data) => { users.value = { status: 'loaded', data }; },
-  fail: (error) => { users.value = toFailed(error); },
+  fail: (error) => { users.value = failedIfFresh(users.value, error); },
 };
 
 export function loadUsers(): Promise<void> {

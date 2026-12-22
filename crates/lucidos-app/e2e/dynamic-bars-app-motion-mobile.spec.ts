@@ -3,7 +3,7 @@ import { test, expect, type Page, type Frame } from './fixtures';
 import { createIframeAppFixture } from './db-helpers';
 import {
   assertHealthy, blurActiveElement, disableMobileDynamicBars, disarmFollowSeed, enableMobileDynamicBars,
-  ensureMobileView, gotoWithRetry, navigateToApp, sendMessage, uniqueMessage, waitForResponse,
+  ensureMobileView, gotoWithRetry, navigateToApp, patchBootstrap, sendMessage, uniqueMessage, waitForResponse,
 } from './helpers';
 
 test.use({ reducedMotion: 'no-preference' });
@@ -71,12 +71,8 @@ let fixture: { cleanup: () => void };
 test.use({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
 
 async function mirrorNotchedPhone(page: Page) {
-  await page.route('**/api/v1/preferences**', async (route) => {
-    if (route.request().method() !== 'GET') return route.fallback();
-    const response = await route.fetch();
-    const body = await response.json();
-    body.preferences.backup_reminder_dismissed = 'forever';
-    await route.fulfill({ response, json: body });
+  await patchBootstrap(page, snapshot => {
+    if ('data' in snapshot.preferences) snapshot.preferences.data.preferences.backup_reminder_dismissed = 'forever';
   });
   await page.addInitScript(() => {
     const style = document.createElement('style');

@@ -270,4 +270,249 @@ mod guard_tests {
             assert!(!line.contains("path ="), "no path dependency: {line}");
         }
     }
+
+    #[test]
+    fn lucidos_wire_stays_a_pure_leaf_crate() {
+        const ALLOWED: &[&str] = &["chrono", "serde", "serde_json", "uuid"];
+        let manifest_path = repo_root().join("crates/lucidos-wire/Cargo.toml");
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+        let mut in_deps = false;
+        for raw in manifest.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                in_deps = matches!(
+                    line,
+                    "[dependencies]" | "[dev-dependencies]" | "[build-dependencies]"
+                );
+                continue;
+            }
+            assert!(
+                !line.contains("path ="),
+                "lucidos-wire must not depend on any workspace crate: {line}"
+            );
+            if !in_deps {
+                continue;
+            }
+            let dep = line.split('=').next().unwrap_or("").trim();
+            assert!(
+                ALLOWED.contains(&dep),
+                "lucidos-wire dependency `{dep}` is outside the allowed pure leaf set {ALLOWED:?}"
+            );
+        }
+    }
+
+    mod rest_codegen {
+        use crate::rest::render_wire_sources;
+        use std::collections::BTreeMap;
+
+        fn render_fixture(files: &[(&str, &str)]) -> Result<BTreeMap<String, String>, String> {
+            render_wire_sources(files, "./scripts/codegen.sh")
+        }
+
+        #[test]
+        fn option_rules_distinguish_serialize_skip_bare_and_deserialize_only() {
+            let out = render_fixture(&[(
+                "rest/sample.rs",
+                r#"
+                use serde::{Deserialize, Serialize};
+
+                #[derive(Serialize)]
+                pub struct Outgoing {
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    pub omitted_when_none: Option<String>,
+                    pub nullable_always: Option<String>,
+                    #[serde(default)]
+                    pub default_still_nullable: Option<u32>,
+                }
+
+                #[derive(Deserialize)]
+                pub struct Incoming {
+                    pub optional_nullable: Option<String>,
+                    #[serde(default)]
+                    pub defaulted_value: bool,
+                }
+                "#,
+            )])
+            .unwrap();
+
+            let ts = &out["crates/lucidos-app/src/generated/rest/sample.ts"];
+            assert!(ts.contains("  omitted_when_none?: string;\n"), "{ts}");
+            assert!(ts.contains("  nullable_always: string | null;\n"), "{ts}");
+            assert!(
+                ts.contains("  default_still_nullable: number | null;\n"),
+                "{ts}"
+            );
+            assert!(
+                ts.contains("  optional_nullable?: string | null;\n"),
+                "{ts}"
+            );
+            assert!(ts.contains("  defaulted_value?: boolean;\n"), "{ts}");
+        }
+
+        #[test]
+        fn newtype_flatten_and_untagged_emit_expected_ts() {
+            let out = render_fixture(&[(
+                "rest/shapes.rs",
+                r#"
+                use serde::Serialize;
+
+                #[derive(Serialize)]
+                pub struct DeviceId(pub String);
+
+                #[derive(Serialize)]
+                pub struct BaseMeta {
+                    pub id: DeviceId,
+                }
+
+                #[derive(Serialize)]
+                pub struct Envelope {
+                    pub ok: bool,
+                    #[serde(flatten)]
+                    pub meta: BaseMeta,
+                }
+
+                #[derive(Serialize)]
+                #[serde(untagged)]
+                pub enum IdOrCount {
+                    Id(DeviceId),
+                    Count(u64),
+                }
+                "#,
+            )])
+            .unwrap();
+
+            let ts = &out["crates/lucidos-app/src/generated/rest/shapes.ts"];
+            assert!(ts.contains("export type DeviceId = string;\n"), "{ts}");
+            assert!(
+                ts.contains("export type Envelope = {\n  ok: boolean;\n} & BaseMeta;\n"),
+                "{ts}"
+            );
+            assert!(
+                ts.contains("export type IdOrCount =\n  | DeviceId\n  | number;\n"),
+                "{ts}"
+            );
+        }
+
+        #[test]
+        fn cross_file_imports_resolve_between_rest_and_control() {
+            let out = render_fixture(&[
+                (
+                    "rest/shared.rs",
+                    r#"
+                    use serde::Serialize;
+                    #[derive(Serialize)]
+                    pub struct SharedId(pub String);
+                    "#,
+                ),
+                (
+                    "rest/consumer.rs",
+                    r#"
+                    use serde::Serialize;
+                    #[derive(Serialize)]
+                    pub struct ConsumerRow {
+                        pub id: SharedId,
+                    }
+                    "#,
+                ),
+                (
+                    "control/gateway.rs",
+                    r#"
+                    use serde::Serialize;
+                    #[derive(Serialize)]
+                    pub struct ControlStatus {
+                        pub id: SharedId,
+                    }
+                    "#,
+                ),
+            ])
+            .unwrap();
+
+            let consumer = &out["crates/lucidos-app/src/generated/rest/consumer.ts"];
+            assert!(
+                consumer.contains("import type { SharedId } from './shared';\n"),
+                "{consumer}"
+            );
+            let control = &out["crates/lucidos-app/src/generated/control.ts"];
+            assert!(
+                control.contains("import type { SharedId } from './rest/shared';\n"),
+                "{control}"
+            );
+        }
+
+        #[test]
+        fn refuses_hand_written_serialize_serde_with_tuples_generics_and_duplicates() {
+            let hand = render_fixture(&[(
+                "rest/bad.rs",
+                r#"
+                pub struct HandWire { pub a: String }
+                impl serde::Serialize for HandWire {
+                    fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> { unreachable!() }
+                }
+                "#,
+            )])
+            .unwrap_err();
+            assert!(hand.contains("HandWire"), "{hand}");
+
+            let with_err = render_fixture(&[(
+                "rest/bad.rs",
+                r#"
+                use serde::Serialize;
+                #[derive(Serialize)]
+                pub struct WithWire {
+                    #[serde(with = "custom")]
+                    pub when: String,
+                }
+                "#,
+            )])
+            .unwrap_err();
+            assert!(with_err.contains("WithWire.when"), "{with_err}");
+
+            let tuple_err = render_fixture(&[(
+                "rest/bad.rs",
+                r#"
+                use serde::Serialize;
+                #[derive(Serialize)]
+                pub struct PairWire(pub String, pub u32);
+                "#,
+            )])
+            .unwrap_err();
+            assert!(tuple_err.contains("PairWire"), "{tuple_err}");
+
+            let generic_err = render_fixture(&[(
+                "rest/bad.rs",
+                r#"
+                use serde::Serialize;
+                #[derive(Serialize)]
+                pub struct BoxedWire<T> { pub inner: T }
+                "#,
+            )])
+            .unwrap_err();
+            assert!(generic_err.contains("BoxedWire"), "{generic_err}");
+
+            let dup_err = render_fixture(&[
+                (
+                    "rest/a.rs",
+                    r#"
+                    use serde::Serialize;
+                    #[derive(Serialize)]
+                    pub struct DupType { pub a: bool }
+                    "#,
+                ),
+                (
+                    "rest/b.rs",
+                    r#"
+                    use serde::Serialize;
+                    #[derive(Serialize)]
+                    pub struct DupType { pub b: bool }
+                    "#,
+                ),
+            ])
+            .unwrap_err();
+            assert!(dup_err.contains("DupType"), "{dup_err}");
+        }
+    }
 }

@@ -49,7 +49,7 @@ fn seeded() -> GatewayState {
     state
 }
 
-fn identity(body: &DeviceNamesBody, id: &str) -> DeviceIdentity {
+fn identity(body: &DeviceNamesBody, id: &str) -> DeviceAccess {
     body.devices
         .iter()
         .find(|d| d.id == id)
@@ -66,6 +66,59 @@ fn import_body(rows: &[(&str, Option<&str>, Option<&str>)]) -> serde_json::Value
             }))
             .collect::<Vec<_>>(),
     })
+}
+
+#[tokio::test]
+async fn revalidation_tracks_seen_stamps_and_durable_revocation() {
+    let state = seeded();
+    let before = names(call(&state, "GET", LIST, None, None).await).await;
+    let read = |version: &str| {
+        crate::server::gateway_router(state.clone()).oneshot(
+            axum::extract::Request::builder()
+                .uri("/~/api/v1/auth/device-directory")
+                .header(auth::HEADER_LOCAL_TOKEN, "test-local-token")
+                .header(header::IF_NONE_MATCH, version)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        read(&before.version).await.unwrap().status(),
+        StatusCode::NOT_MODIFIED
+    );
+    let now = chrono::DateTime::parse_from_rfc3339("2020-02-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert!(!auth::is_stale("2020-01-01T00:00:00Z", now));
+    assert!(state.touch_device("paired-1", now));
+    assert_eq!(state.replayed_for_test(), state.directory());
+    let after = names(read(&before.version).await.unwrap()).await;
+    assert!(!state.touch_device("paired-1", now));
+    assert_eq!(
+        read(&after.version).await.unwrap().status(),
+        StatusCode::NOT_MODIFIED
+    );
+    assert!(state.revoke_device("paired-1").unwrap());
+    let revoked = names(read(&after.version).await.unwrap()).await;
+    assert!(revoked.devices.is_empty());
+    assert!(revoked.tombstones.iter().any(|t| t.covers("paired-1")));
+}
+
+#[tokio::test]
+async fn a_failed_return_stays_active_and_retries_before_the_next_interval() {
+    let state = seeded();
+    let log = state.log_path_for_test();
+    let held = log.with_extension("held");
+    std::fs::rename(&log, &held).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let now = chrono::Utc::now();
+    assert!(state.touch_device("paired-1", now));
+    assert_eq!(state.revoke_if_stale("paired-1").unwrap(), None);
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::rename(&held, &log).unwrap();
+    assert!(state.touch_device("paired-1", now));
+    assert!(!state.touch_device("paired-1", now));
+    assert_eq!(state.replayed_for_test().devices, state.directory().devices);
 }
 
 const IMPORT: &str = "/~/api/v1/auth/device-names/import";
@@ -89,14 +142,12 @@ async fn names_from_two_workspaces_read_back_from_the_gateway() {
     names(call(&state, "POST", IMPORT, Some(second), None).await).await;
 
     let body = names(call(&state, "GET", LIST, None, None).await).await;
-    assert_eq!(
-        identity(&body, "paired-1"),
-        DeviceIdentity {
-            id: "paired-1".into(),
-            name: Some("Kitchen iPad".into()),
-            label: Some("My iPhone".into()),
-        }
-    );
+    let phone = identity(&body, "paired-1");
+    assert_eq!(phone.name.as_deref(), Some("Kitchen iPad"));
+    assert_eq!(phone.label.as_deref(), Some("My iPhone"));
+    assert!(matches!(phone.access, Some(Access::PairedHere { .. })));
+    assert_eq!(phone.approval, Some(Approval::None));
+    assert!(identity(&body, "local-a").access.is_none());
     assert_eq!(identity(&body, "local-a").name.as_deref(), Some("Desk Mac"));
     assert_eq!(
         identity(&body, "local-b").name.as_deref(),

@@ -4,11 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-age = "0.12"
+age = "0.13"
 axum = { version = "0.7", features = ["macros"] }
 chrono = { version = "0.4", features = ["serde"] }
 lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }
 lucidos-engine = { path = "../lucidos-engine" }
+lucidos-wire = { path = "../lucidos-wire" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

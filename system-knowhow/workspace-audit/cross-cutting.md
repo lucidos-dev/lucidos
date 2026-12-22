@@ -20,6 +20,8 @@ A standalone script or app cannot prepare a card for another thread.
 
 `ThreadSummary.proposal_hook_refusal` is an additive optional summary field and removes no existing fields.
 
+Flag decision scripts that use plain `lucidos wake-parent yes` to bypass a batch as **broken**. Check caller and wake-mode constraints in [the wake-parent reference](../lucidos-cli/subcommands-7.md).
+
 For still-active scripts, flag calls to retired built-in check commands or
 routes as **broken**. Read live status with the [Factory status reader](../lucidos-cli/subcommands-10.md#reading-the-software-factory-main-check).
 

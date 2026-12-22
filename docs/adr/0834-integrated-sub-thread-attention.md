@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-27
 - **Amends**: [ADR 0607](0607-sub-thread-read-decision-knows-the-parent-acts.md) and [ADR 0465](0465-integrated-sub-threads.md)
+- **Amended by**: [0908](0908-integrated-hand-up-checks.md). A modern integrated sub-thread needs a checked commit, not a hardening marker. Yielding to awaited work does not report a failed hand-up.
 
 ## Context
 

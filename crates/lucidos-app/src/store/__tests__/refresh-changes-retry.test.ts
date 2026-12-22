@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { changes, appliedChanges, toasts } from '../store';
+import { activeMenuItem, changes, appliedChanges, toasts } from '../store';
 
 const mockFetchChanges = vi.fn();
 vi.mock('../../api/client', async () => {
@@ -29,6 +29,7 @@ const emptyState = {
 };
 
 beforeEach(() => {
+  activeMenuItem.value = 'apps';
   changes.value = { status: 'not-loaded' };
   appliedChanges.value = { status: 'not-loaded' };
   toasts.value = [];
@@ -84,6 +85,18 @@ describe('refreshChangesState transient-wake handling', () => {
     await vi.waitFor(() => expect(loadedPendingLength()).toBe(1));
 
     expect(toasts.value.find(t => t.message?.startsWith('Failed to fetch changes'))).toBeUndefined();
+  });
+
+  it('shows a retry failure in the open Changes panel when history was never loaded', async () => {
+    activeMenuItem.value = 'changes';
+    changes.value = { status: 'loaded', data: [] };
+    mockFetchChanges.mockRejectedValue(new TypeError('Load failed'));
+
+    await refreshChangesState();
+
+    expect(mockFetchChanges).toHaveBeenCalledTimes(2);
+    expect(appliedChanges.value.status).toBe('failed');
+    expect(changes.value.status).toBe('loaded');
   });
 
   it('suppresses the toast (and preserves state) when a transport TypeError fails even the retry', async () => {

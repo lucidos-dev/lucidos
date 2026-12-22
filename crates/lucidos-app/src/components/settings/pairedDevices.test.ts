@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 // @ts-expect-error: same
 import { dirname, resolve } from 'node:path';
 
-import { deviceDetails, timeAgo, revokeConfirmMessage } from './pairedDevices';
+import { deviceDetails, revokeConfirmMessage } from './gatewayDevicePairings';
+import { timeAgo } from './deviceSections';
 
 const day = 86_400_000;
 const now = Date.parse('2026-08-19T12:00:00Z');
@@ -30,23 +31,23 @@ describe('deviceDetails', () => {
 
   it('tells a live device from one you have not opened in a month', () => {
     const live = deviceDetails({ paired_at: pairedAt, last_seen_at: new Date(now).toISOString() }, now);
-    expect(live).toBe('Paired a month ago, last seen today');
+    expect(live).toEqual(['Paired a month ago', 'Last seen today']);
 
     const stale = deviceDetails(
       { paired_at: pairedAt, last_seen_at: new Date(now - 35 * day).toISOString() },
       now,
     );
-    expect(stale).toBe('Paired a month ago, last seen a month ago');
+    expect(stale).toEqual(['Paired a month ago', 'Last seen a month ago']);
   });
 
   it('drops the clause for a device paired before the gateway recorded it', () => {
-    expect(deviceDetails({ paired_at: pairedAt }, now)).toBe('Paired a month ago');
+    expect(deviceDetails({ paired_at: pairedAt }, now)).toEqual(['Paired a month ago']);
   });
 
   it('drops a clause it cannot read rather than printing NaN', () => {
     expect(deviceDetails({ paired_at: pairedAt, last_seen_at: 'nonsense' }, now))
-      .toBe('Paired a month ago');
-    expect(deviceDetails({ paired_at: 'nonsense', last_seen_at: 'nonsense' }, now)).toBe('');
+      .toEqual(['Paired a month ago']);
+    expect(deviceDetails({ paired_at: 'nonsense', last_seen_at: 'nonsense' }, now)).toEqual([]);
   });
 });
 
@@ -88,15 +89,8 @@ describe('revokeConfirmMessage', () => {
 describe('where the list sits', () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const page: string = readFileSync(resolve(here, './MobileAccessPage.tsx'), 'utf8');
-  const settings: string = readFileSync(resolve(here, './SettingsView.tsx'), 'utf8');
-
-  it('is one list, on the Devices page', () => {
-    expect(settings).toMatch(/usePairedDevices/);
-    expect(settings).toMatch(/buildDeviceRows/);
-    expect(page).toMatch(/<PairDeviceSection/);
-  });
-
   it('does not put a second device list back on Access', () => {
+    expect(page).toMatch(/<PairDeviceSection/);
     expect(page).not.toMatch(/PairedDevices/);
     expect(page).not.toMatch(/listPairedDevices/);
   });
@@ -104,44 +98,5 @@ describe('where the list sits', () => {
   it('still points Access at where Revoke went, from the pairing card', () => {
     const pairCard: string = readFileSync(resolve(here, './PairDeviceSection.tsx'), 'utf8');
     expect(pairCard).toMatch(/openSettingsSubview\('devices'\)/);
-  });
-
-  it('carries the anchor Search Everywhere scrolls to', () => {
-    expect(settings).toMatch(/data-search-anchor="devices:list"/);
-  });
-});
-
-
-describe('the pairing half as a Loadable', () => {
-  it('is a loaded list when the gateway answers', async () => {
-    const { pairedRows, pairingIsKnown } = await import('../../store/actions/pairedDevices');
-    const loaded = {
-      status: 'loaded' as const,
-      data: [{ id: 'a', label: 'My iPhone', paired_at: '2026-08-01T00:00:00Z' }],
-    };
-    expect(pairedRows(loaded)).toHaveLength(1);
-    expect(pairingIsKnown(loaded)).toBe(true);
-  });
-
-  it('knows nothing while the fetch is in flight', async () => {
-    const { pairedRows, pairingIsKnown } = await import('../../store/actions/pairedDevices');
-    expect(pairedRows({ status: 'loading' })).toBe(null);
-    expect(pairingIsKnown({ status: 'loading' })).toBe(false);
-    expect(pairedRows({ status: 'not-loaded' })).toBe(null);
-    expect(pairingIsKnown({ status: 'not-loaded' })).toBe(false);
-  });
-
-  it('knows nothing when the gateway failed, and says nothing about pairing', async () => {
-    const { pairedRows, pairingIsKnown } = await import('../../store/actions/pairedDevices');
-    const failed = { status: 'failed' as const, error: 'gateway exploded' };
-    expect(pairedRows(failed)).toBe(null);
-    expect(pairingIsKnown(failed)).toBe(false);
-  });
-
-  it('treats "no gateway serves this page" as a loaded fact, not a failure', async () => {
-    const { pairedRows, pairingIsKnown, NO_GATEWAY } = await import('../../store/actions/pairedDevices');
-    const absent = { status: 'loaded' as const, data: NO_GATEWAY };
-    expect(pairedRows(absent)).toBe(null);
-    expect(pairingIsKnown(absent)).toBe(false);
   });
 });

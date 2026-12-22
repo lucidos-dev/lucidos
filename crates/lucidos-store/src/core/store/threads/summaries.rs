@@ -1,5 +1,54 @@
 use super::*;
 
+pub(super) fn recent_threads_sql() -> String {
+    let actionable = format!(
+        "(status = ANY($1) OR coding_agent_change_state = '{proposed}')",
+        proposed = ChangeStateKind::Proposed.as_str(),
+    );
+    // INVARIANT: The archive branches are disjoint. No branch can contribute more
+    // than the global limit, so each index scan can stop at that limit too.
+    format!(
+        "WITH archive_window AS (
+            SELECT * FROM (
+                (SELECT * FROM thread_summaries
+                 WHERE archive_state = '{archived}' AND has_response = TRUE
+                 ORDER BY created_at DESC, thread_id DESC LIMIT {limit})
+                UNION ALL
+                (SELECT * FROM thread_summaries
+                 WHERE archive_state = '{archived}' AND has_response = FALSE AND {actionable}
+                 ORDER BY created_at DESC, thread_id DESC LIMIT {limit})
+            ) AS candidates
+            ORDER BY created_at DESC, thread_id DESC LIMIT {limit}
+        )
+        SELECT {cols} FROM (
+            SELECT * FROM thread_summaries
+            WHERE archive_state = '{inbox}' AND (has_response = TRUE OR {actionable})
+            UNION ALL
+            SELECT * FROM archive_window
+        ) t
+        ORDER BY t.last_user_action DESC",
+        cols = THREAD_COLS.as_str(),
+        archived = ArchiveState::Archived.as_str(),
+        inbox = ArchiveState::Inbox.as_str(),
+        limit = "GREATEST($2::bigint, 0)",
+    )
+}
+
+pub(super) fn app_facets_sql() -> String {
+    // INVARIANT: The `LIKE` guard drops rows outside `data/apps/` that would yield an empty app ID.
+    format!(
+        "SELECT sub.id, k.kind AS recorded_kind, sub.last_activity \
+         FROM ( \
+            SELECT {app_id} AS id, MAX(last_activity) AS last_activity \
+            FROM thread_summaries \
+            WHERE coding_agent_kind = 'app' AND coding_agent_folder LIKE '%/data/apps/%' \
+            GROUP BY {app_id} \
+         ) sub \
+         LEFT JOIN app_kinds k ON k.app_id = sub.id",
+        app_id = app_id_sql_expr("thread_summaries"),
+    )
+}
+
 impl EventStore {
     pub async fn get_saved_threads(
         &self,
@@ -20,23 +69,7 @@ impl EventStore {
         archive_limit: i64,
     ) -> Result<Vec<ThreadSummary>, Box<dyn std::error::Error + Send + Sync>> {
         let active_statuses = active_thread_statuses();
-        let sql = format!(
-            "SELECT {cols} FROM (\
-                SELECT *, ROW_NUMBER() OVER (\
-                    PARTITION BY (archive_state = '{archived}') ORDER BY created_at DESC\
-                ) AS rn \
-                FROM thread_summaries \
-                WHERE has_response = TRUE OR status = ANY($1) OR coding_agent_change_state = '{proposed}'\
-            ) t \
-            WHERE (t.archive_state = '{inbox}' \
-               OR (t.archive_state = '{archived}' AND t.rn <= $2)) \
-            ORDER BY t.last_user_action DESC",
-            cols = THREAD_COLS.as_str(),
-            archived = ArchiveState::Archived.as_str(),
-            inbox = ArchiveState::Inbox.as_str(),
-            proposed = crate::engine::thread_lifecycle::ChangeStateKind::Proposed.as_str(),
-        );
-        let rows = sqlx::query_as::<_, ThreadRow>(&sql)
+        let rows = sqlx::query_as::<_, ThreadRow>(&recent_threads_sql())
             .bind(&active_statuses[..])
             .bind(archive_limit)
             .fetch_all(&self.pool)
@@ -47,38 +80,55 @@ impl EventStore {
 
     pub async fn get_older_threads(
         &self,
-        before: chrono::DateTime<chrono::Utc>,
+        before: (chrono::DateTime<chrono::Utc>, Option<uuid::Uuid>),
         limit: i64,
         sources: Option<&[String]>,
         trigger_ids: Option<&[String]>,
         repo_ids: Option<&[String]>,
         app_ids: Option<&[String]>,
     ) -> Result<Vec<ThreadSummary>, Box<dyn std::error::Error + Send + Sync>> {
+        let (before_at, before_id) = before;
+        let active_statuses = active_thread_statuses();
+        let actionable = format!(
+            "(t.status = ANY($7) OR t.coding_agent_change_state = '{proposed}')",
+            proposed = ChangeStateKind::Proposed.as_str(),
+        );
+        let cursor_pred = if before_id.is_some() {
+            "(t.created_at, t.thread_id) < ($1, $8)"
+        } else {
+            "t.created_at < $1"
+        };
         // INVARIANT: Binds: before($1), sources($2), trigger_ids($3), repo_ids($4),
-        // app_ids($5), limit($6) — the facet positions 2..=5 match the shared
-        // filter helper and the has_response relaxation below.
+        // app_ids($5), limit($6), active_statuses($7), optional before_id($8).
+        // Facet positions 2..=5 match the shared filter helper and ADR 0783's
+        // has_response relaxation; unfiltered queries match get_recent_threads's
+        // actionable no-response predicate.
         let sql = format!(
             "SELECT {cols} FROM thread_summaries t \
-             WHERE t.created_at < $1 \
+             WHERE {cursor_pred} \
                AND (t.has_response = TRUE \
+                    OR {actionable} \
                     OR array_length($3::text[], 1) IS NOT NULL \
                     OR array_length($4::text[], 1) IS NOT NULL \
                     OR array_length($5::text[], 1) IS NOT NULL) \
                AND {filter} \
-             ORDER BY t.created_at DESC LIMIT $6",
+             ORDER BY t.created_at DESC, t.thread_id DESC LIMIT $6",
             cols = THREAD_COLS.as_str(),
             filter = channel_facet_filter_sql("t", 2, 3, 4, 5),
         );
         let expanded_sources = expand_source_filter(sources);
-        let rows = sqlx::query_as::<_, ThreadRow>(&sql)
-            .bind(before)
+        let mut query = sqlx::query_as::<_, ThreadRow>(&sql)
+            .bind(before_at)
             .bind(expanded_sources.as_deref())
             .bind(trigger_ids)
             .bind(repo_ids)
             .bind(app_ids)
             .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
+            .bind(&active_statuses[..]);
+        if let Some(id) = before_id {
+            query = query.bind(id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
 
         Self::rows_to_thread_summaries(rows)
     }
@@ -110,20 +160,6 @@ impl EventStore {
             .fetch_all(&self.pool)
             .await?;
 
-        // INVARIANT: The `LIKE` guard drops any malformed `coding_agent_kind='app'` row
-        // whose folder isn't under `data/apps/` — without it `split_part`
-        // would yield an empty-string facet id.
-        let apps_sql = format!(
-            "SELECT sub.id, k.kind AS recorded_kind, sub.last_activity \
-             FROM ( \
-                SELECT {APP_ID_EXPR} AS id, MAX(last_activity) AS last_activity \
-                FROM thread_summaries \
-                WHERE coding_agent_kind = 'app' AND coding_agent_folder LIKE '%/data/apps/%' \
-                GROUP BY {APP_ID_EXPR} \
-             ) sub \
-             LEFT JOIN app_kinds k ON k.app_id = sub.id",
-            APP_ID_EXPR = app_id_sql_expr("thread_summaries"),
-        );
         let rows = sqlx::query_as::<
             _,
             (
@@ -131,7 +167,7 @@ impl EventStore {
                 Option<String>,
                 Option<chrono::DateTime<chrono::Utc>>,
             ),
-        >(&apps_sql)
+        >(&app_facets_sql())
         .fetch_all(&self.pool)
         .await?;
         let apps = rows
@@ -148,26 +184,8 @@ impl EventStore {
         })
     }
 
-    pub async fn fetch_family_extension(
-        &self,
-        base_ids: &[String],
-        max_family: i64,
-    ) -> Result<Vec<ThreadSummary>, Box<dyn std::error::Error + Send + Sync>> {
-        let base_uuids: Vec<uuid::Uuid> = base_ids
-            .iter()
-            .filter_map(|id| {
-                let uuid = uuid::Uuid::parse_str(id).ok()?;
-                let canonical = uuid
-                    .as_hyphenated()
-                    .encode_lower(&mut uuid::Uuid::encode_buffer())
-                    == id;
-                canonical.then_some(uuid)
-            })
-            .collect();
-        if base_uuids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let sql = format!(
+    pub fn fetch_family_extension_sql() -> String {
+        format!(
             "WITH RECURSIVE family AS ( \
                 SELECT thread_id, parent_thread_id FROM thread_summaries \
                     WHERE thread_id = ANY($1) \
@@ -176,16 +194,49 @@ impl EventStore {
                 INNER JOIN family f \
                     ON t.thread_id = f.parent_thread_id \
                     OR t.parent_thread_id = f.thread_id \
+            ), \
+            selected AS ( \
+                SELECT t.thread_id, t.last_activity \
+                FROM thread_summaries t \
+                WHERE t.thread_id IN (SELECT thread_id FROM family) \
+                    AND t.thread_id != ALL($2) \
+                ORDER BY t.last_activity DESC \
+                LIMIT $3 \
             ) \
-            SELECT {} FROM thread_summaries t \
-            WHERE t.thread_id IN (SELECT thread_id FROM family) \
-                AND t.thread_id != ALL($1) \
-            ORDER BY t.last_activity DESC \
-            LIMIT $2",
+            SELECT {} FROM selected s \
+            INNER JOIN thread_summaries t ON t.thread_id = s.thread_id \
+            ORDER BY s.last_activity DESC",
             THREAD_COLS.as_str(),
-        );
+        )
+    }
+
+    pub async fn fetch_family_extension(
+        &self,
+        seed_ids: &[String],
+        exclude_ids: &[String],
+        max_family: i64,
+    ) -> Result<Vec<ThreadSummary>, Box<dyn std::error::Error + Send + Sync>> {
+        let parse_uuids = |ids: &[String]| -> Vec<uuid::Uuid> {
+            ids.iter()
+                .filter_map(|id| {
+                    let uuid = uuid::Uuid::parse_str(id).ok()?;
+                    let canonical = uuid
+                        .as_hyphenated()
+                        .encode_lower(&mut uuid::Uuid::encode_buffer())
+                        == id;
+                    canonical.then_some(uuid)
+                })
+                .collect()
+        };
+        let seed_uuids = parse_uuids(seed_ids);
+        if seed_uuids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let exclude_uuids = parse_uuids(exclude_ids);
+        let sql = Self::fetch_family_extension_sql();
         let rows = sqlx::query_as::<_, ThreadRow>(&sql)
-            .bind(&base_uuids)
+            .bind(&seed_uuids)
+            .bind(&exclude_uuids)
             .bind(max_family)
             .fetch_all(&self.pool)
             .await?;

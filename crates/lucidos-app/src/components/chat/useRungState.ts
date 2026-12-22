@@ -16,6 +16,7 @@ import {
 } from '../../api/client';
 import type { CodingAgent } from '../../api/types';
 import { errorDetail } from '../../utils/errorDetail';
+import { prefetchWhenIdle } from '../../utils/idlePrefetch';
 import { failedIfFresh, loadedOr, type Loadable } from '../../store/types';
 import { useModelSelection, type ModelSelectionPatch } from '../../hooks/useModelSelection';
 import { copilotTierLabel, displayAgentEffort } from '../../store/copilotFusion';
@@ -55,22 +56,24 @@ interface CommandVersions {
   ladder: number;
   metadata: number;
   providers: string;
+  session: number;
 }
 
 function providersVersionKey(providers: readonly string[] | null): string {
   return providers === null ? '__unloaded__' : [...providers].sort().join(',');
 }
 
-function commandVersions(agent: CodingAgent): CommandVersions {
+function commandVersions(agent: CodingAgent, threadId?: string): CommandVersions {
   return {
     ladder: LADDER_PREFS[agent].version.peek(),
     metadata: intelligenceLadderVersion.peek(),
     providers: providersVersionKey(configuredProviders.peek()),
+    session: threadId ? codingAgentSessionVersion.peek() : 0,
   };
 }
 
 function sameVersions(a: CommandVersions, b: CommandVersions): boolean {
-  return a.ladder === b.ladder && a.metadata === b.metadata && a.providers === b.providers;
+  return a.ladder === b.ladder && a.metadata === b.metadata && a.providers === b.providers && a.session === b.session;
 }
 
 const lastRead = new Map<string, RungData>();
@@ -284,10 +287,10 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     if (current.status === 'not-loaded') {
       read.value = { key: requestKey, loadable: { status: 'loading' }, fresh: false };
     }
-    const versions = commandVersions(agent);
+    const versions = commandVersions(agent, threadId);
     const req = (!threadId ? currentPrefetch(requestKey, versions) : undefined)
       ?? fetchCodingAgentCommands(threadId, repoId, requestAgent);
-    const superseded = () => seq !== loadSeqRef.current || !sameVersions(versions, commandVersions(agent));
+    const superseded = () => seq !== loadSeqRef.current || !sameVersions(versions, commandVersions(agent, threadId));
     req
       .then((res) => {
         if (superseded()) return;
@@ -318,9 +321,17 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
       read.value = { key: requestKey, loadable: cachedRead(requestKey), fresh: false };
     }
     load();
-    if (inCompose) untracked(() => warmComposeAgents(agent));
-    return clearRetryTimer;
-  }, [requestKey, agent, requestVersion, metadataVersion, providersVersion]);
+    let active = true;
+    if (inCompose) {
+      prefetchWhenIdle({ preload: async () => {
+        if (active) warmComposeAgents(agent);
+      } });
+    }
+    return () => {
+      active = false;
+      clearRetryTimer();
+    };
+  }, [requestKey, agent, inCompose, requestVersion, metadataVersion, providersVersion]);
 
   useEffect(() => () => {
     loadSeqRef.current++;
@@ -419,9 +430,10 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     let estimate;
     try {
       estimate = await fetchSwitchEstimate(startedThreadId, runModelOf(pair.model), pair.effort);
-    } catch (err) {
-      showToast(`Could not check what switching to ${label} costs: ${errorDetail(err)}`, 'error');
-      return false;
+    } catch {
+      if (!checkPick()) return false;
+      if (!alwaysAsk) return true;
+      estimate = { context_tokens: null, rebuilds_cache: 'unknown' as const, extra_cost_usd: null };
     }
     if (!checkPick()) return false;
     if (estimate.rebuilds_cache === 'no' && !alwaysAsk) return true;

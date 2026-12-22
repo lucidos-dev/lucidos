@@ -260,9 +260,10 @@ describe('processSSEForReferences', () => {
 
 
   describe('ArtifactImported', () => {
-    it('calls loadArtifacts', () => {
+    it('refreshes an already requested listing and invalidates the preview', () => {
       processSSEForReferences('ArtifactImported', { artifact_path: 'notes.md', source_type: 'local_file', source_detail: '/tmp/notes.md', commit_hash: 'abc' });
-      expect(loadArtifacts).toHaveBeenCalled();
+      expect(refreshArtifacts).toHaveBeenCalledTimes(1);
+      expect(invalidateFilePreview).toHaveBeenCalledWith('artifacts/notes.md');
     });
   });
 
@@ -810,6 +811,7 @@ describe('processSSEForReferences', () => {
       processSSEForReferences('DevicePushChanged', { device_id: 'd1', push_enabled: true });
       processSSEForReferences('DeviceDeleted', { device_id: 'd1' });
       processSSEForReferences('DeviceHandedOver', { device_id: 'd2', old_device_id: 'd1' });
+      processSSEForReferences('DeviceAccessChanged', {});
       expect(loadDevices).not.toHaveBeenCalled();
     });
 
@@ -820,7 +822,8 @@ describe('processSSEForReferences', () => {
       processSSEForReferences('DevicePushChanged', { device_id: 'd1', push_enabled: true });
       processSSEForReferences('DeviceDeleted', { device_id: 'd1' });
       processSSEForReferences('DeviceHandedOver', { device_id: 'd2', old_device_id: 'd1' });
-      expect(loadDevices).toHaveBeenCalledTimes(5);
+      processSSEForReferences('DeviceAccessChanged', {});
+      expect(loadDevices).toHaveBeenCalledTimes(6);
     });
   });
 

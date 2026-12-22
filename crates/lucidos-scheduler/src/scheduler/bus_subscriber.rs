@@ -19,6 +19,7 @@ use crate::engine::event_bus::{
     BusEvent, EmittedEvent, EventBus, LagReplay, ReplayWindow, SystemEvent,
 };
 use crate::engine::thread_events::queue::ThreadQueueKind;
+use crate::engine::thread_events::ThreadEvent;
 use crate::triggers::{TriggerConfig, TriggerGroupEventRow, TriggerGroupProjection};
 use crate::SharedHost;
 
@@ -33,6 +34,8 @@ pub(super) trait SchedulerEffects: Send + Sync {
     async fn apply_trigger_lifecycle(&self, event_type: &str, trigger_id: &str);
     async fn rearm_cron_after_lag(&self);
     async fn reload_backup_schedule(&self);
+    async fn recheck_after_judge_change(&self);
+    async fn refresh_trigger_waiting(&self, thread_id: Uuid, tool_use_id: &str);
     async fn dispatch_trigger(
         &self,
         dispatch: &TriggerDispatch,
@@ -74,6 +77,20 @@ impl SchedulerEffects for EngineEffects {
             BackupArm::Reload,
         )
         .await;
+    }
+
+    async fn recheck_after_judge_change(&self) {
+        let host = self.host.clone();
+        tokio::spawn(async move { host.recheck_after_judge_change().await });
+    }
+
+    async fn refresh_trigger_waiting(&self, thread_id: Uuid, tool_use_id: &str) {
+        let host = self.host.clone();
+        let tool_use_id = tool_use_id.to_string();
+        tokio::spawn(async move {
+            crate::scheduler::user_tasks::refresh_trigger_waiting(&host, thread_id, &tool_use_id)
+                .await
+        });
     }
 
     async fn dispatch_trigger(
@@ -132,6 +149,7 @@ impl<E: SchedulerEffects> BusSubscriber<E> {
                 crate::log_legacy!("[Scheduler] EventBus subscriber lagged by {} events", n);
                 self.effects.rearm_cron_after_lag().await;
                 self.effects.reload_backup_schedule().await;
+                self.effects.recheck_after_judge_change().await;
                 self.refresh_trigger_groups().await;
                 self.replay_missed_fires().await;
                 ControlFlow::Continue(())
@@ -193,6 +211,21 @@ impl<E: SchedulerEffects> BusSubscriber<E> {
         // buffer. The state arms above are idempotent, so they ran anyway.
         if !first_sight {
             return;
+        }
+        match &emitted.typed {
+            BusEvent::System(SystemEvent::CommandJudgeChanged { .. }) => {
+                self.effects.recheck_after_judge_change().await;
+            }
+            BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::UserQuestionAnswered { tool_use_id, .. },
+                ..
+            } => {
+                self.effects
+                    .refresh_trigger_waiting(*thread_id, tool_use_id)
+                    .await;
+            }
+            _ => {}
         }
         if let Some(dispatch) = trigger_dispatch(emitted) {
             self.effects

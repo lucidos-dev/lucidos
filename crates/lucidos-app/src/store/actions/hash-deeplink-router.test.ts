@@ -74,8 +74,25 @@ const dispatchDeepLink = vi.fn();
 const showToast = vi.fn();
 const switchMenuItem = vi.fn();
 
-vi.mock('./threads', () => ({
+vi.mock('../../api/threads', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../api/threads')>()),
+  fetchThreads: vi.fn(),
+  fetchThreadById: vi.fn(),
+  fetchThreadEvents: vi.fn(),
+}));
+
+vi.mock('./threads', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./threads')>()),
   focusThreadOrBootstrapResult: (...args: [string]) => focusThreadOrBootstrapResult(...args),
+}));
+vi.mock('./notifications', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./notifications')>()),
+  markReadOptimistic: vi.fn(),
+}));
+vi.mock('./navigation-dispatch', () => ({ handleNavigationRequest: vi.fn() }));
+vi.mock('../../utils/notificationNavigation', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../utils/notificationNavigation')>()),
+  trackNotificationNavigation: vi.fn(),
 }));
 vi.mock('./menu', async () => {
   const actual = await vi.importActual<typeof import('./menu')>('./menu');
@@ -103,7 +120,11 @@ const { handleHashLocation, setupHashDeeplinkRouting, _resetThreadHashLandingFor
   await import('./hash-deeplink-router');
 const { landingHash } = await import('../../utils/workspaceLanding');
 const { appLandingHash } = await import('./appHash');
-const { appPseudoFullscreen } = await import('../store');
+const { appPseudoFullscreen, awaitedThreadId, focusedThreadId, setFocusedThread } = await import('../store');
+const { loadAllThreads } = await import('./thread-loading');
+const { fetchThreadById, fetchThreadEvents, fetchThreads } = await import('../../api/threads');
+const { trackNotificationNavigation } = await import('../../utils/notificationNavigation');
+const { handleNavigationRequest } = await import('./navigation-dispatch');
 
 const flush = () => new Promise<void>(resolve => { setTimeout(resolve, 0); });
 
@@ -141,6 +162,57 @@ describe('hash-deeplink-router', () => {
     visibilityValue = 'visible';
     setUrl('http://localhost/');
     _resetThreadHashLandingForTesting();
+  });
+
+  describe('the first thread-list request during URL routing', () => {
+    const saved = '4e03ae0a-9aab-41f8-a09e-634a89579962';
+    const source = '34c7df47-5b89-497a-9fda-57ef23500635';
+
+    it.each([
+      { sourceThread: source, tap: { kind: 'navigate', to: { target: 'thread', id: THREAD_ID } }, expected: THREAD_ID },
+      { sourceThread: null, tap: { kind: 'navigate', to: { target: 'thread', id: THREAD_ID } }, expected: THREAD_ID },
+      { sourceThread: source, tap: { kind: 'navigate', to: { target: 'thread', thread_id: THREAD_ID } }, expected: THREAD_ID },
+      { sourceThread: source, tap: { kind: 'navigate', to: { target: 'file', file_path: 'artifacts/report.md' } }, expected: saved },
+      { sourceThread: source, tap: null, expected: saved },
+    ])('requests focus $expected without waiting for the navigation chunk', async ({ sourceThread, tap, expected }) => {
+      const query = new URLSearchParams({ notification: NOTIF_ID });
+      if (sourceThread) query.set('thread', sourceThread);
+      if (tap) query.set('tap', JSON.stringify(tap));
+      setUrl(`http://localhost/?${query}`);
+      setFocusedThread(saved);
+      const { dispatchDeepLink: actualDispatch } = await vi.importActual<typeof import('./in-app-notification-toast')>('./in-app-notification-toast');
+      dispatchDeepLink.mockImplementationOnce(actualDispatch);
+      const navigation = new AbortController();
+      let finishLookup!: (result: null) => void;
+      const lookup = new Promise<null>(resolve => { finishLookup = resolve; });
+      vi.mocked(fetchThreadById).mockReturnValue(lookup);
+      vi.mocked(fetchThreadEvents).mockResolvedValue({ events: [], currentAggregate: null });
+      vi.mocked(trackNotificationNavigation).mockImplementation(async land => { await land(navigation.signal); });
+      vi.mocked(handleNavigationRequest).mockClear();
+      const interrupted = new Error('the list read is still independent of navigation');
+      vi.mocked(fetchThreads).mockRejectedValueOnce(interrupted);
+
+      const stop = setupHashDeeplinkRouting();
+      try {
+        expect(dispatchDeepLink).toHaveBeenCalledOnce();
+        if (expected === THREAD_ID) {
+          expect(dispatchDeepLink).toHaveBeenCalledWith(expect.objectContaining({
+            tap: expect.objectContaining({ to: expect.objectContaining({ id: expected }) }),
+          }), 'cold-start-notification');
+          expect(awaitedThreadId.peek()).toBe(expected);
+          expect(handleNavigationRequest).not.toHaveBeenCalled();
+        }
+        const list = loadAllThreads({ skipFilterFacets: true });
+        await expect(list).rejects.toBe(interrupted);
+        expect(focusedThreadId.value).toBe(expected);
+        expect(fetchThreads).toHaveBeenLastCalledWith(expected);
+      } finally {
+        navigation.abort();
+        finishLookup(null);
+        stop();
+        setFocusedThread(null);
+      }
+    });
   });
 
   describe('the bare #notifications landing channel', () => {

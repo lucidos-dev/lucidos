@@ -26,7 +26,7 @@ async fn the_route_serves_the_claude_code_ladder_with_its_default_rung() {
     assert_eq!(ladder["climbs"], true, "{ladder}");
     assert_eq!(
         ladder["default_rung"],
-        json!({"model": "claude-opus-5-5", "effort": "medium"}),
+        json!({"model": "claude-opus-5-6", "effort": "medium"}),
         "{ladder}"
     );
     let rungs = ladder["rungs"].as_array().expect("rungs");
@@ -137,13 +137,26 @@ async fn a_persons_off_ladder_trigger_model_is_not_refused() {
         .expect("DELETE /triggers failed");
 }
 
-fn off_ladder_spawn(mode: &str) -> serde_json::Value {
+/// The first pair the served ladder keeps off. A ladder release can turn any
+/// fixed pair on, so the tests read the pair instead of naming one.
+async fn off_rung(surface: &str) -> (String, String) {
+    let ladder = get_ladder(&format!("?surface={surface}")).await;
+    let rung = ladder["rungs"]
+        .as_array()
+        .and_then(|rungs| rungs.iter().find(|r| r["on"] == false))
+        .unwrap_or_else(|| panic!("the {surface} ladder serves an off pair: {ladder}"));
+    let field = |name: &str| rung[name].as_str().expect(name).to_string();
+    (field("model"), field("effort"))
+}
+
+async fn off_ladder_spawn(mode: &str) -> serde_json::Value {
+    let (model, effort) = off_rung("claude-code").await;
     json!({
         "message": "test",
         "mode": mode,
         "use_coding_agent": true,
-        "cc_model": "claude-sonnet-5-5",
-        "reasoning_effort": "low",
+        "cc_model": model,
+        "reasoning_effort": effort,
         "repo_id": "no-such-repo-for-the-ladder-e2e",
     })
 }
@@ -175,7 +188,7 @@ async fn send_chat(
 
 #[tokio::test]
 async fn an_agents_off_ladder_pick_is_refused() {
-    let mut spawn = off_ladder_spawn("agent");
+    let mut spawn = off_ladder_spawn("agent").await;
     spawn["caller_workspace"] = "ladder-e2e-caller".into();
     let (status, body) = send_chat(
         as_stamped_workspace_call(
@@ -191,26 +204,27 @@ async fn an_agents_off_ladder_pick_is_refused() {
     assert!(
         body["error"]
             .as_str()
-            .is_some_and(|e| e.contains("claude-opus-5-5=medium")),
+            .is_some_and(|e| e.contains("claude-opus-5-6=medium")),
         "the refusal names the rungs: {body}"
     );
 }
 
 #[tokio::test]
 async fn a_persons_off_ladder_pick_is_not_refused_for_the_ladder() {
-    let (status, body) = post_chat(&user_client().await, off_ladder_spawn("human")).await;
+    let (status, body) = post_chat(&user_client().await, off_ladder_spawn("human").await).await;
     assert_eq!(status, 400, "the missing repo refuses it: {body}");
     assert_ne!(body["reason"], "off-intelligence-ladder", "{body}");
 }
 
 #[tokio::test]
 async fn an_agents_off_ladder_chat_pick_is_refused() {
+    let (model, effort) = off_rung("chat").await;
     let spawn = json!({
         "message": "test",
         "mode": "agent",
         "caller_workspace": "ladder-e2e-caller",
-        "model": "claude-sonnet-5-5",
-        "reasoning_effort": "low",
+        "model": model,
+        "reasoning_effort": effort,
     });
     let (status, body) = post_chat(&local_process_client(), spawn).await;
     assert_eq!(status, 400, "{body}");

@@ -148,7 +148,25 @@ export type AnswerKind =
    *  the parked agent, which cannot read the follow-up until its question
    *  call returns.
    *  Full reasoning is on the Rust variant. */
-  | { kind: 'Superseded' };
+  | { kind: 'Superseded' }
+  /** INVARIANT: A re-check of the parked command settled it, so the engine resolved the
+   *  card. It is never an owner grant, and `judge` names the model that answered. */
+  | {
+      kind: 'JudgeCleared';
+      judge: string;
+    }
+  /** INVARIANT: A scheduled retry of a trigger run parked because its own model failed.
+   *  The engine resolved the card to try `model` again. It is never an owner answer. */
+  | {
+      kind: 'ModelRetried';
+      model: string;
+    }
+  /** INVARIANT: The owner's standing grant on another card covers this card's
+   *  command, so the engine resolved it. `by` names that card. */
+  | {
+      kind: 'GrantCovered';
+      by: CoveringGrant;
+    };
 
 /** INVARIANT: Tokens one API call reported.
  *  Full reasoning is on the Rust variant. */
@@ -258,6 +276,30 @@ export type BatchItem =
       definition_digest: string;
       pattern: string;
       queue_entry_id?: string;
+      run_thread_id: string;
+    }
+  /** The engine's command card for one parked trigger intent run. No single
+   *  program grant covers `command`, or the judge failed on it. Allow once
+   *  lets this run issue the same command again. A lasting Allow adds every
+   *  `covering` grant, and is offered only when that list is not empty. */
+  | {
+      kind: 'trigger_command_grant';
+      trigger_id: string;
+      definition_digest: string;
+      command: string;
+      covering?: string[];
+      run_thread_id: string;
+    }
+  /** The engine's card for one trigger intent run parked because its own
+   *  model call failed. A once Allow tries `model` again. A lasting Allow
+   *  first writes `switch_to` as the trigger's model, and is offered only
+   *  when a suggestion exists. */
+  | {
+      kind: 'trigger_model_retry';
+      trigger_id: string;
+      definition_digest: string;
+      model: string;
+      switch_to?: TriggerModelPick;
       run_thread_id: string;
     }
   /** The engine's folder grant card for one blocked trigger run, read as
@@ -714,6 +756,14 @@ export interface ContextSection {
   group?: string;
 }
 
+/** The card whose standing grant resolved another waiting card. */
+export interface CoveringGrant {
+  thread_id: string;
+  /** The request id of a chat or coding-agent card, or the tool use id of a
+   *  trigger card. */
+  card_id: string;
+}
+
 export type Dashboard =
   | 'phone'
   | 'desktop';
@@ -992,6 +1042,21 @@ export interface IntelligenceRung {
 export interface JudgeFailureInfo {
   reason: string;
   permanent: boolean;
+  suggestion?: JudgeSuggestion;
+  /** The tool call the judge failed on. A re-check asks the judge about it again. */
+  command?: JudgedCommand;
+}
+
+/** INVARIANT: The one model a judge-failure notice offers. The provider travels with
+ *  it, so the copy names where command text would go and a switch can refuse a stale offer. */
+export interface JudgeSuggestion {
+  model: string;
+  provider: ProviderKind;
+}
+
+export interface JudgedCommand {
+  tool_name: string;
+  input: unknown;
 }
 
 export interface LegacyArrangedTile {
@@ -1396,6 +1461,26 @@ export interface RecalledMemory {
   source: MemorySource;
 }
 
+/** What one re-check of a parked command found. */
+export type RecheckOutcome =
+  /** The judge let `command` run. The card resolves as a judge clearance, and the
+   *  run resumes holding a once command grant for it. */
+  | {
+      kind: 'cleared';
+      judge: string;
+      command: string;
+    }
+  /** The judge answered, and the command still needs the owner. */
+  | {
+      kind: 'judged';
+      judge: string;
+    }
+  /** The judge failed again. The card stays open. */
+  | {
+      kind: 'still_failing';
+      reason: string;
+    };
+
 /** The observed billing provider, or `unknown` when the evidence is inconclusive. */
 export type RecordedProvider = BillingProvider | UnknownRecordedProvider;
 
@@ -1620,6 +1705,13 @@ export type TriggerInvocation =
       event_id?: string;
       thread_id?: string;
     };
+
+/** The model a trigger's card offers to switch it to. */
+export interface TriggerModelPick {
+  model: string;
+  provider: ProviderKind;
+  reasoning_effort?: string;
+}
 
 export interface TurnEndFacts {
   status: TurnEndStatus;
@@ -2575,6 +2667,7 @@ export type ThreadEvent =
     }
   | {
       type: 'ParentWakeRequested';
+      decision?: boolean;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -2820,6 +2913,20 @@ export type ThreadEvent =
       type: 'QuestionCardPrepared';
       card_id: string;
       questions: unknown;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  /** INVARIANT: The engine asked the command judge again about the command a trigger
+   *  run parked on. `tool_use_id` names the card. Each one counts as one scheduled
+   *  attempt, so a restart neither repeats nor skips one. */
+  | {
+      type: 'CommandJudgeRechecked';
+      tool_use_id: string;
+      outcome: RecheckOutcome;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -3121,10 +3228,32 @@ export type ThreadEvent =
       actor?: MessageOrigin;
     }
   | {
+      type: 'IntegrationCheckStarted';
+      branch_name: string;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
+      type: 'IntegrationReadyRecorded';
+      attempt_id: string;
+      head_sha: string;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
       type: 'ProposalWithheld';
       branch_name: string;
       files: string[];
       reason: UnproposedReason;
+      head_sha?: string;
       hook_refusal?: ProposalHookRefusal;
       agent_returns?: boolean;
       /** Links this event back to the request that opened the turn. */
@@ -3632,6 +3761,8 @@ export type ThreadEvent =
       /** INVARIANT: The engine emitted the resolution atomically with this request. */
       auto_resolved?: boolean;
       grant_offer?: GrantOffer;
+      /** Why auto-answer could not answer: the command judge failed. */
+      judge_failure?: JudgeFailureInfo;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -3646,6 +3777,8 @@ export type ThreadEvent =
       reason?: string;
       persist_scope?: AllowScope;
       standing_deny?: string;
+      /** The card whose standing grant allowed this one. */
+      covered_by?: CoveringGrant;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -3681,6 +3814,8 @@ export type ThreadEvent =
       reason?: string;
       persist_scope?: AllowScope;
       standing_deny?: string;
+      /** The card whose standing grant allowed this one. */
+      covered_by?: CoveringGrant;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -3768,6 +3903,8 @@ export type ThreadEvent =
   | {
       type: 'ChildThreadCompleted';
       child_thread_id: string;
+      never_started?: boolean;
+      child_terminal_event_id?: string;
       child_thread_title?: string;
       status: ChildCompletionStatus;
       summary: string;
@@ -3784,6 +3921,7 @@ export type ThreadEvent =
   | {
       type: 'ChildReportFiled';
       child_thread_id: string;
+      never_started?: boolean;
       child_thread_title?: string;
       status: ChildCompletionStatus;
       summary: string;
@@ -4455,6 +4593,7 @@ const THREAD_EVENT_TYPE_FLAGS = {
   PermissionRevoked: true,
   PermissionRequestPrepared: true,
   QuestionCardPrepared: true,
+  CommandJudgeRechecked: true,
   BatchItemRan: true,
   ThreadStarted: true,
   ThreadDiscarded: true,
@@ -4475,6 +4614,8 @@ const THREAD_EVENT_TYPE_FLAGS = {
   ChangeSetAside: true,
   ChangeBroughtBack: true,
   ChangeWithdrawn: true,
+  IntegrationCheckStarted: true,
+  IntegrationReadyRecorded: true,
   ProposalWithheld: true,
   ChangeQueued: true,
   ChangeHandoffStarted: true,

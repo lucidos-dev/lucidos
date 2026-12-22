@@ -75,4 +75,83 @@ describe('a resume turn', () => {
     const card = host.querySelector('.event-row[data-kind="resume"]');
     expect(card?.querySelector('.event-row-state')?.textContent).toBe('You continued');
   });
+
+  it('renders a permission-card follow-up turn truthfully, never as an engine stop', () => {
+    const starter: StoredEvent = {
+      type: 'ContinuationStarted',
+      reason: 'permission_card_answered',
+      actor: { kind: 'device', device_id: 'my-mac' },
+      created: TS,
+      _eventId: 'perm-wake-1',
+    };
+    const noteText = '[Engine note: permission card answered] The owner picked "Always allow". Access was saved for future runs of the trigger.';
+    mount(makeExchange(starter, [
+      step(1, { type: 'PromptInjected', mode: 'engine', text: noteText, created: TS, _eventId: 'p-1' }),
+    ]));
+    const card = host.querySelector('.event-row[data-kind="resume"]');
+    expect(card?.querySelector('.event-row-subject')?.textContent).toBe('Continued');
+    expect(card?.querySelector('.event-row-state')?.textContent).toBe('You answered the permission card');
+
+    const toggle = card?.querySelector<HTMLButtonElement>('.event-row-fold-toggle');
+    act(() => { toggle!.click(); });
+    const text = card?.textContent ?? '';
+    expect(text).toContain('You answered the permission card above');
+    expect(text).not.toContain('Lucidos stopped while this reply was running');
+    expect(text).not.toContain('none of its steps had finished');
+    expect(text).toContain('What the agent was told');
+  });
+
+  it('also renders legacy permission-card wakes without a stamped reason truthfully', () => {
+    const legacyStarter: StoredEvent = {
+      type: 'ContinuationStarted',
+      actor: { kind: 'device', device_id: 'my-mac' },
+      created: TS,
+      _eventId: 'perm-wake-legacy',
+    };
+    const noteText = '[Engine note: permission card answered] The owner picked "Always allow". Access was saved for future runs of the trigger.';
+    mount(makeExchange(legacyStarter, [
+      step(1, { type: 'PromptInjected', mode: 'engine', text: noteText, created: TS, _eventId: 'p-legacy' }),
+    ]));
+    const card = host.querySelector('.event-row[data-kind="resume"]');
+    expect(card?.querySelector('.event-row-subject')?.textContent).toBe('Continued');
+    expect(card?.querySelector('.event-row-state')?.textContent).toBe('You answered the permission card');
+
+    const toggle = card?.querySelector<HTMLButtonElement>('.event-row-fold-toggle');
+    act(() => { toggle!.click(); });
+    const text = card?.textContent ?? '';
+    expect(text).toContain('You answered the permission card above');
+    expect(text).not.toContain('Lucidos stopped while this reply was running');
+    expect(text).not.toContain('none of its steps had finished');
+  });
+
+  it('still reports zero finished steps for an actual rerun summary note', () => {
+    const noteText = '[Engine note — this is a rerun]\nYour previous attempt at this turn was interrupted by an engine restart.\nNo actions completed before the abort.';
+    mount(makeExchange(RESUME, [
+      step(1, { type: 'PromptInjected', mode: 'engine', text: noteText, created: TS, _eventId: 'p-rerun' }),
+    ]));
+    const card = host.querySelector('.event-row[data-kind="resume"]');
+    const toggle = card?.querySelector<HTMLButtonElement>('.event-row-fold-toggle');
+    act(() => { toggle!.click(); });
+    expect(card?.textContent).toContain('Lucidos told the agent that none of its steps had finished.');
+  });
+
+  it('does not claim the user pressed Continue on an unreasoned restart-answer boundary', () => {
+    const starter: StoredEvent = {
+      type: 'ContinuationStarted',
+      actor: { kind: 'device', device_id: 'my-mac' },
+      created: TS,
+      _eventId: 'ask-restart-legacy',
+    };
+    const noteText = '[Engine note: resumed after restart] The user answered your question during restart.';
+    mount(makeExchange(starter, [
+      step(1, { type: 'PromptInjected', mode: 'engine', text: noteText, created: TS, _eventId: 'p-ask-restart' }),
+    ]));
+    const card = host.querySelector('.event-row[data-kind="resume"]');
+    const toggle = card?.querySelector<HTMLButtonElement>('.event-row-fold-toggle');
+    act(() => { toggle!.click(); });
+    const text = card?.textContent ?? '';
+    expect(text).toContain('Lucidos stopped while this reply was running');
+    expect(text).not.toContain('You pressed Continue');
+    expect(text).not.toContain('none of its steps had finished');
+  });
 });

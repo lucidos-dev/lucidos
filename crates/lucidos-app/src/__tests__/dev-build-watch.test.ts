@@ -9,6 +9,8 @@ import {
   budgetLine,
   underDevBuildWatch,
 } from '../../vite/chunkBudget';
+// @ts-expect-error: dev tooling, JS with no type declarations
+import { BUILD_ID_ENV } from '../../atomic-dist.mjs';
 
 const {
   BUDGET_LINE_PREFIX: WATCHER_PREFIX,
@@ -17,11 +19,17 @@ const {
   alertTransition,
   handleBuildSpawnError,
   handleWatchError,
+  buildChildOutcome,
+  repeatedFailureAction,
+  IGNORED_SIGNALS,
+  STOP_SIGNALS,
   createBuildAlerts,
   budgetAlert,
   budgetAlerts,
   budgetFromLine,
   buildChildEnv,
+  firstBuildRecord,
+  publishOutcome,
   buildStatusRecord,
   firstErrorLine,
   gitInputPaths,
@@ -156,13 +164,25 @@ describe('the status record', () => {
   const at = '2026-08-21T12:00:00.000Z';
 
   it('carries the error only when the build failed', () => {
-    expect(buildStatusRecord({ ok: true, at, error: 'stale', skippedInstall: null })).toEqual({
+    expect(buildStatusRecord({ ok: true, at, error: 'stale', stage: 'build', buildId: 'b-1' })).toEqual({
       ok: true,
       at,
       error: null,
-      skippedInstall: null,
+      stage: null,
+      build_id: 'b-1',
       chunkBudgets: {},
     });
+  });
+
+  it('records the first build with the watcher pid and the failed stage', () => {
+    expect(firstBuildRecord({ pid: 42, ok: false, at, stage: 'install', buildId: null })).toEqual({
+      pid: 42,
+      ok: false,
+      at,
+      stage: 'install',
+      build_id: null,
+    });
+    expect(firstBuildRecord({ pid: 42, ok: true, at, stage: 'build', buildId: 'b-1' }).stage).toBeNull();
   });
 
   it('keeps a served build green while recording each budget overrun', () => {
@@ -172,16 +192,15 @@ describe('the status record', () => {
     expect(record.chunkBudgets).toEqual(chunkBudgets);
   });
 
-  it('records a refused install alongside the outcome', () => {
-    const record = buildStatusRecord({
-      ok: false,
-      at,
-      error: 'Rollup failed to resolve import "jsqr"',
-      skippedInstall: 'npm ci failed (exit 1)',
-    });
+  it('names the install as the failed stage when npm ci failed', () => {
+    const record = buildStatusRecord({ ok: false, at, error: 'npm ci failed (exit 1)', stage: 'install' });
     expect(record.ok).toBe(false);
-    expect(record.error).toContain('jsqr');
-    expect(record.skippedInstall).toContain('npm ci failed');
+    expect(record.error).toContain('npm ci failed');
+    expect(record.stage).toBe('install');
+  });
+
+  it('defaults a failure with no stage to the build', () => {
+    expect(buildStatusRecord({ ok: false, at, error: 'Rollup failed' }).stage).toBe('build');
   });
 
   it('normalises a missing error to null rather than undefined', () => {
@@ -193,8 +212,9 @@ describe('the status record', () => {
 
 describe('the vite build child', () => {
   it('is told it runs under the watcher, bound to the watcher\'s own pid', () => {
-    const env = buildChildEnv({ PATH: '/usr/bin' }, 4242);
+    const env = buildChildEnv({ PATH: '/usr/bin' }, 4242, 'b-7');
     expect(env[WATCHER_ENV]).toBe('4242');
+    expect(env[BUILD_ID_ENV]).toBe('b-7');
     expect(env.LUCIDOS_ATOMIC_DIST).toBe('1');
     expect(env.PATH).toBe('/usr/bin');
     expect(underDevBuildWatch(env, 4242)).toBe(true);
@@ -202,6 +222,13 @@ describe('the vite build child', () => {
 
   it('overrides a stale value inherited from whatever started the watcher', () => {
     expect(buildChildEnv({ [WATCHER_ENV]: '1' }, 4242)[WATCHER_ENV]).toBe('4242');
+  });
+
+  it('counts a build as green only when dist/ carries its own build id', () => {
+    expect(publishOutcome(true, 'b-2', 'b-2')).toBe('ok');
+    expect(publishOutcome(true, 'b-2', 'b-1')).toBe('unpublished');
+    expect(publishOutcome(true, 'b-2', null)).toBe('unpublished');
+    expect(publishOutcome(false, 'b-2', 'b-2')).toBe('failed');
   });
 
   it('shares its two names with the budget plugin', () => {
@@ -304,12 +331,39 @@ describe('the committed inputs the poll asks git about', () => {
 describe('watcher recovery', () => {
   it('resets a failed build, records the error, and drains queued work', () => {
     const calls: string[] = [];
-    handleBuildSpawnError(new Error('EAGAIN'), 'install skipped', {
+    handleBuildSpawnError(new Error('EAGAIN'), '42-1-7', {
       reset: () => calls.push('reset'),
-      record: (ok: boolean, error: string, skipped: string) => calls.push(`${ok}: ${error} (${skipped})`),
+      record: (ok: boolean, error: string, stage: string, _budgets: object, buildId: string) =>
+        calls.push(`${ok}: ${error} (${stage}, ${buildId})`),
       drain: () => calls.push('drain'),
     });
-    expect(calls).toEqual(['reset', 'false: could not start vite build: EAGAIN (install skipped)', 'drain']);
+    expect(calls).toEqual(['reset', 'false: could not start vite build: EAGAIN (build, 42-1-7)', 'drain']);
+  });
+
+  it('reads a child killed by a signal as killed, never as a failed build', () => {
+    expect(buildChildOutcome(null, 'SIGTERM')).toBe('killed');
+    expect(buildChildOutcome(0, null)).toBe('ok');
+    expect(buildChildOutcome(1, null)).toBe('failed');
+  });
+
+  it('retries the first failed install or killed build, and reports the second in a row', () => {
+    expect(repeatedFailureAction(1)).toBe('retry');
+    expect(repeatedFailureAction(2)).toBe('report');
+  });
+});
+
+describe('the watcher signal policy', () => {
+  it('ignores SIGTERM and stops on SIGUSR2, SIGINT and SIGHUP', () => {
+    expect(IGNORED_SIGNALS).toEqual(['SIGTERM']);
+    expect(STOP_SIGNALS).toEqual(['SIGUSR2', 'SIGINT', 'SIGHUP']);
+  });
+
+  it('never lists one signal as both ignored and a stop', () => {
+    expect(STOP_SIGNALS.filter((s: string) => IGNORED_SIGNALS.includes(s))).toEqual([]);
+  });
+
+  it('leaves SIGUSR1 to the Node inspector', () => {
+    expect([...IGNORED_SIGNALS, ...STOP_SIGNALS]).not.toContain('SIGUSR1');
   });
 
   it('closes failed watches and schedules a build before the poll retries them', () => {

@@ -195,12 +195,17 @@ fn fetch(
         .map_err(|e| format!("GET {url} returned a non-JSON body: {e}").into())
 }
 
-pub(crate) fn read_own(ws: &Workspace) -> Option<Ladder> {
-    let thread_id = std::env::var("LUCIDOS_THREAD_ID").ok()?;
-    fetch(&ws.base_url(), &[("thread_id", &thread_id)], None)
-        .ok()
-        .as_ref()
-        .and_then(Ladder::parse)
+pub(crate) fn read_own(ws: &Workspace) -> Result<Ladder, BoxError> {
+    let thread_id = std::env::var("LUCIDOS_THREAD_ID")
+        .map_err(|_| "LUCIDOS_THREAD_ID is not set in the environment")?;
+    read_for_thread(ws, &thread_id)
+}
+
+pub(crate) fn read_for_thread(ws: &Workspace, thread_id: &str) -> Result<Ladder, BoxError> {
+    let body = fetch(&ws.base_url(), &[("thread_id", thread_id)], None)?;
+    Ladder::parse(&body).ok_or_else(|| {
+        "GET /api/v1/intelligence-ladder returned a response without a readable ladder".into()
+    })
 }
 
 pub(crate) fn render_for_refusal(

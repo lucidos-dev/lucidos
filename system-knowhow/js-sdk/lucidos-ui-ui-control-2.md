@@ -337,9 +337,7 @@ only the final choice commits. The app owns persistence of the selected value.
 
 ### lucidos.ui.Select: themed dropdown
 
-Replaces a native `<select>` (whose popup the OS draws and CSS can't reach) with a themed dropdown. Supports keyboard nav, type-to-select, and light and dark mode.
-
-It renders the host's own `.dropdown-trigger` / `.dropdown-option` classes, plus `.surface-box` for the menu's box, so it matches the dropdown in Settings.
+Use `Select.create` for a programmatic single-choice dropdown, or enhance a native field to keep form behavior. Both use the same dropdown core and CSS as Lucidos Settings. The menu opens above or below the trigger as space allows, inside its owning modal dialog if there is one.
 
 #### Types
 
@@ -356,6 +354,9 @@ interface SelectCreateOptions {
   placeholder?: string;
   disabled?: boolean;
   className?: string;
+  ariaLabel?: string;
+  ariaLabelledBy?: string;
+  id?: string; // ID of the combobox trigger
   onChange?: (value: string, option: SelectOption | undefined) => void;
 }
 
@@ -379,10 +380,16 @@ interface SelectInstance {
 | `Home` / `End` | Jump to first / last option (when open) |
 | `Enter` / `Space` | Open the menu, or commit the focused option |
 | `Escape` | Close the menu without changing the value |
-| Letter keys | Jump to the next option whose label starts with the typed prefix (multi-character buffer, resets after 500 ms) |
+| Letter keys | Open on the matching option, or move the highlight by prefix. The buffer resets after 500 ms. |
 | `Tab` | Close the menu and move focus to the next focusable element |
 
+Keyboard focus stays on the combobox as the highlight moves. Only a committed choice changes the value. Escape closes the menu before the surrounding dialog or host reacts.
+
+The open `.lucidos-select-menu` lives in the modal dialog or document body, not under `sel.element`. To find it, read `aria-controls` from the combobox and pass that ID to `document.getElementById()`. CSS scoped to the Select wrapper or its `className` no longer reaches the menu or options.
+
 #### Programmatic usage
+
+Give the trigger a field name through `ariaLabel` or `ariaLabelledBy`, independent of the current option.
 
 ```js
 const sel = lucidos.ui.Select.create({
@@ -393,6 +400,7 @@ const sel = lucidos.ui.Select.create({
   ],
   value: 'apple',
   placeholder: 'Pick a fruit…',
+  ariaLabel: 'Fruit',
   onChange: (v) => console.log('picked', v),
 });
 document.querySelector('#my-container').appendChild(sel.element);
@@ -402,26 +410,52 @@ sel.setValue('banana');
 sel.setOptions([{ value: 'd', label: 'Durian' }]);
 sel.setDisabled(true);
 
-// Tear down when the host UI unmounts:
+// Tear down when the owning view unmounts:
 sel.destroy();
 ```
 
 #### Declarative usage: enhance existing `<select>` elements
 
-`enhanceSelects()` walks `root` (default `document`) and replaces every
-`<select class="lucidos-select">` it finds. The native element stays in the DOM,
-hidden. Its `value` mirrors the user's selection and `change` events still fire
-on it, so existing form code keeps working. It skips already-enhanced selects,
-so call it again after adding new ones.
+`enhanceSelects(root)` binds each `select.lucidos-select` in the mounted subtree. It defaults to `document`, skips existing bindings, and leaves `multiple` and `size > 1` listboxes alone. Mount a template's contents first, then enhance the new form or dialog.
+
+The visually hidden native select retains its identity, labels, form value, reset and required validation. Invalid submission focuses the combobox; `checkValidity()` leaves focus where it is. A user choice dispatches `change` on the native select.
+
+`setValue()` synchronously updates `getValue()` and `FormData` without dispatching an event or calling `onChange`. `undefined` clears the native selection; `""` selects the empty-string option. `setOptions()` keeps the selected value when the new options contain it, and otherwise clears the selection. `destroy()` restores the native control and allows enhancement again.
+
+An enhanced field survives being detached and reattached with its container. Call `destroy()` before moving the field alone or replacing its associated label, then enhance it in its new home.
 
 ```html
-<select class="lucidos-select" data-placeholder="Choose…">
-  <option value="todo">To do</option>
-  <option value="doing">In progress</option>
-  <option value="done">Done</option>
-</select>
+<form id="status-form">
+  <label for="status">Status</label>
+  <select id="status" name="status" class="lucidos-select" required>
+    <option value="">Choose…</option>
+    <option value="todo">To do</option>
+    <option value="done">Done</option>
+  </select>
+</form>
 <script>
-  lucidos.ui.enhanceSelects();
+  const [status] = lucidos.ui.enhanceSelects(document.querySelector('#status-form'));
 </script>
 ```
+
+### lucidos.ui.Disclosure: expand and collapse
+
+Use Disclosure for an expand/collapse section within an app. It shares Lucidos's roll animation and respects reduced motion. Closing hides and makes the panel inert without removing app DOM. If focus was inside the panel, it returns to the trigger. Mount the section before calling `enhanceDisclosures(root)`.
+
+```html
+<section id="advanced" data-lucidos-disclosure>
+  <button type="button" class="disclosure-trigger">Advanced options</button>
+  <div class="disclosure" hidden>
+    <div class="disclosure-body">Options go here.</div>
+  </div>
+</section>
+<script>
+  const [advanced] = lucidos.ui.enhanceDisclosures(document.querySelector('#advanced'));
+  advanced.setOpen(true, { instant: true });
+</script>
+```
+
+`Disclosure.create({ trigger, panel, content?, open? })` binds an app-owned button and panel directly. If you omit `content`, use a direct `.disclosure-body` child. Native button activation handles Enter and Space. The initial state is closed if the panel is `hidden` or the trigger has `aria-expanded="false"`, unless you provide `open`.
+
+The instance exposes `trigger`, `panel`, `open`, `setOpen(open, { instant }?)`, `toggle({ instant }?)`, and `destroy()`. Destroy removes behavior and restores the original markup state. `Disclosure.group(instances)` makes the instances an accordion: opening one closes the others. It returns a function that removes the grouping without destroying the disclosures.
 

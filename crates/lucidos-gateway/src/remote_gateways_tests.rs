@@ -986,10 +986,11 @@ async fn an_own_device_registers_return_access_and_refreshes_an_older_pairing() 
     .await
     .unwrap();
     assert!(enabled.return_access);
-    assert_eq!(
-        a.remote_gateways().list()[0].gateway_id.as_deref(),
-        Some(b.state.gateway_id())
-    );
+    let row = serde_json::to_value(RemoteGatewayRow::from(
+        a.remote_gateways().list()[0].clone(),
+    ))
+    .unwrap();
+    assert_eq!(row["gateway_id"], b.state.gateway_id());
     assert_eq!(enabled.gateway_protocol, GATEWAY_PROTOCOL);
     let registered = b.state.paired_gateways().list()[0]
         .return_route
@@ -2197,4 +2198,334 @@ async fn add_http_handler_names_the_existing_remote_in_a_conflict() {
         }
     }
     assert_eq!(b.state.paired_gateways().list().len(), 1);
+}
+
+const PEER_ONLINE: u8 = 0;
+const PEER_OFFLINE: u8 = 1;
+const PEER_LOSES_ACK: u8 = 2;
+const PEER_SIGN_IN: u8 = 3;
+const PEER_PAUSED: u8 = 4;
+
+struct ServingPeer {
+    b: GatewayB,
+    mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    revocation_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    paused: std::sync::Arc<tokio::sync::Notify>,
+    resume: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl ServingPeer {
+    fn set(&self, mode: u8) {
+        self.mode.store(mode, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A serving gateway whose revocation route can go offline, as a peer does
+/// when it restarts, or lose its answer after the append.
+async fn serving_peer() -> ServingPeer {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let state = GatewayState::for_tests_with_static_dir(Some(dir.path().to_path_buf()));
+    let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(PEER_ONLINE));
+    let revocation_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (gate, calls) = (mode.clone(), revocation_calls.clone());
+    let paused = std::sync::Arc::new(tokio::sync::Notify::new());
+    let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (entered, release) = (paused.clone(), resume.clone());
+    let router = crate::server::gateway_router(state.clone()).layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let (gate, calls) = (gate.clone(), calls.clone());
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                if !req
+                    .uri()
+                    .path()
+                    .ends_with(crate::gateway_protocol::REVOCATIONS_PATH)
+                {
+                    return next.run(req).await;
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+                match gate.load(Ordering::SeqCst) {
+                    PEER_OFFLINE => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    PEER_LOSES_ACK => {
+                        next.run(req).await;
+                        axum::http::StatusCode::BAD_GATEWAY.into_response()
+                    }
+                    PEER_SIGN_IN => axum::response::Html("Sign in").into_response(),
+                    PEER_PAUSED => {
+                        entered.notify_one();
+                        release.notified().await;
+                        next.run(req).await
+                    }
+                    _ => next.run(req).await,
+                }
+            }
+        },
+    ));
+    let port = serve_https(router).port();
+    ServingPeer {
+        b: GatewayB {
+            state,
+            address: format!("https://localhost:{port}"),
+            client: PeerConnection::new().unwrap(),
+            _dir: dir,
+        },
+        mode,
+        revocation_calls,
+        paused,
+        resume,
+    }
+}
+
+fn home_with_device(dir: &tempfile::TempDir, device_id: &str) -> GatewayState {
+    let home = GatewayState::for_tests_with_static_dir(Some(dir.path().to_path_buf()));
+    home.seed_device_for_test(auth::PairedDevice {
+        id: device_id.into(),
+        label: "Test phone".into(),
+        credential_digest: auth::digest(&format!("{device_id}-credential")),
+        paired_at: "2020-01-01T00:00:00Z".into(),
+        last_seen_at: None,
+    })
+    .unwrap();
+    home
+}
+
+fn relayed_tombstones(state: &GatewayState) -> Vec<String> {
+    state
+        .directory()
+        .tombstones
+        .into_iter()
+        .filter_map(|t| match t {
+            lucidos_gateway_base::gateway_event_log::Tombstone::Relayed { id } => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_revocation_reaches_a_peer_that_was_offline_and_the_cursor_survives_a_restart() {
+    use std::sync::atomic::Ordering;
+    let peer = serving_peer().await;
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = home_with_device(&home_dir, "phone");
+    paired_as_cloud(&peer.b, home.remote_gateways(), Default::default()).await;
+    let pairing_id = home.remote_gateways().list()[0].pairing_id.clone();
+    peer.set(PEER_OFFLINE);
+    assert!(home.revoke_device("phone").unwrap());
+
+    assert!(deliver_revocations(&home).await.is_err());
+    assert_eq!(
+        home.remote_gateways().revocations_acknowledged(&pairing_id),
+        0
+    );
+    assert!(relayed_tombstones(&peer.b.state).is_empty());
+
+    peer.set(PEER_SIGN_IN);
+    assert!(deliver_revocations(&home).await.is_err());
+    assert_eq!(
+        home.remote_gateways().revocations_acknowledged(&pairing_id),
+        0
+    );
+    assert!(relayed_tombstones(&peer.b.state).is_empty());
+
+    peer.set(PEER_ONLINE);
+    deliver_revocations(&home).await.unwrap();
+    assert_eq!(
+        relayed_tombstones(&peer.b.state),
+        vec![crate::relay::namespaced_device_id(&pairing_id, "phone")]
+    );
+    assert_eq!(
+        home.remote_gateways().revocations_acknowledged(&pairing_id),
+        1
+    );
+
+    let reloaded =
+        RemoteGatewayStore::load(remote_gateways_path(&home_dir.path().join("state"))).unwrap();
+    assert_eq!(reloaded.revocations_acknowledged(&pairing_id), 1);
+    let calls = peer.revocation_calls.load(Ordering::SeqCst);
+    deliver_revocations(&home).await.unwrap();
+    assert_eq!(
+        peer.revocation_calls.load(Ordering::SeqCst),
+        calls,
+        "an acknowledged revocation is not sent again"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_acknowledgement_replays_and_the_peer_records_it_once() {
+    let peer = serving_peer().await;
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = home_with_device(&home_dir, "phone");
+    paired_as_cloud(&peer.b, home.remote_gateways(), Default::default()).await;
+    let pairing_id = home.remote_gateways().list()[0].pairing_id.clone();
+    assert!(home.revoke_device("phone").unwrap());
+    peer.set(PEER_LOSES_ACK);
+    assert!(deliver_revocations(&home).await.is_err());
+    assert_eq!(
+        home.remote_gateways().revocations_acknowledged(&pairing_id),
+        0
+    );
+    assert_eq!(relayed_tombstones(&peer.b.state).len(), 1);
+    let sequence = peer.b.state.directory().sequence;
+
+    peer.set(PEER_ONLINE);
+    deliver_revocations(&home).await.unwrap();
+
+    assert_eq!(peer.b.state.directory().sequence, sequence);
+    assert_eq!(relayed_tombstones(&peer.b.state).len(), 1);
+    assert_eq!(
+        home.remote_gateways().revocations_acknowledged(&pairing_id),
+        1
+    );
+}
+
+#[tokio::test]
+async fn removal_during_an_in_flight_revocation_does_not_resend_to_the_removed_peer() {
+    use std::sync::atomic::Ordering;
+    let peer = serving_peer().await;
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = home_with_device(&home_dir, "phone");
+    paired_as_cloud(&peer.b, home.remote_gateways(), Default::default()).await;
+    peer.set(PEER_PAUSED);
+    assert!(home.revoke_device("phone").unwrap());
+    let worker = home.clone();
+    let sending = tokio::spawn(async move { deliver_revocations(&worker).await });
+    let timeout = Duration::from_secs(5);
+    tokio::time::timeout(timeout, peer.paused.notified())
+        .await
+        .unwrap();
+    assert!(home.remote_gateways().remove("cloud").unwrap().is_some());
+    peer.set(PEER_OFFLINE);
+    peer.resume.notify_one();
+    tokio::time::timeout(timeout, sending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(peer.revocation_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn each_peer_keeps_its_own_cursor() {
+    let (up, down) = (serving_peer().await, serving_peer().await);
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = home_with_device(&home_dir, "phone");
+    paired_as_cloud(&up.b, home.remote_gateways(), Default::default()).await;
+    let crate::gateway_protocol::GatewayRedemption::Paired {
+        pairing_id,
+        credential,
+    } = down
+        .b
+        .state
+        .paired_gateways()
+        .redeem(
+            &fresh_secret(&down.b),
+            None,
+            crate::pairing::OwnerGate::NoDevicePaired,
+        )
+        .unwrap()
+    else {
+        panic!("the second peer pairs");
+    };
+    home.remote_gateways()
+        .add(RemoteGateway {
+            address: down.b.address.clone(),
+            pairing_id,
+            credential,
+            ..remote("laptop")
+        })
+        .unwrap();
+    let pairing = |name: &str| {
+        home.remote_gateways()
+            .list()
+            .into_iter()
+            .find(|g| g.name == name)
+            .unwrap()
+            .pairing_id
+    };
+    down.set(PEER_OFFLINE);
+    assert!(home.revoke_device("phone").unwrap());
+
+    assert!(deliver_revocations(&home).await.is_err());
+
+    let store = home.remote_gateways();
+    assert_eq!(store.revocations_acknowledged(&pairing("cloud")), 1);
+    assert_eq!(store.revocations_acknowledged(&pairing("laptop")), 0);
+    assert_eq!(relayed_tombstones(&up.b.state).len(), 1);
+    assert!(relayed_tombstones(&down.b.state).is_empty());
+}
+
+#[tokio::test]
+async fn a_removed_pairing_drops_its_cursor() {
+    let peer = serving_peer().await;
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = home_with_device(&home_dir, "phone");
+    paired_as_cloud(&peer.b, home.remote_gateways(), Default::default()).await;
+    let old = home.remote_gateways().list()[0].pairing_id.clone();
+    assert!(home.revoke_device("phone").unwrap());
+    deliver_revocations(&home).await.unwrap();
+    home.remote_gateways().remove("cloud").unwrap();
+    paired_as_cloud(&peer.b, home.remote_gateways(), Default::default()).await;
+    let new = home.remote_gateways().list()[0].pairing_id.clone();
+
+    deliver_revocations(&home).await.unwrap();
+
+    let stored: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(revocation_cursors_path(&remote_gateways_path(
+            &home_dir.path().join("state"),
+        )))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        stored["acknowledged"],
+        serde_json::Value::Object([(new.clone(), json!(1))].into_iter().collect())
+    );
+    assert_ne!(old, new);
+}
+
+#[tokio::test]
+async fn the_revocation_loop_follows_a_revoke_without_waiting_for_its_retry() {
+    let peer = serving_peer().await;
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = home_with_device(&home_dir, "phone");
+    paired_as_cloud(&peer.b, home.remote_gateways(), Default::default()).await;
+    let pairing_id = home.remote_gateways().list()[0].pairing_id.clone();
+    let looping = tokio::spawn(propagate_revocations(home.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    assert!(home.revoke_device("phone").unwrap());
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while relayed_tombstones(&peer.b.state).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the peer tombstones the revoked phone");
+    assert_eq!(
+        relayed_tombstones(&peer.b.state),
+        vec![crate::relay::namespaced_device_id(&pairing_id, "phone")]
+    );
+    looping.abort();
+}
+
+#[tokio::test]
+async fn an_older_peer_without_the_route_keeps_the_cursor() {
+    let (address, _client) = stand_in(json!({})).await;
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = home_with_device(&home_dir, "phone");
+    let older = RemoteGateway {
+        address,
+        ..remote("old")
+    };
+    home.remote_gateways().add(older.clone()).unwrap();
+    assert!(home.revoke_device("phone").unwrap());
+
+    assert!(deliver_revocations(&home).await.is_err());
+    assert_eq!(
+        home.remote_gateways()
+            .revocations_acknowledged(&older.pairing_id),
+        0
+    );
 }

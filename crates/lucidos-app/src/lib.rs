@@ -1091,6 +1091,7 @@ pub fn run() {
             device_id_store::previous_device_id,
             device_id_store::remember_device_id,
             pairing::mint_pairing_code,
+            pairing::remember_desktop_pairing,
             pairing::attest_approval_key,
             outbox_handoff::store_outbox_handoff,
             outbox_handoff::take_outbox_handoff,
@@ -2322,6 +2323,7 @@ mod acl_tests {
                 "get_or_create_device_id",
                 "previous_device_id",
                 "remember_device_id",
+                "remember_desktop_pairing",
                 "plugin:event|listen",
             ] {
                 assert!(

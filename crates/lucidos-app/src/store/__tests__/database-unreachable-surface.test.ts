@@ -22,8 +22,9 @@ vi.mock('../actions/thread-loading', () => ({
   clearThreadFetchGuards: vi.fn(),
   markLoadedThreadsStale: vi.fn(),
 }));
-vi.mock('../actions/notifications', () => ({
-  loadUnreadNotifications: vi.fn(),
+vi.mock('../bootstrap', () => ({
+  requestBootstrap: vi.fn().mockResolvedValue(undefined),
+  reportBootstrapError: vi.fn(),
 }));
 
 const {

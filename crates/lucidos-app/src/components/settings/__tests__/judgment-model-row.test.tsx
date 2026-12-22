@@ -7,11 +7,12 @@ vi.mock('../../../store/actions/preferences', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../store/actions/preferences')>()),
   savePreference: vi.fn(async () => {}),
   saveModelSelection: vi.fn(async () => {}),
+  switchCommandJudge: vi.fn(async () => ({ kind: 'switched' })),
 }));
 
 import { JudgmentModelRow } from '../JudgmentModelRow';
 import type { BackgroundRows } from '../useBackgroundModels';
-import { savePreference, saveModelSelection } from '../../../store/actions/preferences';
+import { savePreference, saveModelSelection, switchCommandJudge } from '../../../store/actions/preferences';
 import { chatModels, configuredProviders, credentials, preferences } from '../../../store/store';
 import type { BackgroundModel, ModelInfo } from '../../../api/types';
 import type { CredentialInfo } from '../../../store/types';
@@ -110,6 +111,7 @@ describe('JudgmentModelRow', () => {
     document.body.appendChild(host);
     vi.mocked(savePreference).mockClear();
     vi.mocked(saveModelSelection).mockClear();
+    vi.mocked(switchCommandJudge).mockClear();
     preferences.value = { status: 'loaded', data: {} };
     credentials.value = { status: 'loaded', data: [] };
     chatModels.value = { status: 'loaded', data: REGISTRY };
@@ -169,34 +171,26 @@ describe('JudgmentModelRow', () => {
     expect(saveModelSelection).not.toHaveBeenCalled();
   });
 
-  it('moves the backend back to chat and writes the pair', async () => {
+  it('moves the backend back to chat in one judge change', () => {
     credentials.value = { status: 'loaded', data: [typeSafeCred()] };
     preferences.value = { status: 'loaded', data: { judgment_command_guard: 'jev' } };
     mount();
     open();
     pick('claude-haiku-4-5-20251001');
     pick('claude-haiku-4-5-20251001|low');
-    expect(savePreference).toHaveBeenCalledWith('judgment_command_guard', 'chat');
-    await Promise.resolve();
-    expect(saveModelSelection).toHaveBeenCalledWith(
-      'model_command_judge',
-      'reasoning_command_judge',
-      { model: 'claude-haiku-4-5-20251001', reasoningEffort: 'low', provider: null },
-    );
+    expect(switchCommandJudge).toHaveBeenCalledWith({ model: 'claude-haiku-4-5-20251001', reasoningEffort: 'low' });
+    expect(savePreference).not.toHaveBeenCalled();
+    expect(saveModelSelection).not.toHaveBeenCalled();
   });
 
-  it('commits a chat model with the tier picked for it', async () => {
+  it('commits a chat model with the tier picked for it in one judge change', () => {
     mount();
     open();
     pick('gemini-4-carbon');
     pick('gemini-4-carbon|low');
-    expect(savePreference).toHaveBeenCalledWith('judgment_command_guard', 'chat');
-    await Promise.resolve();
-    expect(saveModelSelection).toHaveBeenCalledWith(
-      'model_command_judge',
-      'reasoning_command_judge',
-      { model: 'gemini-4-carbon', reasoningEffort: 'low', provider: null },
-    );
+    expect(switchCommandJudge).toHaveBeenCalledWith({ model: 'gemini-4-carbon', reasoningEffort: 'low' });
+    expect(savePreference).not.toHaveBeenCalled();
+    expect(saveModelSelection).not.toHaveBeenCalled();
   });
 
   it('says so while TypeSafe itself is switched off', () => {

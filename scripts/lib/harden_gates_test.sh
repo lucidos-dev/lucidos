@@ -178,3 +178,121 @@ LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" s
 LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 2 full
 [ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 2 ]
 echo 'PASS: suite-retry budget is independent of review rounds and escalates past 3'
+
+cat > "$TMP/bin/lucidos" <<'LUCIDOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FIXTURE_ROOT/integration.calls"
+case "$*" in
+    --help)
+        printf '  hardened  Run or query hardening\n'
+        if [ "${MODE:-}" != old-cli ]; then
+            printf '  integration  Report a ready commit\n'
+        fi
+        ;;
+    'hardened expected-tier') printf 'fast\n' ;;
+    'hardened base')
+        case "${BASE_MODE:-}" in
+            fail) exit 9 ;;
+            empty) ;;
+            *) printf '%s\n' "${HARDENED_BASE:-HEAD~1}" ;;
+        esac
+        ;;
+    'integration mode')
+        if [ "${MODE:-}" = refused ]; then exit 9; fi
+        printf '%s\n' "$MODE"
+        ;;
+    'integration check-start') printf '%s\n' check-id ;;
+    'integration ready --attempt-id check-id --head-sha '*) ;;
+    *) exit 9 ;;
+esac
+LUCIDOS
+chmod +x "$TMP/bin/lucidos"
+
+for gate_script in check-knowhow-coupling.sh check-em-dashes.sh; do
+    cat > "$TMP/scripts/$gate_script" <<'GATE'
+#!/usr/bin/env bash
+name=$(basename "$0")
+printf '%s %s\n' "$name" "$*" >> "$FIXTURE_ROOT/integration-gates.calls"
+if [ "$name" = check-knowhow-coupling.sh ] && [ "${FAIL_COUPLING:-0}" = 1 ]; then
+    exit 1
+fi
+if [ "$name" = check-em-dashes.sh ] && [ "${FAIL_EM_DASH:-0}" = 1 ]; then
+    exit 1
+fi
+GATE
+    chmod +x "$TMP/scripts/$gate_script"
+done
+
+printf '*\n!.gitignore\n!scripts/\n!scripts/**\n!src/\n!src/**\n' > "$TMP/.gitignore"
+git -C "$TMP" add .gitignore scripts src
+git -C "$TMP" commit -qm 'prepare integration fixture'
+fork=$(git -C "$TMP" rev-parse HEAD~1)
+head=$(git -C "$TMP" rev-parse HEAD)
+# shellcheck disable=SC2016 # the inner bash expands $1, proving argv reaches the check intact
+HARDENED_BASE="$fork" gate integration-check -- bash -c 'test "$1" = "one argument"' _ 'one argument'
+grep -Fxq "integration ready --attempt-id check-id --head-sha $head" "$TMP/integration.calls"
+[ "$(cat "$TMP/integration-gates.calls")" = "$(printf 'check-knowhow-coupling.sh --base %s\ncheck-em-dashes.sh --base %s' "$fork" "$fork")" ]
+
+# --defer-knowhow forwards repeatable --defer arguments only to knowhow-coupling.
+rm -f "$TMP/integration-gates.calls"
+HARDENED_BASE="$fork" gate integration-check --defer-knowhow tools --defer-knowhow audit/tools -- true
+[ "$(cat "$TMP/integration-gates.calls")" = "$(printf 'check-knowhow-coupling.sh --base %s --defer tools --defer audit/tools\ncheck-em-dashes.sh --base %s' "$fork" "$fork")" ]
+
+refuses() {
+    if gate "$@"; then
+        echo "FAIL: accepted $*"; return 1
+    fi
+}
+rejected_check() {
+    local ready_before
+    ready_before=$(grep -c '^integration ready ' "$TMP/integration.calls" || true)
+    refuses integration-check -- "$@"
+    [ "$(grep -c '^integration ready ' "$TMP/integration.calls" || true)" = "$ready_before" ]
+}
+
+# Invalid integration-check options fail before starting an attempt.
+start_before=$(grep -c '^integration check-start$' "$TMP/integration.calls")
+refuses integration-check --defer-knowhow -- true
+refuses integration-check --defer-knowhow -bad -- true
+refuses integration-check --unknown -- true
+refuses integration-check --
+[ "$(grep -c '^integration check-start$' "$TMP/integration.calls")" = "$start_before" ]
+
+# Base resolution failures fail closed before gates or the targeted check.
+rm -f "$TMP/integration-gates.calls" "$TMP/target-ran"
+BASE_MODE=fail rejected_check touch "$TMP/target-ran"
+BASE_MODE=empty rejected_check touch "$TMP/target-ran"
+[ ! -f "$TMP/integration-gates.calls" ]
+[ ! -f "$TMP/target-ran" ]
+
+# Per-commit gate failures run both gates, skip the targeted check, and never mark ready.
+rm -f "$TMP/integration-gates.calls" "$TMP/target-ran"
+HARDENED_BASE="$fork" FAIL_COUPLING=1 rejected_check touch "$TMP/target-ran"
+[ ! -f "$TMP/target-ran" ]
+[ "$(wc -l < "$TMP/integration-gates.calls" | tr -d ' ')" = 2 ]
+rm -f "$TMP/integration-gates.calls" "$TMP/target-ran"
+HARDENED_BASE="$fork" FAIL_EM_DASH=1 rejected_check touch "$TMP/target-ran"
+[ ! -f "$TMP/target-ran" ]
+[ "$(wc -l < "$TMP/integration-gates.calls" | tr -d ' ')" = 2 ]
+echo 'PASS: integration checks enforce scoped knowhow-coupling and em-dash gates before targeted checks'
+
+# Every retry starts before preflight, even on the SHA that just passed.
+printf 'dirty\n' > "$TMP/src/app.rs"
+rejected_check true
+git -C "$TMP" checkout -- src/app.rs
+rejected_check false
+rejected_check bash -c 'printf dirty >> src/app.rs'
+git -C "$TMP" checkout -- src/app.rs
+rejected_check git -c commit.gpgsign=false commit --allow-empty -qm 'head moved'
+[ "$(grep -c '^integration ready ' "$TMP/integration.calls")" = 2 ]
+[ "$(grep -c '^integration check-start$' "$TMP/integration.calls")" = 10 ]
+echo 'PASS: integration checks attest only one unchanged clean HEAD and invalidate failed retries'
+
+for entry in hand-up standalone; do
+    [ "$(MODE="$entry" gate integration-mode)" = "$entry" ]
+done
+[ "$(MODE=old-cli gate integration-mode)" = legacy-fast ]
+[ "$(MODE=legacy gate integration-mode)" = legacy-fast ]
+MODE=refused refuses integration-mode
+[ "$(tail -1 "$TMP/integration.calls")" = 'integration mode' ]
+echo 'PASS: only unsupported versions enter legacy hardening'

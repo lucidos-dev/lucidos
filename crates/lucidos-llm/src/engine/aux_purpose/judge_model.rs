@@ -1,41 +1,18 @@
 //! INVARIANT: Whether the command judge has a model to run on. It never falls back to
-//! the chat model: with the guard and the judge on, an unresolved judge
-//! refuses a Lucidos Agent turn, and coding-agent auto-answer cards instead.
-//! Plan: `docs/plans/2026-11-10-command-guard-on-by-default.md`, I4 to I6.
+//! the chat model. An unresolved judge never refuses a turn: each command that needs
+//! the judge gates on the owner instead.
+//! Plan: `docs/plans/2026-12-18-command-judge-failures-never-break-work.md`, decision 11.
 
 use sqlx::PgPool;
 
-use super::{asks_no_model, recommended, resolve_selection, AuxSelection, ModelSource};
+use super::{asks_no_model, recommended, AuxSelection, ModelSource, Reach};
+use crate::engine::thread_events::permission::JudgeSuggestion;
 use crate::engine::thread_events::ContextPurpose;
 use crate::llm::judgment::{system_one_for, JudgmentSite};
-use crate::llm::model_registry::ModelRegistry;
-use crate::llm::LlmProvider;
+use crate::llm::model_registry::{GenerationRule, ModelRegistry};
 
 const FIX: &str = "Pick a judge model under Settings → Models → Background tasks → Command judge, \
                    or turn the judge off under Settings → Permissions → Command safety";
-
-pub async fn guarded_turn_refusal(
-    pool: &PgPool,
-    registry: &ModelRegistry,
-    router: &dyn LlmProvider,
-    judge_enabled: bool,
-) -> Option<String> {
-    if !judge_enabled || !router.is_configured() {
-        return None;
-    }
-    command_judge_unresolved(pool, registry, router)
-        .await
-        .map(|reason| format!("The command guard could not start this turn. {reason}"))
-}
-
-pub(crate) async fn command_judge_unresolved(
-    pool: &PgPool,
-    registry: &ModelRegistry,
-    router: &dyn LlmProvider,
-) -> Option<String> {
-    let selection = resolve_selection(pool, registry, router, ContextPurpose::CommandJudge).await;
-    unresolved_judge(pool, &selection, registry).await
-}
 
 pub async fn unresolved_judge(
     pool: &PgPool,
@@ -54,6 +31,34 @@ async fn system_one_judges(pool: &PgPool) -> bool {
     system_one_for(pool, JudgmentSite::CommandGuard, unused_timeout)
         .await
         .is_some()
+}
+
+/// INVARIANT: The one model a judge-failure notice suggests. Only a measured judge model
+/// a configured provider serves, never the failing one. A model on the failing pick's
+/// own provider wins, so command text stays where the owner sent it (ADR 0247).
+pub fn judge_suggestion(
+    registry: &ModelRegistry,
+    reach: &Reach,
+    failing: Option<&str>,
+) -> Option<JudgeSuggestion> {
+    let failing_provider = failing
+        .and_then(|model| reach.route(registry, model))
+        .map(|route| route.provider);
+    let rule = GenerationRule::NamedOrNewer;
+    let served: Vec<JudgeSuggestion> = recommended(ContextPurpose::CommandJudge, registry)
+        .into_iter()
+        .filter(|model| Some(model.as_str()) != failing)
+        .filter(|model| reach.serves(registry, model, rule))
+        .filter_map(|model| {
+            let provider = reach.route(registry, &model)?.provider;
+            Some(JudgeSuggestion { model, provider })
+        })
+        .collect();
+    served
+        .iter()
+        .find(|offer| Some(offer.provider) == failing_provider)
+        .or_else(|| served.first())
+        .cloned()
 }
 
 pub fn unresolved_reason(selection: &AuxSelection, recommended: &[String]) -> Option<String> {
@@ -84,6 +89,7 @@ mod tests {
             model: model.to_string(),
             reasoning: None,
             source,
+            generation_rule: crate::llm::model_registry::GenerationRule::NamedOrNewer,
             reachable,
             generation: None,
             fallback: None,
@@ -131,6 +137,47 @@ mod tests {
         )
         .expect("unresolved");
         assert!(reason.contains("'z-ai/glm-5.2'"), "{reason}");
+    }
+
+    fn suggest(kinds: &[ProviderKind], failing: Option<&str>) -> Option<JudgeSuggestion> {
+        let registry = crate::llm::model_registry::empty();
+        judge_suggestion(&registry, &Reach::configured(kinds), failing)
+    }
+
+    use crate::llm::model_registry::ProviderKind;
+
+    #[test]
+    fn the_suggestion_is_a_measured_model_other_than_the_failing_one() {
+        let registry = crate::llm::model_registry::empty();
+        let measured = recommended(ContextPurpose::CommandJudge, &registry);
+        let all = &ProviderKind::ALL;
+        for failing in &measured {
+            let offer = suggest(all, Some(failing)).expect("another measured model is served");
+            assert_ne!(&offer.model, failing);
+            assert!(measured.contains(&offer.model), "{offer:?}");
+        }
+    }
+
+    #[test]
+    fn the_suggestion_prefers_the_failing_picks_own_provider() {
+        let registry = crate::llm::model_registry::empty();
+        let reach = Reach::configured(&ProviderKind::ALL);
+        let measured = recommended(ContextPurpose::CommandJudge, &registry);
+        for failing in &measured {
+            let own = reach.route(&registry, failing).map(|r| r.provider);
+            let same_provider_exists = measured
+                .iter()
+                .any(|m| m != failing && reach.route(&registry, m).map(|r| r.provider) == own);
+            let offer = suggest(&ProviderKind::ALL, Some(failing)).expect("an offer");
+            if same_provider_exists {
+                assert_eq!(Some(offer.provider), own, "{failing}: {offer:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_suggestion_when_no_measured_model_is_served() {
+        assert_eq!(suggest(&[ProviderKind::XAi], Some("grok-4.6")), None);
     }
 
     #[test]

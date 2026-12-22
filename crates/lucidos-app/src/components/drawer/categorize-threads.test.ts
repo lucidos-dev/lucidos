@@ -1,6 +1,6 @@
 
 import { describe, it, expect } from 'vitest';
-import { categorizeThreads, computeFamilyKeys, THREAD_DRAWER_SECTION_ORDER } from './ThreadDrawer';
+import { categorizeThreads, computeDrawerCategorization, computeFamilyKeys, renderedFamilyRows, THREAD_DRAWER_SECTION_ORDER } from './ThreadDrawer';
 import type { ThreadState, ThreadMeta, ThreadStatus } from '../../store/thread-events';
 import type { ArchiveState } from '../../generated/thread-lifecycle';
 import type { CodingAgentChangeState } from '../../api/threads';
@@ -13,6 +13,7 @@ type ThreadOpts = {
     activeChildrenCount?: number;
     codingAgentChangeState?: CodingAgentChangeState;
     updatedAt?: string;
+    hasResponse?: boolean;
     lastRevivedAt?: string;
     heldBy?: string;
 };
@@ -29,6 +30,7 @@ function makeThread(id: string, opts: ThreadOpts = {}): ThreadState {
         status: opts.status ?? 'idle',
         summaryVersion: 0,
         messageCount: 1,
+        hasResponse: opts.hasResponse ?? true,
         section: opts.section ?? 'inbox',
         activeChildrenCount: opts.activeChildrenCount ?? 0,
         totalChildrenCount: 0,
@@ -68,6 +70,20 @@ const inArchive = (id: string, opts: ThreadOpts = {}) =>
 function ids(list: ThreadState[]): string[] {
     return list.map(t => t.meta.id);
 }
+
+it('admits and orders an Archive family by its newest qualifying member, not its old root', () => {
+    const root = inArchive('root', { updatedAt: '2026-04-01T00:00:00Z' });
+    const child = inArchive('child', { parentId: 'root', updatedAt: '2026-04-18T00:00:00Z' });
+    const next = inArchive('next', { updatedAt: '2026-04-15T00:00:00Z' });
+    const noReply = inArchive('no-reply', { updatedAt: '2026-04-20T00:00:00Z', hasResponse: false });
+    const outlier = inArchive('outlier', { updatedAt: '2026-04-08T00:00:00Z' });
+    const { categorized, familyGraph, decorations } = computeDrawerCategorization(
+        [root, next, child, noReply, outlier], new Set(['chat']), new Set(), new Set(), new Set(),
+        { displayFloor: next.meta, exhausted: false, revealedIds: new Set() },
+    );
+    const rows = renderedFamilyRows(categorized.archive, new Set(), familyGraph, decorations);
+    expect(rows.map(({ thread, depth }) => [thread.meta.id, depth])).toEqual([['root', 0], ['child', 1], ['next', 0]]);
+});
 
 describe('categorizeThreads — family-aware section routing', () => {
     it('keeps a family together in Current when any descendant is running, even with a sibling CTA', () => {

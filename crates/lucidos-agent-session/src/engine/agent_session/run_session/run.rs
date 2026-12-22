@@ -643,7 +643,7 @@ async fn resolve_agent_question_request(
     spec: &InBandQuestionSpec,
 ) -> crate::runtime::AgentQuestionReply {
     use crate::engine::agent_question::QuestionAsker;
-    use crate::engine::integrated::read_thread_is_integrated;
+    use crate::engine::integrated::{read_thread_is_integrated, REPORT_DECISION_TO_PARENT};
     use crate::engine::permission::prepare::{prepared_ask, PreparedAsk};
     use crate::engine::thread_events::EventChannel;
     use crate::runtime::AgentQuestionReply;
@@ -657,13 +657,7 @@ async fn resolve_agent_question_request(
         match read_thread_is_integrated(engine.pool(), thread_id).await {
             Ok(false) => {}
             Ok(true) => {
-                return AgentQuestionReply::Refused(
-                    "An integrated sub-thread reports decisions to its parent. Run \
-                             `lucidos wake-parent yes`, then end your turn with the decision and \
-                             options in your report. Your parent can answer by messaging this \
-                             thread."
-                        .to_string(),
-                );
+                return AgentQuestionReply::Refused(REPORT_DECISION_TO_PARENT.into());
             }
             Err(e) => {
                 log_legacy!(
@@ -1699,7 +1693,11 @@ pub(crate) impl LucidosEngine {
             None => last_idle_sha.clone(),
         };
 
-        if integrated && !is_resolution_session {
+        if integrated
+            && !is_resolution_session
+            && crate::engine::integrated::read_thread_hands_up(self.pool(), thread_id, &branch_name)
+                .await?
+        {
             session_context.push(
                 &crate::engine::agent_session::prompts::integrated_section(self.pool(), thread_id)
                     .await,
@@ -1725,6 +1723,30 @@ pub(crate) impl LucidosEngine {
         };
         if pending_handoff.is_none() {
             let thread_messages = self.event_store.get_thread_messages(&thread_id_str).await?;
+            let removed_ids: std::collections::HashSet<String> = sqlx::query_scalar::<_, String>(
+                "SELECT payload->>'removed_message_id' FROM events \
+                 WHERE thread_id = $1 AND event_type = 'QueuedMessageRemoved' \
+                   AND payload->>'removed_message_id' IS NOT NULL",
+            )
+            .bind(thread_id)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .collect();
+            let session_excluded: std::collections::HashSet<String> = self
+                .agent_sessions
+                .lock()
+                .await
+                .get(&thread_id)
+                .map(|s| {
+                    s.unforwarded_inputs
+                        .iter()
+                        .copied()
+                        .chain(s.unforwarded_withdraws.all_ids())
+                        .map(|id| id.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
             let in_first_prompt: Vec<String> =
                 crate::engine::agent_session::turn_gap::compute_turn_gap_note(
                     &self.pool, thread_id, origin_id, None,
@@ -1737,9 +1759,11 @@ pub(crate) impl LucidosEngine {
                 thread_messages
                     .iter()
                     .filter(|m| {
-                        m.event_id
-                            .as_ref()
-                            .is_none_or(|id| !in_first_prompt.contains(id))
+                        m.event_id.as_ref().is_none_or(|id| {
+                            !in_first_prompt.contains(id)
+                                && !removed_ids.contains(id)
+                                && !session_excluded.contains(id)
+                        })
                     })
                     .map(|m| HistoryLine::of(m, &users))
                     .collect(),
@@ -2520,6 +2544,8 @@ pub(crate) impl LucidosEngine {
                                 break;
                             };
                             log_legacy!("[AgentSession] CC process exited while idle, releasing thread {}", thread_id);
+                            let unforwarded_withdraws =
+                                entry.as_ref().map(|s| s.unforwarded_withdraws.clone());
                             let cache_snapshot = entry.and_then(|s| {
                                 s.repo_root.as_ref().map(|r| {
                                     (r.to_string_lossy().to_string(), s.to_commands_info())
@@ -2538,6 +2564,10 @@ pub(crate) impl LucidosEngine {
                                 requeue_at_head(&msg_tx, msg_rx, held);
                             }
                             let orphans = lost_followups_to_orphans(drain_lost_followups(msg_rx));
+                            let orphans = match unforwarded_withdraws {
+                                Some(withdraws) => withdraws.filter_orphans(orphans).await,
+                                None => orphans,
+                            };
 
                             self.maybe_auto_resume_after_api_error(
                                 thread_id,
@@ -3649,6 +3679,23 @@ pub(crate) impl LucidosEngine {
                 }
 
                 Some(mut user_input) = msg_rx.recv(), if input_gate.receives() && !ceiling_reentry_forwarded => {
+                    if let Some(id) = user_input.origin_event_id {
+                        let withdraws = self
+                            .agent_sessions
+                            .lock()
+                            .await
+                            .get(&thread_id)
+                            .map(|s| s.unforwarded_withdraws.clone());
+                        if let Some(withdraws) = withdraws {
+                            if withdraws.wait_and_is_withdrawn(id).await {
+                                let action = idle_action(is_resolution_session, self.session_is_shutting_down(shutting_down.load(std::sync::atomic::Ordering::Relaxed)));
+                                if is_waiting && self.idle_exit_ends_session(thread_id, msg_rx, inputs.owed(), &agent_cancel, action, &mut input_gate).await {
+                                    break;
+                                }
+                                continue 'event_loop;
+                            }
+                        }
+                    }
                     if crate::engine::pending_handoff::handoff_pending(self.pool(), thread_id).await {
                         input_gate.handed_off = true;
                         let _sessions = self.agent_sessions.lock().await;
@@ -3766,7 +3813,49 @@ pub(crate) impl LucidosEngine {
                     // forwarded" window into the "forwarded, not yet read" one.
                     // Recording in this arm rather than at each `msg_tx.send`
                     // keeps the two windows disjoint, and it catches every
-                    // sender. The record waits for the text the agent is sent.
+                    // sender. Checking `unforwarded_withdraws` under the same
+                    // lock drops inputs claimed during an `.await` above.
+                    // The drop happens before `CodingAgentPromptSent` or forwarding.
+                    let withdrawn_before_forward = loop {
+                        let pending_waiter = {
+                            let mut sessions = self.agent_sessions.lock().await;
+                            if let Some(s) = sessions.get_mut(&thread_id) {
+                                if let Some(id) = user_input.origin_event_id {
+                                    match s.unforwarded_withdraws.status(id) {
+                                        crate::engine::types::UnforwardedWithdrawStatus::Withdrawn => {
+                                            s.unforwarded_inputs.remove(&id);
+                                            break true;
+                                        }
+                                        crate::engine::types::UnforwardedWithdrawStatus::Pending(rx) => {
+                                            Some(rx)
+                                        }
+                                        crate::engine::types::UnforwardedWithdrawStatus::None => {
+                                            s.unforwarded_inputs.remove(&id);
+                                            s.is_waiting = false;
+                                            s.in_ceiling_reentry = ceiling_reentry_forwarded;
+                                            break false;
+                                        }
+                                    }
+                                } else {
+                                    s.is_waiting = false;
+                                    s.in_ceiling_reentry = ceiling_reentry_forwarded;
+                                    break false;
+                                }
+                            } else {
+                                break false;
+                            }
+                        };
+                        if let Some(mut rx) = pending_waiter {
+                            let _ = rx.changed().await;
+                        }
+                    };
+                    if withdrawn_before_forward {
+                        let action = idle_action(is_resolution_session, self.session_is_shutting_down(shutting_down.load(std::sync::atomic::Ordering::Relaxed)));
+                        if is_waiting && self.idle_exit_ends_session(thread_id, msg_rx, inputs.owed(), &agent_cancel, action, &mut input_gate).await {
+                            break;
+                        }
+                        continue 'event_loop;
+                    }
                     reset_per_turn_flags(
                         &mut is_waiting,
                         &mut last_emitted_idle,
@@ -3779,16 +3868,6 @@ pub(crate) impl LucidosEngine {
                         },
                         &mut meta.actor,
                     );
-                    {
-                        let mut sessions = self.agent_sessions.lock().await;
-                        if let Some(s) = sessions.get_mut(&thread_id) {
-                            s.is_waiting = false;
-                            s.in_ceiling_reentry = ceiling_reentry_forwarded;
-                            if let Some(id) = user_input.origin_event_id {
-                                s.unforwarded_inputs.remove(&id);
-                            }
-                        }
-                    }
                     self.flush_coding_agent_thought(
                         thread_id,
                         &claude_thought_buf,

@@ -101,18 +101,18 @@ function KnownCodingAgentControlMenu({
     }
   }
 
-  function loadCommands() {
-    untracked(loadCommandsNow);
+  function loadCommands(fresh = false) {
+    untracked(() => loadCommandsNow(fresh));
   }
 
-  function loadCommandsNow() {
+  function loadCommandsNow(fresh: boolean) {
     clearRetryTimer();
     const seq = ++loadSeqRef.current;
     if (shouldDeferCommandsLoad()) return;
     const repoId = threadId ? undefined : (scopeToRepoId(resolveScope(composeThreadId)) ?? '');
     const requestCodingAgent = threadId ? undefined : resolvedCodingAgent;
     setLoadingIfFresh(commandCache);
-    fetchCodingAgentCommands(threadId, repoId, requestCodingAgent)
+    fetchCodingAgentCommands(threadId, repoId, requestCodingAgent, { fresh })
       .then((res: CodingAgentCommandsResponse) => {
         if (seq !== loadSeqRef.current) return;
         removeToast(CODING_AGENT_COMMANDS_TOAST_KEY);
@@ -246,7 +246,7 @@ function KnownCodingAgentControlMenu({
     wasRestartingRef.current = restarting;
     if (transitionedToReady && !threadId) {
       retryCountRef.current = 0;
-      loadCommands();
+      loadCommands(true);
     }
   });
 
@@ -260,7 +260,7 @@ function KnownCodingAgentControlMenu({
       clearRetryTimer();
     } else if (reconnected) {
       retryCountRef.current = 0;
-      loadCommands();
+      loadCommands(true);
     }
   });
 

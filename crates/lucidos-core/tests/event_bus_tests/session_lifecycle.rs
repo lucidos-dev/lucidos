@@ -586,6 +586,7 @@ async fn test_permission_request_transitions_status_to_waiting_for_user_answer()
             summary: "Edit /tmp/x".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),
@@ -614,6 +615,7 @@ async fn test_permission_request_transitions_status_to_waiting_for_user_answer()
             reason: None,
             persist_scope: None,
             standing_deny: None,
+            covered_by: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::CodingAgent),

@@ -29,7 +29,28 @@ function manageRefusal(e: unknown): ManageRefusal | null {
   return null;
 }
 
-const listGateway = new WeakMap<Signal<unknown>, string>();
+type GatewayRead = { gateway: string };
+const listRead = new WeakMap<Signal<unknown>, GatewayRead>();
+
+function listFor<T>(target: Signal<RemoteManageLoadable<T>>, gateway: string): RemoteManageLoadable<T> {
+  const value = target.value;
+  return listRead.get(target)?.gateway === gateway && settingsGateway.value === gateway
+    ? value : { status: 'not-loaded' };
+}
+
+export function remoteGatewayDevicesFor(gateway: string): RemoteManageLoadable<PairedDevice[]> {
+  return listFor(remoteGatewayDevices, gateway);
+}
+
+export function remoteGatewayUsersFor(gateway: string): RemoteManageLoadable<GatewayUsersResponse> {
+  return listFor(remoteGatewayUsers, gateway);
+}
+
+export function recordRemoteGatewayUsers(gateway: string, data: GatewayUsersResponse): void {
+  if (settingsGateway.value !== gateway) return;
+  listRead.set(remoteGatewayUsers, { gateway });
+  remoteGatewayUsers.value = { status: 'loaded', data };
+}
 
 async function loadInto<T>(
   target: Signal<RemoteManageLoadable<T>>,
@@ -37,9 +58,11 @@ async function loadInto<T>(
   read: () => Promise<T>,
 ): Promise<void> {
   if (settingsGateway.value !== gateway) return;
-  if (listGateway.get(target) === gateway) setLoadingIfFresh(target);
+  const sameGateway = listRead.get(target)?.gateway === gateway;
+  const request = { gateway };
+  listRead.set(target, request);
+  if (sameGateway) setLoadingIfFresh(target);
   else target.value = { status: 'loading' };
-  listGateway.set(target, gateway);
   let next: RemoteManageLoadable<T>;
   try {
     next = { status: 'loaded', data: await read() };
@@ -47,7 +70,7 @@ async function loadInto<T>(
     const refusal = manageRefusal(e);
     next = refusal ? { status: 'loaded', data: refusal } : toFailed(e);
   }
-  if (listGateway.get(target) === gateway && settingsGateway.value === gateway) target.value = next;
+  if (listRead.get(target) === request && settingsGateway.value === gateway) target.value = next;
 }
 
 export function loadRemoteGatewayDevices(gateway: string): Promise<void> {

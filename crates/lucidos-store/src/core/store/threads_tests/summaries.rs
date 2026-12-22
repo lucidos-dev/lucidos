@@ -1,3 +1,4 @@
+use super::summaries::recent_threads_sql;
 use super::test_helpers::*;
 use super::*;
 
@@ -43,6 +44,96 @@ async fn get_recent_threads_resolves_parent_title() {
 }
 
 #[tokio::test]
+async fn get_recent_threads_keeps_one_archive_window_and_sorts_by_last_user_action() {
+    let (pool, db) = setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+    sqlx::query(
+        "INSERT INTO thread_summaries
+            (thread_id, title, source, created_at, last_user_action, archive_state,
+             has_response, status, coding_agent_change_state)
+         SELECT gen_random_uuid(), title, 'coding_agent', now() + age * interval '1 minute',
+                now() + action * interval '1 minute', archive_state, has_response, status, change_state
+         FROM (VALUES
+            ('unarchived',               -8, 8, 'inbox',    true,  'idle', 'none'),
+            ('unarchived without reply', -7, 7, 'inbox',    false, 'idle', 'none'),
+            ('past archive window', -6, 9, 'archived', true,  'idle', 'none'),
+            ('proposed',            -5, 6, 'archived', false, 'idle', 'proposed'),
+            ('waiting',             -4, 1, 'archived', false, 'waiting_for_user_answer', 'none'),
+            ('running',             -3, 3, 'archived', false, 'running', 'none'),
+            ('with reply',          -2, 2, 'archived', true,  'running', 'proposed'),
+            ('archived without reply', -1, 5, 'archived', false, 'idle', 'none')
+         ) AS fixture(title, age, action, archive_state, has_response, status, change_state)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let rows = store.get_recent_threads(4).await.unwrap();
+    let titles: Vec<_> = rows.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["unarchived", "proposed", "running", "with reply", "waiting"]
+    );
+    for limit in [0, -1] {
+        let rows = store.get_recent_threads(limit).await.unwrap();
+        let titles: Vec<_> = rows.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["unarchived"]);
+    }
+
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn get_recent_threads_uses_partial_indexes_for_the_archive_window() {
+    let (pool, db) = setup_test_db().await;
+    sqlx::query(
+        "INSERT INTO thread_summaries
+            (thread_id, title, source, created_at, last_user_action, archive_state,
+             has_response, status, coding_agent_change_state)
+         SELECT gen_random_uuid(), 'Thread ' || n, 'chat', now() - n * interval '1 minute',
+                now() - n * interval '1 minute',
+                CASE WHEN n % 100 = 0 THEN 'inbox' ELSE 'archived' END,
+                n % 5 <> 0,
+                CASE WHEN n % 111 = 0 THEN 'running' ELSE 'idle' END,
+                CASE WHEN n % 221 = 0 THEN 'proposed' ELSE 'none' END
+         FROM generate_series(1, 15000) n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE thread_summaries")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let plan = sqlx::query_scalar::<_, String>(&format!(
+        "EXPLAIN (ANALYZE, BUFFERS) {}",
+        recent_threads_sql(),
+    ))
+    .bind(active_thread_statuses().as_slice())
+    .bind(30_i64)
+    .fetch_all(&pool)
+    .await
+    .unwrap()
+    .join("\n");
+    teardown_test_db(&db).await;
+
+    assert!(
+        !plan.contains("WindowAgg") && !plan.contains("Seq Scan on thread_summaries"),
+        "the archive window must not rank or scan the whole summary table:\n{plan}"
+    );
+    for index in [
+        "idx_thread_summaries_archived_without_response",
+        "idx_thread_summaries_archived_responses",
+    ] {
+        assert!(
+            plan.contains(&format!("using {index} on ")),
+            "the archive window must use {index}:\n{plan}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn get_older_threads_resolves_parent_title() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
@@ -50,7 +141,7 @@ async fn get_older_threads_resolves_parent_title() {
 
     let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
     let older = store
-        .get_older_threads(cutoff, 10, None, None, None, None)
+        .get_older_threads((cutoff, None), 10, None, None, None, None)
         .await
         .expect("get_older_threads");
 
@@ -178,7 +269,7 @@ async fn get_older_threads_pages_by_created_at() {
         .expect("parse cursor")
         .with_timezone(&chrono::Utc);
     let older = store
-        .get_older_threads(before, 15, None, None, None, None)
+        .get_older_threads((before, None), 15, None, None, None, None)
         .await
         .expect("get_older_threads");
     let order: Vec<&str> = older.iter().map(|t| t.thread_id.as_str()).collect();
@@ -312,7 +403,7 @@ async fn get_recent_threads_excludes_actionable_threads_beyond_window() {
 }
 
 #[tokio::test]
-async fn get_recent_threads_returns_all_inbox_threads_beyond_window() {
+async fn get_recent_threads_returns_all_unarchived_threads_beyond_window() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
 
@@ -329,7 +420,7 @@ async fn get_recent_threads_returns_all_inbox_threads_beyond_window() {
                  VALUES ($1, $2, 'claude_code', 1, $3, TRUE, 'idle', 'none', 'inbox')",
         )
         .bind(id)
-        .bind(format!("Inbox thread {}", i))
+        .bind(format!("Unarchived thread {}", i))
         .bind(last_activity)
         .execute(&pool)
         .await
@@ -347,13 +438,13 @@ async fn get_recent_threads_returns_all_inbox_threads_beyond_window() {
     let needed = furthest_back.to_string();
     assert!(
         returned.contains(needed.as_str()),
-        "inbox thread at rn>archive_limit must surface; got {} entries",
+        "unarchived thread beyond the Archive limit must surface; got {} entries",
         recent.len()
     );
     assert_eq!(
         recent.len(),
         20,
-        "all 20 inbox threads must appear; got {}",
+        "all 20 unarchived threads must appear; got {}",
         recent.len()
     );
 
@@ -361,7 +452,7 @@ async fn get_recent_threads_returns_all_inbox_threads_beyond_window() {
 }
 
 #[tokio::test]
-async fn get_recent_threads_returns_inbox_proposed_without_response() {
+async fn get_recent_threads_returns_unarchived_proposed_without_response() {
     let (pool, db) = setup_test_db().await;
     let store = EventStore::new(pool.clone());
 
@@ -370,12 +461,12 @@ async fn get_recent_threads_returns_inbox_proposed_without_response() {
         "INSERT INTO thread_summaries \
              (thread_id, title, source, message_count, has_response, \
               status, coding_agent_change_state, archive_state) \
-             VALUES ($1, 'Proposed inbox', 'claude_code', 1, FALSE, 'idle', 'proposed', 'inbox')",
+             VALUES ($1, 'Unarchived proposal', 'claude_code', 1, FALSE, 'idle', 'proposed', 'inbox')",
     )
     .bind(id)
     .execute(&pool)
     .await
-    .expect("insert inbox proposed thread");
+    .expect("insert unarchived proposed thread");
 
     let recent = store
         .get_recent_threads(15)
@@ -385,7 +476,7 @@ async fn get_recent_threads_returns_inbox_proposed_without_response() {
         recent.iter().map(|t| t.thread_id.as_str()).collect();
     assert!(
         returned.contains(id.to_string().as_str()),
-        "inbox proposed thread with no response must surface; got {} entries",
+        "unarchived proposed thread with no response must surface; got {} entries",
         recent.len()
     );
 
@@ -516,7 +607,7 @@ async fn get_recent_threads_archive_window_seam_is_gap_free() {
         .expect("parse cursor")
         .with_timezone(&chrono::Utc);
     let older = store
-        .get_older_threads(before, 15, None, None, None, None)
+        .get_older_threads((before, None), 15, None, None, None, None)
         .await
         .expect("get_older_threads");
     let order: Vec<&str> = older.iter().map(|t| t.thread_id.as_str()).collect();
@@ -525,6 +616,78 @@ async fn get_recent_threads_archive_window_seam_is_gap_free() {
         vec![d3.to_string(), d4.to_string(), d5.to_string()],
         "the next page must be the contiguous older archived rows (d3, d4, d5) with no gap; got {order:?}"
     );
+
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn get_older_threads_before_id_breaks_equal_created_at_ties_and_matches_eligibility() {
+    let (pool, db) = setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+
+    let id_high = Uuid::parse_str("00000000-0000-0000-0000-000000000004").unwrap();
+    let id_mid = Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap();
+    let id_low_actionable = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+    let id_low_silent = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+    let tied_at = "2026-06-20 00:00:00Z";
+
+    sqlx::query(
+        "INSERT INTO thread_summaries \
+             (thread_id, title, source, message_count, has_response, status, archive_state, created_at) \
+         VALUES \
+             ($1, 'High',   'chat', 1, TRUE,  'idle',    'archived', $5::timestamptz), \
+             ($2, 'Mid',    'chat', 1, TRUE,  'idle',    'archived', $5::timestamptz), \
+             ($3, 'Action', 'chat', 1, FALSE, 'running', 'archived', $5::timestamptz), \
+             ($4, 'Silent', 'chat', 1, FALSE, 'idle',    'archived', $5::timestamptz)",
+    )
+    .bind(id_high)
+    .bind(id_mid)
+    .bind(id_low_actionable)
+    .bind(id_low_silent)
+    .bind(tied_at)
+    .execute(&pool)
+    .await
+    .expect("insert tied rows");
+
+    let window = store
+        .get_recent_threads(2)
+        .await
+        .expect("get_recent_threads");
+    let mut window_archived: Vec<&ThreadSummary> =
+        window.iter().filter(|t| t.section == "archived").collect();
+    window_archived.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.thread_id.cmp(&a.thread_id))
+    });
+    assert_eq!(
+        window_archived
+            .iter()
+            .map(|t| t.thread_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![id_high.to_string(), id_mid.to_string()],
+    );
+
+    let floor = window_archived.last().unwrap();
+    let floor_id = Uuid::parse_str(&floor.thread_id).unwrap();
+    let page = store
+        .get_older_threads(
+            (floor.created_at, Some(floor_id)),
+            10,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("get_older_threads with before_id");
+    let page_ids: Vec<&str> = page.iter().map(|t| t.thread_id.as_str()).collect();
+    assert_eq!(
+        page_ids,
+        vec![id_low_actionable.to_string()],
+        "before_id must return the tied actionable no-response row without dropping it or admitting the silent idle row"
+    );
+    assert!(!page[0].has_response);
 
     teardown_test_db(&db).await;
 }
@@ -912,7 +1075,7 @@ async fn fetch_family_extension_loads_ancestors_and_descendants() {
     .expect("insert family");
 
     let extension = store
-        .fetch_family_extension(&[parent.to_string()], i64::MAX)
+        .fetch_family_extension(&[parent.to_string()], &[parent.to_string()], i64::MAX)
         .await
         .expect("fetch_family_extension");
 
@@ -971,7 +1134,7 @@ async fn fetch_family_extension_loads_child_below_pagination_window() {
     ];
 
     let extension = store
-        .fetch_family_extension(&base_ids, i64::MAX)
+        .fetch_family_extension(&base_ids, &base_ids, i64::MAX)
         .await
         .expect("fetch_family_extension");
 
@@ -997,7 +1160,7 @@ async fn fetch_family_extension_empty_base_returns_empty() {
     let store = EventStore::new(pool.clone());
 
     let extension = store
-        .fetch_family_extension(&[], i64::MAX)
+        .fetch_family_extension(&[], &[], i64::MAX)
         .await
         .expect("fetch_family_extension on empty input");
 
@@ -1025,7 +1188,7 @@ async fn fetch_family_extension_terminates_on_cycle() {
     .expect("insert cycle");
 
     let extension = store
-        .fetch_family_extension(&[a.to_string()], i64::MAX)
+        .fetch_family_extension(&[a.to_string()], &[a.to_string()], i64::MAX)
         .await
         .expect("fetch_family_extension on cycle");
 
@@ -1072,7 +1235,7 @@ async fn fetch_family_extension_respects_max_family() {
     children.reverse();
 
     let extension = store
-        .fetch_family_extension(&[parent.to_string()], 3)
+        .fetch_family_extension(&[parent.to_string()], &[parent.to_string()], 3)
         .await
         .expect("fetch_family_extension capped");
 
@@ -1086,6 +1249,79 @@ async fn fetch_family_extension_respects_max_family() {
             newest
         );
     }
+
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn fetch_family_extension_applies_limit_before_full_projection_without_jit() {
+    let (pool, db) = setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+
+    let parent = Uuid::new_v4();
+    let child_in_base = Uuid::new_v4();
+    let child_missing = Uuid::new_v4();
+    let standalone = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO thread_summaries (thread_id, title, source, message_count, last_activity, has_response, parent_thread_id) \
+         VALUES ($1, 'P', 'chat', 1, NOW() - INTERVAL '2 hours', TRUE, NULL), \
+                ($2, 'C1', 'chat', 1, NOW() - INTERVAL '1 hour', TRUE, $1), \
+                ($3, 'C2', 'chat', 1, NOW() - INTERVAL '3 hours', TRUE, $1), \
+                ($4, 'S', 'chat', 1, NOW(), TRUE, NULL)",
+    )
+    .bind(parent)
+    .bind(child_in_base)
+    .bind(child_missing)
+    .bind(standalone)
+    .execute(&pool)
+    .await
+    .expect("insert mixed threads");
+
+    let seeds = vec![parent.to_string()];
+    let excludes = vec![
+        parent.to_string(),
+        child_in_base.to_string(),
+        standalone.to_string(),
+    ];
+    let extension = store
+        .fetch_family_extension(&seeds, &excludes, 10)
+        .await
+        .expect("fetch_family_extension with separate seed and exclude");
+    assert_eq!(extension.len(), 1);
+    assert_eq!(extension[0].thread_id, child_missing.to_string());
+
+    let mut tx = pool.begin().await.expect("begin tx");
+    sqlx::query("SET LOCAL jit = off")
+        .execute(&mut *tx)
+        .await
+        .expect("disable jit");
+    let explain_sql = format!(
+        "EXPLAIN (FORMAT JSON) {}",
+        EventStore::fetch_family_extension_sql()
+    );
+    let (plan_json,): (serde_json::Value,) = sqlx::query_as(&explain_sql)
+        .bind(vec![parent])
+        .bind(vec![parent, child_in_base, standalone])
+        .bind(10_i64)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("EXPLAIN fetch_family_extension");
+    tx.rollback().await.expect("rollback");
+
+    let top = &plan_json[0];
+    assert!(
+        top.get("JIT").is_none(),
+        "EXPLAIN with jit = off must not invoke JIT: {plan_json}"
+    );
+    let plan_str = plan_json.to_string();
+    assert!(
+        plan_str.contains("\"Node Type\":\"Limit\""),
+        "plan must contain a Limit node before full projection: {plan_str}"
+    );
+    assert!(
+        plan_str.contains("\"Subplan Name\":\"CTE family\""),
+        "plan must use recursive family CTE: {plan_str}"
+    );
 
     teardown_test_db(&db).await;
 }

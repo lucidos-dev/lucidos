@@ -437,6 +437,8 @@ async fn stuck_thread_eviction_uses_child_thread_completed_as_req_id_for_chat() 
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id,
             child_thread_title: Some("child".into()),
             status: crate::engine::thread_events::ChildCompletionStatus::Success,
@@ -1425,6 +1427,7 @@ async fn a_proposal_keeps_the_thread_on_its_open_question() {
             summary: "Bash ls".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
     )
     .await;

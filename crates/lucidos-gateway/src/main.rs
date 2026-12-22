@@ -60,6 +60,8 @@ mod row_subscription_tests;
 mod server;
 mod stack;
 mod stamp_handover;
+#[cfg(unix)]
+mod stray_signal;
 mod tailnet_status;
 mod trash_flow;
 mod users_api;

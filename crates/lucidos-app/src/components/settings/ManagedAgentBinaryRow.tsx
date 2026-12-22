@@ -21,7 +21,7 @@ function ManagedAgentProgress({ view }: { view: ProgressView }) {
         <span>{view.label}</span>
         {view.percent !== null && <span>{view.percent}%</span>}
       </div>
-      <div class={`progress-bar${view.indeterminate ? ' managed-progress-bar-indeterminate' : ''}`}>
+      <div class={`progress-bar${view.indeterminate ? ' progress-bar-indeterminate' : ''}`}>
         <div
           key={view.indeterminate ? 'indeterminate' : 'determinate'}
           class="progress-bar-fill"

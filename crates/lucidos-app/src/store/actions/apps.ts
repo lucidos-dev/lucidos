@@ -1,5 +1,5 @@
 import { batch } from '@preact/signals';
-import { readWindowItem, removeWindowItem, writeWindowItem } from '../../utils/windowStorage';
+import { OPEN_APP_KEY, readWindowItem, removeWindowItem, writeWindowItem } from '../../utils/windowStorage';
 import type { WidgetParams } from '../../utils/widgetParams';
 import {
   appsList,
@@ -18,19 +18,19 @@ import {
   appSearchOpen,
   appSearchQuery,
   setFocusedThread,
+  type PanelOverlay,
 } from '../store';
 import { nativeFullscreenElement } from '../appFullscreenHost';
 import { isTauri } from '../../utils/platform';
 import { listen, setWindowFullscreen, WINDOW_FULLSCREEN_CHANGED_EVENT } from '../../utils/tauri';
 import { APP_FRAME_ISOLATED } from '../../components/apps/appFrameSandbox';
-import { warmAppIcons } from '../../components/shared/AppIcon';
 import { askFrame } from './app-frame-channel';
 import { CANVAS_APP_FRAME_SELECTOR } from '../../utils/appFrame';
 import { reloadWidgetFrames } from '../widgets';
 
 const CAPTURE_TIMEOUT_MS = 5_000;
 import { clearWipIfMatches } from './wipPreview';
-import { toFailed, setLoadingIfFresh } from '../types';
+import { failedIfFresh, setLoadingIfFresh } from '../types';
 import { sharedSliceLoader, type SliceOf } from '../bootstrapSliceLoads';
 import type { App } from '../types';
 import type { CaptureFormat } from '../../generated/thread-event-wire';
@@ -55,8 +55,19 @@ import { errorDetail } from '../../utils/errorDetail';
 import { openExternal } from '../../utils/tauri';
 import { BASE_PATH } from '../../utils/basePath';
 import { appLandingHash } from './appHash';
+import { canRestorePersistedPanel, restorePersistedPanel } from '../persistedPanelRestore';
+import { isBootNotificationNavigation, markBootTargetPainted } from '../../utils/bootTiming';
 
 let appWindowRestoreAttempted = false;
+type AppOverlay = Extract<PanelOverlay, { type: 'app-ui' }>;
+const bootAppOpenings = new WeakMap<AppOverlay, AbortSignal>();
+
+export function markAppBootTargetPainted(overlay: AppOverlay, frame: HTMLIFrameElement): void {
+  const signal = bootAppOpenings.get(overlay);
+  if (!isBootNotificationNavigation(signal)) return;
+  markBootTargetPainted(() => isBootNotificationNavigation(signal) &&
+    panelOverlay.peek() === overlay && frame.isConnected, signal);
+}
 
 export function loadApps(): Promise<void> {
   return appsLoader.load();
@@ -72,22 +83,20 @@ export const appsSlice: SliceOf<'apps'> = {
   begin: () => setLoadingIfFresh(appsList),
   apply: (apps) => {
     appsList.value = { status: 'loaded', data: apps };
-    warmAppIcons(apps);
 
     if (!appWindowRestoreAttempted) {
       appWindowRestoreAttempted = true;
-      const savedAppId = readWindowItem('app-window-open');
-      if (savedAppId && !currentApp.value) {
-        const saved = apps.find((s) => s.id === savedAppId);
-        if (saved) {
-          panelOverlay.value = { type: 'app-ui', app: saved };
-        } else {
-          void restoreOpenWidget(savedAppId);
-        }
-      }
+      restorePersistedPanel(() => {
+        const savedAppId = readWindowItem(OPEN_APP_KEY);
+        if (!savedAppId) return;
+        const current = appsList.peek();
+        const saved = current.status === 'loaded' ? current.data.find(app => app.id === savedAppId) : undefined;
+        if (saved) panelOverlay.value = { type: 'app-ui', app: saved };
+        else void restoreOpenWidget(savedAppId);
+      });
     }
   },
-  fail: (error) => { appsList.value = toFailed(error); },
+  fail: (error) => { appsList.value = failedIfFresh(appsList.value, error); },
 };
 
 const appsLoader = sharedSliceLoader('apps', appsSlice, () => retryTransient(() => listAppsApi()));
@@ -95,7 +104,7 @@ const appsLoader = sharedSliceLoader('apps', appsSlice, () => retryTransient(() 
 async function restoreOpenWidget(appId: string): Promise<void> {
   try {
     const app = await getAppApi(appId);
-    if (currentApp.value) return;
+    if (!canRestorePersistedPanel() || readWindowItem(OPEN_APP_KEY) !== appId) return;
     if (app.kind === 'widget') {
       panelOverlay.value = { type: 'app-ui', app };
       return;
@@ -103,18 +112,22 @@ async function restoreOpenWidget(appId: string): Promise<void> {
   } catch (error) {
     if (!(error instanceof ApiError && error.httpCode === 404)) return;
   }
-  removeWindowItem('app-window-open');
+  if (canRestorePersistedPanel() && readWindowItem(OPEN_APP_KEY) === appId) removeWindowItem(OPEN_APP_KEY);
 }
 
-export function openApp(app: App, fragment?: string, params?: WidgetParams, previewThreadId?: string | null): void {
+export function openApp(
+  app: App, fragment?: string, params?: WidgetParams, previewThreadId?: string | null, signal?: AbortSignal,
+): void {
   const wasOpen = currentApp.value?.id === app.id;
+  const overlay: AppOverlay = { type: 'app-ui', app, fragment, params };
+  if (isBootNotificationNavigation(signal)) bootAppOpenings.set(overlay, signal);
   batch(() => {
-    panelOverlay.value = { type: 'app-ui', app, fragment, params };
+    panelOverlay.value = overlay;
     if (previewThreadId !== undefined) wipPreviewThreadId.value = previewThreadId;
   });
   cancelPendingRefresh();
   if (appRefreshKey.value) appRefreshKey.value = 0;
-  writeWindowItem('app-window-open', app.id);
+  writeWindowItem(OPEN_APP_KEY, app.id);
   revealContentPane();
   pushNavState();
   if (!wasOpen) {
@@ -141,6 +154,7 @@ export async function openAppById(
   signal?: AbortSignal,
   options?: { params?: WidgetParams; previewThreadId: string | null },
 ): Promise<boolean> {
+  if (signal?.aborted) return false;
   const from = source ? ` (requested by ${source})` : '';
   let apps = appsList.value;
   if (apps.status !== 'loaded') {
@@ -158,23 +172,22 @@ export async function openAppById(
     await loadApps();
     if (signal?.aborted) return false;
     const refreshed = appsList.value;
-    if (refreshed.status === 'loaded') {
+    if (refreshed.status === 'loaded' && refreshed !== snapshot) {
       app = refreshed.data.find((s) => s.id === appId);
     } else {
-      if (refreshed.status === 'failed' && snapshot.status === 'loaded') appsList.value = snapshot;
       const reason = refreshed.status === 'failed' ? `: ${refreshed.error}` : '';
       showToast(`Couldn't open app "${appId}"${from}: the app list failed to reload${reason}`, 'error');
       return false;
     }
   }
   if (app) {
-    openApp(app, fragment, options?.params, options?.previewThreadId);
+    openApp(app, fragment, options?.params, options?.previewThreadId, signal);
     return true;
   }
   try {
     const fetched = await getAppApi(appId);
     if (signal?.aborted) return false;
-    openApp(fetched, fragment, options?.params, options?.previewThreadId);
+    openApp(fetched, fragment, options?.params, options?.previewThreadId, signal);
     return true;
   } catch (error) {
     if (signal?.aborted) return false;
@@ -249,7 +262,7 @@ function closeAppWindow(): void {
   cancelPendingRefresh();
   if (appRefreshKey.value) appRefreshKey.value = 0;
   panelOverlay.value = null;
-  removeWindowItem('app-window-open');
+  removeWindowItem(OPEN_APP_KEY);
   pushNavState();
 }
 

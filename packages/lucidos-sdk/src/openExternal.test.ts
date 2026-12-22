@@ -71,6 +71,7 @@ describe('ui.openExternal', () => {
       },
       head: { appendChild: () => {} },
       createElement: () => ({}),
+      addEventListener: () => {},
     });
   });
 

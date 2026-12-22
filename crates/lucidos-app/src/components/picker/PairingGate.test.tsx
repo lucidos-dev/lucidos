@@ -102,13 +102,15 @@ it.each([
 ])('redeems a pasted %s against the current gateway', async (_kind, text) => {
   fetchMock.mockResolvedValueOnce(Response.json({ error: rejection }, { status: 400 }));
   await submitSecret(text);
+  await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toBe(rejection));
   expect(fetchMock).toHaveBeenCalledTimes(2);
-  expect(fetchMock).toHaveBeenLastCalledWith('/~/api/v1/auth/pair', expect.objectContaining({
-    method: 'POST',
-    body: JSON.stringify({ code: secret, label: 'Test browser' }),
-  }));
-  await vi.waitFor(() => {
-    expect(container.querySelector('[role="alert"]')?.textContent).toBe(rejection);
+  const [url, init] = fetchMock.mock.lastCall!;
+  expect(url).toBe('/~/api/v1/auth/pair');
+  expect(init.method).toBe('POST');
+  expect(JSON.parse(init.body)).toEqual({
+    code: secret,
+    label: 'Test browser',
+    approval_key: { approval_key_id: expect.stringMatching(/^ak_/), public_key_spki: expect.any(String) },
   });
 });
 
@@ -118,14 +120,14 @@ it.each(['12345678', 'https://example.test/~/?pair=12345678'])(
     const error = 'A typed code works only on the local network or tailnet.';
     fetchMock.mockResolvedValueOnce(Response.json({ error }, { status: 400 }));
     await submitSecret(text);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(error);
+    });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenLastCalledWith('/~/api/v1/auth/pair', expect.objectContaining({
       method: 'POST',
       body: JSON.stringify({ code: '12345678', label: 'Test browser' }),
     }));
-    await vi.waitFor(() => {
-      expect(container.querySelector('[role="alert"]')?.textContent).toBe(error);
-    });
   },
 );
 
@@ -147,8 +149,8 @@ it('uses the short code when it is entered after an invalid paste', async () => 
     code.dispatchEvent(new Event('input', { bubbles: true }));
   });
   await act(async () => button.click());
-  expect(fetchMock).toHaveBeenLastCalledWith('/~/api/v1/auth/pair', expect.objectContaining({
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith('/~/api/v1/auth/pair', expect.objectContaining({
     method: 'POST',
     body: JSON.stringify({ code: '12345678', label: 'Test browser' }),
-  }));
+  })));
 });

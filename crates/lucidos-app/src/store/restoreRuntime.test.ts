@@ -68,6 +68,22 @@ it('keeps startup reads closed until the first unrestored hello is durably obser
   expect(state.create).not.toHaveBeenCalled();
 });
 
+it('advances the admission epoch only when a current hello releases the gate', async () => {
+  const gate = await import('../utils/restoreAdmission');
+  expect(gate.restoreAdmissionEpoch()).toBe(0);
+  const app = await setup();
+  const stale = app.beginRestoreConnection();
+  const first = app.beginRestoreConnection();
+  expect(await app.acceptRestoreHello(stale, null)).toBe(false);
+  expect(app.restoreAdmissionEpoch()).toBe(0);
+  expect(await app.acceptRestoreHello(first, null)).toBe(true);
+  expect(app.restoreAdmissionEpoch()).toBe(1);
+  const second = app.beginRestoreConnection();
+  expect(app.restoreAdmissionEpoch()).toBe(1);
+  expect(await app.acceptRestoreHello(second, null)).toBe(true);
+  expect(app.restoreAdmissionEpoch()).toBe(2);
+});
+
 it('captures live composers and reloads once on a changed generation without releasing startup', async () => {
   const app = await setup();
   const epoch = app.beginRestoreConnection();

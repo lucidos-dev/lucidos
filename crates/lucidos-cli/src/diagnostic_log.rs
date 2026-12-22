@@ -69,19 +69,24 @@ fn render(body: &Value) -> String {
             text(&line["msg"])
         ));
     }
+    let budget_cuts = body["partial_sources"].as_object();
+    let byte_cut = body["truncated"].as_bool().unwrap_or_default()
+        && budget_cuts.is_none_or(|cuts| cuts.is_empty());
     out.push_str(&format!(
         "-- {} lines, {} earlier matches left out{}; coverage starts {}\n",
         body["returned"].as_u64().unwrap_or_default(),
         body["earlier_matches"].as_u64().unwrap_or_default(),
-        if body["truncated"].as_bool().unwrap_or_default() {
-            ", cut by byte_limit"
-        } else {
-            ""
-        },
+        if byte_cut { ", cut by byte_limit" } else { "" },
         body["coverage_starts_at"]
             .as_str()
             .unwrap_or("nowhere: the log is empty"),
     ));
+    for (source, from) in budget_cuts.into_iter().flatten() {
+        out.push_str(&format!(
+            "-- cut by the scan budget, covers from {} for {source}\n",
+            text(from)
+        ));
+    }
     for (source, status) in body["sources"].as_object().into_iter().flatten() {
         if let Some(status) = status.as_str().filter(|status| *status != "ok") {
             out.push_str(&format!("-- {source}: {status}\n"));
@@ -162,6 +167,26 @@ mod tests {
              -- 1 lines, 3 earlier matches left out, cut by byte_limit; \
              coverage starts 2026-11-11T08:00:00+00:00\n\
              -- narrow the filters\n"
+        );
+    }
+
+    #[test]
+    fn a_scan_budget_cut_renders_apart_from_a_byte_cut() {
+        let body = serde_json::json!({
+            "lines": [],
+            "returned": 0,
+            "earlier_matches": 0,
+            "truncated": true,
+            "coverage_starts_at": "2026-11-11T08:00:00+00:00",
+            "partial_sources": { "engine": "2026-11-11T08:00:00Z" },
+        });
+        let text = render(&body);
+        assert!(!text.contains("byte_limit"), "{text}");
+        assert!(
+            text.contains(
+                "-- cut by the scan budget, covers from 2026-11-11T08:00:00Z for engine\n"
+            ),
+            "{text}"
         );
     }
 

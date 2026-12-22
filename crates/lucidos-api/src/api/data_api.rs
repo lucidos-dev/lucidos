@@ -197,13 +197,31 @@ pub(super) async fn list_data(
 }
 
 fn list_data_inner(data_dir: &std::path::Path, pattern: Option<&glob::Pattern>) -> Vec<String> {
+    let literal_dirs: Vec<_> = pattern
+        .and_then(|p| p.as_str().split(['*', '?', '[', ']']).next())
+        .and_then(|literal| literal.rsplit_once('/'))
+        .map(|(dirs, _)| dirs.split('/').collect())
+        .unwrap_or_default();
+    if literal_dirs
+        .iter()
+        .any(|dir| dir.is_empty() || dir.starts_with('.'))
+    {
+        return Vec::new();
+    }
+
     let mut files = Vec::new();
     for prefix in MUTABLE_PREFIXES {
-        let subdir = data_dir.join(prefix.trim_end_matches('/'));
+        let top = prefix.trim_end_matches('/');
+        let dirs = match literal_dirs.split_first() {
+            Some((&first, rest)) if first == top => rest,
+            Some(_) => continue,
+            None => &[],
+        };
+        let subdir = data_dir.join(top);
         if !subdir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        match walkdir(data_dir, &subdir) {
+        match walkdir(data_dir, &subdir, dirs) {
             Ok(entries) => {
                 for entry in entries {
                     if pattern.is_none_or(|p| p.matches(&entry)) {
@@ -218,26 +236,28 @@ fn list_data_inner(data_dir: &std::path::Path, pattern: Option<&glob::Pattern>) 
     files
 }
 
-fn walkdir(root: &std::path::Path, dir: &std::path::Path) -> Result<Vec<String>, std::io::Error> {
+fn walkdir(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    literal_dirs: &[&str],
+) -> Result<Vec<String>, std::io::Error> {
     let mut result = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        let name = entry.file_name();
+        // INVARIANT: Match the listed name, not a filesystem lookup that may fold case.
+        let remaining = match literal_dirs.split_first() {
+            Some((&segment, rest)) if name.to_string_lossy() == segment => rest,
+            Some(_) => continue,
+            None => &[],
+        };
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        let path = entry.path();
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with('.') {
-                    continue;
-                }
-            }
-            result.extend(walkdir(root, &path)?);
-        } else if file_type.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
+        if file_type.is_dir() && !name.as_encoded_bytes().starts_with(b".") {
+            result.extend(walkdir(root, &entry.path(), remaining)?);
+        } else if file_type.is_file() && literal_dirs.is_empty() {
+            if let Ok(rel) = entry.path().strip_prefix(root) {
                 result.push(rel.to_string_lossy().to_string());
             }
         }
@@ -1156,6 +1176,65 @@ mod tests {
                 "artifacts/imported/foo.csv",
             ]
         );
+    }
+
+    #[test]
+    fn list_data_inner_globs_match_the_sorted_full_tree() {
+        let ws = tempfile::tempdir().unwrap();
+        let data = ws.path().join("data");
+        for path in [
+            "fonts/custom.woff2",
+            "fonts/family/regular.woff2",
+            "artifacts/reports/z.md",
+            "artifacts/reports/monthly/a.csv",
+            "artifacts/reports-archive/a.md",
+            "artifacts/reports.md",
+            "artifacts/other/notes.md",
+            "artifacts/other/.notes.md",
+            "artifacts/.hidden/deep/hidden.md",
+            "knowhow/setup.md",
+        ] {
+            touch(&data, path);
+        }
+        touch(ws.path(), "outside/deep/private.md");
+        std::os::unix::fs::symlink(ws.path().join("outside"), data.join("artifacts/link")).unwrap();
+
+        let full = list_data_inner(&data, None);
+        for pattern in [
+            "fonts/**",
+            "artifacts/reports/**",
+            "artifacts/reports*",
+            "artifacts/report?/**",
+            "artifacts/[r]eports/**",
+            "artifacts/reports/monthly/a.csv",
+            "artifacts/other/.notes.md",
+            "artifacts/REPORTS/**",
+            "**/*.md",
+        ] {
+            let pattern = pat(pattern);
+            let expected: Vec<_> = full
+                .iter()
+                .filter(|entry| pattern.matches(entry))
+                .cloned()
+                .collect();
+            assert_eq!(
+                list_data_inner(&data, Some(&pattern)),
+                expected,
+                "{pattern}"
+            );
+        }
+        for excluded in [
+            "artifacts/../../etc/**",
+            "artifacts/./reports/**",
+            "artifacts//reports/**",
+            "artifacts/.hidden/deep/**",
+            "artifacts/link/deep/**",
+        ] {
+            assert!(
+                list_data_inner(&data, Some(&pat(excluded))).is_empty(),
+                "{excluded}"
+            );
+        }
     }
 
     #[test]

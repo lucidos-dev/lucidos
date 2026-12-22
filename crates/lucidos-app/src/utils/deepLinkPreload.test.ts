@@ -58,6 +58,11 @@ describe('extractPreloadThreadId', () => {
     expect(extractPreloadThreadId(`?notification=n1&thread=${TID}&tap=${NAV_TAP}`, '')).toBe(TID);
   });
 
+  it('uses the destination thread_id when a thread tap does not include id', () => {
+    const tap = encodeURIComponent(JSON.stringify({ kind: 'navigate', to: { target: 'thread', thread_id: TID } }));
+    expect(extractPreloadThreadId(`?notification=n1&tap=${tap}`, '')).toBe(TID);
+  });
+
   it('extracts a valid UUID from notification hash params (hash wins over query)', () => {
     expect(extractPreloadThreadId('?notification=n1&tap=bad', `#notification=n2&tap=${NAV_TAP}`)).toBe(TID);
     expect(extractPreloadThreadId(`?notification=n1&tap=${NAV_TAP}`, '#notification=')).toBeNull();

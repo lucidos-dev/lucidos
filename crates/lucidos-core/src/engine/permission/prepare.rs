@@ -62,7 +62,7 @@ pub async fn prepare_question_card(
 pub enum PreparedAsk {
     Ordinary,
     Request {
-        request: PermissionRequest,
+        request: Box<PermissionRequest>,
         questions: Value,
     },
     Question {
@@ -111,7 +111,7 @@ impl PreparedAsk {
     pub fn into_binding(self) -> (Option<PermissionRequest>, Option<String>) {
         match self {
             Self::Ordinary => (None, None),
-            Self::Request { request, .. } => (Some(request), None),
+            Self::Request { request, .. } => (Some(*request), None),
             Self::Question { card_id, .. } => (None, Some(card_id)),
         }
     }
@@ -243,6 +243,6 @@ async fn resolve_permission_request(
     }
     Ok(PreparedAsk::Request {
         questions: card.questions(),
-        request,
+        request: Box::new(request),
     })
 }

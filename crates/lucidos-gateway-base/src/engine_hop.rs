@@ -132,7 +132,7 @@ pub async fn send(
         let _ = conn.await;
     });
     sender
-        .send_request(prepare(addr, req, &socket_credential, credential))
+        .send_request(prepare(addr, req, &socket_credential, credential, true))
         .await
         .map_err(HopError::Http)
 }
@@ -147,7 +147,7 @@ pub async fn send_upgrade(
         let _ = conn.with_upgrades().await;
     });
     sender
-        .send_request(prepare(addr, req, &socket_credential, credential))
+        .send_request(prepare(addr, req, &socket_credential, credential, false))
         .await
         .map_err(HopError::Http)
 }
@@ -172,9 +172,16 @@ fn prepare(
     mut req: Request<Body>,
     socket_credential: &str,
     credential: Credential<'_>,
+    close_connection: bool,
 ) -> Request<Body> {
     let headers = req.headers_mut();
     headers.insert(header::HOST, addr.host());
+    // INVARIANT: One-shot `send` closes its HTTP/1.1 connection cleanly after
+    // one response so the engine socket does not log a shutdown error on drop.
+    // `send_upgrade` must never set `Connection: close`.
+    if close_connection {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
     if let Some(value) = crate::auth::sensitive_credential(socket_credential) {
         headers.insert(lucidos_engine_socket::CREDENTIAL_HEADER, value);
     }
@@ -423,6 +430,45 @@ mod tests {
             offences.is_empty(),
             "reach an engine through `engine_hop` only:\n{}",
             offences.join("\n")
+        );
+    }
+
+    #[test]
+    fn one_shot_prepare_sets_connection_close_and_upgrade_never_does() {
+        let addr = EngineAddress::at(PathBuf::from("/tmp/test-engine.sock"), 5173);
+
+        let one_shot = prepare(
+            &addr,
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+            "cred",
+            Credential::None,
+            true,
+        );
+        assert_eq!(
+            one_shot.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close")),
+            "one-shot send must set Connection: close"
+        );
+
+        let upgrade = prepare(
+            &addr,
+            Request::builder()
+                .uri("/ws")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap(),
+            "cred",
+            Credential::None,
+            false,
+        );
+        assert_eq!(
+            upgrade.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("Upgrade")),
+            "send_upgrade must preserve Connection: Upgrade"
         );
     }
 }

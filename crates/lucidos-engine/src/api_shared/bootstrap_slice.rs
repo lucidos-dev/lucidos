@@ -3,14 +3,20 @@ use std::pin::Pin;
 
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::AppState;
 
+#[derive(Default, Deserialize, Serialize)]
+pub struct BootstrapQuery {
+    pub include_changes_history: Option<bool>,
+}
+
 pub struct SliceContext {
     pub state: AppState,
     pub headers: HeaderMap,
+    pub query: BootstrapQuery,
 }
 
 impl SliceContext {

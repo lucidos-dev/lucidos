@@ -503,11 +503,13 @@ async fn work_awaits_hardening_in(pool: &PgPool, thread_id: Uuid) -> bool {
     let held: Result<bool, sqlx::Error> = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM thread_summaries WHERE thread_id = $1 \
            AND coding_agent_change_state = $2 \
-           AND coding_agent_unproposed_reason = $3)",
+           AND (coding_agent_unproposed_reason = $3 OR (coding_agent_unproposed_reason = $4 \
+                AND coding_agent_integrated AND parent_thread_id IS NULL)))",
     )
     .bind(thread_id)
     .bind(crate::engine::thread_lifecycle::ChangeStateKind::Unproposed.as_str())
     .bind(UnproposedReason::HardeningMissing.as_str())
+    .bind(UnproposedReason::IntegratedIntoParent.as_str())
     .fetch_one(pool)
     .await;
     let unsettled =

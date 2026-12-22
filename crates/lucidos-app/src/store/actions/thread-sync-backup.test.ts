@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { signal } from '@preact/signals-core';
 
 const backupProgress = signal<{ phase: string; progress: number; total: number } | null>(null);
+const lastSuccessfulBackup = signal<{ status: 'not-loaded' } | { status: 'loaded'; data: { at: string | null; stale: boolean; configured: boolean; overdue: boolean; overdue_at: string | null } }>({ status: 'not-loaded' });
 const backupStatusVersion = signal(0);
 const backupRecipientVersion = signal(0);
 const recommendedCleanupProgress = signal<{ done: number; total: number } | null>(null);
@@ -24,6 +25,7 @@ vi.mock('../store', () => ({
   codingAgentSessionVersion: signal(0),
   memoryRebuildProgress: signal(null),
   backupProgress,
+  lastSuccessfulBackup,
   backupStatusVersion,
   backupPreferencesVersion: signal(0),
   backupRecipientVersion,
@@ -85,16 +87,25 @@ describe('handleGlobalEvent — Backup terminal events', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     backupProgress.value = { phase: 'encrypting', progress: 60, total: 100 };
+    lastSuccessfulBackup.value = { status: 'not-loaded' };
     backupStatusVersion.value = 0;
   });
 
-  it('BackupCompleted clears progress, toasts once, and bumps the status version', () => {
+  it('BackupCompleted clears progress, clears an overdue verdict, toasts once, and bumps the status version', () => {
+    lastSuccessfulBackup.value = {
+      status: 'loaded',
+      data: { at: '2026-11-01T09:00:00Z', stale: true, configured: true, overdue: true, overdue_at: '2026-11-08T09:00:00Z' },
+    };
     handleGlobalEvent('BackupCompleted', {
       filename: 'lucidos-backup-myws-20260504-090000.enc',
       size_bytes: 927_401_289,
     });
 
     expect(backupProgress.value).toBeNull();
+    expect(lastSuccessfulBackup.value).toMatchObject({
+      status: 'loaded',
+      data: { overdue: false, overdue_at: null },
+    });
     expect(backupStatusVersion.value).toBe(1);
     expect(showToast).toHaveBeenCalledExactlyOnceWith(
       'Backup created: lucidos-backup-myws-20260504-090000.enc (884 MB)',

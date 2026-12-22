@@ -7,7 +7,7 @@ import {
 } from '../../api/client';
 import { errorDetail } from '../../utils/errorDetail';
 import { marketplaceCatalog, marketplaceScanning, showToast } from '../store';
-import { setLoadingIfFresh, toFailed } from '../types';
+import { setLoadingIfFresh, failedIfFresh } from '../types';
 import { readSlice, startSliceLoad, type SliceOf } from '../bootstrapSliceLoads';
 import type { MarketplaceCatalog, PluginMarketplace } from '../types';
 
@@ -84,7 +84,7 @@ function applyCatalog(catalog: MarketplaceCatalog, readSeq: number): void {
 
 function failCatalog(e: unknown, readSeq: number): void {
   expectedMarketplaces = null;
-  marketplaceCatalog.value = toFailed(e);
+  marketplaceCatalog.value = failedIfFresh(marketplaceCatalog.value, e);
   settleScanWaitersReadAfter(readSeq);
 }
 

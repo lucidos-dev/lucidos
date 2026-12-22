@@ -261,7 +261,7 @@ async fn check_recipient_access(
     .await
 }
 
-fn parse_pasted_key(text: &str) -> Result<age::x25519::Identity, ApiError> {
+fn parse_pasted_key(text: &str) -> Result<backup::crypto::BackupIdentity, ApiError> {
     backup::crypto::parse_backup_key(text)
         .map_err(|e| ApiError::bad_request(e.to_string()).with_reason("not-a-backup-key"))
 }

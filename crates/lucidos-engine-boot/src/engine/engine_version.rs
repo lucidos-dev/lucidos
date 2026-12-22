@@ -17,8 +17,8 @@ use super::frontend_refresh::FrontendRefreshExt;
 use super::service::boot_service;
 use super::LucidosEngine;
 pub use lucidos_core::engine::boot_types::{
-    BuildFailure, BuildFailureKind, CommitGroup, CommitGroupKind, DeferredBuild,
-    FrontendBuildWatchStopped, PendingCommits, QueuedBuild, VersionStatus, ENGINE_BUILD_LOG_PATH,
+    BuildFailure, BuildFailureKind, BuildWatchRestart, CommitGroup, CommitGroupKind, DeferredBuild,
+    FrontendBuildWatch, PendingCommits, QueuedBuild, VersionStatus, ENGINE_BUILD_LOG_PATH,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -961,7 +961,7 @@ impl EngineVersionExt for LucidosEngine {
             build_queued: self.build_queued(),
             build_deferred,
             pending_commits,
-            frontend_build_watch_stopped: boot.frontend_build_watch_stopped.lock().unwrap().clone(),
+            frontend_build_watch: boot.frontend_build_watch.lock().unwrap().clone(),
             frontend_refresh_elapsed_ms: self
                 .frontend_refresh_elapsed()
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
@@ -2117,7 +2117,7 @@ mod tests {
                 build_deferred: Some(deferred.clone()),
                 pending_commits: None,
                 frontend_refresh_elapsed_ms: None,
-                frontend_build_watch_stopped: None,
+                frontend_build_watch: None,
             };
             let wire = serde_json::to_value(&status).unwrap();
             assert_eq!(wire["build_state"], state);

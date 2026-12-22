@@ -16,6 +16,7 @@ use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use futures::future::{BoxFuture, FutureExt, WeakShared};
 use lucidos_gateway_base::auth;
 use lucidos_gateway_base::boot_failure::BootFailure;
 use lucidos_gateway_base::boot_phase::{self, BootPhase};
@@ -432,6 +433,16 @@ fn sum_unread(counts: impl IntoIterator<Item = Option<u64>>) -> u64 {
     counts.into_iter().flatten().sum()
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct DeviceUnreadReadKey {
+    /// A replacement stack can reuse a workspace id and start its epochs over.
+    workspace_stack: usize,
+    device_id: String,
+    epoch: u64,
+}
+
+type DeviceUnreadRead = BoxFuture<'static, Option<u64>>;
+
 /// Shared, cheaply-cloneable gateway handle.
 #[derive(Clone)]
 pub struct GatewayState {
@@ -456,7 +467,7 @@ impl Drop for CleanupReviewMutation {
 /// mid-pairing hunting a typo that is not there.
 pub enum PairingOutcome {
     /// Paired. Carries the credential the device now holds.
-    Paired(String),
+    Paired(PairedDevice),
     /// The secret or code was wrong or expired.
     Rejected,
     /// A short code from a public channel (`pairing::Redemption::LocalOnly`).
@@ -469,6 +480,24 @@ pub enum PairingOutcome {
     AwaitingOwner,
     /// A paired device declined it (`pairing::Redemption::Declined`).
     Declined,
+}
+
+/// A device a redemption just paired.
+#[derive(Debug)]
+pub struct PairedDevice {
+    pub device_id: String,
+    pub renewal_token: Option<String>,
+    pub credential: String,
+    /// The device holds a pairing grant: its shell may enroll a first passkey
+    /// with no OOB code (ADR 0883).
+    pub approval_setup: bool,
+}
+
+/// The session approval key a pairing screen offers with its redemption.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ApprovalSetupKey {
+    pub approval_key_id: String,
+    pub public_key_spki: String,
 }
 
 struct GatewayInner {
@@ -510,6 +539,7 @@ struct GatewayInner {
     /// across a file write. [`GatewayState::record`] holds it only to decide
     /// and to apply.
     directory: Mutex<lucidos_gateway_base::gateway_event_log::Directory>,
+    pending_returns: Mutex<std::collections::HashSet<String>>,
     /// This gateway's own event log, under its data dir. Holding this lock
     /// serializes writers, so the file and the projection see one order.
     event_log: Mutex<lucidos_gateway_base::gateway_event_log::EventLog>,
@@ -562,6 +592,7 @@ struct GatewayInner {
     registry: Mutex<Registry>,
     /// Runtime stacks, keyed by workspace id.
     stacks: AsyncMutex<HashMap<String, Arc<AsyncMutex<StackRuntime>>>>,
+    device_unread_reads: Mutex<HashMap<DeviceUnreadReadKey, WeakShared<DeviceUnreadRead>>>,
     /// Workspace ids currently being lazily brought up (proxy-hit on a stopped
     /// workspace). Guards against a burst of concurrent requests each spawning a
     /// duplicate engine before the stack lands in `stacks`.
@@ -753,6 +784,7 @@ impl GatewayState {
                 hook_socket_token: "test-hook-socket-token".to_string(),
                 device_cookie_name: auth::device_cookie_name(&scratch),
                 directory: Mutex::new(lucidos_gateway_base::gateway_event_log::Directory::default()),
+                pending_returns: Mutex::default(),
                 event_log: Mutex::new(
                     lucidos_gateway_base::gateway_event_log::open(&scratch, None)
                         .expect("a scratch dir opens an empty log")
@@ -784,6 +816,7 @@ impl GatewayState {
                 registry: Mutex::new(Registry::default()),
                 disposable: None,
                 stacks: AsyncMutex::new(HashMap::new()),
+                device_unread_reads: Mutex::default(),
                 starting: AsyncMutex::new(HashSet::new()),
                 stopped_at: RwLock::new(HashMap::new()),
                 routes: RwLock::new(HashMap::new()),
@@ -1627,6 +1660,9 @@ impl GatewayState {
     /// Redeem a secret or short code from `channel`, and enrol a device called
     /// `label`.
     ///
+    /// A secret redemption of an attested device's mint grants approval setup,
+    /// bound to `setup_key`. A short code or any other minter grants nothing.
+    ///
     /// A refused attempt is a caller error rather than a failure, and each kind
     /// is reported apart so the handler can answer it plainly. The pairing is
     /// consumed before the credential is minted, so a failure to persist cannot
@@ -1636,6 +1672,7 @@ impl GatewayState {
         presented: &str,
         channel: pairing::PairingChannel,
         requested_label: Option<&str>,
+        setup_key: Option<&ApprovalSetupKey>,
     ) -> Result<PairingOutcome, String> {
         // The name the device typed wins when it gave one, because that person
         // is being more specific than whoever minted the code. Otherwise the
@@ -1672,15 +1709,48 @@ impl GatewayState {
             .unwrap_or_else(|| "Paired device".to_string());
         let credential =
             auth::mint_credential().map_err(|e| format!("could not mint a credential: {e}"))?;
-        let device_id =
-            auth::mint_device_id().map_err(|e| format!("could not mint a device id: {e}"))?;
-        let recorded = self.record(|directory| {
-            let mut events = directory.pair(
-                &device_id,
-                &label,
-                &auth::digest(&credential),
-                intent.user_id.as_deref(),
-            )?;
+        let device_id = match &intent.renewal {
+            Some(renewal) => renewal.device_id.clone(),
+            None => {
+                auth::mint_device_id().map_err(|e| format!("could not mint a device id: {e}"))?
+            }
+        };
+        let renewal_token = (intent.minter == pairing::Minter::LocalProcess)
+            .then(auth::mint_credential)
+            .transpose()
+            .map_err(|e| format!("could not mint a renewal token: {e}"))?;
+        let renewal_id = intent
+            .renewal
+            .as_ref()
+            .map(|renewal| renewal.device_id.as_str());
+        let recorded = self.record_with_renewal(renewal_id, |directory| {
+            let (label, user) = if let Some(renewal) = &intent.renewal {
+                if renewal_token.is_none()
+                    || directory.renewal_digests.get(&device_id) != Some(&renewal.digest)
+                    || directory.tombstones.iter().any(|t| t.covers(&device_id))
+                {
+                    return Err("the pairing changed before renewal".into());
+                }
+                let device = directory
+                    .devices
+                    .devices
+                    .iter()
+                    .find(|d| d.id == device_id)
+                    .ok_or("device no longer paired")?;
+                let user = directory
+                    .user_of_device(&device_id)
+                    .ok_or("device has no user")?;
+                (&device.label, Some(user))
+            } else {
+                (&label, intent.user_id.as_deref())
+            };
+            let mut events = directory.pair(&device_id, label, &auth::digest(&credential), user)?;
+            if let Some(token) = &renewal_token {
+                events.push(GatewayEvent::DesktopRenewalIssued {
+                    device_id: device_id.clone(),
+                    digest: auth::digest(token),
+                });
+            }
             // Seen now, not left empty: this device is reaching us right now,
             // and an empty last-seen on a device that just paired reads stale.
             events.push(GatewayEvent::DeviceSeen {
@@ -1692,8 +1762,38 @@ impl GatewayState {
             lucidos_gateway_base::log_legacy!("[Gateway] refused a pairing: {refusal}");
             return Ok(PairingOutcome::Rejected);
         }
-        lucidos_gateway_base::log_legacy!("[Gateway] paired a new device: {label}");
-        Ok(PairingOutcome::Paired(credential))
+        if renewal_id.is_some() {
+            self.inner.device_splices.abort_device(&device_id);
+        }
+        lucidos_gateway_base::log_legacy!("[Gateway] paired a device: {label}");
+        let owner_proven = intent.minter == pairing::Minter::AttestedDevice
+            && matches!(
+                pairing::Presented::of(presented, pairing::PairingKind::Device),
+                pairing::Presented::Secret(_)
+            );
+        let approval_setup = match setup_key.filter(|_| owner_proven) {
+            Some(key) => match self.inner.approval_keys.grant_pairing_setup(
+                &device_id,
+                &key.approval_key_id,
+                &key.public_key_spki,
+                chrono::Utc::now().timestamp(),
+            ) {
+                Ok(()) => true,
+                Err(refusal) => {
+                    lucidos_gateway_base::log_legacy!(
+                        "[Gateway] paired a device without approval setup: {refusal:?}"
+                    );
+                    false
+                }
+            },
+            None => false,
+        };
+        Ok(PairingOutcome::Paired(PairedDevice {
+            device_id,
+            renewal_token,
+            credential,
+            approval_setup,
+        }))
     }
 
     /// What a redemption asking as `asking_as` checks its minter against,
@@ -1750,6 +1850,15 @@ impl GatewayState {
         &self.inner.approval_keys
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_approval_storage_for_test(mut self, path: PathBuf) -> Self {
+        let epochs = self.directory().approval_epochs;
+        Arc::get_mut(&mut self.inner).unwrap().approval_keys = Arc::new(
+            crate::approval_keys::ApprovalKeyRegistry::with_storage(path, epochs),
+        );
+        self
+    }
+
     pub fn device_is_paired(&self, id: &str) -> bool {
         self.inner
             .directory
@@ -1767,6 +1876,27 @@ impl GatewayState {
         Ok(removed)
     }
 
+    pub fn revoke_if_stale(&self, id: &str) -> Result<Option<bool>, String> {
+        let _returns = self
+            .inner
+            .pending_returns
+            .lock()
+            .map_err(|_| "device stamps unavailable")?;
+        let outcome = self.record(|directory| {
+            let Some(device) = directory.devices.devices.iter().find(|d| d.id == id) else {
+                return Ok(vec![]);
+            };
+            if !auth::is_stale(
+                device.last_seen_at.as_ref().unwrap_or(&device.paired_at),
+                chrono::Utc::now(),
+            ) {
+                return Err("device-active".into());
+            }
+            Ok(directory.revoke(id))
+        })?;
+        Ok(outcome.ok().map(|events| !events.is_empty()))
+    }
+
     /// Record that `id` reached us, if it is a day since the last time.
     ///
     /// `true` when it stamped, which is the caller's cue to refresh that
@@ -1775,16 +1905,9 @@ impl GatewayState {
     ///
     /// # This runs on every authorized request
     ///
-    /// So the check and the stamp share one lock acquisition. Reading first and
-    /// writing after would let two concurrent requests both decide a stamp is
-    /// due and append twice. The throttle keeps the log off the hot path: one
-    /// line a day per device, not one per request.
-    ///
-    /// The stamp is in memory before this returns; the append is handed to a
-    /// blocking thread and not waited on. Losing one to a crash costs a
-    /// restamp tomorrow, which is not worth making a request wait for a sync.
-    /// A stamp landing after a revoke replays as nothing, so the order of the
-    /// two in the file does not matter.
+    /// Serialize stale revocation with returns. A due stamp reaches disk before
+    /// the request continues, including a return just shy of the stale threshold.
+    /// A failed stamp stays due even though memory shows activity.
     pub fn touch_device(&self, id: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
         let seen = LoggedEvent {
             at: now.to_rfc3339(),
@@ -1792,47 +1915,63 @@ impl GatewayState {
                 device_id: id.to_string(),
             },
         };
-        let stamped = match self.inner.directory.lock() {
-            Ok(mut directory) => {
-                let due =
-                    directory.devices.devices.iter().any(|d| {
-                        d.id == id && auth::last_seen_is_due(d.last_seen_at.as_deref(), now)
-                    });
-                if due {
-                    directory.apply(&seen);
-                }
-                due
-            }
-            Err(_) => false,
+        let Ok(mut pending) = self.inner.pending_returns.lock() else {
+            return false;
         };
-        if stamped {
-            let state = self.clone();
-            tokio::task::spawn_blocking(move || {
-                let appended = state
-                    .inner
-                    .event_log
-                    .lock()
-                    .map_err(|_| "the gateway event log is unavailable".to_string())
-                    .and_then(|log| log.append(&[seen]).map_err(|e| e.to_string()));
-                if let Err(e) = appended {
-                    lucidos_gateway_base::log_legacy!(
-                        "[Gateway] could not record a device's last-seen time: {e}"
-                    );
-                }
-            });
+        {
+            let Ok(mut directory) = self.inner.directory.lock() else {
+                return false;
+            };
+            let Some(device) = directory.devices.devices.iter().find(|d| d.id == id) else {
+                return false;
+            };
+            if !pending.contains(id) && !auth::last_seen_is_due(device.last_seen_at.as_deref(), now)
+            {
+                return false;
+            }
+            directory.apply(&seen);
         }
-        stamped
+        let result = self
+            .inner
+            .event_log
+            .lock()
+            .map_err(|_| "the gateway event log is unavailable".to_string())
+            .and_then(|log| log.append(&[seen]).map_err(|e| e.to_string()));
+        if let Err(e) = result {
+            lucidos_gateway_base::log_legacy!(
+                "[Gateway] could not record a device's last-seen time: {e}"
+            );
+            pending.insert(id.to_owned());
+        } else {
+            pending.remove(id);
+        }
+        drop(pending);
+        crate::users_api::signal_engines(self);
+        true
     }
 
     /// Decide on the current directory, append what was decided, then apply
     /// it. The outer error is a failure to write; the inner one is the
     /// decision's refusal, which is the caller's mistake.
     ///
-    /// The log lock is held throughout, so a decision never acts on a
-    /// directory another writer is about to change. The directory lock is
-    /// held only to decide and to apply, never across the file write.
+    /// Hold the log lock throughout to serialize decisions. Acquire the directory
+    /// lock again before appending, so a committed event can always be applied.
     pub fn record(
         &self,
+        decide: impl FnOnce(
+            &lucidos_gateway_base::gateway_event_log::Directory,
+        ) -> Result<
+            Vec<GatewayEvent>,
+            lucidos_gateway_base::gateway_event_log::Refusal,
+        >,
+    ) -> Result<Result<Vec<LoggedEvent>, lucidos_gateway_base::gateway_event_log::Refusal>, String>
+    {
+        self.record_with_renewal(None, decide)
+    }
+
+    fn record_with_renewal(
+        &self,
+        renewal_id: Option<&str>,
         decide: impl FnOnce(
             &lucidos_gateway_base::gateway_event_log::Directory,
         ) -> Result<
@@ -1859,13 +1998,22 @@ impl GatewayState {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let logged: Vec<LoggedEvent> = events.into_iter().map(LoggedEvent::now).collect();
-        self.append_and_apply(&log, &logged)?;
+        let commit = || self.append_and_apply(&log, &logged);
+        if let Some(id) = renewal_id {
+            self.inner.approval_keys.renew_pairing(id, || {
+                let directory = commit()?;
+                Ok(directory.approval_epochs[id])
+            })?;
+        } else {
+            drop(commit()?);
+        }
         drop(log);
         for event in &logged {
             match &event.event {
                 GatewayEvent::DeviceRevoked { device_id } => {
                     self.inner.device_splices.abort_device(device_id);
                     self.inner.approval_keys.revoke_device(device_id);
+                    self.inner.remote_gateways.wake_revocations();
                 }
                 GatewayEvent::DeviceNamed { .. } => {
                     self.inner.approval_keys.notify_pending_oob_changed()
@@ -1873,7 +2021,7 @@ impl GatewayState {
                 _ => {}
             }
         }
-        if logged.iter().any(|e| e.event.changes_identity()) {
+        if !logged.is_empty() {
             crate::users_api::signal_engines(self);
         }
         Ok(Ok(logged))
@@ -1883,18 +2031,19 @@ impl GatewayState {
         &self,
         log: &lucidos_gateway_base::gateway_event_log::EventLog,
         logged: &[LoggedEvent],
-    ) -> Result<(), String> {
-        log.append(logged)
-            .map_err(|e| format!("could not write the gateway event log: {e}"))?;
+    ) -> Result<std::sync::MutexGuard<'_, lucidos_gateway_base::gateway_event_log::Directory>, String>
+    {
         let mut directory = self
             .inner
             .directory
             .lock()
             .map_err(|_| "the gateway directory is unavailable".to_string())?;
+        log.append(logged)
+            .map_err(|e| format!("could not write the gateway event log: {e}"))?;
         for event in logged {
             directory.apply(event);
         }
-        Ok(())
+        Ok(directory)
     }
 
     #[cfg(test)]
@@ -1949,7 +2098,7 @@ impl GatewayState {
                 },
             });
         }
-        self.append_and_apply(&log, &logged)
+        self.append_and_apply(&log, &logged).map(drop)
     }
 
     /// The engine serving `id`, if routed. Hot path, so no async locks.
@@ -2646,18 +2795,56 @@ impl GatewayState {
         held: bool,
     ) -> Option<u64> {
         let stack = self.inner.stacks.lock().await.get(id).cloned()?;
-        let mut epoch = None;
-        if held {
-            let (count, at) = stack
-                .lock()
-                .await
-                .row_subscription
-                .device_unread(&device.id)?;
+        if !held {
+            return self.read_device_unread(id, device).await;
+        }
+
+        let pending = {
+            let runtime = stack.lock().await;
+            let (count, epoch) = runtime.row_subscription.device_unread(&device.id)?;
             if count.is_some() {
                 return count;
             }
-            epoch = Some(at);
-        }
+            let key = DeviceUnreadReadKey {
+                workspace_stack: Arc::as_ptr(&stack) as usize,
+                device_id: device.id.clone(),
+                epoch,
+            };
+            let mut reads = self.inner.device_unread_reads.lock().unwrap();
+            if let Some(read) = reads.get(&key).and_then(WeakShared::upgrade) {
+                read
+            } else {
+                // INVARIANT: The map owns no requests after their last waiter leaves.
+                reads.retain(|_, read| read.upgrade().is_some());
+                let (state, id, device, stack) = (
+                    self.clone(),
+                    id.to_owned(),
+                    device.clone(),
+                    Arc::clone(&stack),
+                );
+                let read = async move {
+                    let count = state.read_device_unread(&id, &device).await?;
+                    stack
+                        .lock()
+                        .await
+                        .row_subscription
+                        .remember_device(epoch, &device.id, count);
+                    Some(count)
+                }
+                .boxed()
+                .shared();
+                reads.insert(key, read.downgrade().expect("new read is pending"));
+                read
+            }
+        };
+        pending.await
+    }
+
+    async fn read_device_unread(
+        &self,
+        id: &str,
+        device: &auth::AuthenticatedDevice,
+    ) -> Option<u64> {
         let read = async {
             let prefix = format!("/{id}/");
             let req = axum::http::Request::get(format!("{prefix}api/v1/notifications?limit=0"))
@@ -2676,15 +2863,10 @@ impl GatewayState {
                 .get("unread_count")?
                 .as_u64()
         };
-        let count = tokio::time::timeout(Duration::from_secs(5), read)
+        tokio::time::timeout(Duration::from_secs(5), read)
             .await
             .ok()
-            .flatten()?;
-        if let Some(epoch) = epoch {
-            let mut s = stack.lock().await;
-            s.row_subscription.remember_device(epoch, &device.id, count);
-        }
-        Some(count)
+            .flatten()
     }
 
     /// The shared unread total across healthy workspaces, for the dock badge.
@@ -6100,6 +6282,7 @@ pub async fn run(
     remote_gateways.attach_badge_events(badge_events.clone());
     let approval_keys = Arc::new(crate::approval_keys::ApprovalKeyRegistry::with_storage(
         app_data.join("owner_approval_webauthn.json"),
+        directory.approval_epochs.clone(),
     ));
     let state =
         GatewayState {
@@ -6126,6 +6309,7 @@ pub async fn run(
                 local_token,
                 hook_socket_token,
                 directory: Mutex::new(directory),
+                pending_returns: Mutex::default(),
                 event_log: Mutex::new(event_log),
                 pending_pairings: Mutex::new(pairing::PendingPairings::new(
                     pairing::PairingKind::Device,
@@ -6148,6 +6332,7 @@ pub async fn run(
                 registry: Mutex::new(registry),
                 disposable,
                 stacks: AsyncMutex::new(HashMap::new()),
+                device_unread_reads: Mutex::default(),
                 starting: AsyncMutex::new(HashSet::new()),
                 stopped_at: RwLock::new(HashMap::new()),
                 routes: RwLock::new(HashMap::new()),
@@ -6238,6 +6423,11 @@ pub async fn run(
                 tokio::time::sleep(Duration::from_secs(3600)).await;
             }
         });
+    }
+
+    // Relayed revocation: replay what peers have not acknowledged, then follow.
+    if state.inner.disposable.is_none() {
+        tokio::spawn(crate::remote_gateways::propagate_revocations(state.clone()));
     }
 
     // Refresh callbacks for trusted peers, including after an offline peer returns.
@@ -8260,8 +8450,11 @@ fn inherited_lock(
 
 /// Install graceful-stop handlers. The gateway exits on Ctrl+C / SIGUSR1 but
 /// leaves the detached workspace engines running so a relaunch re-adopts them
-/// (engine-statelessness). SIGTERM is ignored (same rationale as the engine).
+/// (engine-statelessness). SIGTERM is ignored and its sender logged (same
+/// rationale as the engine).
 fn install_shutdown(handle: axum_server::Handle) {
+    #[cfg(unix)]
+    crate::stray_signal::install();
     tokio::spawn(async move {
         let ctrl_c = async {
             let _ = tokio::signal::ctrl_c().await;
@@ -8276,20 +8469,6 @@ fn install_shutdown(handle: axum_server::Handle) {
         };
         #[cfg(not(unix))]
         let usr1 = std::future::pending::<()>();
-
-        #[cfg(unix)]
-        tokio::spawn(async {
-            if let Ok(mut sigterm) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                loop {
-                    sigterm.recv().await;
-                    lucidos_gateway_base::log_legacy!(
-                        "[Gateway] SIGTERM ignored — use SIGUSR1 to stop"
-                    );
-                }
-            }
-        });
 
         tokio::select! {
             _ = ctrl_c => {},
@@ -8395,7 +8574,7 @@ mod tests {
     /// test must not collapse them into "not paired".
     fn paired_credential(outcome: PairingOutcome) -> String {
         match outcome {
-            PairingOutcome::Paired(credential) => credential,
+            PairingOutcome::Paired(crate::server::PairedDevice { credential, .. }) => credential,
             PairingOutcome::Rejected => panic!("the code was refused"),
             PairingOutcome::LocalOnly => panic!("the short code was refused as public"),
             PairingOutcome::Throttled => panic!("the attempt was throttled"),
@@ -8446,7 +8625,7 @@ mod tests {
             .unwrap()
             .secret;
         let credential = paired_credential(
-            a.redeem_pairing(&code, crate::pairing::PairingChannel::Public, None)
+            a.redeem_pairing(&code, crate::pairing::PairingChannel::Public, None, None)
                 .unwrap(),
         );
         assert_eq!(a.paired_devices().devices.len(), 1);
@@ -8462,6 +8641,7 @@ mod tests {
             &code_b,
             crate::pairing::PairingChannel::Public,
             Some("My MacBook"),
+            None,
         )
         .unwrap();
         let a_store = a.replayed_for_test().devices;
@@ -8491,12 +8671,12 @@ mod tests {
             .unwrap()
             .secret;
         assert!(matches!(
-            b.redeem_pairing(&code, crate::pairing::PairingChannel::Public, None)
+            b.redeem_pairing(&code, crate::pairing::PairingChannel::Public, None, None)
                 .unwrap(),
             PairingOutcome::Rejected
         ));
         assert!(matches!(
-            a.redeem_pairing(&code, crate::pairing::PairingChannel::Public, None)
+            a.redeem_pairing(&code, crate::pairing::PairingChannel::Public, None, None)
                 .unwrap(),
             PairingOutcome::Paired(_)
         ));
@@ -8513,6 +8693,7 @@ mod tests {
             &code_a,
             crate::pairing::PairingChannel::Public,
             Some("My iPhone"),
+            None,
         )
         .unwrap();
         let code_b = b
@@ -8524,6 +8705,7 @@ mod tests {
                 &code_b,
                 crate::pairing::PairingChannel::Public,
                 Some("My iPhone"),
+                None,
             )
             .unwrap(),
         );
@@ -8614,7 +8796,12 @@ mod tests {
                 .unwrap()
                 .secret;
             state
-                .redeem_pairing(&code, crate::pairing::PairingChannel::Public, Some(label))
+                .redeem_pairing(
+                    &code,
+                    crate::pairing::PairingChannel::Public,
+                    Some(label),
+                    None,
+                )
                 .unwrap();
         }
         let first = state.paired_devices().devices[0].id.clone();
@@ -8782,6 +8969,20 @@ mod tests {
         }
     }
 
+    /// Block until the fixture has installed its signal handler, or panic once
+    /// it has exited without doing so. Liveness bounds the wait, not the clock.
+    /// macOS verifies each fresh copy of the binary at exec. A loaded host can
+    /// stretch that past any fixed deadline, and every fixture fault ends in exit.
+    #[cfg(unix)]
+    fn wait_until_fixture_ready(child: &mut std::process::Child, dir: &Path) {
+        while !dir.join("ready").exists() {
+            if let Some(status) = child.try_wait().expect("poll the engine fixture") {
+                panic!("engine fixture exited ({status}) before installing its signal handler");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn both_stop_paths_allow_graceful_exit_and_escalate_if_the_engine_stalls() {
@@ -8792,15 +8993,7 @@ mod tests {
             }
             let mut child = spawn_reclaim_fixture(&dir, "bounded_stop_fixture");
             let pid = child.id();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !dir.join("ready").exists() {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("engine fixture did not install its signal handler");
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            wait_until_fixture_ready(&mut child, &dir);
 
             let grace = if drains {
                 Duration::from_secs(2)

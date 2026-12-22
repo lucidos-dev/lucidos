@@ -179,7 +179,9 @@ pub(crate) fn query_state(ws: &Workspace) -> Result<HardenedState, BoxError> {
     Ok(HardenedState::parse(state))
 }
 
-fn fetch_marker(ws: &Workspace) -> Result<(String, String, serde_json::Value), BoxError> {
+pub(crate) fn fetch_marker(
+    ws: &Workspace,
+) -> Result<(String, String, serde_json::Value), BoxError> {
     fetch_for_branch(ws, "hardened-state")
 }
 

@@ -127,7 +127,13 @@ pub const LEGACY_HEADER_RELAY_OPERATOR: &str = "x-lucidos-relay-operator";
 pub const LEGACY_HEADER_RELAY_OPERATOR_SIGNATURE: &str = "x-lucidos-relay-operator-signature";
 const LEGACY_OPERATOR_BINDING: &str = "|operator|";
 
-pub const RELAY_USER_HEADERS: [&str; 4] = [
+use lucidos_gateway_base::gateway_event_log::{Approval, RelayFacts};
+const HEADER_ACCESS: &str = "x-lucidos-relay-device-access";
+const HEADER_ACCESS_SIGNATURE: &str = "x-lucidos-relay-device-access-signature";
+
+pub const RELAY_USER_HEADERS: [&str; 6] = [
+    HEADER_ACCESS,
+    HEADER_ACCESS_SIGNATURE,
     HEADER_RELAY_USER,
     HEADER_RELAY_USER_SIGNATURE,
     LEGACY_HEADER_RELAY_OPERATOR,
@@ -194,6 +200,20 @@ pub fn signed_user(headers: &HeaderMap, credential: &str) -> Option<RelayedUser>
         return None;
     }
     RelayedUser::decode(user)
+}
+
+fn sign_access(credential: &str, claim: &str, facts: &str) -> String {
+    sign(credential, &format!("{claim}\ndevice-access\n{facts}"))
+}
+
+pub(crate) fn signed_access(headers: &HeaderMap, credential: &str) -> Option<RelayFacts> {
+    let read = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let facts = read(HEADER_ACCESS)?;
+    let expected = sign_access(credential, read(HEADER_RELAY_CLAIM)?, facts);
+    if !auth::ct_eq(&expected, read(HEADER_ACCESS_SIGNATURE)?) {
+        return None;
+    }
+    serde_json::from_str(facts).ok()
 }
 
 const CLAIM_VERSION: &str = "v1";
@@ -411,7 +431,7 @@ pub(crate) fn verify_signed_claim(
     Ok(claim)
 }
 
-fn is_usable_device_id(id: &str) -> bool {
+pub(crate) fn is_usable_device_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -1508,14 +1528,31 @@ pub(crate) fn signed_claim_headers(
     let user = device.as_ref().and_then(|d| {
         let directory = state.directory();
         let user = directory.user(directory.user_of_device(&d.id)?)?;
-        Some(
+        let paired = directory
+            .devices
+            .devices
+            .iter()
+            .find(|paired| paired.id == d.id)?;
+        let facts = RelayFacts {
+            home_gateway_id: Some(state.gateway_id().into()),
+            paired_at: Some(paired.paired_at.clone()),
+            approval: Some(if state.approval_keys().has_passkey(&d.id) {
+                Approval::Passkey
+            } else if directory.desktop_keys.contains(&d.id) {
+                Approval::DesktopKey
+            } else {
+                Approval::None
+            }),
+        };
+        Some((
+            facts,
             RelayedUser {
                 id: user.id.clone(),
                 name: user.name.clone(),
                 emails: user.emails.clone(),
             }
             .encode(),
-        )
+        ))
     });
     let claim = RelayClaim {
         issued_at: chrono::Utc::now().timestamp(),
@@ -1529,7 +1566,14 @@ pub(crate) fn signed_claim_headers(
         HEADER_RELAY_SIGNATURE,
         HeaderValue::from_str(&sign(credential, &claim)).ok()?,
     );
-    if let Some(value) = user {
+    if let Some((facts, value)) = user {
+        let payload = serde_json::to_string(&facts).ok()?;
+        let access_signature = sign_access(credential, &claim, &payload);
+        headers.insert(HEADER_ACCESS, HeaderValue::from_str(&payload).ok()?);
+        headers.insert(
+            HEADER_ACCESS_SIGNATURE,
+            HeaderValue::from_str(&access_signature).ok()?,
+        );
         let signature = sign_user(credential, &claim, &value);
         let legacy_signature = sign(
             credential,
@@ -1630,6 +1674,7 @@ pub async fn receive(
     };
     clock.verify = clock.mark();
     if rest == "/~client" || rest == "/~client/open" {
+        clock.kind = Label("contract");
         if req.method() != axum::http::Method::GET || original.query().is_some() {
             return StatusCode::BAD_REQUEST.into_response();
         }
@@ -1688,6 +1733,7 @@ pub async fn receive(
     let local_browser = stamped_local_browser(req.headers(), credential);
     let relayed_approval = signed_owner_approval(req.headers(), credential, claim.issued_at);
     let user = signed_user(req.headers(), credential);
+    let facts = signed_access(req.headers(), credential).unwrap_or_default();
     let (mut parts, body) = req.into_parts();
     let Ok(uri) = local_path.parse() else {
         return (StatusCode::BAD_REQUEST, "malformed relayed path").into_response();
@@ -1710,13 +1756,14 @@ pub async fn receive(
     });
     let has_device = device.is_some();
     if let (Some(device), Some(user)) = (&device, user) {
-        record_relayed_user(&state, &gateway, device, user);
+        record_relayed_user(&state, &gateway, device, user, facts);
     }
     if let Some(device) = device {
         parts.extensions.insert(device);
     }
     let local = Request::from_parts(parts, body);
-    if !has_device && crate::proxy::is_websocket_upgrade(&local) {
+    let is_ws = crate::proxy::is_websocket_upgrade(&local);
+    if !has_device && is_ws {
         return refuse("a relayed websocket requires a device");
     }
     if !has_device
@@ -1725,6 +1772,7 @@ pub async fn receive(
     {
         return refuse("a relayed request with no device reaches only public app assets");
     }
+    clock.kind = receive_kind(&rest, is_ws, preview);
     let response = if preview {
         crate::server::serve_frontend_preview(&state, slug, &claim.prefix, local).await
     } else {
@@ -1734,11 +1782,28 @@ pub async fn receive(
     clock.finish(response)
 }
 
+fn receive_kind(rest: &str, is_ws: bool, preview: bool) -> Label {
+    if preview {
+        Label("preview")
+    } else if is_ws {
+        Label("websocket")
+    } else if rest == "/api/v1/events" {
+        Label("events")
+    } else if rest.starts_with("/api/v1/") {
+        Label("api")
+    } else if crate::remote_browser::is_data_path(rest) {
+        Label("data")
+    } else {
+        Label("shell")
+    }
+}
+
 pub(crate) fn record_relayed_user(
     state: &GatewayState,
     gateway: &AuthenticatedGateway,
     device: &AuthenticatedDevice,
     user: RelayedUser,
+    facts: RelayFacts,
 ) {
     let seen = lucidos_gateway_base::gateway_event_log::RelayedDevice {
         device_id: device.id.clone(),
@@ -1748,7 +1813,12 @@ pub(crate) fn record_relayed_user(
         emails: user.emails,
         label: device.label.clone(),
     };
-    if state.directory().relayed.contains(&seen) {
+    let now = chrono::Utc::now();
+    if state
+        .directory()
+        .relayed_with_facts(seen.clone(), facts.clone(), now)
+        .is_none()
+    {
         return;
     }
     let pairing_id = &gateway.pairing_id;
@@ -1759,7 +1829,7 @@ pub(crate) fn record_relayed_user(
             .iter()
             .any(|g| &g.id == pairing_id);
         Ok(paired
-            .then(|| directory.relayed_seen(seen))
+            .then(|| directory.relayed_with_facts(seen, facts, now))
             .flatten()
             .into_iter()
             .collect())

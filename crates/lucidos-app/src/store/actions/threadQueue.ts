@@ -1,5 +1,5 @@
 import { threadQueue, showToast, showConfirm } from '../store';
-import { toFailed, setLoadingIfFresh } from '../types';
+import { failedIfFresh, setLoadingIfFresh } from '../types';
 import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 import type { CapacityPolicy } from '../types';
 import {
@@ -13,7 +13,7 @@ import { errorDetail } from '../../utils/errorDetail';
 export const threadQueueSlice: SliceOf<'thread_queue'> = {
   begin: () => setLoadingIfFresh(threadQueue),
   apply: (data) => { threadQueue.value = { status: 'loaded', data }; },
-  fail: (error) => { threadQueue.value = toFailed(error); },
+  fail: (error) => { threadQueue.value = failedIfFresh(threadQueue.value, error); },
 };
 
 export function loadThreadQueue(): Promise<void> {

@@ -15,13 +15,14 @@ export async function loadWorkspaceDisplayName(): Promise<void> {
   try {
     if (WORKSPACE_ID !== null) {
       const route = parseWorkspaceRoute(WORKSPACE_ID);
+      const shareStartupRead = { fresh: false };
       if (route?.gateway) {
-        const listing = (await listRemoteWorkspaces()).find((g) => g.gateway === route.gateway);
+        const listing = (await listRemoteWorkspaces(shareStartupRead)).find((g) => g.gateway === route.gateway);
         if (listing?.state === 'reachable') {
           const entry = listing.workspaces.find((w) => w.id === route.slug);
           if (entry) workspaceDisplayName.value = entry.name;
         }
-      } else adoptWorkspaceDisplayName(await listWorkspaces());
+      } else adoptWorkspaceDisplayName(await listWorkspaces(shareStartupRead));
       return;
     }
     const label = await getWorkspaceLabel();

@@ -2,10 +2,12 @@ import { test, expect } from './fixtures';
 import {
   assertHealthy,
   navigateToApp,
+  patchBootstrap,
   sendMessage,
   waitForResponse,
   uniqueMessage,
   waitForThreadTitle,
+  watchPreferenceReads,
 } from './helpers';
 
 async function readBand(page: import('@playwright/test').Page) {
@@ -44,18 +46,13 @@ test.describe('Mobile thread title band', () => {
     const driver = { id: 'sam', name: 'Sam' };
     const users = { users: [{ ...driver, has_device: true }], you: driver.id, team: true };
     await page.route('**/api/v1/users', (route) => route.fulfill({ json: users }));
-    await page.route('**/api/v1/bootstrap', async (route) => {
-      const response = await route.fetch();
-      const snapshot = await response.json();
-      snapshot.users = { data: users };
-      const headers = { ...response.headers() };
-      delete headers.etag;
-      await route.fulfill({ response, headers, json: snapshot });
-    });
+    await patchBootstrap(page, () => ({ users: { data: users } }));
     await page.route('**/api/v1/threads/*/users', (route) => route.fulfill({
       json: { root_thread_id: route.request().url().split('/').at(-2), driver, watchers: [] },
     }));
+    const preferencesSettled = watchPreferenceReads(page);
     await navigateToApp(page);
+    await preferencesSettled();
     await sendMessage(page, `Say exactly: "${uniqueMessage('users')}"`);
     await waitForResponse(page);
     await waitForThreadTitle(page);
@@ -94,7 +91,9 @@ test.describe('Mobile thread title band', () => {
   });
 
   test('rests on the page with no hairline, and bands once scrolled', async ({ page }) => {
+    const preferencesSettled = watchPreferenceReads(page);
     await navigateToApp(page);
+    await preferencesSettled();
 
     const msg = uniqueMessage('band');
     await sendMessage(page, `Say exactly: "${msg}"`);

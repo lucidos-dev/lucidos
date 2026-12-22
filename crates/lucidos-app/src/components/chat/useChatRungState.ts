@@ -1,3 +1,4 @@
+import { useSignal } from '@preact/signals';
 import { useEffect } from 'preact/hooks';
 import {
   chatLadder, chatModels, effectiveThreadStatus, showToast, threadMap,
@@ -40,6 +41,8 @@ export interface ChatRungStateProps {
 }
 
 export function useChatRungState({ threadId, composeContext: perDraft }: ChatRungStateProps) {
+  const sendingThreads = useSignal<ReadonlySet<string>>(new Set());
+  const sending = !perDraft && !!threadId && sendingThreads.value.has(threadId);
   if (chatModels.value.status === 'not-loaded') void loadChatModels();
   if (chatLadder.value.status === 'not-loaded') void loadChatLadder();
   useEffect(() => {
@@ -157,9 +160,8 @@ export function useChatRungState({ threadId, composeContext: perDraft }: ChatRun
     let estimate;
     try {
       estimate = await fetchSwitchEstimate(startedThreadId, pair.model, pair.effort);
-    } catch (err) {
-      showToast(`Could not check what switching to ${label} costs: ${errorDetail(err)}`, 'error');
-      return false;
+    } catch {
+      return true;
     }
     if (estimate.rebuilds_cache === 'no') return true;
     const choice = await askRungSwitch({
@@ -200,8 +202,21 @@ export function useChatRungState({ threadId, composeContext: perDraft }: ChatRun
       ? providerStepCommit(row, route, pair.effort)
       : encodePair(model, pair.effort);
     const label = pairLabelOf(selection.rows, encoded, provider);
-    if (perDraft || !threadId) selection.pick(encoded, provider);
-    else if (!await recordStartedPick(threadId, encoded, provider, label)) return;
+    if (perDraft || !threadId) {
+      selection.pick(encoded, provider);
+    } else {
+      if (sendingThreads.peek().has(threadId)) return;
+      const next = new Set(sendingThreads.peek());
+      next.add(threadId);
+      sendingThreads.value = next;
+      try {
+        if (!await recordStartedPick(threadId, encoded, provider, label)) return;
+      } finally {
+        const rest = new Set(sendingThreads.peek());
+        rest.delete(threadId);
+        sendingThreads.value = rest;
+      }
+    }
     if (chosenProvider) void rememberProvider(model, chosenProvider);
     if (!quiet) showToast(`${running ? 'Next turn' : 'Model'}: ${label}`, 'success');
   }
@@ -215,10 +230,10 @@ export function useChatRungState({ threadId, composeContext: perDraft }: ChatRun
 
   function step(direction: -1 | 1) {
     const target = direction === -1 ? steps.prev : steps.next;
-    if (target !== null) void pick(target, undefined, true);
+    if (target !== null && !sending) void pick(target, undefined, true);
   }
 
   const sizerNames = shown ? rungSizerNames(onRungs, shown.name) : [];
 
-  return { shown, sizerNames, rungList, providerStep, pickRung, steps, step };
+  return { sending, shown, sizerNames, rungList, providerStep, pickRung, steps, step };
 }

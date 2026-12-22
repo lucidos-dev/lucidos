@@ -4,6 +4,7 @@
   Phase 4 retired the separate engine main-check preference (ADR 0464).
   `coverage.py` maps `landing_setting == "another-host"` to `another-host`, covering human landing followers and machine-made workspaces (ADR 0868).
   No cross-host probe existed before retirement.
+  `coverage.py --json` reports the reason `landing-another-host` for delegated coverage.
   Re-flag only if an agent-writable file can grant coverage, or if a `here` workspace without an authorized Factory trigger gets coverage.
   (`scripts/main-check-factory/coverage.py`.)
 
@@ -5335,3 +5336,20 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   The pin was approved before launch, and the idle route-drift respawn moves the next turn onto the new route through the gate (ADR 0906).
   Re-flag only if a call can bill a provider other than the approved pin, or if an idle session keeps a drifted route.
   (`crates/lucidos-agent-pi/src/pi_model_route/vertex.rs`, `crates/lucidos-agent-pi/src/pi_model_route/dispatch.rs`.)
+
+- **Sender argv in the engine's own diagnostic log crosses no boundary.**
+  `stray_signal::log_line` writes each hop's argv as a `private` value, so the
+  owner view and this workspace's agents can read it. The log adds no exposure:
+  all workspaces on a machine share one OS user, and `ps` already shows any
+  process's argv. The event,
+  the maintainer bundle and the gateway log stay argv-free. Re-flag argv that
+  reaches one of those three, or a gateway that runs workspaces as separate
+  OS users.
+  (`crates/lucidos-engine-bin/src/stray_signal.rs`, `log_line`.)
+
+- **A trigger program check decides on a config snapshot taken before `spawn_blocking`.**
+  `trigger_program_action` clones the live config under the read lock, then matches grants and denies on the blocking pool.
+  The old lock was released before the command ran, so a revocation after the read always let that run proceed.
+  The snapshot moves the read point, not the guarantee, and a crashed check still fails the run with no grant.
+  Re-flag only if the snapshot outlives one decision or is cached across calls.
+  (`crates/lucidos-guard/src/engine/command_permission.rs`, `trigger_program_action`.)

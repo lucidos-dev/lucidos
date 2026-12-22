@@ -1,18 +1,18 @@
-import { showToast, showConfirm, dismissToast, removeToast, changes, appliedChanges, setAsideChanges, lazyChanges, findChangeById, changesHasMore, changesLoadingMore, restartRequired, restartGroups, applyingChangeIds, applyAllInProgress, applyAllBatch, applyAllCanceling, applyEstimates, standingApplyThreadIds, armingStandingApplyThreadIds, engineRestarting, engineRestartNewVersion, engineStartedAt, engineVersion, latestEngineVersion, engineNewVersionReady, enginePendingCommits, NEW_VERSION_TOAST_KEY, FRONTEND_UPDATE_DEFERRED_TOAST_KEY } from '../store';
+import { activeMenuItem, applyPhases, focusedThreadId, threadMap, showToast, showConfirm, dismissToast, removeToast, changes, appliedChanges, setAsideChanges, lazyChanges, findChangeById, changesHasMore, restartRequired, restartGroups, applyingChangeIds, applyAllInProgress, applyAllBatch, applyAllCanceling, applyEstimates, standingApplyThreadIds, armingStandingApplyThreadIds, engineRestarting, engineRestartNewVersion, engineStartedAt, engineVersion, latestEngineVersion, engineNewVersionReady, enginePendingCommits, NEW_VERSION_TOAST_KEY, FRONTEND_UPDATE_DEFERRED_TOAST_KEY } from '../store';
 import { changeToastMessage } from './changeToast';
 import { engineVersionStatusVersion } from '../engineVersionStatus';
 import { restartConfirmCopy } from '../restartConfirmCopy';
-import { loadedOr, toFailed } from '../types';
-import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
+import { failedIfFresh, loadedOr, toFailed } from '../types';
+import { loadSlice, sharedSliceLoader, sliceStreamRevision, type SliceOf } from '../bootstrapSliceLoads';
 import type { Loadable } from '../types';
 import type { RestartGroup } from '../store';
-import { applyChange as apiApply, discardChange as apiDiscard, setAsideChange as apiSetAside, bringBackChange as apiBringBack, applyAllChanges as apiApplyAll, cancelApplyAllChanges as apiCancelApplyAll, discardAllChanges as apiDiscardAll, revertChange as apiRevert, fetchChanges as apiFetchChanges, getChangeById as apiGetChangeById, armStandingApply as apiArmStandingApply, disarmStandingApply as apiDisarmStandingApply, restartEngine, ApiError, isTransportError } from '../../api/client';
+import { applyChange as apiApply, discardChange as apiDiscard, setAsideChange as apiSetAside, bringBackChange as apiBringBack, cancelApplyAllChanges as apiCancelApplyAll, revertChange as apiRevert, fetchChanges as apiFetchChanges, getChangeById as apiGetChangeById, armStandingApply as apiArmStandingApply, disarmStandingApply as apiDisarmStandingApply, restartEngine, ApiError, isTransportError } from '../../api/client';
 import { isTauri } from '../../utils/platform';
 import { restartRestartsGateway } from '../enginePackaging';
 import { invoke } from '../../utils/tauri';
 import { isNewerBuildId } from '../../utils/version';
 import { errorDetail, isAbortError } from '../../utils/errorDetail';
-import { reconcileApplyProgress } from './applyProgress';
+import { reconcileApplyProgress, settledApplyPhases } from './applyProgress';
 import { setLandingLaneFromServer } from './landingLane';
 import type { Change } from '../../api/client';
 
@@ -211,7 +211,7 @@ export function restoreRestartState(): void {
   }
 }
 
-function isPageHidden(): boolean {
+export function isPageHidden(): boolean {
   return typeof document !== 'undefined' && document.visibilityState === 'hidden';
 }
 
@@ -225,16 +225,48 @@ function fetchChangesWithRetry(): ReturnType<typeof apiFetchChanges> {
 }
 
 export function refreshChangesState(): Promise<void> {
-  return loadSlice('changes_state', changesStateSlice, fetchChangesWithRetry);
+  return historyLoader.load();
 }
 
-async function reconcileChangesAfterTransportDrop(): Promise<boolean> {
+export function ensureChangesHistoryLoaded(): void {
+  const status = appliedChanges.peek().status;
+  if (status === 'not-loaded' || status === 'failed') void refreshChangesState();
+}
+
+function focusedThreadIsHeld(): boolean {
+  const focused = focusedThreadId.peek();
+  return !!(focused && threadMap.peek().get(focused)?.meta.hold);
+}
+
+let historyRefreshNeeded = false;
+let historyRefreshQueued = false;
+const pendingBeforeLean = new Map<string, Change>();
+
+function queueChangesHistoryRefresh(): void {
+  historyRefreshNeeded = true;
+  if (historyRefreshQueued) return;
+  historyRefreshQueued = true;
+  const refresh = () => {
+    const olderRead = historyRefreshNeeded ? historyLoader.inFlight() : null;
+    if (olderRead) {
+      void olderRead.then(refresh, refresh);
+      return;
+    }
+    historyRefreshQueued = false;
+    if (!historyRefreshNeeded) return;
+    historyRefreshNeeded = false;
+    void refreshChangesState();
+  };
+  queueMicrotask(refresh);
+}
+
+export async function reconcileChangesAfterTransportDrop(): Promise<boolean> {
   if (isPageHidden()) {
     void refreshChangesState();
     return true;
   }
   let reachedServer = false;
-  await loadSlice('changes_state', changesStateSlice, async () => {
+  await loadSlice('changes_state', narrowChangesStateSlice, async () => {
     const state = await fetchChangesWithRetry();
     reachedServer = true;
     return state;
@@ -249,9 +281,14 @@ export const changesStateSlice: SliceOf<'changes_state'> = {
       const applied = state.applied || [];
       const previousPending = loadedOr(changes.value, []);
       changes.value = { status: 'loaded', data: state.pending };
-      appliedChanges.value = { status: 'loaded', data: applied };
-      setAsideChanges.value = { status: 'loaded', data: state.set_aside ?? [] };
-      changesHasMore.value = state.has_more_applied;
+      const historyIncluded = state.history_included !== false;
+      if (historyIncluded) {
+        appliedChanges.value = { status: 'loaded', data: applied };
+        setAsideChanges.value = { status: 'loaded', data: state.set_aside ?? [] };
+      }
+      if (historyIncluded || appliedChanges.peek().status !== 'loaded') {
+        changesHasMore.value = state.has_more_applied;
+      }
       restartRequired.value = state.restart_required || isEngineOutdated();
       restartGroups.value = (state.restart_groups ?? []).map(g => ({
         threadId: g.thread_id ?? '',
@@ -272,18 +309,53 @@ export const changesStateSlice: SliceOf<'changes_state'> = {
       setLandingLaneFromServer(state.landing_lane);
       standingApplyThreadIds.value = new Set(state.standing_apply_thread_ids ?? []);
       if (state.apply_estimates) applyEstimates.value = state.apply_estimates;
-      reconcileApplyProgress(previousPending, state.pending, applied);
+      if (historyIncluded) {
+        historyRefreshNeeded = false;
+        reconcileApplyProgress([...previousPending, ...pendingBeforeLean.values()], state.pending, applied);
+        pendingBeforeLean.clear();
+      } else {
+        const phases = applyPhases.peek();
+        for (const threadId of pendingBeforeLean.keys()) {
+          if (!phases.has(threadId)) pendingBeforeLean.delete(threadId);
+        }
+        for (const change of previousPending) {
+          if (change.thread_id && phases.has(change.thread_id)) pendingBeforeLean.set(change.thread_id, change);
+        }
+        if (appliedChanges.peek().status === 'loaded' || activeMenuItem.peek() === 'changes'
+            || focusedThreadIsHeld() || settledApplyPhases(state.pending).length > 0) {
+          queueChangesHistoryRefresh();
+        }
+        revalidateLazyChanges();
+      }
       syncRestartState();
     },
   fail:
     (e) => {
-      if (isAbortError(e) || isTransportError(e)) return;
-      changes.value = toFailed<Change[]>(e);
-      appliedChanges.value = toFailed<Change[]>(e);
-      setAsideChanges.value = toFailed<Change[]>(e);
+      if (isAbortError(e)) return;
+      if (isTransportError(e)) {
+        if (activeMenuItem.peek() === 'changes' || focusedThreadIsHeld()) {
+          appliedChanges.value = failedIfFresh(appliedChanges.value, e);
+          setAsideChanges.value = failedIfFresh(setAsideChanges.value, e);
+        }
+        return;
+      }
+      changes.value = failedIfFresh(changes.value, e);
+      appliedChanges.value = failedIfFresh(appliedChanges.value, e);
+      setAsideChanges.value = failedIfFresh(setAsideChanges.value, e);
       showToast(`Failed to fetch changes: ${errorDetail(e)}`, 'error');
     },
 };
+
+const narrowChangesStateSlice: SliceOf<'changes_state', number> = {
+  begin: () => sliceStreamRevision('changes_state'),
+  apply: (state, revision) => {
+    if (revision !== sliceStreamRevision('changes_state')) queueChangesHistoryRefresh();
+    else changesStateSlice.apply(state, undefined);
+  },
+  fail: (error) => changesStateSlice.fail(error, undefined),
+};
+
+const historyLoader = sharedSliceLoader('changes_state', narrowChangesStateSlice, fetchChangesWithRetry);
 
 export async function applySingleChange(id: string): Promise<void> {
   try {
@@ -309,8 +381,6 @@ export async function applySingleChange(id: string): Promise<void> {
 }
 
 const DISCARD_ONE_CONFIRM = 'Discard this change? This cannot be undone.';
-const DISCARD_ALL_CONFIRM =
-  'Discard every change whose thread has finished? Threads still working keep theirs. This cannot be undone.';
 
 export async function discardSingleChange(id: string): Promise<void> {
   if (!(await showConfirm(DISCARD_ONE_CONFIRM, 'Discard', { variant: 'danger' }))) return;
@@ -337,27 +407,6 @@ export async function bringBackSingleChange(id: string): Promise<void> {
   }
 }
 
-export async function applyAllChanges(): Promise<void> {
-  if (applyAllInProgress.value) return;
-  applyAllInProgress.value = true;
-  try {
-    await apiApplyAll();
-  } catch (e) {
-    if (isTransportError(e)) {
-      if (applyAllBatch.value) {
-        void refreshChangesState();
-        return;
-      }
-      if (await reconcileChangesAfterTransportDrop()) {
-        if (!applyAllBatch.value && isPageHidden()) applyAllInProgress.value = false;
-        return;
-      }
-    }
-    applyAllInProgress.value = false;
-    showToast(errorDetail(e) || 'Failed to apply changes', 'error');
-  }
-}
-
 export async function cancelApplyAllBatch(): Promise<void> {
   applyAllCanceling.value = true;
   try {
@@ -365,18 +414,6 @@ export async function cancelApplyAllBatch(): Promise<void> {
   } catch (e) {
     applyAllCanceling.value = false;
     showToast(errorDetail(e) || 'Failed to cancel apply', 'error');
-  }
-}
-
-export async function discardAllChanges(): Promise<void> {
-  if (!(await showConfirm(DISCARD_ALL_CONFIRM, 'Discard', { variant: 'danger' }))) return;
-  try {
-    const result = await apiDiscardAll();
-    if (result.failed > 0) {
-      showToast(`${result.failed} change(s) failed to discard: ${result.errors.join('; ')}`, 'error');
-    }
-  } catch (e) {
-    showToast(errorDetail(e) || 'Failed to discard changes', 'error');
   }
 }
 
@@ -437,25 +474,6 @@ export async function disarmStandingApply(threadId: string): Promise<void> {
   }
 }
 
-export async function armStandingApplies(pending: Change[]): Promise<void> {
-  const request = Promise.all(
-    pending.flatMap((c) => (c.thread_id ? [armStandingApply(c.thread_id, c.id)] : [])),
-  );
-  sectionArmRequest = request;
-  try {
-    await request;
-  } finally {
-    if (sectionArmRequest === request) sectionArmRequest = null;
-  }
-}
-
-let sectionArmRequest: Promise<unknown> | null = null;
-
-export async function disarmStandingApplies(threadIds: string[]): Promise<void> {
-  await sectionArmRequest?.catch(() => undefined);
-  await Promise.all(threadIds.map((id) => disarmStandingApply(id)));
-}
-
 export async function revertChange(id: string): Promise<void> {
   try {
     await apiRevert(id);
@@ -477,46 +495,29 @@ function setLazyChange(id: string, value: Loadable<Change>): void {
 }
 
 export async function ensureChangeLoaded(id: string): Promise<void> {
-  if (findChangeById(id)) return;
-  if (lazyChanges.value.has(id)) return;
-
-  setLazyChange(id, { status: 'loading' });
-  try {
-    const change = await apiGetChangeById(id);
-    setLazyChange(id, { status: 'loaded', data: change });
-  } catch (e) {
-    setLazyChange(id, toFailed<Change>(e));
-  }
+  if (findChangeById(id) || lazyChanges.peek().has(id)) return;
+  await loadLazyChange(id);
 }
 
-const MAX_CHANGES_PAGE_RETRIES = 3;
-
-export async function loadMoreChanges(): Promise<void> {
-  if (changesLoadingMore.value || !changesHasMore.value) return;
-
-  changesLoadingMore.value = true;
+async function loadLazyChange(id: string): Promise<void> {
+  const cached = lazyChanges.peek().get(id);
+  const request: Loadable<Change> = cached?.status === 'loaded' ? { ...cached } : { status: 'loading' };
+  setLazyChange(id, request);
+  let result: Loadable<Change>;
   try {
-    for (let attempt = 0; attempt < MAX_CHANGES_PAGE_RETRIES; attempt++) {
-      const base = appliedChanges.value;
-      if (base.status !== 'loaded' || base.data.length === 0) return;
-      const resolvedAt = base.data[base.data.length - 1].resolved_at;
-      if (!resolvedAt) return;
-      const beforeTs = new Date(resolvedAt).getTime() / 1000;
-
-      const data = await apiFetchChanges({ limit: 15, before: beforeTs });
-
-      const after = appliedChanges.value;
-      if (after.status !== 'loaded') return;
-      if (after !== base) continue;
-      const seen = new Set(after.data.map((c) => c.id));
-      const fresh = (data.applied || []).filter((c) => !seen.has(c.id));
-      appliedChanges.value = { status: 'loaded', data: [...after.data, ...fresh] };
-      changesHasMore.value = data.has_more_applied;
-      return;
-    }
+    result = { status: 'loaded', data: await apiGetChangeById(id) };
   } catch (e) {
-    showToast(`Failed to load more changes: ${errorDetail(e)}`, 'error');
-  } finally {
-    changesLoadingMore.value = false;
+    if (request.status === 'loaded' && !(e instanceof ApiError && e.httpCode === 404)) return;
+    result = toFailed<Change>(e);
+  }
+  if (lazyChanges.peek().get(id) === request) setLazyChange(id, result);
+}
+
+function revalidateLazyChanges(): void {
+  for (const [id, cached] of lazyChanges.peek()) {
+    if (cached.status === 'loading' || (cached.status === 'loaded'
+      && (cached.data.status === 'applied' || cached.data.status === 'pending' || cached.data.status === 'set_aside'))) {
+      void loadLazyChange(id);
+    }
   }
 }

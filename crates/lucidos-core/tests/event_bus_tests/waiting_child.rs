@@ -421,6 +421,7 @@ async fn a_held_card_prefixes_an_ordinary_hardening_hold() {
             branch_name: "claude-code/held-ordinary".into(),
             files: vec!["README.md".into()],
             reason: crate::engine::thread_events::UnproposedReason::HardeningMissing,
+            head_sha: None,
             agent_returns: false,
         },
         meta: EventMeta::NONE,

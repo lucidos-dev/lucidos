@@ -2135,6 +2135,13 @@ async fn restart_recovers_open_apply_request_and_surfaces_failed_copies() {
     .execute(&pool)
     .await
     .unwrap();
+    // The raw insert skips the projection, which pauses a thread on a user switch's abort.
+    // Switch-resume recovery reads that status.
+    sqlx::query("UPDATE thread_summaries SET status = 'paused' WHERE thread_id = $1")
+        .bind(t_work)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // Boot 2: restart the disposable engine and verify recovery outcomes.
     let mut engine = DisposableEngine::start(&engine_bin, ws_tmp.path(), &test_db_url, port).await;

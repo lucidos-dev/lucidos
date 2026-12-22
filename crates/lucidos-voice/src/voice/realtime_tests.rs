@@ -9,6 +9,7 @@ fn opening() -> SessionOpening {
         transcriber: "gpt-realtime-whisper".to_string(),
         audio: AudioFormat::default(),
         language: None,
+        transcription_prompt: None,
     }
 }
 
@@ -34,13 +35,13 @@ fn transcription_of(opening: &SessionOpening) -> serde_json::Value {
 #[test]
 fn the_call_language_instruction_reaches_the_session() {
     for (preference, expected) in [
-        ("", "last clear language"),
+        ("", "keeps the language already in use"),
         ("Norwegian", "Speak Norwegian."),
         ("Klingon", "Speak Klingon."),
     ] {
         let mut config = opening();
         config.language = crate::voice::SpokenLanguage::resolve(preference);
-        config.instructions = crate::voice::instructions_for(config.language.as_ref(), None);
+        config.instructions = crate::voice::instructions_for(config.language.as_ref(), None, None);
         let frame = session_update(&config);
         assert!(frame["session"]["instructions"]
             .as_str()
@@ -75,6 +76,28 @@ fn an_unnamed_transcriber_falls_back_rather_than_going_mute() {
             transcription_of(&unnamed)["model"],
             crate::core::prefs::MODEL_VOICE_TRANSCRIBER.default_text()
         );
+    }
+}
+
+#[test]
+fn only_unpinned_prompt_transcribers_receive_the_callers_words() {
+    for model in [
+        "gpt-transcribe",
+        "gpt-live-transcribe",
+        "gpt-realtime-whisper",
+        "unknown",
+    ] {
+        for preference in ["", "Klingon", "Norwegian"] {
+            let mut call = transcribing(model, preference);
+            let mut expected = transcription_of(&call);
+            call.transcription_prompt = Some("Hva skjer?".into());
+            if matches!(model, "gpt-transcribe" | "gpt-live-transcribe")
+                && preference != "Norwegian"
+            {
+                expected["prompt"] = json!("Hva skjer?");
+            }
+            assert_eq!(transcription_of(&call), expected, "{model} {preference}");
+        }
     }
 }
 
@@ -150,7 +173,11 @@ fn the_asking_and_answering_tools_each_take_one_required_argument() {
         let parameters = payload["session"]["tools"][index]["parameters"].clone();
         assert_eq!(parameters["required"], serde_json::json!([arg]));
         let properties = parameters["properties"].as_object().expect("properties");
-        assert_eq!(properties.len(), 1, "{:?}", properties);
+        if index == 0 {
+            assert_eq!(properties["retry_cut_request"]["type"], "boolean");
+        } else {
+            assert_eq!(properties.len(), 1);
+        }
         assert!(
             properties.contains_key(arg),
             "the one property is not {:?}: {:?}",
@@ -189,9 +216,24 @@ fn a_finished_tool_call_delegates_before_the_turn_ends() {
         vec![VoiceEvent::DelegationRequested {
             tool_call_id: "call_abc".to_string(),
             reason: "they want this week's calendar".to_string(),
+            retry_cut_request: Some(false),
             finalized_timed_caller_turn: false,
         }]
     );
+}
+
+#[test]
+fn only_an_explicit_retry_requests_earlier_words() {
+    for retry in [json!(true), json!(false), json!("true"), Value::Null] {
+        let frame = json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "call_retry",
+            "name": "delegate",
+            "arguments": json!({"reason":"schedule", "retry_cut_request":retry}).to_string()
+        });
+        assert!(matches!(map_event(&frame).as_slice(),
+            [VoiceEvent::DelegationRequested { retry_cut_request, .. }] if *retry_cut_request == Some(retry == true)));
+    }
 }
 
 #[test]
@@ -687,6 +729,7 @@ fn an_unnamed_call_is_recovered_from_the_argument_it_carries() {
         vec![VoiceEvent::DelegationRequested {
             tool_call_id: "call_abc".to_string(),
             reason: "they want this week's calendar".to_string(),
+            retry_cut_request: Some(false),
             finalized_timed_caller_turn: false,
         }]
     );

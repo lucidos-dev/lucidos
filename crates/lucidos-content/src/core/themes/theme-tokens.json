@@ -895,8 +895,8 @@
       "description": "The ring around the control that has keyboard focus.",
       "frames": true,
       "default": {
-        "dark": "0 0 0 0.1875rem color-mix(in srgb, var(--accent) 55%, transparent)",
-        "light": "0 0 0 0.1875rem color-mix(in srgb, var(--accent) 55%, transparent)"
+        "dark": "0 0 0 round(nearest, 0.1875rem, 1px) color-mix(in srgb, var(--accent) 55%, transparent)",
+        "light": "0 0 0 round(nearest, 0.1875rem, 1px) color-mix(in srgb, var(--accent) 55%, transparent)"
       }
     },
     {

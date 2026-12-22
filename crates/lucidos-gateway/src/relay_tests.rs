@@ -1088,7 +1088,7 @@ async fn an_ended_pairing_records_no_relayed_user() {
         name: "Sam".into(),
         emails: vec![],
     };
-    record_relayed_user(&p.b, &gateway, &device, user);
+    record_relayed_user(&p.b, &gateway, &device, user, Default::default());
     assert!(p.b.directory().relayed.is_empty());
 }
 
@@ -1271,6 +1271,17 @@ async fn a_relayed_device_arrives_with_as_user() {
     assert_eq!(
         relayed[0].device_id,
         namespaced_device_id(&p.pairing_id, "device-1")
+    );
+    let row =
+        p.b.directory()
+            .device_identities()
+            .into_iter()
+            .find(|d| d.id == relayed[0].device_id)
+            .unwrap();
+    assert_eq!(row.home_gateway_id.as_deref(), Some(p.a.gateway_id()));
+    assert_eq!(row.approval, Some(Approval::None));
+    assert!(
+        matches!(row.access, Some(lucidos_gateway_base::gateway_event_log::Access::Relayed { native_id, paired_at: Some(_), .. }) if native_id == "device-1")
     );
     assert!(relayed[0]
         .user_id
@@ -1510,7 +1521,7 @@ fn hold_peer_response(p: &Paired, held: String, finish: fn(Response) -> Response
 
 async fn opening_splash(p: &Paired, url: &str) -> String {
     let splash = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
+        crate::relay_navigation::SPLASH_DELAY * 10,
         p.device_get(url, DOCUMENT),
     )
     .await

@@ -27,7 +27,7 @@ vi.hoisted(() => {
 
 import { makeThreadState } from './threads-test-helpers';
 import { PENDING_TITLE_PLACEHOLDER, type ThreadState } from '../thread-events';
-import { fetchThreads, fetchThreadById, fetchThreadEvents } from '../../api/threads';
+import { fetchThreads, fetchThreadById, fetchThreadEvents, type ThreadSummary } from '../../api/threads';
 import { getThreadQueue } from '../../api/client';
 import { drawerOpen } from '../../components/layout/drawerState';
 import { _resetComposeDraftsForTesting } from '../composeDrafts';
@@ -314,7 +314,7 @@ describe('ensureThreadByIdInMap', () => {
 
 
 describe('focusThreadOrBootstrapResult, optimistic focus while bootstrapping', () => {
-  function summary(id: string) {
+  function summary(id: string): ThreadSummary {
     return {
       thread_id: id,
       title: 'Bootstrapped',
@@ -326,11 +326,18 @@ describe('focusThreadOrBootstrapResult, optimistic focus while bootstrapping', (
       section: 'archived',
       active_children_count: 0,
       total_children_count: 0,
+      blocking_descendant_count: 0,
+      attention_descendant_count: 0,
+      archivable_sub_thread_count: 0,
+      live_event_wait_count: 0,
       status: 'idle',
       summary_version: 0,
       coding_agent_change_state: { kind: 'none' },
       coding_agent_is_external_repo: false,
       last_revived_at: null,
+      state: 'active',
+      compose_text: '',
+      compose_images: [],
     };
   }
 
@@ -409,6 +416,68 @@ describe('focusThreadOrBootstrapResult, optimistic focus while bootstrapping', (
 
     expect(outcome.kind).toBe('not-found');
     expect(focusedThreadId.value).toBe('was-here');
+    expect(awaitedThreadId.value).toBeNull();
+  });
+
+  it('restores an older archived thread when the first list omits both it and the deleted destination', async () => {
+    const saved = 'older-archived';
+    const destination = 'deleted-notification-target';
+    const lookup = deferred<null>();
+    focusedThreadId.value = saved;
+    threadsLoaded.value = false;
+    vi.mocked(fetchThreads).mockResolvedValue({ saved: [], active_threads: [], archive: [], composing: [], active: [], family_threads: [] });
+    vi.mocked(fetchThreadById).mockImplementation(async id => id === saved ? summary(saved) : lookup.promise);
+
+    const landing = focusNotificationThread(destination, undefined, undefined, new AbortController().signal, { coldStart: true });
+    await loadAllThreads({ skipFilterFacets: true });
+    expect(fetchThreads).toHaveBeenLastCalledWith(destination);
+    expect(focusedThreadId.value).toBe(destination);
+    expect(awaitedThreadId.value).toBe(destination);
+    expect(fetchThreadById).not.toHaveBeenCalledWith(saved);
+
+    lookup.resolve(null);
+    await landing;
+    expect(focusedThreadId.value).toBe(saved);
+    expect(threadMap.value.get(saved)?.meta.section).toBe('archived');
+    expect(awaitedThreadId.value).toBeNull();
+    expect(fetchThreadById).toHaveBeenCalledWith(saved);
+  });
+
+  it('keeps the saved focus when a cold-start tap on that same thread fails to load it', async () => {
+    const saved = 'saved-and-tapped';
+    focusedThreadId.value = saved;
+    threadsLoaded.value = false;
+    vi.mocked(fetchThreadById).mockRejectedValue(new Error('reconnecting'));
+
+    await focusNotificationThread(saved, undefined, undefined, new AbortController().signal, { coldStart: true });
+
+    expect(focusedThreadId.value).toBe(saved);
+    expect(awaitedThreadId.value).toBeNull();
+  });
+
+  it('keeps a different saved focus when the lookup that would restore it fails', async () => {
+    const saved = 'older-archived';
+    focusedThreadId.value = saved;
+    threadsLoaded.value = false;
+    vi.mocked(fetchThreadById).mockImplementation(async id => {
+      if (id === saved) throw new Error('reconnecting');
+      return null;
+    });
+
+    await focusNotificationThread('deleted-notification-target', undefined, undefined, new AbortController().signal, { coldStart: true });
+
+    expect(focusedThreadId.value).toBe(saved);
+    expect(awaitedThreadId.value).toBeNull();
+  });
+
+  it('clears a saved focus only once its lookup confirms the thread is gone', async () => {
+    focusedThreadId.value = 'deleted-saved-focus';
+    threadsLoaded.value = false;
+    vi.mocked(fetchThreadById).mockResolvedValue(null);
+
+    await focusNotificationThread('deleted-notification-target', undefined, undefined, new AbortController().signal, { coldStart: true });
+
+    expect(focusedThreadId.value).toBeNull();
     expect(awaitedThreadId.value).toBeNull();
   });
 

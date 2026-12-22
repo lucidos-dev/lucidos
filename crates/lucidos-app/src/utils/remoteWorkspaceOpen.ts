@@ -6,12 +6,16 @@ import { replaceDocument } from './documentNavigation';
 import { remoteWorkspaceOpenable, remoteWorkspaceRoute, type RemoteGatewayView } from './remoteWorkspaces';
 import { registerRemoteWarmAborter } from './remoteWarmAbort';
 import { readWorkspaceClientMismatch, type WorkspaceClientMismatch } from './workspaceClientMismatch';
+import { landingHash, type WorkspaceLanding } from './workspaceLanding';
+import { markSplashQuiet } from './workspaceStorage';
 
 const PREFLIGHT_LIMIT = 6;
 const WARM_CONCURRENCY = 2;
 const PREFLIGHT_TIMEOUT_MS = 25_000;
+const WARM_TTL_MS = 15_000;
 const queued = new Set<string>();
 const warming = new Map<string, { controller: AbortController; result: Promise<void> }>();
+const warmed = new Map<string, number>();
 
 async function preflight(route: string, signal: AbortSignal): Promise<void> {
   const response = await fetchWithDeadline(`/${workspaceRouteUrlSegment(route)}/api/v1/health`, {
@@ -32,7 +36,9 @@ function drainWarmers(): void {
     const controller = new AbortController();
     const entry = { controller, result: preflight(route, controller.signal) };
     warming.set(route, entry);
-    void entry.result.catch(() => {}).finally(() => {
+    void entry.result.then(() => {
+      if (warming.get(route) === entry) warmed.set(route, Date.now() + WARM_TTL_MS);
+    }, () => {}).finally(() => {
       if (warming.get(route) !== entry) return;
       warming.delete(route);
       drainWarmers();
@@ -44,8 +50,12 @@ export function warmRemoteWorkspaces(views: readonly RemoteGatewayView[], curren
   const routes = new Set(views.flatMap((view) => view.workspaces.flatMap((workspace) =>
     remoteWorkspaceOpenable(view, workspace) ? [remoteWorkspaceRoute(view, workspace)] : [])));
   if (currentId !== null) routes.delete(currentId);
+  const now = Date.now();
+  for (const [route, expiresAt] of warmed) {
+    if (expiresAt <= now) warmed.delete(route);
+  }
   for (const route of [...routes].slice(0, PREFLIGHT_LIMIT)) {
-    if (!warming.has(route)) queued.add(route);
+    if (!warming.has(route) && !warmed.has(route)) queued.add(route);
   }
   drainWarmers();
 }
@@ -54,14 +64,17 @@ export function abortWarmRemoteWorkspaces(): void {
   queued.clear();
   for (const { controller } of warming.values()) controller.abort();
   warming.clear();
+  warmed.clear();
 }
 
 registerRemoteWarmAborter(abortWarmRemoteWorkspaces);
 
 async function foregroundPreflight(route: string, signal: AbortSignal): Promise<void> {
+  const expiresAt = warmed.get(route);
   const selected = warming.get(route);
   warming.delete(route);
   abortWarmRemoteWorkspaces();
+  if (expiresAt !== undefined && expiresAt > Date.now()) return;
   if (!selected) return preflight(route, signal);
   const abort = () => selected.controller.abort();
   signal.addEventListener('abort', abort, { once: true });
@@ -75,6 +88,7 @@ async function foregroundPreflight(route: string, signal: AbortSignal): Promise<
 export async function openRemoteInPlace(
   route: string,
   attempt: WorkspaceOpening,
+  landing?: WorkspaceLanding,
 ): Promise<WorkspaceClientMismatch | null> {
   if (attempt.signal.aborted) return null;
   try {
@@ -86,6 +100,9 @@ export async function openRemoteInPlace(
     throw error;
   }
   await attempt.waitForVisibleFloor();
-  if (!attempt.signal.aborted) replaceDocument(`/${workspaceRouteUrlSegment(route)}/?${REMOTE_PREFLIGHT_QUERY}`);
+  if (!attempt.signal.aborted) {
+    markSplashQuiet(route);
+    replaceDocument(`/${workspaceRouteUrlSegment(route)}/?${REMOTE_PREFLIGHT_QUERY}${landingHash(landing)}`);
+  }
   return null;
 }

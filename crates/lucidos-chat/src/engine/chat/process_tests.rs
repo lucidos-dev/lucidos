@@ -2294,7 +2294,7 @@ fn a_removed_knowhow_block_rides_in_the_volatile_text() {
 
 use super::run::trigger_model_override;
 
-const TRIGGER_DEFAULT: &str = "claude-sonnet-5-5";
+const TRIGGER_DEFAULT: &str = "claude-sonnet-5-6";
 
 fn trigger_default_registry() -> crate::llm::ModelRegistry {
     let registry = registry_with(TRIGGER_DEFAULT, crate::llm::ProviderKind::Anthropic);
@@ -2315,7 +2315,7 @@ async fn an_unpinned_trigger_runs_on_the_trigger_model_not_the_chat_model() {
         .unwrap();
     let registry = trigger_default_registry();
 
-    let model = trigger_model_override(&pool, &registry, |_| true, None).await;
+    let model = trigger_model_override(&pool, &registry, |_| true, None, None).await;
     assert_eq!(model.as_deref(), Some(prefs::TRIGGER_MODEL.default_text()));
     let resolved = resolve_route_overrides(
         &pool,
@@ -2344,7 +2344,8 @@ async fn a_pinned_trigger_keeps_its_model() {
         .await
         .unwrap();
 
-    let model = trigger_model_override(&pool, &registry(), |_| true, Some("pinned-model")).await;
+    let model =
+        trigger_model_override(&pool, &registry(), |_| true, None, Some("pinned-model")).await;
     assert_eq!(model.as_deref(), Some("pinned-model"));
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -2357,7 +2358,7 @@ async fn a_stored_trigger_model_replaces_the_default() {
         .await
         .unwrap();
 
-    let model = trigger_model_override(&pool, &registry(), |_| true, None).await;
+    let model = trigger_model_override(&pool, &registry(), |_| true, None, None).await;
     assert_eq!(model.as_deref(), Some("account-model"));
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -2372,6 +2373,7 @@ async fn an_unreachable_trigger_default_leaves_the_fire_to_the_chat_resolver() {
         &pool,
         &registry,
         |kind| kind != crate::llm::ProviderKind::Anthropic,
+        None,
         None,
     )
     .await;
@@ -2581,12 +2583,12 @@ async fn available_defaults_reach_chat_calls_without_changing_pins_or_history() 
     let router = crate::llm::RoutingProvider::new(
         crate::llm::RoutingBackends {
             openai: Some(std::sync::Arc::new(crate::llm::mock::MockProvider::new(
-                "claude-opus-5-5".into(),
+                prefs::CHAT_MODEL.default_text().into(),
             ))),
             ..Default::default()
         },
         routes.registry.clone(),
-        "claude-opus-5-5".into(),
+        prefs::CHAT_MODEL.default_text().into(),
     )
     .observing(ledger.clone());
     routes.provider = Some(std::sync::Arc::new(router));

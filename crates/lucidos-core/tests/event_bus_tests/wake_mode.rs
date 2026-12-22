@@ -172,7 +172,12 @@ async fn an_engine_recorded_wake_still_files_under_no_wake() {
     let (parent_id, child_id) =
         spawn_parent_child_with_mode(&bus, EventChannel::Chat, Some(WakeMode::NoWake)).await;
 
-    emit(&bus, child_id, ThreadEvent::ParentWakeRequested).await;
+    emit(
+        &bus,
+        child_id,
+        ThreadEvent::ParentWakeRequested { decision: false },
+    )
+    .await;
     emit(&bus, child_id, reply("Stopped at the iteration cap.")).await;
 
     assert_eq!(count_on(&pool, parent_id, "ChildThreadCompleted").await, 0);
@@ -252,6 +257,8 @@ async fn emit_legacy_card(bus: &EventBus, parent_id: Uuid, child_id: Uuid) {
         bus,
         parent_id,
         ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: child_id,
             child_thread_title: Some("child task".into()),
             status: ChildCompletionStatus::Interrupted,
@@ -403,7 +410,7 @@ async fn batch_completion_distinguishes_next_input_from_unprompted_handoffs() {
 }
 
 #[tokio::test]
-async fn two_batch_children_finishing_together_both_wake() {
+async fn two_projected_batch_finishes_share_one_wake() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
     let (parent_id, first) =
@@ -419,9 +426,13 @@ async fn two_batch_children_finishing_together_both_wake() {
     emit(&bus, first, reply("First half.")).await;
     emit(&bus, second, reply("Second half.")).await;
 
-    assert_eq!(count_on(&pool, parent_id, "ChildThreadCompleted").await, 2);
-    assert_eq!(count_on(&pool, parent_id, "ChildReportFiled").await, 0);
-    assert_eq!(drain_callbacks(&mut callback_rx), 2, "never both filed");
+    assert_eq!(count_on(&pool, parent_id, "ChildThreadCompleted").await, 1);
+    assert_eq!(count_on(&pool, parent_id, "ChildReportFiled").await, 1);
+    assert_eq!(
+        drain_callbacks(&mut callback_rx),
+        1,
+        "only the last report wakes"
+    );
 
     pool.close().await;
     teardown_test_db(&db_name).await;

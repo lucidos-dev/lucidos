@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-19
 - **Amends**: [0465](0465-integrated-sub-threads.md)
+- **Amended by**: [0908](0908-integrated-hand-up-checks.md). The child now uses `lucidos wake-parent yes --decision` in either waking mode. The report spends the current callback and carries no checked commit. A live event wait still takes precedence.
 
 ## Context
 

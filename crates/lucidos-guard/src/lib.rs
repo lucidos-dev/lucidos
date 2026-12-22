@@ -106,7 +106,8 @@ pub mod scheduler {
     pub mod user_tasks {
         pub use lucidos_core::engine::trigger_context::current_trigger_id;
         pub use lucidos_core::ports::scheduler::{
-            run_program_grants, BlockedRunAllow, TriggerGrantScope, TRIGGER_DEFINITION,
+            run_command_grants, run_program_grants, BlockedRunAllow, TriggerGrantScope,
+            TRIGGER_DEFINITION,
         };
     }
 }

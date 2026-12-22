@@ -815,6 +815,103 @@ async fn a_message_the_user_took_back_is_not_replayed() {
     teardown_test_db(&db_name).await;
 }
 
+#[tokio::test]
+async fn an_engaged_thread_whose_followup_message_was_cut_by_switch_gets_it_back() {
+    use crate::engine::agent_recovery::AUTO_RESUME_AFTER_SWITCH_REASON;
+    use crate::engine::thread_events::{emit_response_aborted, AbortCause};
+    use crate::engine::undelivered_input::resume_input;
+
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread_id = Uuid::new_v4();
+    let turn1 = emit_cc(&bus, thread_id, crate::test_support::message_received("turn 1")).await;
+    emit_cc(
+        &bus,
+        thread_id,
+        ThreadEvent::CodingAgentInputRead {
+            input_event_id: turn1,
+            started_turn: true,
+            verbatim: false,
+        },
+    )
+    .await;
+    emit_cc(
+        &bus,
+        thread_id,
+        ThreadEvent::ResponseGenerated {
+            text: "turn 1 done".into(),
+            model: Some("test".into()),
+            images: vec![],
+            reasoning_effort: None,
+        },
+    )
+    .await;
+
+    let turn2 = emit_cc(
+        &bus,
+        thread_id,
+        crate::test_support::message_received("follow-up task"),
+    )
+    .await;
+    emit_response_aborted(
+        &bus,
+        thread_id,
+        AbortCause::EngineShutdown,
+        String::new(),
+        vec![],
+        None,
+        None,
+        EventMeta {
+            channel: Some(EventChannel::CodingAgent),
+            ..EventMeta::NONE
+        },
+        "test switch abort",
+    )
+    .await;
+
+    let owed = resume_input(&pool, thread_id, Some(AUTO_RESUME_AFTER_SWITCH_REASON))
+        .await
+        .expect("unread follow-up message is owed after switch");
+    assert_eq!(owed.text, "follow-up task");
+    assert_eq!(owed.event_ids, vec![turn2]);
+
+    // Once the agent reads turn 2, a later switch keeps the bare continue.
+    emit_cc(
+        &bus,
+        thread_id,
+        ThreadEvent::CodingAgentInputRead {
+            input_event_id: turn2,
+            started_turn: true,
+            verbatim: false,
+        },
+    )
+    .await;
+    emit_response_aborted(
+        &bus,
+        thread_id,
+        AbortCause::EngineShutdown,
+        String::new(),
+        vec![],
+        None,
+        None,
+        EventMeta {
+            channel: Some(EventChannel::CodingAgent),
+            ..EventMeta::NONE
+        },
+        "test switch abort after read",
+    )
+    .await;
+    assert!(
+        resume_input(&pool, thread_id, Some(AUTO_RESUME_AFTER_SWITCH_REASON))
+            .await
+            .is_none(),
+        "an already-read follow-up must not be replayed"
+    );
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
 async fn emit_cc(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) -> Uuid {
     bus.emit(BusEvent::Thread {
         thread_id,
@@ -924,6 +1021,8 @@ async fn effort_pick_discards_a_child_wake(bus: &EventBus, thread_id: Uuid) -> U
         bus,
         thread_id,
         ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: Some("child".into()),
             status: ChildCompletionStatus::Success,

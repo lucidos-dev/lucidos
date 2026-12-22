@@ -1,31 +1,35 @@
-import { threadMap, awaitedThreadId, focusedThreadId, setFocusedThread, showToast, removeToast, connectionStatus, threadsLoaded, threadListFetched, generatedTitleIds, threadHasMore, threadLoadingMore, archiveThreadCount, ALL_CHANNELS, filterFacets, codingAgentSessionVersion, engineRestarting, CODING_AGENT_CHANNEL, toasts, THREAD_EVENTS_LOAD_TOAST_KEY, THREAD_EVENTS_REFRESH_TOAST_KEY, THREAD_EVENTS_FETCH_CONCURRENCY, THREAD_EVENTS_PREFETCH_LIMIT, threadChannelToFilterSource, type ThreadFilterSource } from '../store';
-import { appliedThreadFilter, type ThreadFilterSelection } from '../appliedThreadFilter';
-import { threadPassesChannelFilter } from '../threadFilter';
+import { threadMap, awaitedThreadId, focusedThreadId, setFocusedThread, showToast, removeToast, connectionStatus, threadsLoaded, threadListFetched, generatedTitleIds, archiveThreadCount, ALL_CHANNELS, filterFacets, codingAgentSessionVersion, engineRestarting, CODING_AGENT_CHANNEL, toasts, THREAD_EVENTS_LOAD_TOAST_KEY, THREAD_EVENTS_REFRESH_TOAST_KEY, THREAD_EVENTS_FETCH_CONCURRENCY, THREAD_EVENTS_PREFETCH_LIMIT, threadChannelToFilterSource, type ThreadFilterSource } from '../store';
+import { batch } from '@preact/signals';
+import { appliedThreadFilter } from '../appliedThreadFilter';
+import { setArchiveReveal } from '../archiveSignals';
 import { settleDeliveredUnsentMessage } from './sendSettlement';
 import { noteImageLanded } from '../landedImages';
 import { liftRowIntent, overlayRowIntent } from '../rowIntents';
-import { handleEvent, isCallerUtterance, isChannelDefiningEvent, offerCallerUtterance, PENDING_TITLE_PLACEHOLDER, applyAggregateToThread, firstSendUnsettled, applySummaryVersion, isSummaryCurrent, createdKey, isExcludedFromSections, onlyRecordedCodingAgent, type ThreadAggregate, type ThreadState, type ThreadEvent, type StoredEvent, type ThreadMeta } from '../thread-events';
+import { handleEvent, isCallerUtterance, isChannelDefiningEvent, offerCallerUtterance, PENDING_TITLE_PLACEHOLDER, applyAggregateToThread, firstSendUnsettled, applySummaryVersion, isSummaryCurrent, UNVERSIONED, onlyRecordedCodingAgent, type ThreadAggregate, type ThreadState, type ThreadEvent, type StoredEvent, type ThreadMeta } from '../thread-events';
 import { bumpThreadEvents } from '../threadActivity';
 import { recordPerfSample } from '../../utils/perfQueue';
 import { runWithConcurrency } from '../../utils/concurrentPool';
 import { markThreadOpenStart } from '../../utils/threadOpenMarks';
 import { currentPerfBaseline } from '../../utils/renderPhaseTimers';
 import { applyDraftBatch, type ComposeDraft } from '../composeDrafts';
-import { fetchThreads, fetchThreadById, fetchThreadEvents, fetchOlderThreads, fetchFilterFacets, fetchArchivedCount } from '../../api/threads';
+import { fetchThreads, fetchThreadById, fetchThreadEvents, fetchFilterFacets, fetchArchivedCount } from '../../api/threads';
 import type { ThreadSummary, ThreadEventRow, ThreadEventsSnapshot } from '../../api/threads';
 import { isTransientFetchError, retryTransient } from '../../api/client';
-import { setLoadingIfFresh, toFailed } from '../types';
+import { setLoadingIfFresh, failedIfFresh } from '../types';
 import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 import { errorDetail } from '../../utils/errorDetail';
 import { postClientLog } from '../../utils/liveness';
 import { acceptComposeReport, parseComposeMode } from '../composeSync';
 import { markBoot } from '../../utils/bootTiming';
-import { consumePreloadedThreadEvents, consumePreloadedThreadSummary } from '../../utils/deepLinkPreload';
+import { clearDeepLinkPreload, consumePreloadedThreadEvents, consumePreloadedThreadSummary } from '../../utils/deepLinkPreload';
+import { loadThreadSync } from './thread-sync-module';
 
 type DraftBatch = Map<string, ComposeDraft | null>;
 
 function makeThreadState(info: ThreadSummary, saved: boolean, batch?: DraftBatch): ThreadState {
   stageDraftFromApi(info, batch);
+  const createdAt = info.created_at || new Date().toISOString();
+  const updatedAt = info.last_activity || createdAt;
   return {
     meta: {
       id: info.thread_id,
@@ -35,13 +39,14 @@ function makeThreadState(info: ThreadSummary, saved: boolean, batch?: DraftBatch
       saved,
       pinFolder: info.pin_folder ?? null,
       ...(info.home ? { home: true as const } : {}),
-      createdAt: info.created_at || new Date().toISOString(),
-      updatedAt: info.last_activity || info.created_at || new Date().toISOString(),
-      lastUserAction: info.last_user_action || info.last_activity || info.created_at || new Date().toISOString(),
-      lastAgentAction: info.last_agent_action || info.last_activity || info.created_at || new Date().toISOString(),
+      createdAt,
+      updatedAt,
+      lastUserAction: info.last_user_action || updatedAt,
+      lastAgentAction: info.last_agent_action || updatedAt,
       status: info.status || 'idle',
       summaryVersion: info.summary_version,
       messageCount: info.message_count || 0,
+      hasResponse: info.has_response,
       section: (info.section as ThreadMeta['section']) || 'archived',
       activeChildrenCount: info.active_children_count || 0,
       awaitedChildrenCount: info.awaited_children_count || 0,
@@ -103,6 +108,7 @@ const deletedThreadIds = new Set<string>();
 
 export function noteThreadDeleted(threadId: string): void {
   deletedThreadIds.add(threadId);
+  setArchiveReveal(threadId, false);
 }
 
 export function upsertThread(
@@ -130,6 +136,7 @@ export function upsertThread(
     if (summaryIsCurrent) {
       liftRowIntent(existing.meta);
       if (info.message_count) existing.meta.messageCount = info.message_count;
+      if (info.has_response !== undefined) existing.meta.hasResponse = info.has_response;
       if (info.saved !== undefined) existing.meta.saved = info.saved;
       else if (saved) existing.meta.saved = true;
       existing.meta.pinFolder = info.pin_folder ?? null;
@@ -174,38 +181,43 @@ export function upsertThread(
   }
 }
 
-const familyExtensionIds = new Set<string>();
-
-export function _clearFamilyExtensionIdsForTest(): void {
-  familyExtensionIds.clear();
-}
+let lastFetchedThreadsFocus: string | null = null;
 
 let loadingAll = false;
-let loadAllAgain = false;
+let queuedThreadLoad: { skipFilterFacets: boolean } | undefined;
 
-export async function loadAllThreads(): Promise<boolean> {
+export interface ThreadListLoadOptions {
+  skipFilterFacets?: boolean;
+  ifIdle?: boolean;
+}
+
+export async function loadAllThreads({ skipFilterFacets = false, ifIdle = false }: ThreadListLoadOptions = {}): Promise<boolean> {
   if (engineRestarting.value) return false;
   if (loadingAll) {
-    loadAllAgain = true;
+    if (ifIdle) return false;
+    queuedThreadLoad = { skipFilterFacets: (queuedThreadLoad?.skipFilterFacets ?? true) && skipFilterFacets };
     return false;
   }
   loadingAll = true;
 
   try {
+    let pass: typeof queuedThreadLoad = { skipFilterFacets };
     do {
-      loadAllAgain = false;
-      await loadAllThreadsInner();
-    } while (loadAllAgain && !engineRestarting.value);
+      queuedThreadLoad = undefined;
+      await loadAllThreadsInner(pass.skipFilterFacets);
+      pass = queuedThreadLoad;
+    } while (pass && !engineRestarting.value);
     return true;
   } finally {
     loadingAll = false;
+    queuedThreadLoad = undefined;
   }
 }
 
 export const filterFacetsSlice: SliceOf<'filter_facets'> = {
   begin: () => setLoadingIfFresh(filterFacets),
   apply: (data) => { filterFacets.value = { status: 'loaded', data }; },
-  fail: (e) => { filterFacets.value = toFailed(e); },
+  fail: (e) => { filterFacets.value = failedIfFresh(filterFacets.value, e); },
 };
 
 export function loadFilterFacets(): Promise<void> {
@@ -225,34 +237,33 @@ export function reloadFacetsForApps(ids: readonly string[]): void {
   void loadFilterFacets();
 }
 
-async function loadAllThreadsInner(): Promise<void> {
+async function loadAllThreadsInner(skipFilterFacets: boolean): Promise<void> {
   const focused = focusedThreadId.value;
+  lastFetchedThreadsFocus = focused;
 
-  const response = await fetchThreads(focused || undefined);
+  const missing = new Map<string, number>();
+  for (const { meta } of threadMap.peek().values()) {
+    if ((meta.section !== 'archived' || meta.saved) && meta.state === 'active' && meta.summaryVersion > UNVERSIONED) {
+      missing.set(meta.id, meta.summaryVersion);
+    }
+  }
+  // INVARIANT: Start the HTTP read before the App shell loads. Applying Archive coverage belongs to the shell.
+  const [response, { resetArchiveWindow }] = await Promise.all([
+    fetchThreads(focused || undefined), import('../archivePaging'),
+  ]);
 
   const map = threadMap.value;
   const activeSet = new Set(response.active);
   const draftBatch: DraftBatch = new Map();
-
   for (const info of response.saved) {
+    missing.delete(info.thread_id);
     upsertThread(map, info, true, draftBatch);
-    familyExtensionIds.delete(info.thread_id);
   }
-  for (const info of [...response.active_threads, ...response.archive, ...response.composing]) {
+  for (const info of [...response.active_threads, ...response.composing, ...response.archive,
+    response.home_thread, response.focused_thread, ...response.family_threads ?? []]) {
+    if (!info) continue;
+    missing.delete(info.thread_id);
     upsertThread(map, info, false, draftBatch);
-    familyExtensionIds.delete(info.thread_id);
-  }
-  if (response.home_thread) {
-    upsertThread(map, response.home_thread, false, draftBatch);
-    familyExtensionIds.delete(response.home_thread.thread_id);
-  }
-  if (response.focused_thread) {
-    upsertThread(map, response.focused_thread, false, draftBatch);
-    familyExtensionIds.delete(response.focused_thread.thread_id);
-  }
-  for (const info of response.family_threads ?? []) {
-    upsertThread(map, info, false, draftBatch);
-    familyExtensionIds.add(info.thread_id);
   }
 
   let ghostFocusedThread: string | null = null;
@@ -263,11 +274,14 @@ async function loadAllThreadsInner(): Promise<void> {
     postClientLog('lifecycle', 'cleared_ghost_focus', { thread_id: focused });
   }
 
-  applyDraftBatch(draftBatch);
-  threadMap.value = new Map(map);
-  threadsLoaded.value = true;
-  threadListFetched.value = true;
-  if (loadedFilterSelection === null) stampLoadedFilterSelection(appliedThreadFilter.value);
+  const focusedMeta = map.get(focusedThreadId.peek() ?? '')?.meta;
+  batch(() => {
+    applyDraftBatch(draftBatch);
+    threadMap.value = new Map(map);
+    resetArchiveWindow(response.archive, focusedMeta?.section === 'archived' ? focusedMeta.id : undefined);
+    threadsLoaded.value = true;
+    threadListFetched.value = true;
+  });
   const { sources, triggerIds, repoIds, appIds } = currentThreadFilterParams();
   if (sources || triggerIds || repoIds || appIds) {
     void refreshArchivedCount();
@@ -276,16 +290,20 @@ async function loadAllThreadsInner(): Promise<void> {
     archiveThreadCount.value = response.archive_count ?? 0;
   }
 
-  void loadFilterFacets();
+  if (!skipFilterFacets) void loadFilterFacets();
 
-  if (focused && focused !== ghostFocusedThread) await loadThreadEvents(focused);
-
-  const prefetchIds = [...map.values()]
-    .filter(t => t.meta.id !== focused && (activeSet.has(t.meta.id) || t.meta.saved))
-    .sort((a, b) => Date.parse(b.meta.updatedAt) - Date.parse(a.meta.updatedAt))
-    .slice(0, THREAD_EVENTS_PREFETCH_LIMIT)
-    .map(t => t.meta.id);
-  await runWithConcurrency(prefetchIds, THREAD_EVENTS_FETCH_CONCURRENCY, loadThreadEvents);
+  const reconciliation = missing.size
+    ? loadThreadSync().then(({ refreshMissingUnarchivedThreads }) => refreshMissingUnarchivedThreads(missing))
+    : undefined;
+  await Promise.all([reconciliation, (async () => {
+    if (focused && focused !== ghostFocusedThread) await loadThreadEvents(focused);
+    const prefetchIds = [...map.values()]
+      .filter(t => t.meta.id !== focused && (activeSet.has(t.meta.id) || t.meta.saved))
+      .sort((a, b) => Date.parse(b.meta.updatedAt) - Date.parse(a.meta.updatedAt))
+      .slice(0, THREAD_EVENTS_PREFETCH_LIMIT)
+      .map(t => t.meta.id);
+    await runWithConcurrency(prefetchIds, THREAD_EVENTS_FETCH_CONCURRENCY, loadThreadEvents);
+  })()]);
 
   if (focused) {
     const focusedThread = map.get(focused);
@@ -312,7 +330,6 @@ export async function ensureThreadInMap(info: ThreadSummary): Promise<void> {
   const map = threadMap.value;
   if (!map.has(info.thread_id)) {
     upsertThread(map, info, info.saved === true);
-    familyExtensionIds.add(info.thread_id);
     threadMap.value = new Map(map);
   }
   await Promise.all([
@@ -338,15 +355,44 @@ export function discardPrefetchedThreadEvents(threadId: string): void {
   prefetchedEvents.delete(threadId);
 }
 
+export function clearPrefetchedThreadEvents(): void {
+  prefetchedEvents.clear();
+  clearDeepLinkPreload();
+}
+
+export function isThreadEventsLoading(threadId: string): boolean {
+  return loadingThreads.has(threadId);
+}
+
+export function threadNeedsFamilyRefresh(threadId: string): boolean {
+  if (loadingAll && lastFetchedThreadsFocus === threadId) return false;
+  const entry = threadMap.value.get(threadId);
+  if (!entry) return false;
+  const { parentThreadId, totalChildrenCount } = entry.meta;
+  if (parentThreadId && !threadMap.value.has(parentThreadId)) return true;
+  if (totalChildrenCount > 0) {
+    const loadedChildren = [...threadMap.value.values()]
+      .filter((t) => t.meta.parentThreadId === threadId).length;
+    if (loadedChildren < totalChildrenCount) return true;
+  }
+  return false;
+}
+
+export async function refreshThreadSummaryById(threadId: string): Promise<boolean> {
+  const info = await fetchThreadById(threadId);
+  if (!info) return false;
+  const map = threadMap.value;
+  upsertThread(map, info, info.saved === true);
+  threadMap.value = new Map(map);
+  return true;
+}
+
 export async function ensureThreadByIdInMap(threadId: string): Promise<boolean> {
   if (threadMap.value.has(threadId)) return true;
   const preloaded = consumePreloadedThreadSummary(threadId);
   const info = (preloaded ? await preloaded : null) ?? await fetchThreadById(threadId);
   if (!info) return false;
   const map = threadMap.value;
-  if (!map.has(info.thread_id)) {
-    familyExtensionIds.add(info.thread_id);
-  }
   upsertThread(map, info, info.saved === true);
   threadMap.value = new Map(map);
   return true;
@@ -643,45 +689,12 @@ export async function refreshThreadEvents(
   }
 }
 
-export async function reloadAfterFilterChange(): Promise<void> {
-  threadHasMore.value = true;
-  void refreshArchivedCount();
-  await loadOlderThreads();
-}
-
-let loadedFilterSelection: ThreadFilterSelection | null = null;
-
-function stampLoadedFilterSelection(selection: ThreadFilterSelection): void {
-  loadedFilterSelection = selection;
-}
-
-export function filterChangedSinceLoad(): boolean {
-  return loadedFilterSelection !== appliedThreadFilter.value;
-}
-
-export function _clearLoadedFilterSelectionForTest(): void {
-  loadedFilterSelection = null;
-}
-
-let olderThreadsCursor: { selection: ThreadFilterSelection; before: string } | null = null;
-
-export function _clearOlderThreadsCursorForTest(): void {
-  olderThreadsCursor = null;
-}
-
-function earlierCursor(a: string | null, b: string | null): string | null {
-  if (!a) return b;
-  if (!b) return a;
-  return Date.parse(a) <= Date.parse(b) ? a : b;
-}
-
-export function currentThreadFilterParams(): {
+export function currentThreadFilterParams(applied = appliedThreadFilter.value): {
   sources: ThreadFilterSource[] | undefined;
   triggerIds: string[] | undefined;
   repoIds: string[] | undefined;
   appIds: string[] | undefined;
 } {
-  const applied = appliedThreadFilter.value;
   const isFiltered = applied.channels.size < ALL_CHANNELS.length;
   return {
     sources: isFiltered ? [...applied.channels].map(threadChannelToFilterSource) : undefined,
@@ -721,79 +734,11 @@ export function refreshArchivedCountAfterFlip(): void {
   })().finally(() => { archivedCountRefresh = null; });
 }
 
-export async function loadOlderThreads(): Promise<boolean> {
-  if (threadLoadingMore.value || !threadHasMore.value) return false;
-  const applied = appliedThreadFilter.value;
-  if (applied.channels.size === 0) {
-    threadHasMore.value = false;
-    stampLoadedFilterSelection(applied);
-    return false;
-  }
-  threadLoadingMore.value = true;
-
-  try {
-    const { sources, triggerIds, repoIds, appIds } = currentThreadFilterParams();
-
-    let oldestTime: string | null = null;
-    for (const t of threadMap.value.values()) {
-      if (t.meta.saved) continue;
-      if (t.meta.section !== 'archived') continue;
-      if (familyExtensionIds.has(t.meta.id)) continue;
-      if (isExcludedFromSections(t)) continue;
-      if (!threadPassesChannelFilter(t, applied.channels, applied.triggerIds, applied.repoIds, applied.appIds)) continue;
-      const key = createdKey(t);
-      if (!oldestTime || key < oldestTime) oldestTime = key;
-    }
-
-    if (olderThreadsCursor?.selection === applied) {
-      oldestTime = earlierCursor(oldestTime, olderThreadsCursor.before);
-    }
-
-    if (!oldestTime) {
-      if (!sources && !triggerIds && !repoIds && !appIds) {
-        threadHasMore.value = false;
-        stampLoadedFilterSelection(applied);
-        return false;
-      }
-      oldestTime = new Date().toISOString();
-    }
-
-    const response = await fetchOlderThreads(oldestTime, 15, sources, triggerIds, repoIds, appIds);
-    const map = threadMap.value;
-    stampLoadedFilterSelection(applied);
-    const stillCurrent = appliedThreadFilter.value === applied;
-    if (response.threads.length === 0) {
-      if (stillCurrent) threadHasMore.value = false;
-      return true;
-    }
-    const pageOldest = response.threads[response.threads.length - 1].created_at;
-    if (pageOldest) olderThreadsCursor = { selection: applied, before: pageOldest };
-
-    let mapChanged = false;
-    for (const info of response.threads) {
-      if (!map.has(info.thread_id)) {
-        upsertThread(map, info, false);
-        mapChanged = true;
-      }
-      familyExtensionIds.delete(info.thread_id);
-    }
-    for (const info of response.family_threads ?? []) {
-      if (!map.has(info.thread_id)) {
-        upsertThread(map, info, false);
-        familyExtensionIds.add(info.thread_id);
-        mapChanged = true;
-      }
-    }
-
-    if (stillCurrent) threadHasMore.value = response.has_more;
-    if (mapChanged) threadMap.value = new Map(map);
-    return true;
-  } catch (err) {
-    showToast(`Failed to load more threads: ${errorDetail(err)}`, 'error');
-    return false;
-  } finally {
-    threadLoadingMore.value = false;
-  }
+export function upsertOlderThread(map: Map<string, ThreadState>, info: ThreadSummary, drafts: DraftBatch): boolean {
+  const existing = map.get(info.thread_id);
+  if (deletedThreadIds.has(info.thread_id) || (existing && !isSummaryCurrent(existing.meta, info.summary_version))) return false;
+  upsertThread(map, info, false, drafts);
+  return true;
 }
 
 export function _applyEventRowsForTest(

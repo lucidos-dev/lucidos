@@ -148,9 +148,16 @@ async fn a_required_user_actor_reaches_the_persisted_system_event() {
     DeviceStore::register(&pool, &bus, "test-device-emit", Some("Mozilla/5.0"), None)
         .await
         .unwrap();
-    DeviceStore::rename(&pool, &bus, "test-device-emit", Some("Test MacBook"), None)
-        .await
-        .unwrap();
+    assert!(DeviceStore::rename(
+        &pool,
+        &bus,
+        "test-device-emit",
+        Some("Test MacBook"),
+        None,
+        None,
+    )
+    .await
+    .unwrap());
 
     let headers =
         crate::api::gateway_stamp::test_support::stamped_device_headers("test-device-emit");

@@ -7,6 +7,13 @@ export class ApprovalAttestationError extends Error {
   }
 }
 
+export class ApprovalAttestationCancelled extends ApprovalAttestationError {
+  constructor() {
+    super('Approval session confirmation was cancelled');
+    this.name = 'ApprovalAttestationCancelled';
+  }
+}
+
 export interface ApprovalOobPrompt {
   kind: 'oob';
   purpose: 'session' | 'passkey-enrollment';
@@ -18,7 +25,6 @@ export interface ApprovalOobPrompt {
 
 export interface ApprovalWebAuthnPrompt {
   kind: 'webauthn';
-  mode: 'enroll' | 'assert';
   errorMessage: string | null;
   busy: boolean;
   retryWebAuthn: () => void;
@@ -27,6 +33,30 @@ export interface ApprovalWebAuthnPrompt {
   cancel: () => void;
 }
 
-export type ApprovalPrompt = ApprovalOobPrompt | ApprovalWebAuthnPrompt;
+export interface ApprovalBootstrapPrompt {
+  kind: 'pair-again';
+  errorMessage: string | null;
+  busy: boolean;
+  useCode: () => void;
+  useSessionCode?: () => void;
+  cancel: () => void;
+}
+
+export type PairingApprovalPrompt =
+  | {
+      kind: 'pairing-setup';
+      errorMessage: string | null;
+      state: 'preparing' | 'creating' | 'ready';
+      createPasskey: () => void;
+      later: () => void | false;
+    }
+  | {
+      kind: 'pairing-result';
+      result: 'enrolled' | 'timed-out';
+      errorMessage: string | null;
+      continueToWorkspace: () => void;
+    };
+
+export type ApprovalPrompt = ApprovalOobPrompt | ApprovalWebAuthnPrompt | ApprovalBootstrapPrompt;
 
 export const approvalPrompt = signal<ApprovalPrompt | null>(null);

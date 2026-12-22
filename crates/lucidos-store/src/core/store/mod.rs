@@ -624,30 +624,8 @@ impl EventStore {
             Some((created, seq)) => (Some(created), Some(seq)),
             None => (None, None),
         };
-        // INVARIANT: One row beyond the page answers `has_more` without a second query,
-        // and without a count that could disagree with the page it describes.
-        // The watermark joins the page rather than riding on its rows, so a
-        // page that skipped every row still carries it.
-        let sql = format!(
-            r#"WITH page AS (
-                 SELECT sequence, event_type, payload, created, id
-                 FROM events
-                 WHERE thread_id = $1
-                   AND ($2::timestamptz IS NULL OR (created, sequence) < ($2, $3))
-                   AND NOT {AUXILIARY_CAPTURE_SQL}
-                   AND event_type <> 'ModelCallFailed'
-                 ORDER BY created DESC, sequence DESC
-                 LIMIT $4
-               ),
-               watermark AS (
-                 SELECT max(sequence) AS max_sequence FROM events WHERE thread_id = $1
-               )
-               SELECT page.sequence, page.event_type, page.payload, page.created,
-                      page.id as event_id, watermark.max_sequence
-               FROM watermark LEFT JOIN page ON true
-               ORDER BY page.created ASC, page.sequence ASC"#
-        );
-        let rows = sqlx::query_as::<_, PagedEventRow>(&sql)
+        // INVARIANT: One row beyond the page answers `has_more` without a second query.
+        let rows = sqlx::query_as::<_, PagedEventRow>(&thread_events_page_sql())
             .bind(thread_id)
             .bind(before_created)
             .bind(before_seq)
@@ -692,6 +670,29 @@ impl EventStore {
             prior_coding_agent,
         })
     }
+}
+
+fn thread_events_page_sql() -> String {
+    // INVARIANT: The left join carries the watermark even when the page is empty.
+    format!(
+        r#"WITH page AS (
+             SELECT sequence, event_type, payload, created, id
+             FROM events
+             WHERE thread_id = $1
+               AND ($2::timestamptz IS NULL OR (created, sequence) < ($2, $3))
+               AND NOT {AUXILIARY_CAPTURE_SQL}
+               AND event_type <> 'ModelCallFailed'
+             ORDER BY created DESC, sequence DESC
+             LIMIT $4
+           ),
+           watermark AS (
+             SELECT max(sequence) AS max_sequence FROM events WHERE thread_id = $1
+           )
+           SELECT page.sequence, page.event_type, page.payload, page.created,
+                  page.id as event_id, watermark.max_sequence
+           FROM watermark LEFT JOIN page ON true
+           ORDER BY page.created ASC, page.sequence ASC"#
+    )
 }
 
 #[derive(sqlx::FromRow)]

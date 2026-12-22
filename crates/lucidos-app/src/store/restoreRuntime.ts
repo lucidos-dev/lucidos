@@ -44,7 +44,7 @@ function createRuntime() {
   holdPageOwnerLock();
   const store = createRestoreGenerationStore(WORKSPACE_ID, pageOwnerId);
   let ready = false;
-  let everAdmitted = false;
+  let admissionEpoch = 0;
   let epoch = 0;
   let phase: RestoreAdmissionPhase = 'awaiting-hello';
   let waiters: Array<() => void> = [];
@@ -78,7 +78,8 @@ function createRuntime() {
     },
     reload: () => window.location.reload(),
   });
-  installRestoreAdmission({ ready: () => ready, phase: () => phase, provisional: () => !everAdmitted, wait: async () => {
+  installRestoreAdmission({ ready: () => ready, phase: () => phase, provisional: () => admissionEpoch === 0,
+    epoch: () => admissionEpoch, wait: async () => {
     while (!ready) await new Promise<void>((resolve) => { waiters.push(resolve); });
   } });
   return {
@@ -144,7 +145,7 @@ function createRuntime() {
       if (!current()) return false;
       observeSourceGeneration(generation, barrier.baselineFromPageLoad);
       ready = true;
-      everAdmitted = true;
+      admissionEpoch++;
       phase = 'admitted';
       restoreAdmissionChanged();
       const released = waiters;

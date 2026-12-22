@@ -53,7 +53,7 @@
     --focus-pill-glow: none;
     --nav-focus-glow: var(--protected-text-muted);
     --nav-focus-border-alpha: 60%;
-    --focus-ring: 0 0 0 0.1875rem color-mix(in srgb, var(--protected-accent) 55%, transparent);
+    --focus-ring: 0 0 0 round(nearest, 0.1875rem, 1px) color-mix(in srgb, var(--protected-accent) 55%, transparent);
 
     --shadow-sm: 0 4px 12px rgba(0, 0, 0, 0.3);
     --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.4);

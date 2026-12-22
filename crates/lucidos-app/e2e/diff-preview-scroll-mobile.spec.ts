@@ -1,7 +1,7 @@
 import { test, expect, Page } from './fixtures';
 import {
   apiRequest, assertHealthy, clickHeaderAction, clickVisibleElement, disableMobileDynamicBars,
-  enableMobileDynamicBars, navigateToApp, openFilesPanel,
+  enableMobileDynamicBars, navigateToApp, openFilesPanel, openFilesSourceMenu,
 } from './helpers';
 import { WORKSPACE, psql, git } from './db-helpers';
 import { randomUUID } from 'crypto';
@@ -59,8 +59,7 @@ test.describe('Diff preview scrolling on a phone', () => {
     await navigateToApp(page);
     await openFilesPanel(page);
 
-    await clickVisibleElement(page, '.files-source-switcher .dropdown-trigger');
-    await page.waitForSelector('.dropdown-option:visible', { timeout: 5_000 });
+    await openFilesSourceMenu(page);
     await clickVisibleElement(page, '.dropdown-option', repoName);
 
     await page.waitForSelector('.change-selector .dropdown-trigger:visible', { timeout: 10_000 });

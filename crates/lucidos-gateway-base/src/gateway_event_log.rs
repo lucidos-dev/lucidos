@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, PairedDevice, PairedDevices};
 
+#[path = "device_access.rs"]
+mod device_access;
+pub use device_access::*;
+
 pub const LOG_FILE: &str = "gateway-events.jsonl";
 
 const MIGRATED_SUFFIX: &str = "migrated";
@@ -25,6 +29,16 @@ pub enum GatewayEvent {
         device_id: String,
     },
     DeviceRevoked {
+        device_id: String,
+    },
+    DesktopApprovalKeyRegistered {
+        device_id: String,
+    },
+    DesktopRenewalIssued {
+        device_id: String,
+        digest: String,
+    },
+    RelayedDeviceRevoked {
         device_id: String,
     },
     DeviceMoved {
@@ -55,6 +69,8 @@ pub enum GatewayEvent {
         user_id: String,
         name: String,
         via: String,
+        #[serde(default)]
+        facts: RelayFacts,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         emails: Vec<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -67,12 +83,6 @@ pub enum GatewayEvent {
         device_id: String,
         name: Option<String>,
     },
-}
-
-impl GatewayEvent {
-    pub fn changes_identity(&self) -> bool {
-        !matches!(self, Self::DeviceSeen { .. })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,13 +119,6 @@ pub struct RelayedDevice {
     pub label: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceIdentity {
-    pub id: String,
-    pub name: Option<String>,
-    pub label: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ImportedDeviceName {
     pub device_id: String,
@@ -128,6 +131,13 @@ pub struct ImportedDeviceName {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Directory {
     pub devices: PairedDevices,
+    pub sequence: u64,
+    pub desktop_keys: std::collections::BTreeSet<String>,
+    pub renewal_digests: BTreeMap<String, String>,
+    /// Counts renewals per pairing. A first pairing keeps the legacy untagged epoch.
+    pub approval_epochs: BTreeMap<String, u64>,
+    pub relay_stamps: BTreeMap<String, (String, RelayFacts)>,
+    pub tombstones: Vec<Tombstone>,
     pub users: Vec<User>,
     pub memberships: BTreeMap<String, String>,
     pub relayed: Vec<RelayedDevice>,
@@ -149,6 +159,7 @@ impl Directory {
     }
 
     pub fn apply(&mut self, logged: &LoggedEvent) {
+        self.sequence += 1;
         let at = &logged.at;
         match &logged.event {
             GatewayEvent::DevicePaired {
@@ -157,7 +168,12 @@ impl Directory {
                 credential_digest,
                 user_id,
             } => {
+                if self.has_device(device_id) {
+                    *self.approval_epochs.entry(device_id.clone()).or_default() += 1;
+                }
                 self.devices.devices.retain(|d| &d.id != device_id);
+                self.desktop_keys.remove(device_id);
+                self.renewal_digests.remove(device_id);
                 self.devices.devices.push(PairedDevice {
                     id: device_id.clone(),
                     label: label.clone(),
@@ -172,7 +188,33 @@ impl Directory {
                     device.last_seen_at = Some(at.clone());
                 }
             }
+            GatewayEvent::DesktopRenewalIssued { device_id, digest } => {
+                if self.has_device(device_id) {
+                    self.renewal_digests
+                        .insert(device_id.clone(), digest.clone());
+                }
+            }
+            GatewayEvent::DesktopApprovalKeyRegistered { device_id } => {
+                if self.has_device(device_id) {
+                    self.desktop_keys.insert(device_id.clone());
+                }
+            }
+            GatewayEvent::RelayedDeviceRevoked { device_id } => {
+                self.tombstones.push(Tombstone::Relayed {
+                    id: device_id.clone(),
+                });
+                self.relayed.retain(|r| &r.device_id != device_id);
+                self.relay_stamps.remove(device_id);
+                self.device_names.remove(device_id);
+                self.cleared_device_names.remove(device_id);
+            }
             GatewayEvent::DeviceRevoked { device_id } => {
+                self.tombstones.push(Tombstone::PairedHere {
+                    id: device_id.clone(),
+                });
+                self.desktop_keys.remove(device_id);
+                self.renewal_digests.remove(device_id);
+                self.approval_epochs.remove(device_id);
                 self.devices.devices.retain(|d| &d.id != device_id);
                 self.memberships.remove(device_id);
                 self.device_names.remove(device_id);
@@ -220,7 +262,13 @@ impl Directory {
                 via,
                 emails,
                 label,
+                facts,
             } => {
+                if self.tombstones.iter().any(|t| t.covers(device_id)) {
+                    return;
+                }
+                self.relay_stamps
+                    .insert(device_id.clone(), (at.clone(), facts.clone()));
                 self.relayed.retain(|r| &r.device_id != device_id);
                 self.relayed.push(RelayedDevice {
                     device_id: device_id.clone(),
@@ -232,7 +280,11 @@ impl Directory {
                 });
             }
             GatewayEvent::RelayedPairingForgotten { pairing_id } => {
+                self.tombstones.push(Tombstone::PairingForgotten {
+                    pairing_id: pairing_id.clone(),
+                });
                 let prefix = format!("{pairing_id}:");
+                self.relay_stamps.retain(|id, _| !id.starts_with(&prefix));
                 self.relayed.retain(|r| !r.device_id.starts_with(&prefix));
                 self.device_names.retain(|id, _| !id.starts_with(&prefix));
                 self.cleared_device_names
@@ -401,7 +453,24 @@ impl Directory {
     }
 
     pub fn relayed_seen(&self, seen: RelayedDevice) -> Option<GatewayEvent> {
-        if self.relayed.contains(&seen) {
+        self.relayed_with_facts(seen, RelayFacts::default(), chrono::Utc::now())
+    }
+
+    pub fn relayed_with_facts(
+        &self,
+        seen: RelayedDevice,
+        facts: RelayFacts,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<GatewayEvent> {
+        if self.tombstones.iter().any(|t| t.covers(&seen.device_id))
+            || (self.relayed.contains(&seen)
+                && self
+                    .relay_stamps
+                    .get(&seen.device_id)
+                    .is_some_and(|(at, old)| {
+                        old == &facts && !auth::last_seen_is_due(Some(at), now)
+                    }))
+        {
             return None;
         }
         Some(GatewayEvent::RelayedUserSeen {
@@ -411,6 +480,7 @@ impl Directory {
             via: seen.via,
             emails: seen.emails,
             label: seen.label,
+            facts,
         })
     }
 
@@ -497,7 +567,7 @@ impl Directory {
 
     /// INVARIANT: Every device this gateway can name, with its typed name and its
     /// pairing label. Engines resolve every device name from this list.
-    pub fn device_identities(&self) -> Vec<DeviceIdentity> {
+    pub fn device_identities(&self) -> Vec<DeviceAccess> {
         let ids: std::collections::BTreeSet<&str> = self
             .devices
             .devices
@@ -507,22 +577,17 @@ impl Directory {
             .chain(self.device_names.keys().map(String::as_str))
             .collect();
         ids.into_iter()
-            .map(|id| DeviceIdentity {
-                id: id.to_string(),
-                name: self.device_names.get(id).cloned(),
-                label: self.label_of(id).map(str::to_string),
-            })
+            .map(|id| self.device_access(id, chrono::Utc::now()))
             .collect()
     }
 
     pub fn pairing_forgotten(&self, pairing_id: &str) -> Option<GatewayEvent> {
-        let prefix = format!("{pairing_id}:");
-        self.relayed
-            .iter()
-            .any(|r| r.device_id.starts_with(&prefix))
-            .then(|| GatewayEvent::RelayedPairingForgotten {
-                pairing_id: pairing_id.to_string(),
-            })
+        (!self.tombstones.iter().any(
+            |t| matches!(t, Tombstone::PairingForgotten { pairing_id: id } if id == pairing_id),
+        ))
+        .then(|| GatewayEvent::RelayedPairingForgotten {
+            pairing_id: pairing_id.to_string(),
+        })
     }
 
     pub fn user_of_email(&self, email: &str) -> Option<&User> {

@@ -252,20 +252,20 @@ const RAISE_USER_REACHING_FINDINGS_RULE: &str = "RAISE A USER-REACHING FINDING Y
     change needs no question; one that is out of scope but loud and harmless can stay a note.";
 
 const APP_KNOWHOW_RULE: &str = "APP-BUILDING KNOWHOW: This workspace's engine ships \
-    authoritative guides for building Lucidos apps — file layout, the `lucidos.*` SDK \
+    authoritative guides for building Lucidos apps: file layout, the `lucidos.*` SDK \
     surface, data-path rules, the external-API proxy pattern, and common mistakes. They \
     are NOT in this worktree (it is sparse-checkout-narrowed to the app folder), so fetch \
     them with the `lucidos` CLI on your PATH:\n\
-    - `lucidos knowhow list` — the full catalog (id + one-line description of every \
-    available doc; there is more than just the app guides).\n\
-    - `lucidos knowhow read <id>` — load one doc's full content.\n\
-    Start with `lucidos knowhow read system-knowhow/building-an-app` (when an app is the \
-    right answer, scaffolding defaults, common mistakes). Before writing app JS read \
-    `system-knowhow/js-sdk` (the `lucidos.*` SDK surface is small but easy to misremember); \
-    for file layout and where app data lives read `system-knowhow/best-practices`. A large \
-    doc lists its parts in a `## Parts` table: read the ones your task needs \
-    (`system-knowhow/js-sdk/<part>`). Load the relevant knowhow before writing app \
-    code rather than guessing.";
+    - `lucidos knowhow list`: every doc, not just the app guides.\n\
+    - `lucidos knowhow read <id>`: load one doc.\n\
+    Start with `lucidos knowhow read system-knowhow/building-an-app` (when an app fits, \
+    scaffolding defaults, common mistakes). Before writing app JS read \
+    `system-knowhow/js-sdk`; for file layout and where app data lives read \
+    `system-knowhow/best-practices`. A large doc lists its parts in a `## Parts` table: \
+    read the ones your task needs (`system-knowhow/js-sdk/<part>`). Unless the app opts \
+    out with its own standalone visual identity, use Lucidos's native SDK/CSS controls as \
+    shipped, keep app CSS to layout and spacing (don't override their chrome or sizing), \
+    and before finishing check markup, styles, and rendered output against these defaults.";
 
 const SLASH_COMMANDS_RULE: &str = "\n\n\
     SLASH COMMANDS: Prompts here may tell you to run a slash command such as `/harden`. That \
@@ -558,15 +558,17 @@ fn integrated_rule(parent_title: Option<&str>) -> String {
     format!(
         "\n\nINTEGRATED SUB-THREAD: You are integrated into {parent}. Your branch folds into \
          its branch, so Lucidos proposes nothing for yours: there is no change and no Apply. \
-         Run `/harden` before you finish, as always. It runs the fast tier: review, lint and \
-         the frontend checks, with no engine suite, and it skips merging main. Your parent's \
-         own /harden runs every suite once over the merged work. Commit everything, and do not \
-         merge main yourself. End with `lucidos wake-parent yes`: your report names your \
-         branch, and your parent's agent merges it. Your parent carries the read request for \
-         agent-opened turns and receives a failed handoff if your work is held for missing \
-         hardening. For any ordinary decision, including plan \
-         approval, run `lucidos wake-parent yes` and end your turn with the decision and options \
-         in your report. Your parent's agent can reply by messaging this thread. If a new plan \
+         Commit everything and run `/harden`, whose integration mode decides the path. While it \
+         answers `hand-up`, run all required targeted checks together with \
+         `./scripts/harden-gates.sh integration-check -- <command> [args...]`, and do not merge \
+         main, start a review, or mark the commit hardened. If it answers `standalone`, your \
+         branch has a change of its own, so follow the full `/harden` run instead. Report the checks that \
+         passed; Lucidos hands your parent the exact checked commit, using the declared wake mode. \
+         The thread landing the combined work reviews and hardens it after integrating all slices. \
+         Your parent carries the read request for agent-opened turns. If checks do not pass, \
+         report why instead of claiming readiness. To ask your parent for an ordinary decision, \
+         including plan approval, run `lucidos wake-parent yes --decision` in a waking mode and \
+         end the turn with the decision and options, not a mergeable commit. Your parent's agent can reply by messaging this thread. If a new plan \
          needs implementation approval, commit it and include its path in the report. The parent can bring \
          that revision into its branch and obtain the owner's implementation approval there. \
          Then rerun `lucidos planned mark --plan <path>` here to inherit the approval. Use the question \
@@ -728,10 +730,11 @@ fn append_driver_prompt_rules_with_options(
     };
     let mut prompt = format!(
         "{prompt}{REASONING_NOT_VISIBLE_RULE}{SHOWING_AN_IMAGE_RULE}\
-         {HTML_ARTIFACT_TYPE_SCALE_RULE}\n\n{user_facing_links}{NO_IMPERSONATION_RULE}\
+         {HTML_ARTIFACT_TYPE_SCALE_RULE}\n\n{copyable_text}\n\n{user_facing_links}{NO_IMPERSONATION_RULE}\
          {PERMISSION_ASK_RULE}{THREAD_TERMINAL_RULE}{read_decision_rule}{READ_NARROWLY_RULE}\
          {THREAD_VERDICT_RULE}\
          {SUCCESSOR_SESSION_RULE}{CHECKPOINT_AND_PAUSE_RULE}",
+        copyable_text = crate::engine::copyable_text::COPYABLE_TEXT,
         user_facing_links = crate::engine::user_facing_links::USER_FACING_LINKS
     );
     if let Some(rules) = extra_rules {
@@ -1181,13 +1184,24 @@ mod tests {
     }
 
     #[test]
-    fn the_integrated_section_names_the_parent_and_the_fast_tier() {
+    fn the_integrated_section_names_the_parent_and_requires_a_checked_hand_up() {
         let rule = integrated_rule(Some("Fix the drawer"));
         assert!(rule.contains("integrated into your parent thread \"Fix the drawer\""));
         assert!(rule.contains("`/harden`"), "{rule}");
-        assert!(rule.contains("fast tier"), "{rule}");
+        assert!(
+            rule.contains("harden-gates.sh integration-check --"),
+            "{rule}"
+        );
+        assert!(rule.contains("exact checked commit"), "{rule}");
         assert!(rule.contains("proposes nothing"), "{rule}");
-        assert!(rule.contains("`lucidos wake-parent yes`"), "{rule}");
+        assert!(
+            rule.contains("If it answers `standalone`"),
+            "a reused session defers to the full run once the branch has its own change: {rule}"
+        );
+        assert!(
+            rule.contains("`lucidos wake-parent yes --decision`"),
+            "{rule}"
+        );
         assert!(integrated_rule(None).contains("integrated into your parent thread."));
         assert!(integrated_rule(Some("  ")).contains("integrated into your parent thread."));
     }
@@ -1587,6 +1601,23 @@ mod tests {
                 !prompt.contains(token),
                 "app_worktree_system_prompt must not advertise `{token}` — it does not resolve in app worktrees",
             );
+        }
+    }
+
+    #[test]
+    fn app_knowhow_requires_shipped_controls_and_a_pre_finish_check() {
+        for prompt in [
+            app_worktree_system_prompt("dev", "example-app", "{}"),
+            app_worktree_recovery_system_prompt("dev", "example-app"),
+        ] {
+            for phrase in [
+                "standalone visual identity",
+                "native SDK/CSS controls as shipped",
+                "don't override their chrome or sizing",
+                "check markup, styles, and rendered output",
+            ] {
+                assert!(prompt.contains(phrase), "missing {phrase}");
+            }
         }
     }
 
@@ -2762,13 +2793,14 @@ mod tests {
 
     #[test]
     fn every_shared_rule_rides_the_chokepoint_for_every_flavor_and_backend() {
-        let shared: [(&str, &str); 12] = [
+        let shared: [(&str, &str); 13] = [
             ("REASONING_NOT_VISIBLE_RULE", REASONING_NOT_VISIBLE_RULE),
             ("SHOWING_AN_IMAGE_RULE", SHOWING_AN_IMAGE_RULE),
             (
                 "HTML_ARTIFACT_TYPE_SCALE_RULE",
                 HTML_ARTIFACT_TYPE_SCALE_RULE,
             ),
+            ("COPYABLE_TEXT", crate::engine::copyable_text::COPYABLE_TEXT),
             (
                 "USER_FACING_LINKS",
                 crate::engine::user_facing_links::USER_FACING_LINKS,

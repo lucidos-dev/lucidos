@@ -66,7 +66,7 @@ function backupKeyTitle(): VNode {
           , an open-source file encryption tool.
         </p>
         <p>
-          Your backup key is an age secret key. It starts with <code>AGE-SECRET-KEY-1</code>. Once you set one
+          Your backup key is an age secret key. It starts with <code>AGE-SECRET-KEY-</code>. Once you set one
           up, Lucidos keeps only its public half, so it can seal backups but never open them. To restore, you
           need the key you saved.
         </p>
@@ -252,7 +252,7 @@ export function BackupKeyPanel({
             <p class="backup-key-note">
               Paste the backup key you saved. Backups start using it once it matches.
             </p>
-            {pasteField('AGE-SECRET-KEY-1…')}
+            {pasteField('AGE-SECRET-KEY-…')}
             <div class="backup-key-actions">
               {cancel}
               <button class="action-btn action-btn-confirm" disabled={busy || !pasted.trim()} onClick={confirm}>
@@ -267,7 +267,7 @@ export function BackupKeyPanel({
             <p class="backup-key-note">
               Paste your backup key to check that it still opens your backups. Lucidos compares it and forgets it.
             </p>
-            {pasteField('AGE-SECRET-KEY-1…')}
+            {pasteField('AGE-SECRET-KEY-…')}
             <div class="backup-key-actions">
               {cancel}
               <button class="action-btn action-btn-confirm" disabled={busy || !pasted.trim()} onClick={verify}>

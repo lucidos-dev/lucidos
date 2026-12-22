@@ -186,7 +186,8 @@ test('frontend refresh lists both paths in an empty window', () => {
 function formatBuildReport(report) {
   return formatText({
     ...report,
-    harden_suites: { shapes: {}, suites: {} }, main_check_seconds: {}, lane_batches: {},
+    harden_suites: suiteTimings([], { observedAt: report.observed_at, days: report.days, cargoSuites: [] }),
+    main_check_seconds: {}, lane_batches: {},
     github_build_seconds: {}, perf_samples: { rollup: [], notes: [] },
   });
 }
@@ -222,6 +223,30 @@ test('lab medians and counts are displayed per host and run', () => {
   const text = formatText(report);
   assert.match(text, /first-host.*linux arm64.*10 cores.*48 GiB.*rustc 1.*build.*2 seconds.*3/);
   assert.match(text, /second-host.*darwin arm64.*8 cores.*32 GiB.*v24.*setup.*deferred/);
+});
+
+test('the report shows recorded main check coverage beside full-round timings', () => {
+  const at = fixture.observed_at;
+  const round = (seq, decision) => ({
+    seq, at, type: 'HardenRunCompleted', thread: 'thread-a', data: {
+      head_sha: `head-${seq}`, iteration: 1, suites: {
+        round: 'full', suites: {}, main_check_coverage: decision,
+      },
+    },
+  });
+  const text = formatText({
+    ...buildScoreboard(fixture.events, { observedAt: at, days: 7 }),
+    harden_suites: suiteTimings([
+      round(1), round(2, { mode: 'off', reason: 'git-push-refused' }), round(3, { mode: 'off', reason: 'git-push-refused' }),
+    ], { observedAt: at, days: 7, cargoSuites: [] }),
+    main_check_seconds: {},
+    lane_batches: {},
+    github_build_seconds: { unavailable: 'no timings log' },
+    perf_samples: { unavailable: 'no diagnostic log', notes: [] },
+  });
+  assert.match(text, /Main check coverage, full rounds/);
+  assert.match(text, /^off\s+git-push-refused\s+2$/m);
+  assert.match(text, /^unrecorded\s+-\s+1$/m);
 });
 
 test('the report shows lane components, predecessor gaps and slot join coverage', () => {

@@ -1,5 +1,7 @@
 import { repositories, showToast, encodeRepoPath, type Repository } from '../store';
 import type { RepoFileHrefTarget } from '../../utils/linkifyPaths';
+import { errorDetail } from '../../utils/errorDetail';
+import { requireSliceRefresh } from '../bootstrapSliceLoads';
 import { refreshRepositories } from './repositoriesLoader';
 import { handleNavigationRequest } from './navigation-dispatch';
 
@@ -25,7 +27,11 @@ export function matchRepository(repos: readonly Repository[], ref: string): Repo
 
 export async function rereadAndMatch(ref: string): Promise<RepositoryMatch | { kind: 'failed'; error: string }> {
   const snapshot = repositories.value;
-  await refreshRepositories();
+  try {
+    await requireSliceRefresh('repositories', refreshRepositories);
+  } catch (error) {
+    return { kind: 'failed', error: errorDetail(error) };
+  }
   const reread = repositories.value;
   if (reread.status === 'loaded') return matchRepository(reread.data, ref);
   if (snapshot.status === 'loaded') repositories.value = snapshot;

@@ -99,9 +99,12 @@ to take a next step, combine results, retry, or decide something only it can.
 Say `no` when the report only informs. The user reads your findings in your own
 thread, and your parent reads the report on its next turn.
 
-An integrated sub-thread reports ordinary decisions and options to its
-parent. Run `lucidos wake-parent yes` before ending the turn with that report.
-The spawn's wake mode still controls whether the report wakes the parent.
+An integrated sub-thread in `wake` or `wake-when-all-done` mode runs
+`lucidos wake-parent yes --decision` before ending the turn with the choice and
+options. It wakes the parent without handing up a commit and spends the current
+callback, even if the child is waiting for a descendant. A live event wait
+still takes precedence. Plain `yes` follows the declared mode, and `no-wake`
+refuses `--decision`.
 
 ```bash
 $ lucidos wake-parent no

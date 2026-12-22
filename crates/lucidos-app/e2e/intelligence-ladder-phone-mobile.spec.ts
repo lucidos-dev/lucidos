@@ -78,21 +78,33 @@ test('finds and enables an unestimated Codex effort without scrolling the catalo
   const section = page.locator('.ladder-section', {
     has: page.locator('[data-search-anchor="intelligence:ladder-codex"]'),
   });
-  await section.getByRole('textbox', { name: 'Find a model or effort' }).fill('6.3 astra');
+  const served = await (await page.request.get('/api/v1/intelligence-ladder?surface=codex')).json();
+  const rungs: { model: string; model_group?: string; effort: string; label: string; on: boolean; estimated: boolean }[] = served.rungs;
+  const pick = rungs.find(candidate => {
+    const efforts = rungs.filter(r => r.model === candidate.model);
+    const terms = candidate.label.toLowerCase().split(/\s+/);
+    const others = rungs.filter(r => r.model !== candidate.model);
+    return !candidate.model_group
+      && efforts.every(r => !r.on && !r.estimated)
+      && efforts.some(r => r.effort === 'max')
+      && others.every(r => !terms.every(term => `${r.label} ${r.model} ${r.model_group ?? ''}`.toLowerCase().includes(term)));
+  });
+  expect(pick, 'Codex serves a wholly off, unestimated model with a max effort that only its own label matches').toBeDefined();
+  const { model, label } = pick!;
+  const efforts = rungs.filter(r => r.model === model).length;
+  await section.getByRole('textbox', { name: 'Find a model or effort' }).fill(label);
   await expect(section.getByRole('status')).toHaveText('No matching rungs');
-  const off = section.getByRole('button', { name: /^Off \(\d+\)$/ });
-  const offCount = Number(/\((\d+)\)/.exec(await off.innerText())![1]);
-  expect(offCount, 'every Astra effort is off').toBeGreaterThanOrEqual(5);
+  const off = section.getByRole('button', { name: `Off (${efforts})` });
   await off.click();
-  const group = section.getByRole('group', { name: 'GPT-6.3 Astra', exact: true });
+  const group = section.getByRole('group', { name: label, exact: true });
   await expect(group.getByText('Not estimated', { exact: true })).toHaveCount(1);
-  await expect(group.getByRole('checkbox')).toHaveCount(offCount);
+  await expect(group.getByRole('checkbox')).toHaveCount(efforts);
   await expect.poll(() => section.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
 
   await section.getByRole('button', { name: 'Filter by effort' }).click();
   await page.locator('.dropdown-option').getByText('Effort: max', { exact: true }).click();
   await expect(group.getByRole('checkbox')).toHaveCount(1);
-  const max = section.getByRole('checkbox', { name: 'GPT-6.3 Astra at max on the ladder', exact: true });
+  const max = section.getByRole('checkbox', { name: `${label} at max on the ladder`, exact: true });
   const toggle = group.locator('label.toggle-switch');
   await toggle.evaluate(element => element.scrollIntoView({ block: 'center' }));
   try {

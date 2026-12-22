@@ -1,3 +1,4 @@
+import type { DeviceInfo } from '../api/types';
 import { userAgentDeviceLabel } from './deviceLabel';
 
 
@@ -5,26 +6,28 @@ export interface DeviceNameSources {
   id: string;
   name?: string | null;
   pairingLabel?: string | null;
+  description?: string;
   userAgent?: string | null;
 }
 
-export function deviceFriendlyName({ id, name, pairingLabel, userAgent }: DeviceNameSources): string {
+export function deviceFriendlyName({ id, name, pairingLabel, description, userAgent }: DeviceNameSources): string {
   const chosen = [name, pairingLabel].find((n) => n != null && n.trim() !== '');
   if (chosen) return chosen;
   const short = id.slice(0, 8);
-  const fromUserAgent = userAgentDeviceLabel(userAgent);
-  return fromUserAgent ? `${fromUserAgent} (${short})` : `device-${short}`;
+  const fallback = description || userAgentDeviceLabel(userAgent);
+  return fallback ? `${fallback} (${short})` : `device-${short}`;
 }
 
 export function deviceName(
   id: string,
-  device?: { name: string | null; pairing_label: string | null; user_agent?: string | null },
+  device?: Partial<Pick<DeviceInfo, 'name' | 'pairing_label' | 'user_agent' | 'description' | 'access'>>,
   paired?: { label: string },
 ): string {
   return deviceFriendlyName({
-    id,
+    id: device?.access?.kind === 'relayed' ? device.access.native_id : id,
     name: device?.name,
     pairingLabel: paired?.label || device?.pairing_label,
+    description: device?.description,
     userAgent: device?.user_agent,
   });
 }

@@ -23,6 +23,33 @@ use super::super::LucidosEngine;
 use super::helpers::*;
 use crate::engine::context_curation::working_understanding as wu;
 
+fn report_trigger_model_parking(
+    outcome: Result<bool, Box<dyn std::error::Error + Send + Sync>>,
+    thread_id: Uuid,
+    turn: Uuid,
+    model: &str,
+    error: &dyn std::error::Error,
+    record: impl FnOnce(lucidos_diagnostic_log::Line),
+) -> bool {
+    use lucidos_diagnostic_log::{line, private};
+
+    match outcome {
+        Ok(true) => {
+            record(line!(
+                "[AgenticLoop] Trigger model failure parked on a retry card for thread {thread_id}, turn {turn}, model {}: {}",
+                private(model),
+                private(error),
+            ));
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            log_legacy!("[AgenticLoop] The model card for thread {thread_id} was not raised: {e}");
+            false
+        }
+    }
+}
+
 #[easy_ext::ext(AgenticLoopRunExt)]
 pub(crate) impl LucidosEngine {
     /// INVARIANT: After the first LLM call, emit the derived `ImageDescribed` fact(s) for
@@ -87,6 +114,55 @@ pub(crate) impl LucidosEngine {
                     .await;
             }
         }
+    }
+
+    /// INVARIANT: Park a trigger intent run whose own model call failed, so the run never
+    /// ends in failure for it. `false` outside a trigger run, during shutdown, or
+    /// when no card went up. The card only suggests another model.
+    async fn park_trigger_model_failure(
+        &self,
+        thread_id: Uuid,
+        turn: Uuid,
+        channel: Option<crate::engine::thread_events::EventChannel>,
+        failing: &crate::llm::intelligence_rungs::IntelligenceRung,
+        provider: &dyn crate::llm::LlmProvider,
+        error: &(dyn std::error::Error + Send + Sync + 'static),
+    ) -> bool {
+        use crate::scheduler::user_tasks::{
+            current_trigger_id, model_failure_reason, park_failed_model_run, TriggerModelFailure,
+        };
+        if channel != Some(crate::engine::thread_events::EventChannel::Trigger)
+            || current_trigger_id().is_none()
+            || self.is_shutting_down()
+        {
+            return false;
+        }
+        let reach = crate::engine::aux_purpose::Reach::configured_on(provider);
+        let ladder = crate::runtime::intelligence_ladder::load(
+            &self.pool,
+            &self.model_routes(),
+            crate::runtime::intelligence_ladder::LadderSurface::Chat,
+        )
+        .await;
+        let switch_to = ladder.switch_suggestion(failing, |candidate| {
+            crate::engine::aux_purpose::Reach::route(&reach, &self.model_registry, candidate)
+                .map(|route| route.provider)
+        });
+        let failure = TriggerModelFailure {
+            thread_id,
+            turn,
+            model: failing.model.clone(),
+            reason: model_failure_reason(&failing.model, error),
+            switch_to,
+        };
+        report_trigger_model_parking(
+            park_failed_model_run(&self.clone_arc(), &failure).await,
+            thread_id,
+            turn,
+            &failure.model,
+            error,
+            |line| crate::typed_log_line(crate::module_label(module_path!()), line),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -164,34 +240,6 @@ pub(crate) impl LucidosEngine {
             && crate::core::prefs::COMMAND_GUARD_JUDGE
                 .try_read(&self.pool)
                 .await?;
-        // INVARIANT: An on judge with no model refuses the turn before any tool can run.
-        // It never judges on the chat model or the static lists in silence.
-        if let Some(error) = crate::engine::aux_purpose::guarded_turn_refusal(
-            &self.pool,
-            &self.model_registry,
-            provider.as_ref(),
-            command_guard_judge_enabled,
-        )
-        .await
-        {
-            self.event_bus
-                .emit_or_log(
-                    crate::engine::event_bus::BusEvent::Thread {
-                        thread_id,
-                        event: crate::engine::thread_events::ThreadEvent::ResponseFailed {
-                            error: error.clone(),
-                            spend_cap: None,
-                            agent_exit: None,
-                            provider_error: None,
-                        },
-                        meta: meta.clone(),
-                    },
-                    "[AgenticLoop] ResponseFailed (no command judge model)",
-                )
-                .await;
-            *terminator_settled = true;
-            return Err(error.into());
-        }
         let mut command_guard_judge_cache: std::collections::HashMap<
             String,
             crate::engine::command_guard::JudgedClassification,
@@ -668,6 +716,25 @@ pub(crate) impl LucidosEngine {
                                 },
                                 "[AgenticLoop] LlmCallRetried",
                             ).await;
+                            if self
+                                .park_trigger_model_failure(
+                                    thread_id,
+                                    origin_id,
+                                    meta.channel,
+                                    &crate::llm::intelligence_rungs::IntelligenceRung::new(
+                                        model_str,
+                                        effective_effort.as_deref().unwrap_or_default(),
+                                    ),
+                                    provider.as_ref(),
+                                    e.as_ref(),
+                                )
+                                .await
+                            {
+                                *terminator_settled = true;
+                                return Err(Box::new(
+                                    crate::scheduler::user_tasks::TriggerRunAwaitsOwner,
+                                ));
+                            }
                             self.event_bus.emit_or_log(
                                 crate::engine::event_bus::BusEvent::Thread {
                                     thread_id,
@@ -1988,7 +2055,7 @@ pub(crate) impl LucidosEngine {
                     crate::engine::command_guard::GuardDecision::Refuse(refusal) => ToolExecutionOutcome::error(refusal),
                     crate::engine::command_guard::GuardDecision::FailTrigger(blocked) => {
                         let reason = blocked.reason.clone();
-                        trigger_fail_reason = Some(blocked);
+                        trigger_fail_reason = Some(*blocked);
                         ToolExecutionOutcome::error(reason)
                     }
                     decision @ (crate::engine::command_guard::GuardDecision::Proceed
@@ -2118,8 +2185,7 @@ pub(crate) impl LucidosEngine {
                             judge_failure: None,
                             saved_deny_reason: None,
                             reason,
-                            pattern: None,
-                            folder: Some(folder),
+                            grant: crate::scheduler::user_tasks::BlockedGrant::Folder(folder),
                             thread_id,
                         });
                     ToolExecutionOutcome::error_with_summary(result, "Folder access refused")
@@ -2613,5 +2679,48 @@ pub(crate) impl LucidosEngine {
                 .await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lucidos_diagnostic_log::Destination;
+
+    #[test]
+    fn trigger_model_failure_logs_only_successful_parking() {
+        let thread_id = Uuid::new_v4();
+        let turn = Uuid::new_v4();
+        let error = std::io::Error::other("upstream failure with Bearer example-test-secret");
+        let mut logs = Vec::new();
+        for (outcome, expected) in [
+            (Ok(false), false),
+            (Err(std::io::Error::other("card failed").into()), false),
+            (Ok(true), true),
+        ] {
+            let parked = report_trigger_model_parking(
+                outcome,
+                thread_id,
+                turn,
+                "test-model",
+                &error,
+                |line| logs.push(line),
+            );
+            assert_eq!(parked, expected);
+            assert_eq!(logs.len(), usize::from(expected));
+        }
+
+        let owner = logs[0].render(Destination::Owner);
+        let maintainer = logs[0].render(Destination::Maintainer);
+        for rendered in [&owner, &maintainer] {
+            assert!(rendered.contains("parked on a retry card"));
+            assert!(rendered.contains(&thread_id.to_string()));
+            assert!(rendered.contains(&turn.to_string()));
+            assert!(!rendered.contains("example-test-secret"));
+        }
+        assert!(owner.contains("model test-model"));
+        assert!(owner.contains("upstream failure"));
+        assert!(!maintainer.contains("test-model"));
+        assert!(!maintainer.contains("upstream failure"));
     }
 }

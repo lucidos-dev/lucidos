@@ -46,71 +46,54 @@ pub(super) async fn list_changes(
     read_changes(&state, &query).await.map(Json)
 }
 
-pub(super) const CHANGES_DEFAULT_LIMIT: i64 = 15;
+const CHANGES_DEFAULT_LIMIT: i64 = 15;
 
 pub(super) async fn read_changes(
     state: &AppState,
     query: &ChangesListQuery,
 ) -> Result<serde_json::Value, ApiError> {
-    let limit = query.limit.unwrap_or(CHANGES_DEFAULT_LIMIT).clamp(1, 100);
-    let before_ts = query.before.map(super::parse_unix_ts);
-
     let pool = state.engine.pool();
     let proj = state.engine.changes();
-    // INVARIANT: Fetch limit+1 on applied to detect has_more. The durable `apply_all_batches`
-    // mirror holds a row only while a batch is in flight (inserted on start,
-    // deleted on complete/cancel/recovery), so its non-emptiness is the
-    // cross-reload truth for the "Applying changes…" toast — the driving
-    // `applyAllInProgress` signal resets on reload and the ApplyAllBatch* SSE
-    // events aren't replayed. Joined with the other reads — independent query.
+    let scope = query
+        .sub_threads_of
+        .map_or(PendingScope::All, PendingScope::SubThreadsOf);
+    let history_included = query.include_history != Some(false);
+    let history = async {
+        if !history_included {
+            return Ok((Vec::new(), Vec::new(), proj.has_any_applied().await?));
+        }
+        let limit = query.limit.unwrap_or(CHANGES_DEFAULT_LIMIT).clamp(1, 100);
+        let before = query.before.map(super::parse_unix_ts);
+        let (set_aside, mut applied) = tokio::try_join!(
+            crate::core::changes::list_set_aside_for_readers(pool, proj, scope),
+            proj.list_recently_applied(limit + 1, before),
+        )?;
+        let has_more = applied.len() as i64 > limit;
+        applied.truncate(limit as usize);
+        crate::core::changes::enrich_thread_titles(pool, &mut applied).await?;
+        Ok((set_aside, applied, has_more))
+    };
+    // INVARIANT: The durable batch row preserves the Applying Changes toast across reloads.
     let (
-        pending_r,
-        set_aside_r,
-        applied_r,
-        client_update_r,
-        restart_groups_r,
-        apply_all_r,
-        apply_estimates_r,
-    ) = tokio::join!(
-        crate::core::changes::list_pending_for_readers(
-            pool,
-            proj,
-            query
-                .sub_threads_of
-                .map_or(PendingScope::All, PendingScope::SubThreadsOf),
-        ),
-        crate::core::changes::list_set_aside_for_readers(
-            pool,
-            proj,
-            query
-                .sub_threads_of
-                .map_or(PendingScope::All, PendingScope::SubThreadsOf),
-        ),
-        proj.list_recently_applied(limit + 1, before_ts),
+        pending,
+        (set_aside, applied, has_more_applied),
+        client_update,
+        mut restart_groups,
+        apply_all_in_progress,
+        apply_estimates,
+    ) = tokio::try_join!(
+        crate::core::changes::list_pending_for_readers(pool, proj, scope),
+        history,
         proj.client_update_since(state.started_at),
         proj.restart_groups_since(state.started_at),
         sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM apply_all_batches)")
             .fetch_one(pool),
         state.engine.apply_estimates(),
-    );
-    let pending = pending_r.map_err(ApiError::db)?;
-    let set_aside = set_aside_r.map_err(ApiError::db)?;
-    let mut applied = applied_r.map_err(ApiError::db)?;
-    let client_update = client_update_r.map_err(ApiError::db)?;
-    let mut restart_groups = restart_groups_r.map_err(ApiError::db)?;
-    let apply_all_in_progress = apply_all_r.map_err(ApiError::db)?;
-    let apply_estimates = apply_estimates_r.map_err(ApiError::db)?;
-    let has_more_applied = applied.len() as i64 > limit;
-    if has_more_applied {
-        applied.truncate(limit as usize);
-    }
-
-    let (r1, r2) = tokio::join!(
-        crate::core::changes::enrich_thread_titles(pool, &mut applied),
-        crate::core::changes::enrich_restart_group_titles(pool, &mut restart_groups),
-    );
-    r1.map_err(ApiError::db)?;
-    r2.map_err(ApiError::db)?;
+    )
+    .map_err(ApiError::db)?;
+    crate::core::changes::enrich_restart_group_titles(pool, &mut restart_groups)
+        .await
+        .map_err(ApiError::db)?;
 
     Ok(serde_json::json!({
         "pending": pending,
@@ -120,6 +103,7 @@ pub(super) async fn read_changes(
         "restart_required": !restart_groups.is_empty(),
         "restart_groups": restart_groups,
         "client_update_available": client_update,
+        "history_included": history_included,
         "has_more_applied": has_more_applied,
         "apply_all_in_progress": apply_all_in_progress,
         "apply_all_batch": state.engine.apply_all_batch_snapshot().await,
@@ -133,7 +117,7 @@ pub(super) async fn list_applied_changes(
     State(state): State<AppState>,
     Query(query): Query<ChangesListQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let limit = query.limit.unwrap_or(15).clamp(1, 100);
+    let limit = query.limit.unwrap_or(CHANGES_DEFAULT_LIMIT).clamp(1, 100);
     let before_ts = query.before.map(super::parse_unix_ts);
 
     let mut applied = state

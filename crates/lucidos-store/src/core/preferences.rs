@@ -359,8 +359,80 @@ impl PreferenceStore {
         } else {
             Self::set_row(pool, key, value).await?;
         }
-        Self::announce(event_bus, key, Some(value.to_string()), actor).await;
+        Self::announce(event_bus, key, Some(value.to_string()), actor.clone()).await;
+        Self::announce_judge_change_of(pool, event_bus, key, actor).await;
         Ok(())
+    }
+
+    /// INVARIANT: Change the whole command judge setting in one transaction: the model,
+    /// the effort when given, and the System One reset. Announces only after the
+    /// commit, so no re-check ever sees half a change.
+    pub async fn set_command_judge(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+        model: &str,
+        reasoning: Option<&str>,
+        actor: Option<MessageOrigin>,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        Self::set_row(&mut *tx, prefs::MODEL_COMMAND_JUDGE.key(), model).await?;
+        if let Some(reasoning) = reasoning {
+            Self::set_row(&mut *tx, prefs::REASONING_COMMAND_JUDGE.key(), reasoning).await?;
+        }
+        let system_one_reset =
+            Self::delete_row(&mut *tx, prefs::JUDGMENT_COMMAND_GUARD.key()).await?;
+        tx.commit().await?;
+        let model_key = prefs::MODEL_COMMAND_JUDGE.key();
+        Self::announce(event_bus, model_key, Some(model.into()), actor.clone()).await;
+        if let Some(reasoning) = reasoning {
+            let key = prefs::REASONING_COMMAND_JUDGE.key();
+            Self::announce(event_bus, key, Some(reasoning.into()), actor.clone()).await;
+        }
+        if system_one_reset {
+            let key = prefs::JUDGMENT_COMMAND_GUARD.key();
+            Self::announce(event_bus, key, None, actor.clone()).await;
+        }
+        Self::announce_judge_change(pool, event_bus, actor).await;
+        Ok(())
+    }
+
+    fn is_command_judge_key(key: &str) -> bool {
+        [
+            prefs::MODEL_COMMAND_JUDGE.key(),
+            prefs::REASONING_COMMAND_JUDGE.key(),
+            prefs::JUDGMENT_COMMAND_GUARD.key(),
+        ]
+        .contains(&key)
+    }
+
+    async fn announce_judge_change_of(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+        key: &str,
+        actor: Option<MessageOrigin>,
+    ) {
+        if Self::is_command_judge_key(key) {
+            Self::announce_judge_change(pool, event_bus, actor).await;
+        }
+    }
+
+    async fn announce_judge_change(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+        actor: Option<MessageOrigin>,
+    ) {
+        let model = prefs::MODEL_COMMAND_JUDGE.stored(pool).await;
+        let reasoning = prefs::REASONING_COMMAND_JUDGE.stored(pool).await;
+        event_bus
+            .emit_or_log(
+                BusEvent::System(SystemEvent::CommandJudgeChanged {
+                    model,
+                    reasoning,
+                    actor,
+                }),
+                "[Preferences] CommandJudgeChanged",
+            )
+            .await;
     }
 
     pub async fn set_for_device(
@@ -394,7 +466,8 @@ impl PreferenceStore {
             Self::delete_row(pool, key).await?
         };
         if removed {
-            Self::announce(event_bus, key, None, actor).await;
+            Self::announce(event_bus, key, None, actor.clone()).await;
+            Self::announce_judge_change_of(pool, event_bus, key, actor).await;
         }
         Ok(removed)
     }
@@ -1171,6 +1244,100 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(agent, "codex");
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    fn judge_changes(bus: &crate::test_support::MockEventEmitter) -> Vec<SystemEvent> {
+        bus.emitted()
+            .into_iter()
+            .filter_map(|event| match event {
+                BusEvent::System(change @ SystemEvent::CommandJudgeChanged { .. }) => Some(change),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_judge_change_writes_model_effort_and_system_one_reset_together() {
+        let (pool, db) = setup_test_db().await;
+        let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
+        PreferenceStore::set_row_for_test(&pool, prefs::JUDGMENT_COMMAND_GUARD.key(), "jev")
+            .await
+            .unwrap();
+        PreferenceStore::set_command_judge(&pool, &bus, "gpt-6-luna", Some("high"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            prefs::MODEL_COMMAND_JUDGE.stored(&pool).await.as_deref(),
+            Some("gpt-6-luna")
+        );
+        assert_eq!(
+            prefs::REASONING_COMMAND_JUDGE
+                .stored(&pool)
+                .await
+                .as_deref(),
+            Some("high")
+        );
+        assert_eq!(prefs::JUDGMENT_COMMAND_GUARD.stored(&pool).await, None);
+        let changes = judge_changes(&bus);
+        assert_eq!(changes.len(), 1, "one change, announced after the commit");
+        assert!(
+            matches!(
+                &changes[0],
+                SystemEvent::CommandJudgeChanged { model: Some(model), reasoning: Some(effort), .. }
+                    if model == "gpt-6-luna" && effort == "high"
+            ),
+            "{changes:?}"
+        );
+
+        PreferenceStore::set(
+            &pool,
+            &bus,
+            prefs::REASONING_COMMAND_JUDGE.key(),
+            "low",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            judge_changes(&bus).len(),
+            2,
+            "a single judge key write is a judge change too"
+        );
+        PreferenceStore::set(&pool, &bus, prefs::MODEL_TITLE.key(), "gpt-6-luna", None)
+            .await
+            .unwrap();
+        assert_eq!(judge_changes(&bus).len(), 2, "other keys are not");
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_judge_change_that_fails_midway_changes_and_announces_nothing() {
+        let (pool, db) = setup_test_db().await;
+        let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
+        PreferenceStore::set_row_for_test(&pool, prefs::JUDGMENT_COMMAND_GUARD.key(), "jev")
+            .await
+            .unwrap();
+        sqlx::query(
+            "ALTER TABLE preferences ADD CONSTRAINT refuse_test_effort \
+             CHECK (key <> 'reasoning_command_judge' OR value <> 'high')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            PreferenceStore::set_command_judge(&pool, &bus, "gpt-6-luna", Some("high"), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(prefs::MODEL_COMMAND_JUDGE.stored(&pool).await, None);
+        assert_eq!(
+            prefs::JUDGMENT_COMMAND_GUARD.stored(&pool).await.as_deref(),
+            Some("jev")
+        );
+        assert!(bus.emitted().is_empty(), "{:?}", bus.emitted());
         pool.close().await;
         teardown_test_db(&db).await;
     }

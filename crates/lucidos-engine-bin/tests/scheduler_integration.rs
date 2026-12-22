@@ -869,7 +869,9 @@ mod user_tasks_integration {
     use lucidos_engine::engine::permission::{
         card_request, standing_deny, Holder, PermissionChoice,
     };
+    use lucidos_engine::engine::thread_events::permission::batch::TriggerModelPick;
     use lucidos_engine::engine::thread_events::permission::batch::{BatchItem, BatchItemOutcome};
+    use lucidos_engine::engine::thread_events::permission::{JudgedCommand, RecheckOutcome};
     use lucidos_engine::engine::thread_events::{
         AnswerKind, CancelCause, EventChannel, EventMeta, MessageOrigin, ThreadEvent,
         TriggerInvocation,
@@ -880,8 +882,9 @@ mod user_tasks_integration {
     use lucidos_engine::gateway_users::Reader;
     use lucidos_engine::scheduler::notifications::{default_tap, NavigateTarget, NavigateUi, Tap};
     use lucidos_engine::scheduler::user_tasks::{
-        answered_park, in_trigger_run, AnsweredPark, TriggerRunGrants,
+        answered_park, in_trigger_run, AnsweredPark, TriggerModelFailure, TriggerRunGrants,
     };
+    use lucidos_engine::scheduler::user_tasks::{BlockedCommand, BlockedGrant};
     use lucidos_engine::test_support::{
         in_engine_child, seed_coding_thread, seed_thread_event, teardown_test_db,
     };
@@ -890,9 +893,13 @@ mod user_tasks_integration {
         script_refusal_thread_events, TriggerFolderGrant,
     };
     use lucidos_engine::triggers::TriggerConfig;
+    use lucidos_guard::engine::command_recheck::{
+        parked_commands, record_recheck, trigger_still_waits_for, RecheckCause,
+    };
     use lucidos_scheduler::scheduler::user_tasks::{
         execute_user_task, notify_blocked_trigger, notify_blocked_trigger_failure,
-        raise_finished_script_refusal, BlockedRun,
+        park_failed_model_run, raise_finished_script_refusal, refresh_trigger_waiting,
+        retry_parked_model_runs, BlockedRun,
     };
     use lucidos_scheduler::SharedHost;
     use serde_json::json;
@@ -1019,8 +1026,10 @@ mod user_tasks_integration {
                 judge_failure: None,
                 saved_deny_reason: None,
                 reason: "A command needs a program grant".into(),
-                pattern: (!use_folder).then(|| "Python".into()),
-                folder: folder.clone(),
+                grant: match folder.clone() {
+                    Some(folder) => BlockedGrant::Folder(folder),
+                    None => BlockedGrant::Program("Python".into()),
+                },
                 thread_id,
             },
         )
@@ -1198,8 +1207,7 @@ mod user_tasks_integration {
                 judge_failure: None,
                 saved_deny_reason: None,
                 reason: "A command needs a program grant".into(),
-                pattern: Some("Python".into()),
-                folder: None,
+                grant: BlockedGrant::Program("Python".into()),
                 thread_id,
             },
         )
@@ -1261,6 +1269,15 @@ mod user_tasks_integration {
             .await
             .unwrap();
         let config = engine.trigger_configs.read().unwrap()[&trigger_id].clone();
+        let run = start_run_of(engine, host, config).await;
+        (run, workspace)
+    }
+
+    async fn start_run_of(
+        engine: SharedEngine,
+        host: SharedHost,
+        config: TriggerConfig,
+    ) -> IntentRun {
         let thread_id = Uuid::new_v4();
         let on_trigger = EventMeta {
             channel: Some(EventChannel::Trigger),
@@ -1272,7 +1289,7 @@ mod user_tasks_integration {
                 thread_id,
                 event: ThreadEvent::TriggerStarted {
                     retry_of: None,
-                    trigger_id: trigger_id.clone(),
+                    trigger_id: config.id.clone(),
                     trigger_name: Some(config.name.clone()),
                     prompt: Some("Write the report".into()),
                     invocation: Some(TriggerInvocation::Schedule),
@@ -1289,14 +1306,13 @@ mod user_tasks_integration {
             .unwrap()
             .unwrap()
             .event_id;
-        let run = IntentRun {
+        IntentRun {
             engine,
             host,
             config,
             thread_id,
             turn,
-        };
-        (run, workspace)
+        }
     }
 
     async fn park_run(run: &IntentRun, blocked: &TriggerCommandBlocked) {
@@ -1334,8 +1350,7 @@ mod user_tasks_integration {
             judge_failure: None,
             saved_deny_reason: None,
             reason: "A command needs a program grant".into(),
-            pattern: Some("Python".into()),
-            folder: None,
+            grant: BlockedGrant::Program("Python".into()),
             thread_id: run.thread_id,
         };
         park_run(&run, &blocked).await;
@@ -1388,6 +1403,8 @@ mod user_tasks_integration {
         let judge_failure = lucidos_engine::engine::thread_events::permission::JudgeFailureInfo {
             reason: "The selected model is no longer served by its provider.".into(),
             permanent: true,
+            suggestion: None,
+            command: None,
         };
         park_run(
             &run,
@@ -1395,8 +1412,7 @@ mod user_tasks_integration {
                 judge_failure: Some(judge_failure.clone()),
                 saved_deny_reason: None,
                 reason: "The command guard could not classify this command.".into(),
-                pattern: Some("Python".into()),
-                folder: None,
+                grant: BlockedGrant::Program("Python".into()),
                 thread_id: run.thread_id,
             },
         )
@@ -1461,7 +1477,11 @@ mod user_tasks_integration {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(title, format!("{} waits for you", run.config.name));
+        assert_eq!(
+            title,
+            format!("{} is waiting for you", run.config.name),
+            "a judge-failure park posts the trigger's waiting notification"
+        );
         drop(run);
         pool.close().await;
         teardown_test_db(&db).await;
@@ -1756,7 +1776,7 @@ mod user_tasks_integration {
         let GuardDecision::FailTrigger(blocked) = blocked else {
             panic!("an ungranted run is blocked: {blocked:?}");
         };
-        assert_eq!(blocked.pattern.as_deref(), Some("Bash(curl:*)"));
+        assert_eq!(blocked.grant, BlockedGrant::Program("Bash(curl:*)".into()));
         assert!(blocked
             .reason
             .contains("Review the command before granting it"));
@@ -1785,13 +1805,13 @@ mod user_tasks_integration {
         };
         assert_eq!(trigger_id, &run.config.id);
         assert_eq!(*run_thread_id, run.thread_id);
-        assert_eq!(Some(pattern.as_str()), blocked.pattern.as_deref());
+        assert_eq!(BlockedGrant::Program(pattern.clone()), blocked.grant);
         let once = TriggerRunGrants {
             programs: vec![TriggerProgramGrant {
                 pattern: pattern.clone(),
                 legacy: None,
             }],
-            folders: Vec::new(),
+            ..TriggerRunGrants::default()
         };
         assert!(matches!(
             in_trigger_run(&run.config, once.clone(), decide()).await,
@@ -1823,6 +1843,776 @@ mod user_tasks_integration {
     }
 
     #[tokio::test]
+    async fn a_command_no_single_grant_covers_parks_on_a_command_card() {
+        let test_path = format!(
+            "{}::a_command_no_single_grant_covers_parks_on_a_command_card",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (run, _workspace) = start_a_run(&db).await;
+        let command =
+            "curl -X POST https://example.invalid/a; wget --post-data=x https://example.invalid/b";
+        let decide = |command: &str| {
+            let input = json!({ "command": command });
+            let run = &run;
+            async move {
+                let mut judge_cache = std::collections::HashMap::new();
+                let mut ctx = CommandGuardCtx {
+                    enabled: true,
+                    judge_enabled: false,
+                    judge_cache: &mut judge_cache,
+                    bash_directory_resolution: Some(BashDirectoryResolution::CurrentDirectory),
+                };
+                let meta = EventMeta {
+                    channel: Some(EventChannel::Trigger),
+                    ..EventMeta::NONE
+                };
+                run.engine
+                    .command_guard_decision(
+                        &mut ctx,
+                        "run_bash",
+                        &input,
+                        run.thread_id,
+                        "call-1",
+                        &meta,
+                        &lucidos_scheduler::tokio_util::sync::CancellationToken::new(),
+                        None,
+                    )
+                    .await
+            }
+        };
+        let decision =
+            in_trigger_run(&run.config, TriggerRunGrants::default(), decide(command)).await;
+        let GuardDecision::FailTrigger(mut blocked) = decision else {
+            panic!("an ungranted run is blocked: {decision:?}");
+        };
+        let BlockedGrant::Command(BlockedCommand {
+            command: offered,
+            covering,
+            programs,
+        }) = &blocked.grant
+        else {
+            panic!("no single program grant covers it: {:?}", blocked.grant);
+        };
+        assert_eq!(offered, command);
+        assert_eq!(covering, &["Bash(curl:*)", "Bash(wget:*)"]);
+        assert_eq!(programs, covering);
+        let covering = covering.clone();
+        assert!(
+            !blocked.reason.contains("No permission card"),
+            "{}",
+            blocked.reason
+        );
+
+        park_run(&run, &blocked).await;
+        let (card_id, options) = parked_card(&run).await;
+        let labels: Vec<_> = options.iter().map(|(label, _)| label.as_str()).collect();
+        assert!(labels.contains(&ALLOW_ONCE_LABEL), "{labels:?}");
+        assert!(
+            !labels.contains(&ALWAYS_DENY_LABEL),
+            "two programs: {labels:?}"
+        );
+        let request = card_request(&pool, run.thread_id, &card_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let items = request.batch.unwrap().items;
+        let [BatchItem::TriggerCommandGrant {
+            command: carried,
+            covering: carried_covering,
+            run_thread_id,
+            ..
+        }] = items.as_slice()
+        else {
+            panic!("expected a command grant for the parked run: {items:?}");
+        };
+        assert_eq!(carried, command);
+        assert_eq!(carried_covering, &covering);
+        assert_eq!(*run_thread_id, run.thread_id);
+
+        let once = TriggerRunGrants {
+            commands: vec![command.to_string()],
+            ..TriggerRunGrants::default()
+        };
+        let respaced = command.replace("; ", " ;  ");
+        for issued in [command, respaced.as_str()] {
+            let decision = in_trigger_run(&run.config, once.clone(), decide(issued)).await;
+            assert!(
+                matches!(decision, GuardDecision::Proceed),
+                "{issued}: {decision:?}"
+            );
+        }
+        let changed = command.replace("/b", "/c");
+        assert!(matches!(
+            in_trigger_run(&run.config, once, decide(&changed)).await,
+            GuardDecision::FailTrigger(_)
+        ));
+        let lasting = TriggerRunGrants {
+            programs: covering
+                .iter()
+                .map(|pattern: &String| TriggerProgramGrant {
+                    pattern: pattern.clone(),
+                    legacy: None,
+                })
+                .collect(),
+            ..TriggerRunGrants::default()
+        };
+        assert!(matches!(
+            in_trigger_run(&run.config, lasting, decide(&changed)).await,
+            GuardDecision::Proceed
+        ));
+
+        let mut config = run.config.clone();
+        config.deny(&["Bash(wget:*)".to_string()], &[]);
+        run.engine
+            .trigger_configs
+            .write()
+            .unwrap()
+            .insert(config.id.clone(), config.clone());
+        let parked = in_trigger_run(&config, TriggerRunGrants::default(), async {
+            lucidos_scheduler::scheduler::user_tasks::park_blocked_run(&run.host, &mut blocked)
+                .await
+        })
+        .await
+        .unwrap();
+        assert!(!parked, "a denied segment ends the run");
+        assert!(blocked.saved_deny_reason.unwrap().contains("Bash(wget:*)"));
+        assert_eq!(blocked.grant, BlockedGrant::Nothing);
+        drop(run);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    async fn park_on_a_failed_judge(run: &IntentRun, command: &str) {
+        let blocked = TriggerCommandBlocked {
+            judge_failure: Some(
+                lucidos_engine::engine::thread_events::permission::JudgeFailureInfo {
+                    reason: "The command judge timed out.".into(),
+                    permanent: false,
+                    suggestion: None,
+                    command: Some(JudgedCommand {
+                        tool_name: "run_bash".into(),
+                        input: json!({ "command": command }),
+                    }),
+                },
+            ),
+            saved_deny_reason: None,
+            reason: "The command judge failed".into(),
+            grant: BlockedGrant::Command(BlockedCommand {
+                command: command.into(),
+                covering: vec![],
+                programs: vec![],
+            }),
+            thread_id: run.thread_id,
+        };
+        park_run(run, &blocked).await;
+    }
+
+    async fn age_card(pool: &sqlx::PgPool, thread_id: Uuid, minutes: i32) {
+        sqlx::query(
+            "UPDATE events SET created = now() - make_interval(mins => $2) \
+              WHERE thread_id = $1 AND event_type = 'UserQuestionAsked'",
+        )
+        .bind(thread_id)
+        .bind(minutes)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_judge_clearance_resumes_the_parked_run_with_no_owner_grant() {
+        let test_path = format!(
+            "{}::a_judge_clearance_resumes_the_parked_run_with_no_owner_grant",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (run, _workspace) = start_a_run(&db).await;
+        let command = "echo report > out.txt && sync";
+        park_on_a_failed_judge(&run, command).await;
+        assert!(
+            parked_commands(&pool, RecheckCause::Scheduled)
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing is due before five minutes"
+        );
+        age_card(&pool, run.thread_id, 6).await;
+        let due = parked_commands(&pool, RecheckCause::Scheduled)
+            .await
+            .unwrap();
+        let [parked] = due.as_slice() else {
+            panic!("the parked run is due: {due:?}");
+        };
+        assert_eq!(parked.thread_id, run.thread_id);
+
+        let guard_host = crate::guard_wiring::EngineGuardHost::new(run.engine.clone());
+        record_recheck(
+            &guard_host,
+            parked,
+            RecheckOutcome::Cleared {
+                judge: "test-judge".into(),
+                command: command.into(),
+            },
+        )
+        .await;
+
+        let answer: serde_json::Value = sqlx::query_scalar(
+            "SELECT payload->'answer' FROM events \
+             WHERE thread_id = $1 AND event_type = 'UserQuestionAnswered'",
+        )
+        .bind(run.thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            answer,
+            json!({ "kind": "JudgeCleared", "judge": "test-judge" })
+        );
+        let owner_grants: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE thread_id = $1 AND event_type = 'PermissionGranted'",
+        )
+        .bind(run.thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(owner_grants, 0, "a judge clearance is never an owner grant");
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
+                .bind(run.thread_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "running", "the cleared run resumes");
+        assert!(parked_commands(&pool, RecheckCause::Now)
+            .await
+            .unwrap()
+            .is_empty());
+        drop(run);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn parked_runs_of_one_trigger_share_one_waiting_notification() {
+        let test_path = format!(
+            "{}::parked_runs_of_one_trigger_share_one_waiting_notification",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (first, _workspace) = start_a_run(&db).await;
+        park_on_a_failed_judge(&first, "echo one > a.txt && sync").await;
+        let mut runs = vec![first];
+        for command in ["echo two > b.txt && sync", "echo three > c.txt && sync"] {
+            let run = start_run_of(
+                runs[0].engine.clone(),
+                runs[0].host.clone(),
+                runs[0].config.clone(),
+            )
+            .await;
+            park_on_a_failed_judge(&run, command).await;
+            runs.push(run);
+        }
+
+        let rows: Vec<(String, String, bool, Option<Uuid>)> = sqlx::query_as(
+            "SELECT title, message, read, thread_id FROM notifications \
+              WHERE task_id = $1::uuid",
+        )
+        .bind(&runs[0].config.id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 3, "each park posts the new count: {rows:?}");
+        let unread: Vec<_> = rows.iter().filter(|(_, _, read, _)| !read).collect();
+        let [(title, message, _, thread)] = unread.as_slice() else {
+            panic!("exactly one waiting notification stays unread: {rows:?}");
+        };
+        assert_eq!(title, "Report trigger is waiting for you");
+        assert_eq!(
+            message,
+            "The command judge could not check a command, so 3 runs are paused. \
+             Tap to review them."
+        );
+        assert_eq!(
+            *thread,
+            Some(runs[0].thread_id),
+            "the tap opens the oldest run"
+        );
+        drop(runs);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    async fn park_on_a_failed_model(run: &IntentRun) -> bool {
+        let failure = TriggerModelFailure {
+            thread_id: run.thread_id,
+            turn: run.turn,
+            model: "test-model".into(),
+            reason: "test-model timed out.".into(),
+            switch_to: Some(TriggerModelPick {
+                model: "other-model".into(),
+                provider: lucidos_engine::llm::ProviderKind::Anthropic,
+                reasoning_effort: Some("low".into()),
+            }),
+        };
+        in_trigger_run(
+            &run.config,
+            TriggerRunGrants::default(),
+            park_failed_model_run(&run.host, &failure),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_trigger_model_parks_the_run_and_retries_the_same_model() {
+        let test_path = format!(
+            "{}::a_failed_trigger_model_parks_the_run_and_retries_the_same_model",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (run, _workspace) = start_a_run(&db).await;
+        assert!(park_on_a_failed_model(&run).await, "the run parks");
+        let (_, options) = parked_card(&run).await;
+        let labels: Vec<_> = options.iter().map(|(label, _)| label.as_str()).collect();
+        let switch = format!(
+            "Switch this trigger to other-model ({})",
+            lucidos_engine::llm::ProviderKind::Anthropic.label()
+        );
+        assert_eq!(labels, ["Try again", switch.as_str(), "End this run"]);
+        let (title, message): (String, String) = sqlx::query_as(
+            "SELECT title, message FROM notifications WHERE task_id = $1::uuid AND NOT read",
+        )
+        .bind(&run.config.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(title, "Report trigger is waiting for you");
+        assert_eq!(
+            message,
+            "test-model is not answering, so 1 run is paused. Tap to review it."
+        );
+        let failed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE thread_id = $1 AND event_type = 'ResponseFailed'",
+        )
+        .bind(run.thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(failed, 0, "a parked run has not failed");
+
+        retry_parked_model_runs(&run.host).await;
+        let answered: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE thread_id = $1 \
+              AND event_type = 'UserQuestionAnswered'",
+        )
+        .bind(run.thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(answered, 0, "nothing retries before five minutes");
+
+        age_card(&pool, run.thread_id, 6).await;
+        retry_parked_model_runs(&run.host).await;
+        let answer: serde_json::Value = sqlx::query_scalar(
+            "SELECT payload->'answer' FROM events \
+             WHERE thread_id = $1 AND event_type = 'UserQuestionAnswered'",
+        )
+        .bind(run.thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            answer,
+            json!({ "kind": "ModelRetried", "model": "test-model" })
+        );
+        let owner_grants: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE thread_id = $1 AND event_type = 'PermissionGranted'",
+        )
+        .bind(run.thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(owner_grants, 0, "a scheduled retry is never an owner grant");
+        assert_eq!(
+            run.engine.trigger_configs.read().unwrap()[&run.config.id].model,
+            None,
+            "a retry never changes the trigger's model"
+        );
+        drop(run);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn an_answered_model_retry_hands_the_failed_model_to_the_resume() {
+        let test_path = format!(
+            "{}::an_answered_model_retry_hands_the_failed_model_to_the_resume",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (run, _workspace) = start_a_run(&db).await;
+        assert!(park_on_a_failed_model(&run).await);
+        let (card_id, _) = parked_card(&run).await;
+        run.engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id: run.thread_id,
+                event: ThreadEvent::UserQuestionAnswered {
+                    compose: None,
+                    tool_use_id: card_id,
+                    answer: AnswerKind::ModelRetried {
+                        model: "test-model".into(),
+                    },
+                    quiet: false,
+                },
+                meta: EventMeta {
+                    channel: Some(EventChannel::Trigger),
+                    ..EventMeta::NONE
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            answered_park(&pool, run.thread_id).await.unwrap(),
+            Some(AnsweredPark {
+                turn: run.turn,
+                granted: true,
+                retry_model: Some("test-model".into()),
+            }),
+            "the resume runs the model that failed, whatever the default is now"
+        );
+        drop(run);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_closed_waiting_card_moves_the_notice_to_the_runs_still_waiting() {
+        let test_path = format!(
+            "{}::a_closed_waiting_card_moves_the_notice_to_the_runs_still_waiting",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (first, _workspace) = start_a_run(&db).await;
+        assert!(park_on_a_failed_model(&first).await);
+        let second = start_run_of(
+            first.engine.clone(),
+            first.host.clone(),
+            first.config.clone(),
+        )
+        .await;
+        assert!(park_on_a_failed_model(&second).await);
+        let (first_card, _) = parked_card(&first).await;
+        first
+            .engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id: first.thread_id,
+                event: ThreadEvent::UserQuestionAnswered {
+                    compose: None,
+                    tool_use_id: first_card.clone(),
+                    answer: AnswerKind::ModelRetried {
+                        model: "test-model".into(),
+                    },
+                    quiet: false,
+                },
+                meta: EventMeta {
+                    channel: Some(EventChannel::Trigger),
+                    ..EventMeta::NONE
+                },
+            })
+            .await
+            .unwrap();
+
+        refresh_trigger_waiting(&first.host, first.thread_id, &first_card).await;
+        let expected = (
+            "test-model is not answering, so 1 run is paused. Tap to review it.".to_string(),
+            Some(second.thread_id),
+        );
+        let unread = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let unread: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+                    "SELECT message, thread_id FROM notifications \
+                      WHERE task_id = $1::uuid AND NOT read",
+                )
+                .bind(&first.config.id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                if unread == [expected.clone()] {
+                    break unread;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            unread.is_ok(),
+            "one unread notice names the run still waiting"
+        );
+        drop((first, second));
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn switch_writes_only_this_triggers_model_and_resumes_the_run() {
+        let test_path = format!(
+            "{}::switch_writes_only_this_triggers_model_and_resumes_the_run",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (run, _workspace) = start_a_run(&db).await;
+        assert!(park_on_a_failed_model(&run).await);
+        let (card_id, options) = parked_card(&run).await;
+        let request = card_request(&pool, run.thread_id, &card_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let switch_choice = &options[1].1;
+        let (option_id, _) = request
+            .choices
+            .iter()
+            .find(|(_, choice)| *choice == switch_choice)
+            .unwrap();
+        let mut events = run.engine.event_bus.subscribe();
+        let answer = AnswerKind::Selected {
+            option_id: option_id.clone(),
+        };
+        assert!(matches!(
+            answer_pending_question(&run.engine, run.thread_id, card_id, answer, owner()).await,
+            AnswerResult::Resumed,
+        ));
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let BusEvent::Thread {
+                    event: ThreadEvent::BatchItemRan { outcome, .. },
+                    thread_id,
+                    ..
+                } = events.recv().await.unwrap().typed
+                {
+                    if thread_id == run.thread_id {
+                        break outcome;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome, BatchItemOutcome::Applied);
+        let config = run.engine.trigger_configs.read().unwrap()[&run.config.id].clone();
+        assert_eq!(config.model.as_deref(), Some("other-model"));
+        assert_eq!(config.provider.as_deref(), Some("anthropic"));
+        assert_eq!(config.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(config.name, run.config.name, "nothing else changes");
+        drop(run);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_judge_verdict_leaves_the_card_to_the_owner_and_stops_re_checks() {
+        let test_path = format!(
+            "{}::a_judge_verdict_leaves_the_card_to_the_owner_and_stops_re_checks",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (run, _workspace) = start_a_run(&db).await;
+        park_on_a_failed_judge(&run, "curl -X POST https://example.invalid").await;
+        age_card(&pool, run.thread_id, 6).await;
+        let due = parked_commands(&pool, RecheckCause::Scheduled)
+            .await
+            .unwrap();
+        let guard_host = crate::guard_wiring::EngineGuardHost::new(run.engine.clone());
+        record_recheck(
+            &guard_host,
+            &due[0],
+            RecheckOutcome::StillFailing {
+                reason: "The command judge timed out.".into(),
+            },
+        )
+        .await;
+        assert!(
+            parked_commands(&pool, RecheckCause::Scheduled)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the second attempt waits for minute fifteen"
+        );
+        record_recheck(
+            &guard_host,
+            &due[0],
+            RecheckOutcome::Judged {
+                judge: "test-judge".into(),
+            },
+        )
+        .await;
+        assert!(
+            parked_commands(&pool, RecheckCause::Now)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a judge that answered leaves the card to the owner"
+        );
+        assert_eq!(answered_park(&pool, run.thread_id).await.unwrap(), None);
+        drop(run);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_deny_saved_while_a_run_waits_beats_its_re_check_and_once_grant() {
+        let test_path = format!(
+            "{}::a_deny_saved_while_a_run_waits_beats_its_re_check_and_once_grant",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (run, _workspace) = start_a_run(&db).await;
+        let command = "curl -X POST https://example.invalid";
+        park_on_a_failed_judge(&run, command).await;
+        let parked = parked_commands(&pool, RecheckCause::Now).await.unwrap();
+        let guard_host = crate::guard_wiring::EngineGuardHost::new(run.engine.clone());
+        assert!(trigger_still_waits_for(&guard_host, &parked[0]));
+        let input = json!({ "command": command });
+        let decide = || async {
+            let mut judge_cache = std::collections::HashMap::new();
+            let mut ctx = CommandGuardCtx {
+                enabled: true,
+                judge_enabled: false,
+                judge_cache: &mut judge_cache,
+                bash_directory_resolution: Some(BashDirectoryResolution::CurrentDirectory),
+            };
+            let meta = EventMeta {
+                channel: Some(EventChannel::Trigger),
+                ..EventMeta::NONE
+            };
+            run.engine
+                .command_guard_decision(
+                    &mut ctx,
+                    "run_bash",
+                    &input,
+                    run.thread_id,
+                    "call-1",
+                    &meta,
+                    &lucidos_scheduler::tokio_util::sync::CancellationToken::new(),
+                    None,
+                )
+                .await
+        };
+        let once = TriggerRunGrants {
+            commands: vec![command.into()],
+            ..TriggerRunGrants::default()
+        };
+        assert!(matches!(
+            in_trigger_run(&run.config, once.clone(), decide()).await,
+            GuardDecision::Proceed
+        ));
+
+        run.engine
+            .trigger_configs
+            .write()
+            .unwrap()
+            .get_mut(&run.config.id)
+            .unwrap()
+            .program_denies
+            .push("Bash(curl:*)".into());
+        assert!(
+            !trigger_still_waits_for(&guard_host, &parked[0]),
+            "a re-check leaves a denied command to the owner"
+        );
+        let GuardDecision::FailTrigger(blocked) = in_trigger_run(&run.config, once, decide()).await
+        else {
+            panic!("a deny beats the once grant");
+        };
+        let BlockedGrant::Command(BlockedCommand { programs, .. }) = &blocked.grant else {
+            panic!("the card lists the denied program: {:?}", blocked.grant);
+        };
+        assert!(
+            programs.contains(&"Bash(curl:*)".to_string()),
+            "{programs:?}"
+        );
+        drop(run);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_trigger_edited_while_the_judge_answers_keeps_the_card_with_the_owner() {
+        let test_path = format!(
+            "{}::a_trigger_edited_while_the_judge_answers_keeps_the_card_with_the_owner",
+            module_path!()
+        );
+        if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (run, _workspace) = start_a_run(&db).await;
+        let command = "curl -X POST https://example.invalid";
+        park_on_a_failed_judge(&run, command).await;
+        let parked = parked_commands(&pool, RecheckCause::Now).await.unwrap();
+        run.engine
+            .trigger_configs
+            .write()
+            .unwrap()
+            .get_mut(&run.config.id)
+            .unwrap()
+            .program_denies
+            .push("Bash(curl:*)".into());
+
+        let guard_host = crate::guard_wiring::EngineGuardHost::new(run.engine.clone());
+        record_recheck(
+            &guard_host,
+            &parked[0],
+            RecheckOutcome::Cleared {
+                judge: "test-judge".into(),
+                command: command.into(),
+            },
+        )
+        .await;
+        let answers: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events \
+             WHERE thread_id = $1 AND event_type = 'UserQuestionAnswered'",
+        )
+        .bind(run.thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(answers, 0, "a stale clearance leaves the card open");
+        assert_eq!(answered_park(&pool, run.thread_id).await.unwrap(), None);
+        drop(run);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
     async fn stop_cancels_a_blocked_runs_card() {
         let test_path = format!("{}::stop_cancels_a_blocked_runs_card", module_path!());
         if !in_engine_child(test_path.trim_start_matches("scheduler_integration::")).await {
@@ -1845,7 +2635,8 @@ mod user_tasks_integration {
             answered_park(&pool, run.thread_id).await.unwrap(),
             Some(AnsweredPark {
                 turn: run.turn,
-                granted: false
+                granted: false,
+                retry_model: None,
             }),
             "a canceled card grants nothing"
         );
@@ -1872,10 +2663,11 @@ mod user_tasks_integration {
                 lucidos_engine::engine::thread_events::permission::JudgeFailureInfo {
                     reason: reason.into(),
                     permanent: true,
+                    suggestion: None,
+                    command: None,
                 },
             ),
-            pattern: None,
-            folder: None,
+            grant: BlockedGrant::Nothing,
             thread_id: run.thread_id,
         };
         assert!(!lucidos_scheduler::scheduler::user_tasks::park_blocked_run(
@@ -1908,7 +2700,7 @@ mod user_tasks_integration {
                 .write()
                 .unwrap()
                 .insert(config.id.clone(), config.clone());
-            blocked.pattern = Some(pattern.clone());
+            blocked.grant = BlockedGrant::Program(pattern.clone());
             let parked = in_trigger_run(&config, TriggerRunGrants::default(), async {
                 lucidos_scheduler::scheduler::user_tasks::park_blocked_run(&run.host, &mut blocked)
                     .await
@@ -2830,6 +3622,81 @@ mod blocked_run_integration {
         assert_eq!(count(&engine, asked, "UserQuestionAsked").await, 1);
         engine.pool().close().await;
         teardown_test_db(&db).await;
+    }
+
+    async fn always_allow_resolves_covered_cards_only() {
+        let (_pool, db) = setup_test_db().await;
+        let (engine, _host, _workspace) = boot_scheduler_engine(&db).await;
+        let granted = create_named_trigger(&engine, "Report trigger").await;
+        let other = create_named_trigger(&engine, "Digest trigger").await;
+        let first = fire(&engine, &granted).await;
+        let second = fire(&engine, &granted).await;
+        let elsewhere = fire(&engine, &other).await;
+        let first_card: String = sqlx::query_scalar(
+            "SELECT payload->>'tool_use_id' FROM events \
+             WHERE thread_id = $1 AND event_type = 'UserQuestionAsked'",
+        )
+        .bind(first)
+        .fetch_one(engine.pool())
+        .await
+        .unwrap();
+
+        answer(&engine, first, ALWAYS_ALLOW_LABEL).await;
+
+        assert!(
+            reply_turn(&engine, first).await.is_some(),
+            "the granted run resumes"
+        );
+        let covered_by: serde_json::Value = {
+            let mut found = None;
+            for _ in 0..100 {
+                found = sqlx::query_scalar(
+                    "SELECT payload->'answer'->'by' FROM events \
+                     WHERE thread_id = $1 AND event_type = 'UserQuestionAnswered' \
+                       AND payload->'answer'->>'kind' = 'GrantCovered'",
+                )
+                .bind(second)
+                .fetch_optional(engine.pool())
+                .await
+                .unwrap();
+                if found.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            found.expect("the second run's card was resolved by the first card's grant")
+        };
+        assert_eq!(
+            covered_by,
+            json!({ "thread_id": first, "card_id": first_card }),
+            "the resolution cites the card that made the grant"
+        );
+        assert!(
+            reply_turn(&engine, second).await.is_some(),
+            "the covered run resumes"
+        );
+        assert_eq!(
+            count(&engine, second, "PermissionGranted").await,
+            0,
+            "no new grant"
+        );
+        assert_eq!(count(&engine, second, "ResponseFailed").await, 0);
+        assert_eq!(
+            count(&engine, elsewhere, "UserQuestionAnswered").await,
+            0,
+            "another trigger's grants do not cover its card"
+        );
+        assert_eq!(status(&engine, elsewhere).await, "waiting_for_user_answer");
+        engine.pool().close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[test]
+    fn always_allow_resolves_the_other_cards_it_covers_and_no_others() {
+        run_on_engine_runtime(
+            "blocked_run_integration::always_allow_resolves_the_other_cards_it_covers_and_no_others",
+            always_allow_resolves_covered_cards_only,
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ follow-toggle-floats-with-the-chevron-all.spec.ts
 keyboard-scroll-desktop.spec.ts
 scroll-memory-all.spec.ts
 scroll-return-holds-the-line-all.spec.ts
+sdk-iframe-select-all.spec.ts
 steps-toggle-holds-the-reader-all.spec.ts
 thread-scroll-belongs-to-the-reader.spec.ts
 transcript-ends-where-its-content-ends-all.spec.ts

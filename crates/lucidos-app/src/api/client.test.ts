@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { cancelChat, checkHealth, fetchCodingAgentCommands, submitChat } from './client';
+import { codingAgentSessionVersion } from '../store/store';
 
 
 const originalFetch = globalThis.fetch;
@@ -121,6 +122,39 @@ describe('fetchCodingAgentCommands url construction', () => {
     await fetchCodingAgentCommands('thread-abc', undefined, 'codex');
     const [url] = mockFetch.mock.calls[0];
     expect(url).toBe('/api/v1/claude-code/commands?thread_id=thread-abc');
+  });
+
+  it('shares a request only for identical in-flight command reads', async () => {
+    mockFetch.mockImplementation(() => Promise.resolve(Response.json({ control_commands: [] })));
+    const first = fetchCodingAgentCommands(undefined, '');
+    const same = fetchCodingAgentCommands(undefined, '', 'claude-code');
+    const otherAgent = fetchCodingAgentCommands(undefined, '', 'pi');
+    const otherRepo = fetchCodingAgentCommands(undefined, 'repo-uuid-123');
+    await Promise.all([first, same, otherAgent, otherRepo]);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+
+    await fetchCodingAgentCommands(undefined, '');
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('starts a fresh read after invalidation and does not let the old read clear it', async () => {
+    let releaseStale!: (response: Response) => void;
+    let releaseLatest!: (response: Response) => void;
+    mockFetch.mockReturnValueOnce(new Promise<Response>(resolve => { releaseStale = resolve; }))
+      .mockReturnValueOnce(new Promise<Response>(resolve => { releaseLatest = resolve; }));
+    const before = fetchCodingAgentCommands('thread-abc');
+    codingAgentSessionVersion.value++;
+    const after = fetchCodingAgentCommands('thread-abc');
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+
+    releaseStale(Response.json({ current_model: 'old' }));
+    await before;
+    const shared = fetchCodingAgentCommands('thread-abc');
+    releaseLatest(Response.json({ current_model: 'new' }));
+    await expect(Promise.all([after, shared])).resolves.toEqual([
+      { current_model: 'new' }, { current_model: 'new' },
+    ]);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { collectPerfSamples, deviceClass, MAX_PAGES, PAGE_LIMIT, parsePerfLine, perfRollup, perfSamplesSection } from './perf-samples.mjs';
 import { formatText } from './report.mjs';
-import { buildScoreboard } from './unit-costs.mjs';
+import { buildScoreboard, suiteTimings } from './unit-costs.mjs';
 
 const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1';
 const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)';
@@ -148,10 +148,11 @@ test('the text section lists the roll-up and every note', () => {
 });
 
 function minimalReport(perf) {
+  const window = { days: 7, observedAt: '2026-11-24T12:00:00.000Z' };
   return {
-    ...buildScoreboard([], { days: 7, observedAt: '2026-11-24T12:00:00.000Z' }),
+    ...buildScoreboard([], window),
     crate_graph: 'unavailable',
-    harden_suites: { shapes: {}, suites: {} },
+    harden_suites: suiteTimings([], { ...window, cargoSuites: [] }),
     main_check_seconds: {},
     lane_batches: {},
     github_build_seconds: { unavailable: 'no timings log path' },

@@ -116,7 +116,8 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
 - **Snapshot archives treated as artifacts.** Check snapshot procedures against `system-knowhow/backups/workspace-snapshots.md`.
   Flag instructions to move archives into `data/artifacts/` as **broken**; the external snapshot store owns them.
 
-- **Hardening reports assuming `main` for integrated sub-threads.** Parent-forked integrated sub-threads record `fork_sha` on `SessionStarted` and resolve their diff base via `lucidos hardened base`. Flag exported diff summaries that hardcode `main` for those branches as **stale**.
+- **Hand-up evidence counted as review or landing.** Check saved reports against the [integration CLI reference](../lucidos-cli/subcommands-10.md). Flag reports that count readiness as a hardening certificate or infer landing from it as **stale**.
+- **Hardening reports assuming `main` for integrated sub-threads.** When checking a legacy fast-tier report, flag exported diffs that ignore its recorded fork base as **stale**.
 
 **Frontend preview links are live routes, not exported artifacts.** Check saved instructions against `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos frontend-preview`.
 Flag second-port or preview-certificate instructions as **stale**.

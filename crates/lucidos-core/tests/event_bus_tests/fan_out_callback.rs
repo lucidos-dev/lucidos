@@ -921,6 +921,8 @@ async fn test_child_thread_completed_projection_clears_pending_in_tx() {
     bus.emit(BusEvent::Thread {
         thread_id: parent_id,
         event: ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: child_id,
             child_thread_title: Some("child task".into()),
             status: crate::engine::thread_events::ChildCompletionStatus::Success,
@@ -1278,6 +1280,7 @@ async fn parent_wake_clears_stale_unproposed_reason_and_rollback_restores_it() {
             branch_name: "feature/hold".into(),
             files: vec!["src/main.rs".into()],
             reason: UnproposedReason::HardeningMissing,
+            head_sha: None,
         },
         meta: EventMeta::NONE,
     })
@@ -1395,6 +1398,7 @@ async fn undo_parent_wake_handles_concurrent_change_state_and_newer_hold() {
             branch_name: "feature/hold".into(),
             files: vec!["src/main.rs".into()],
             reason: UnproposedReason::HardeningMissing,
+            head_sha: None,
         },
         meta: EventMeta::NONE,
     })

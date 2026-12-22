@@ -510,6 +510,15 @@ pub async fn word_batch(
             BatchItem::TriggerProgramGrant { pattern, .. } => {
                 format!("Grant {pattern} and run the trigger again")
             }
+            BatchItem::TriggerCommandGrant { covering, .. } if !covering.is_empty() => {
+                format!("Grant {} and resume the run", covering.join(", "))
+            }
+            BatchItem::TriggerCommandGrant { .. } => {
+                "Allow the command once and resume the run".into()
+            }
+            BatchItem::TriggerModelRetry { model, .. } => {
+                format!("Try {model} again and resume the run")
+            }
             BatchItem::TriggerFolderGrant { grant, .. } => {
                 let folder = grant["folder"].as_str().unwrap_or("the requested folder");
                 format!("Allow writes to {folder} and run the trigger again")
@@ -862,6 +871,16 @@ async fn item_drift_inner(
             definition_digest,
             ..
         }
+        | BatchItem::TriggerCommandGrant {
+            trigger_id,
+            definition_digest,
+            ..
+        }
+        | BatchItem::TriggerModelRetry {
+            trigger_id,
+            definition_digest,
+            ..
+        }
         | BatchItem::ReviewedTriggerProgramGrant {
             trigger_id,
             definition_digest,
@@ -1003,6 +1022,7 @@ pub fn run_batch(
             return;
         }
         let intact = items_digest(&batch.items).is_ok_and(|d| d == batch.digest);
+        let mut widened_programs = false;
         for (index, item) in batch.items.iter().enumerate() {
             let drift = if intact {
                 item_drift_for_host(host.as_ref(), item).await
@@ -1017,6 +1037,12 @@ pub fn run_batch(
                 }
                 Ok(Some(reason)) | Err(reason) => BatchItemOutcome::Skipped { reason },
             };
+            widened_programs |= permission.holder_kind == "trigger"
+                && outcome == BatchItemOutcome::Applied
+                && matches!(
+                    item,
+                    BatchItem::TriggerProgramGrant { .. } | BatchItem::TriggerCommandGrant { .. }
+                );
             close_item(
                 bus,
                 Some(host.as_ref()),
@@ -1028,7 +1054,46 @@ pub fn run_batch(
             )
             .await;
         }
+        if widened_programs {
+            resolve_cards_covered_by(host.as_ref(), raiser, permission_id, actor).await;
+        }
     })
+}
+
+/// INVARIANT: A lasting trigger grant resolves the other waiting cards it covers.
+/// The cited card is the one whose answer made this grant.
+async fn resolve_cards_covered_by(
+    host: &dyn GuardHost,
+    raiser: Uuid,
+    permission_id: Uuid,
+    actor: Option<MessageOrigin>,
+) {
+    let card: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT payload->>'request_tool_use_id' FROM events \
+          WHERE thread_id = $1 AND event_type = 'PermissionGranted' \
+            AND payload->>'permission_id' = $2::text \
+          LIMIT 1",
+    )
+    .bind(raiser)
+    .bind(permission_id)
+    .fetch_optional(host.pool())
+    .await
+    .map(Option::flatten);
+    let card_id = match card {
+        Ok(Some(card_id)) => card_id,
+        Ok(None) => return,
+        Err(error) => {
+            crate::log_legacy!(
+                "[Batch] The card behind grant {permission_id} is unreadable: {error}"
+            );
+            return;
+        }
+    };
+    let by = crate::engine::thread_events::CoveringGrant {
+        thread_id: raiser,
+        card_id,
+    };
+    crate::engine::covered_gates::resolve_covered_gates(host, by, actor).await;
 }
 
 type ConfirmedBatchRow = (Uuid, Uuid, Option<String>, serde_json::Value, Vec<i64>);
@@ -1118,7 +1183,9 @@ fn parked_run_thread(item: &BatchItem) -> Option<Uuid> {
             queue_entry_id: None,
             run_thread_id,
             ..
-        } => Some(*run_thread_id),
+        }
+        | BatchItem::TriggerCommandGrant { run_thread_id, .. }
+        | BatchItem::TriggerModelRetry { run_thread_id, .. } => Some(*run_thread_id),
         _ => None,
     }
 }
@@ -1153,6 +1220,11 @@ async fn deny_blocked_entries(host: &dyn GuardHost, batch: &Batch, actor: Option
                 pattern,
                 ..
             } => (trigger_id, vec![pattern.clone()], Vec::new()),
+            BatchItem::TriggerCommandGrant {
+                trigger_id,
+                covering,
+                ..
+            } if covering.len() == 1 => (trigger_id, covering.clone(), Vec::new()),
             BatchItem::TriggerFolderGrant {
                 trigger_id, grant, ..
             } => match serde_json::from_value::<crate::triggers::folder_grant::TriggerFolderGrant>(
@@ -1247,6 +1319,42 @@ async fn apply_item(
                 definition_digest,
                 scope: TriggerGrantScope::Program(pattern),
                 queue_entry_id: *queue_entry_id,
+                run_thread_id: *run_thread_id,
+                lasting,
+            };
+            return outcome_of(host.allow_blocked_run(allow, actor).await);
+        }
+        BatchItem::TriggerCommandGrant {
+            trigger_id,
+            definition_digest,
+            covering,
+            run_thread_id,
+            ..
+        } => {
+            let allow = BlockedRunAllow {
+                trigger_id,
+                definition_digest,
+                scope: TriggerGrantScope::Command { covering },
+                queue_entry_id: None,
+                run_thread_id: *run_thread_id,
+                lasting,
+            };
+            return outcome_of(host.allow_blocked_run(allow, actor).await);
+        }
+        BatchItem::TriggerModelRetry {
+            trigger_id,
+            definition_digest,
+            switch_to,
+            run_thread_id,
+            ..
+        } => {
+            let allow = BlockedRunAllow {
+                trigger_id,
+                definition_digest,
+                scope: TriggerGrantScope::Model {
+                    switch_to: switch_to.as_ref(),
+                },
+                queue_entry_id: None,
                 run_thread_id: *run_thread_id,
                 lasting,
             };

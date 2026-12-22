@@ -133,6 +133,10 @@ the timeline names which interruption the resume recovered from:
 
 - `user_clicked_continue`: a genuine resume after an engine restart (the user
   tapped "continue").
+- `auto_resume_after_switch`: the engine automatically resumed an interrupted
+  turn after the owner chose Switch on a new version.
+- `permission_card_answered`: the owner answered a permission card whose grant
+  woke a new follow-up turn.
 - `harden_requested`: the user pressed **Harden** on the Not ready strip, and
   the thread resumed to run `/harden`. Its turn end proposes the change.
 - `plan_requested`, `build_requested`, `handoff_requested`,
@@ -154,7 +158,7 @@ the timeline names which interruption the resume recovered from:
 
 Neither auto reason claims "Resumed after engine restart". The two are worded
 apart because both can fire on one thread minutes apart. `reason` is absent on
-legacy rows and the chat-rerun path.
+legacy rows, agent or CLI chat continues, and the answer-driven fallback.
 
 `resumed_abort_id` (optional) names the `ResponseAborted` a chat or trigger
 Continue resumes. A unique index allows one `ContinuationStarted` per abort, so
@@ -171,13 +175,14 @@ never because it was continued. So the `thread_summaries` projection sets
 `ContinuationStarted` only on the `claude_code` channel. It never *clears* the
 flag; repairing rows corrupted by an earlier write is a migration's job.
 
-**Only an interrupted turn gets this boundary.** A thread parked on an
-unanswered `UserQuestionAsked` is *preserved* across a restart (no
-`ResponseAborted`). So answering it emits **no** `ContinuationStarted`: the
-resumed work carries the original turn's `request_event_id` and continues that
-exchange. A subscription on `ContinuationStarted` therefore fires for a revived
-interruption, never for an answered question. "Parked" holds only while the
-question is the newest thing on the thread.
+**Only an interrupted turn or permission-card wake gets this boundary.** A
+thread parked on an unanswered `UserQuestionAsked` is *preserved* across a
+restart (no `ResponseAborted`). Answering an ordinary parked question emits
+**no** `ContinuationStarted`: the resumed work carries the original turn's
+`request_event_id` and continues that exchange. An engine-raised permission card
+whose answer wakes a follow-up turn (`wake_on_grant_answer`) is the exception:
+it opens a new boundary with `reason: "permission_card_answered"`. "Parked"
+holds only while the question is the newest thing on the thread.
 
 If anything in `ThreadEvent::QUESTION_OVERTAKEN_EVENT_TYPES`, or the question's own `CodingAgentToolResult`, landed after it,
 the card is dead. The thread then recovers as an ordinary interrupted turn, with

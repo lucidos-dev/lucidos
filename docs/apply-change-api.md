@@ -82,12 +82,30 @@ With `defer_version_builds=while-coding`, a held Apply still returns `status: "a
 
 A source build watches its own version status while a page is connected, and emits `EngineVersionStatusChanged` when it changes. Clients re-read the endpoint on that event instead of polling. The endpoint then serves at least what the event announced, including the pending commits. Packaged builds run no watcher.
 
-After 60 seconds of observed frontend build-watch downtime, version status includes
-`frontend_build_watch_stopped: { since_ms, cause }`. `since_ms` marks the first
-stopped observation in epoch milliseconds. `cause` is the recorded exit cause or
-`null`. The field is omitted when the watch is running or its state is unknown,
-and for packaged or pinned engines. `FrontendBuildWatchStateChanged` tells
-connected clients to re-read the endpoint when the report changes.
+On a source install, version status includes `frontend_build_watch` while the
+shared build-watch needs attention. It is omitted while the watch runs, and for
+packaged engines. Its `state` is one of:
+
+| `state` | Fields | Meaning |
+|---|---|---|
+| `stopped` | `notice_id`, `since_ms`, `cause`, `acknowledged` | 60 s of observed downtime. `since_ms` marks the first stopped observation. `cause` is the recorded exit cause or `null`. Omitted for pinned engines. |
+| `restarting` | `restart_id`, `deadline_ms` | A *Restart build-watch* runs. Every engine on the checkout reports it. |
+| `first_build_failed` | `notice_id`, `restart_id`, `acknowledged` | The restarted watcher runs, but its first build failed. The last good `dist/` is still served. |
+| `restart_failed` | `notice_id`, `restart_id`, `reason`, `acknowledged` | The restart did not bring a watcher up. `reason` is `watcher_exited`, `held_outside`, `timed_out` or `lock_still_held`. |
+
+`acknowledged` is true once someone pressed OK on that `notice_id`.
+`FrontendBuildWatchStateChanged` tells connected clients to re-read the
+endpoint when the state changes.
+
+- `POST /api/v1/engine/build-watch/restart` starts a restart, or joins the one
+  in progress. It answers `202` with `{ restart_id, deadline_ms }`, or `404`
+  when the engine serves no build-watch checkout.
+- `POST /api/v1/engine/build-watch/ack` with `{ notice_id }` records OK on a
+  notice, on every device. It answers `204` once the OK is saved, or `400` for
+  an id that is not a `stop:` or `restart:` notice id. A `500` means the OK
+  was not saved, so the notice stays.
+- `GET /api/v1/engine/build-watch/log` returns the last 64 KB of the
+  build-watch log.
 
 ### Status values
 

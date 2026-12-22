@@ -14,6 +14,7 @@ mod claude_gateway;
 pub mod coding_agent;
 mod coding_agent_updates;
 mod command_checkpoint;
+mod command_judge;
 mod command_permission;
 pub(crate) mod credential_reveal;
 mod data_api;
@@ -22,7 +23,7 @@ pub(crate) mod diff;
 mod disk_usage;
 pub mod engine_socket;
 mod github_copilot;
-pub use gateway_signals::{announce_renamed_devices, announce_users_if_changed};
+pub use gateway_signals::announce_users_if_changed;
 pub(crate) use lucidos_engine::api_shared::error;
 mod file_response;
 mod fonts;
@@ -310,17 +311,9 @@ pub struct CancelResponse {
     pub canceled: bool,
 }
 
-#[derive(Serialize)]
-pub struct NotificationsResponse {
-    pub notifications: Vec<Notification>,
-    pub unread_count: i64,
-    pub has_more: bool,
-}
-
-#[derive(Serialize)]
-pub struct MarkReadResponse {
-    pub success: bool,
-}
+pub use lucidos_wire::rest::notifications::{
+    MarkReadResponse, NotificationsResponse, VapidKeyResponse,
+};
 
 #[derive(Serialize)]
 pub struct UploadResponse {
@@ -439,6 +432,8 @@ pub struct RouteInfo {
 /// carry a field the stored ones do not. A flatten would emit the key twice.
 #[derive(Serialize)]
 pub struct ModelInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore: Option<ModelRestore>,
     pub id: String,
     pub label: String,
     pub routes: Vec<RouteInfo>,
@@ -450,6 +445,13 @@ pub struct ModelInfo {
     pub source: String,
     pub on_chat_ladder: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Serialize)]
+pub struct ModelRestore {
+    pub revision: String,
+    pub defaults: crate::core::model_types::ModelDefaults,
+    pub metered: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -484,6 +486,7 @@ pub struct CreateModelRequest {
 
 #[derive(Deserialize)]
 pub struct UpdateModelRequest {
+    pub restore_revision: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -563,11 +566,6 @@ pub struct SetPreferenceRequest {
 struct PreferencesQuery {
     #[serde(default)]
     device_id: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct VapidKeyResponse {
-    pub public_key: String,
 }
 
 #[derive(Deserialize)]
@@ -825,6 +823,7 @@ fn api_routes_with_extra(state: &AppState, extra_api_routes: Router<AppState>) -
         .merge(test_thread_routes)
         .merge(driver_routes(state))
         .merge(claude_gateway::router())
+        .merge(command_judge::router())
         .merge(chatgpt_plan::router())
         .merge(github_copilot::router())
         .merge(intelligence_ladder::router())

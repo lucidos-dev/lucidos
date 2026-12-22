@@ -21,7 +21,60 @@ fn prepare_call(
     family: PiWireFamily,
     body: Bytes,
 ) -> Result<super::dispatch::PreparedCall, Refusal> {
-    prepare_pinned_call(registry, configured, family, body, None)
+    prepare_pinned_call(registry, configured, family, body, None, None)
+}
+
+#[test]
+fn workspace_override_cannot_redirect_a_pinned_pi_call() {
+    let registry = migrated_test_registry();
+    let id = "gpt-6.3-astra";
+    registry
+        .write()
+        .unwrap()
+        .get_mut(id)
+        .unwrap()
+        .routes
+        .iter_mut()
+        .find(|r| r.provider == ProviderKind::OpenAi)
+        .unwrap()
+        .wire_id = "gpt-6.2-sol".into();
+    let call = prepare_pinned_call(
+        &registry,
+        &[ProviderKind::OpenAi],
+        PiWireFamily::OpenAiResponses,
+        Bytes::from(json!({"model":id}).to_string()),
+        Some(id),
+        Some(ProviderKind::OpenAi),
+    );
+    assert_eq!(status_of(call), StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn approved_route_survives_a_new_chat_preference() {
+    let id = "gemini-4-neon";
+    let registry = registry_with(vec![(
+        id,
+        vec![
+            (ProviderKind::Vertex, id),
+            (ProviderKind::GitHubCopilot, id),
+        ],
+    )]);
+    registry.write().unwrap().get_mut(id).unwrap().preferred = Some(ProviderKind::GitHubCopilot);
+    let mut vertex = target(&registry, PROJECT, "global");
+    vertex.pinned_model = Some(id);
+    vertex.approved = Some(ProviderKind::Vertex);
+    assert!(upstream_url(&vertex, &format!("{id}:generateContent"), None).is_ok());
+    registry.write().unwrap().get_mut(id).unwrap().preferred = Some(ProviderKind::Vertex);
+    let call = prepare_pinned_call(
+        &registry,
+        &[ProviderKind::Vertex, ProviderKind::GitHubCopilot],
+        PiWireFamily::for_provider_model(ProviderKind::GitHubCopilot, id),
+        Bytes::from(json!({"model":id}).to_string()),
+        Some(id),
+        Some(ProviderKind::GitHubCopilot),
+    )
+    .unwrap();
+    assert_eq!(call.route.provider, ProviderKind::GitHubCopilot);
 }
 
 #[test]
@@ -36,6 +89,7 @@ fn retired_model_requires_the_matching_session_pin() {
             PiWireFamily::OpenAiResponses,
             body.clone(),
             pin,
+            None,
         )
     };
     assert_eq!(status_of(call(None)), StatusCode::FORBIDDEN);
@@ -51,6 +105,7 @@ fn target<'a>(
     location: &'a str,
 ) -> VertexTarget<'a> {
     VertexTarget {
+        approved: None,
         registry,
         project,
         location,

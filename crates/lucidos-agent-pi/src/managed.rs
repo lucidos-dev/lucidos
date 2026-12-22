@@ -70,18 +70,19 @@ pub async fn provider_available(routes: &ModelRoutes) -> bool {
         return false;
     }
     use crate::llm::coding_agent_models::current_builtin;
-    use crate::models::pi_route;
+    use crate::models::matches_model;
     let candidates: Vec<_> = match routes.registry.read() {
         Ok(registry) => registry
             .iter()
-            .filter(|(_, row)| {
-                current_builtin(row) && row.routes.iter().any(|r| pi_route(r.provider))
-            })
-            .flat_map(|(model, row)| {
-                row.routes
-                    .iter()
-                    .filter(|r| routes.configured.contains(&r.provider))
-                    .map(|r| (r.provider, model.clone(), r.wire_id.clone()))
+            .filter(|(_, row)| current_builtin(row))
+            .filter_map(|(model, row)| {
+                let route =
+                    crate::llm::model_registry::resolve_registered_route(row, None, |provider| {
+                        routes.configured.contains(&provider)
+                    })
+                    .ok()?;
+                matches_model(row, model, route.provider, &route.wire_id)
+                    .then(|| (route.provider, model.clone(), route.wire_id))
             })
             .collect(),
         Err(_) => return false,

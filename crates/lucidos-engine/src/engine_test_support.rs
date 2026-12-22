@@ -200,7 +200,7 @@ pub fn test_coding_agent_drivers(models: TestModelSource) -> Vec<Arc<dyn CodingA
         value: PrefValue::AgentModel {
             allowed_hint: "a model id Claude Code offers",
         },
-        default: PrefDefault::Value("claude-opus-5-5"),
+        default: PrefDefault::Value("claude-opus-5-6"),
         description: "test",
         side_effect: PrefSideEffect::None,
     };

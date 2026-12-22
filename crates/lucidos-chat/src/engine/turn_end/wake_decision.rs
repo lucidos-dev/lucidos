@@ -49,12 +49,22 @@ pub(crate) struct OwedReport {
 impl OwedReport {
     pub(crate) async fn of_thread(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<Self> {
         let sql = format!(
-            "SELECT c.parent_thread_id, c.parent_wake_requested, c.wake_mode, \
-                    c.live_event_wait_count > 0, {} \
+            "SELECT c.parent_thread_id, \
+                    CASE WHEN c.coding_agent_integrated AND c.wake_mode IS NOT NULL THEN NULL \
+                         ELSE c.parent_wake_requested END, \
+                    CASE WHEN d.decision THEN '{wake}' ELSE c.wake_mode END, \
+                    (c.live_event_wait_count > 0 OR ({awaits} AND NOT d.decision)), {batch} \
                FROM thread_summaries c \
+              CROSS JOIN LATERAL (SELECT {decision} AS decision) d \
               WHERE c.thread_id = $1 AND c.parent_thread_id IS NOT NULL \
                 AND c.parent_callback_pending",
-            crate::engine::event_bus::batch_still_working_sql("c", "$2", "$3")
+            wake = WakeMode::Wake.as_str(),
+            awaits = crate::engine::event_bus::integrated_awaits_child_report_sql("c"),
+            batch = crate::engine::event_bus::batch_still_working_sql("c", "$2", "$3"),
+            decision = crate::engine::event_bus::parent_callback::explicit_decision_report_sql(
+                "c",
+                "9223372036854775807"
+            ),
         );
         sqlx::query_as::<_, (Uuid, Option<bool>, Option<String>, bool, bool)>(&sql)
             .bind(thread_id)

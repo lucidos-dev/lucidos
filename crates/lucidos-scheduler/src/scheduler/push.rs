@@ -6,6 +6,9 @@ use super::push_test_log;
 use crate::core::secret_store::{Secret, VapidPrivateKey};
 use crate::core::store::thread_audience::Audience;
 use crate::SharedHost;
+use lucidos_core::gateway_devices::{self, DeviceDirectory};
+use std::future::Future;
+use std::sync::Arc;
 
 pub use lucidos_core::ports::notifications::{
     emit_native_push_dismiss_requested, record_push_receipt, PushSubscription,
@@ -404,8 +407,12 @@ async fn fan_out_os_surface(
                     return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(None);
                 }
                 let target = sub.endpoint.clone();
-                let delivered =
-                    fan_out_payload(pool, vec![(sub, payload)], "notification", Some(nid)).await;
+                let Some(delivered) =
+                    fan_out_payload(engine, vec![(sub, payload)], "notification", Some(nid))
+                        .await?
+                else {
+                    return Ok(None);
+                };
                 let remains: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM push_subscriptions WHERE endpoint = $1)",
                 )
@@ -431,7 +438,7 @@ async fn fan_out_os_surface(
             }
         }
     } else {
-        fan_out_payload(pool, deliveries, "notification", notification_id).await;
+        let _ = fan_out_payload(engine, deliveries, "notification", notification_id).await;
     }
 
     if let Some(nid) = notification_id {
@@ -713,7 +720,11 @@ async fn send_wake_push_to_device(
             )
         },
     );
-    Ok(fan_out_payload(pool, deliveries, "wake", Some(notification_id)).await)
+    Ok(
+        fan_out_payload(engine, deliveries, "wake", Some(notification_id))
+            .await?
+            .unwrap_or_default(),
+    )
 }
 
 const DEFAULT_NOTIFICATION_TAG: &str = "lucidos-notification";
@@ -1354,21 +1365,75 @@ fn build_push_payload(
     payload
 }
 
+type PushDeliveries = Vec<(PushSubscription, String)>;
+
 async fn fan_out_payload(
-    pool: &PgPool,
-    deliveries: Vec<(PushSubscription, String)>,
+    engine: &SharedHost,
+    deliveries: PushDeliveries,
     kind: &str,
     notification_id: Option<uuid::Uuid>,
-) -> usize {
-    #[cfg(feature = "e2e-test-hooks")]
-    {
-        fan_out_to_push_log(pool, deliveries, kind, notification_id).await
+) -> Result<Option<usize>, String> {
+    let pool = engine.pool();
+    deliver_with_directory(
+        deliveries,
+        kind,
+        async {
+            if !gateway_devices::configured() {
+                return Ok(None);
+            }
+            gateway_devices::refresh(pool, engine.event_bus())
+                .await
+                .map(Some)
+        },
+        |deliveries| async move {
+            #[cfg(feature = "e2e-test-hooks")]
+            {
+                fan_out_to_push_log(pool, deliveries, kind, notification_id).await
+            }
+            #[cfg(not(feature = "e2e-test-hooks"))]
+            {
+                let _ = notification_id;
+                fan_out_to_web_push(pool, deliveries, kind).await
+            }
+        },
+    )
+    .await
+}
+
+/// The notification and the delayed wake each pass this gate immediately
+/// before dispatch. The wake cannot borrow the notification's snapshot, and
+/// a failed revalidation cannot borrow a previous successful answer.
+async fn deliver_with_directory<Fut: Future<Output = usize>>(
+    mut deliveries: PushDeliveries,
+    kind: &str,
+    revalidate: impl Future<Output = Result<Option<Arc<DeviceDirectory>>, String>>,
+    send: impl FnOnce(PushDeliveries) -> Fut,
+) -> Result<Option<usize>, String> {
+    if deliveries.is_empty() {
+        return Ok(None);
     }
-    #[cfg(not(feature = "e2e-test-hooks"))]
-    {
-        let _ = notification_id;
-        fan_out_to_web_push(pool, deliveries, kind).await
+    match revalidate.await {
+        Ok(None) => {} // No configured gateway; keep direct-engine push.
+        Ok(Some(directory)) if directory.confirmed_legacy() => {}
+        Ok(Some(directory)) if directory.authoritative() => {
+            deliveries.retain(|(sub, _)| {
+                sub.device_id
+                    .as_deref()
+                    .is_some_and(|id| !directory.revoked(id))
+            });
+        }
+        result => {
+            let error = result
+                .err()
+                .unwrap_or_else(|| "the gateway has not supplied a device directory".into());
+            log_legacy!("[Push] Skipping {kind} push: {error}");
+            return Err(error);
+        }
     }
+    if deliveries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(send(deliveries).await))
 }
 
 #[cfg_attr(feature = "e2e-test-hooks", allow(dead_code))]

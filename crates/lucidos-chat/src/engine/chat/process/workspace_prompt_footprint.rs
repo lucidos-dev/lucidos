@@ -70,11 +70,11 @@ pub(crate) fn build_file_list_section(files: &[String]) -> String {
     section
 }
 
-pub(crate) fn apps_section(
-    app_manager: &AppManager,
+pub(crate) async fn apps_section(
+    app_manager: &std::sync::Arc<AppManager>,
     automatic_widgets: bool,
 ) -> Result<String, std::io::Error> {
-    let (apps, reusable) = app_manager.apps_and_reusable_widgets()?;
+    let (apps, reusable) = app_manager.apps_and_reusable_widgets_async().await?;
     Ok(format!(
         "{}{}",
         build_apps_section(&apps),
@@ -772,9 +772,9 @@ mod tests {
     async fn the_apps_section_names_no_widget() {
         let bus = crate::test_support::offline_event_bus();
         let tmp = tempfile::tempdir().unwrap();
-        let manager = AppManager::new(tmp.path()).unwrap();
+        let manager = std::sync::Arc::new(AppManager::new(tmp.path()).unwrap());
         crate::core::apps::tests::app_and_widget(&manager, &bus).await;
-        let section = apps_section(&manager, true).unwrap();
+        let section = apps_section(&manager, true).await.unwrap();
         assert!(section.contains("`habit-tracker`"), "got: {section}");
         assert!(!section.contains("fare-grid"), "a widget leaked: {section}");
 
@@ -782,7 +782,7 @@ mod tests {
             .set_widget_reusable(&bus, "fare-grid", true, None)
             .await
             .unwrap();
-        let section = apps_section(&manager, true).unwrap();
+        let section = apps_section(&manager, true).await.unwrap();
         let (apps, widgets) = section.split_once("## Widgets").unwrap();
         assert!(
             !apps.contains("fare-grid"),

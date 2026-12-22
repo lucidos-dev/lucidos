@@ -94,6 +94,24 @@ describe('captureAppUI', () => {
 });
 
 describe('refreshApps', () => {
+  it('publishes listed icons without starting image requests for unmounted views', async () => {
+    const { loadApps } = await import('./apps');
+    const imageStarted = vi.fn();
+    vi.stubGlobal('Image', class {
+      set src(value: string) { imageStarted(value); }
+    });
+    const withIcon = { ...notesApp, icon: 'brand.svg' };
+    mockListAppsApi.mockResolvedValueOnce([withIcon]);
+
+    try {
+      await loadApps();
+      expect(appsList.value).toEqual({ status: 'loaded', data: [withIcon] });
+      expect(imageStarted).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('waits out a read already in flight, then sends its own', async () => {
     const { loadApps, refreshApps } = await import('./apps');
     let releaseFirst!: (apps: App[]) => void;

@@ -5,7 +5,10 @@ import { cssRules, REPO_ROOT, selectorList } from './css-rule-helpers';
 
 const sheet = (file: string) => cssRules(readFileSync(`${REPO_ROOT}/crates/lucidos-app/src/styles/${file}`, 'utf8'));
 const rules = sheet('global/shared-components.css');
-const props = (selector: string, media = '') => rules.find(rule => rule.atRules === media && selectorList(rule.selector).includes(selector))?.props;
+const props = (selector: string, media = '') => {
+  const matches = rules.filter(rule => rule.atRules === media && selectorList(rule.selector).includes(selector));
+  return matches.length ? new Map(matches.flatMap(rule => [...rule.props])) : undefined;
+};
 
 describe('shared controls in the shell and app frames', () => {
   it.each([
@@ -131,6 +134,62 @@ describe('shared controls in the shell and app frames', () => {
     expect(button?.get('background-color')).toBe('var(--accent-action)');
     expect(button?.get('transition')).toContain('background-color ');
     expect(button?.has('background')).toBe(false);
+  });
+});
+
+describe('app-frame control defaults', () => {
+  const iframe = cssRules(readFileSync(`${REPO_ROOT}/crates/lucidos-api/src/api/sdk_iframe.css`, 'utf8'));
+  const buttonClasses = [
+    '.action-btn', '.icon-btn', '.segmented-btn', '.pill-bar-btn', '.toggle-switch',
+    '.accent-link', '.list-row-add-card', '.dropdown-trigger', '.dropdown-option',
+    '.control-item', '.disclosure-trigger', '.search-field-clear', '.surface-back', '.surface-close',
+  ];
+  const coarse = '@media (pointer: coarse)';
+  const tapTarget = 'var(--icon-tap-target)';
+
+  it('keeps the native button face neutral, including on buttons with app-authored classes', () => {
+    const native = iframe.find(rule => rule.selector === 'button' && !rule.atRules)?.props;
+    const neutral = props('.action-btn.action-btn-secondary');
+    for (const prop of ['background-color', 'border', 'padding', 'color']) {
+      expect(neutral?.has(prop)).toBe(true);
+      expect(native?.get(prop)).toBe(neutral?.get(prop));
+    }
+    expect(native?.get('border-radius')).toBe(props('.action-btn')?.get('border-radius'));
+  });
+
+  it('excludes every shared button face from the native fallback states and touch floor', () => {
+    const shared = [...rules, ...sheet('global/surface.css')].flatMap(rule => selectorList(rule.selector));
+    for (const cls of buttonClasses) expect(shared, cls).toContain(cls);
+    for (const [suffix, media, declaration, value] of [
+      [':focus-visible', '', 'box-shadow', 'var(--focus-ring)'],
+      [':disabled', '', 'opacity', '0.4'],
+      [':hover', '@media (hover: hover)', 'background-color', 'var(--bg-hover)'],
+      ['', coarse, 'min-height', tapTarget],
+    ]) {
+      const rule = iframe.find(r => r.selector.startsWith('button:where(:not(') && r.selector.endsWith(`))${suffix}`) && r.atRules === media);
+      expect(rule?.selector.match(/\.[\w-]+/g)?.sort()).toEqual([...buttonClasses].sort());
+      expect(rule?.props.get(declaration)).toBe(value);
+    }
+  });
+
+  it('keeps the search field focus ring and touch floors in the shared sheet', () => {
+    expect(props(':root')?.get('--search-field-pad-x')).toBe('0.75rem');
+    expect(props('.search-field')?.get('padding')).toBe('0 var(--search-field-pad-x)');
+    expect(props('.search-field:focus-within')?.get('box-shadow')).toBe('var(--focus-ring)');
+    expect(props('.disclosure-trigger')?.get('border')).toBe('none');
+    expect(props('.disclosure-trigger:focus-visible')?.get('box-shadow')).toBe('var(--focus-ring)');
+    const frameTokens = iframe.find(rule => rule.selector === ':root')?.props;
+    const hostTokens = new Map(sheet('global/base.css').filter(rule => rule.selector === ':root')
+      .flatMap(rule => [...rule.props]));
+    for (const [token, value] of Object.entries({
+      '--icon-tap-target': '2.25rem', '--disclosure-fade': '1.5rem',
+      '--z-dropdown': '100', '--z-popover': '2220', '--z-modal': '2300',
+    })) {
+      expect(frameTokens?.get(token), token).toBe(value);
+      const hostValue = hostTokens.get(token);
+      const alias = /^var\((--[\w-]+)\)$/.exec(hostValue ?? '');
+      expect(alias ? hostTokens.get(alias[1]) : hostValue, token).toBe(value);
+    }
   });
 });
 

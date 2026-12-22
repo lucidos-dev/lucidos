@@ -688,7 +688,7 @@ impl TriggerRegistryWriter<'_> {
             .await
     }
 
-    async fn append_program_grants(
+    pub async fn append_program_grants(
         &self,
         trigger_id: &str,
         definition_digest: &str,
@@ -722,6 +722,39 @@ impl TriggerRegistryWriter<'_> {
             grants
         };
         let payload = serde_json::json!({ "trigger_id": trigger_id, "program_grants": grants });
+        self.emit_then_apply(TriggerWrite::Updated, trigger_id, payload, actor)
+            .await?;
+        Ok(true)
+    }
+
+    /// INVARIANT: Write the owner's pick as this trigger's model, and nothing else. A
+    /// trigger whose definition changed since its card was raised is left alone.
+    pub async fn switch_model(
+        &self,
+        trigger_id: &str,
+        definition_digest: &str,
+        pick: &crate::engine::thread_events::permission::batch::TriggerModelPick,
+        actor: Option<MessageOrigin>,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        if !matches!(actor, Some(MessageOrigin::Device { .. })) {
+            return Ok(false);
+        }
+        let _guard = self.write_lock.lock().await;
+        {
+            let configs = self.trigger_configs.read().unwrap();
+            let Some(config) = configs.get(trigger_id) else {
+                return Ok(false);
+            };
+            if config.definition_digest() != definition_digest {
+                return Ok(false);
+            }
+        }
+        let payload = serde_json::json!({
+            "trigger_id": trigger_id,
+            "model": pick.model,
+            "provider": pick.provider.as_str(),
+            "reasoning_effort": pick.reasoning_effort,
+        });
         self.emit_then_apply(TriggerWrite::Updated, trigger_id, payload, actor)
             .await?;
         Ok(true)

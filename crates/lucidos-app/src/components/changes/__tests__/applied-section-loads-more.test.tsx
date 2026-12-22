@@ -13,6 +13,7 @@ vi.mock('../../../store/actions/repositories', () => ({
 }));
 
 import { ChangesView } from '../ChangesView';
+import { refreshChangesState } from '../../../store/actions/chat-changes';
 import {
   changes,
   appliedChanges,
@@ -22,6 +23,7 @@ import {
   toggleChangesSectionCollapsed,
 } from '../../../store/store';
 import type { Change } from '../../../api/client';
+import * as changesApi from '../../../api/client';
 
 function applied(id: string): Change {
   return {
@@ -79,10 +81,34 @@ afterEach(() => {
   render(null, host);
   host.remove();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   changesHasMore.value = false;
 });
 
 describe('Recently applied loads older changes', () => {
+  it('observes the sentinel when the first history read lands with has more already true', async () => {
+    appliedChanges.value = { status: 'not-loaded' };
+    collapsedChangesSectionIds.value = new Set();
+    let land!: (value: Awaited<ReturnType<typeof changesApi.fetchChanges>>) => void;
+    const fetchHistory = vi.spyOn(changesApi, 'fetchChanges').mockReturnValue(new Promise(resolve => { land = resolve; }));
+    await act(() => { render(<ChangesView />, host); });
+    expect(fetchHistory).toHaveBeenCalledOnce();
+    expect(observed).toEqual([]);
+
+    await act(async () => {
+      const loaded = refreshChangesState();
+      land({
+        pending: [], applied: [applied('a')], total_pending: 0, restart_required: false,
+        restart_groups: [], client_update_available: false, has_more_applied: true,
+        apply_all_in_progress: false,
+      });
+      await loaded;
+    });
+    const sentinel = host.querySelector('.dropdown-panel-loading-more');
+    expect(sentinel).not.toBeNull();
+    expect(observed).toContainEqual({ target: sentinel, root: host });
+  });
+
   it('observes the sentinel a collapsed section mounts when it opens', async () => {
     await act(() => { render(<ChangesView />, host); });
     expect(host.querySelector('.dropdown-panel-loading-more')).toBeNull();

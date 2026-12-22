@@ -687,6 +687,7 @@ async fn settle_changing_events_reach_the_landing_lane_feed() {
         &bus,
         lane,
         ThreadEvent::ChildReportFiled {
+            never_started: false,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: Some("Child".into()),
             status: ChildCompletionStatus::Success,

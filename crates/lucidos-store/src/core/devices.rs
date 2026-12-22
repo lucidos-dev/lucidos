@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use super::{DevicePresenceStore, PinnedAppStore};
 use crate::engine::event_bus::{BusEvent, EventEmitter, SystemEvent};
 use crate::engine::thread_events::MessageOrigin;
-use crate::gateway_devices::{self, DeviceIdentities};
+use crate::gateway_devices::{self, Access, Approval, DeviceAccess, DeviceDirectory, Tombstone};
 
 /// INVARIANT: `name` and `pairing_label` come from the gateway, never from the
 /// `devices` table (ADR 0825).
@@ -30,7 +30,7 @@ struct DeviceRow {
 }
 
 impl DeviceRow {
-    fn named(self, identities: &DeviceIdentities) -> Device {
+    fn named(self, identities: &DeviceDirectory) -> Device {
         Device {
             name: identities.name_of(&self.id).map(str::to_string),
             pairing_label: identities.label_of(&self.id).map(str::to_string),
@@ -59,6 +59,112 @@ pub struct DeviceListing {
     #[serde(flatten)]
     pub device: Device,
     pub replaced_ids: Vec<String>,
+    pub description: String,
+    pub opened_in_workspace: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
+    pub standing: DeviceStanding,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoke_via: Option<RevokeVia>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeviceStanding {
+    Current,
+    Active,
+    Stale,
+    Old,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RevokeVia {
+    #[serde(flatten)]
+    route: RevokeRoute,
+    device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "route", rename_all = "kebab-case")]
+enum RevokeRoute {
+    ThisGateway,
+    CallerHome,
+    Remote { home_gateway_id: String },
+}
+
+impl RevokeVia {
+    fn of(entry: &DeviceAccess, caller: &str, directory: &DeviceDirectory) -> Option<Self> {
+        let (route, device_id) = match entry.access.as_ref()? {
+            Access::PairedHere { .. } => (RevokeRoute::ThisGateway, &entry.id),
+            Access::Relayed {
+                pairing_id,
+                native_id,
+                ..
+            } => {
+                let caller_home = matches!(directory.of(caller).and_then(|d| d.access.as_ref()),
+                    Some(Access::Relayed { pairing_id: caller_pairing, .. }) if caller_pairing == pairing_id);
+                let route = if caller_home {
+                    RevokeRoute::CallerHome
+                } else {
+                    RevokeRoute::Remote {
+                        home_gateway_id: entry.home_gateway_id.clone()?,
+                    }
+                };
+                (route, native_id)
+            }
+        };
+        Some(Self {
+            route,
+            device_id: device_id.clone(),
+        })
+    }
+}
+
+const WORKSPACE_DEVICE_SELECT: &str =
+    "SELECT d.id, d.user_agent, d.push_enabled, d.last_seen_at, d.created_at,
+    GREATEST(d.last_seen_at, p.visible_at) AS last_activity,
+    EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.device_id = d.id) AS has_subscription
+    FROM devices d LEFT JOIN device_presence p ON p.device_id = d.id";
+const OLD_RECORD_AGE: chrono::TimeDelta = chrono::TimeDelta::days(30);
+
+#[derive(sqlx::FromRow)]
+struct WorkspaceDevice {
+    #[sqlx(flatten)]
+    row: DeviceRow,
+    last_activity: DateTime<Utc>,
+    has_subscription: bool,
+}
+
+fn standing(
+    id: &str,
+    row: Option<&WorkspaceDevice>,
+    access: Option<&Access>,
+    directory: &DeviceDirectory,
+    caller: Option<&str>,
+    now: DateTime<Utc>,
+) -> DeviceStanding {
+    if caller == Some(id) {
+        DeviceStanding::Current
+    } else if directory.revoked(id) {
+        DeviceStanding::Old
+    } else if let Some(access) = access {
+        if access.stale() {
+            DeviceStanding::Stale
+        } else {
+            DeviceStanding::Active
+        }
+    } else if directory.authoritative()
+        && row.is_some_and(|d| {
+            d.last_activity < now - OLD_RECORD_AGE && !d.row.push_enabled && !d.has_subscription
+        })
+    {
+        DeviceStanding::Old
+    } else {
+        DeviceStanding::Unknown
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,7 +196,7 @@ struct SeenDeviceRow {
 }
 
 impl SeenDevice {
-    fn of(row: SeenDeviceRow, identities: &DeviceIdentities) -> Self {
+    fn of(row: SeenDeviceRow, identities: &DeviceDirectory) -> Self {
         Self {
             label: friendly_device_name(
                 identities.name_of(&row.id),
@@ -264,19 +370,20 @@ impl DeviceStore {
         }
     }
 
-    pub async fn list(
+    #[cfg(test)]
+    async fn list(pool: &PgPool) -> Result<Vec<DeviceListing>, sqlx::Error> {
+        Self::list_joined(pool, &gateway_devices::current(), None).await
+    }
+
+    pub async fn list_joined(
         pool: &PgPool,
-    ) -> Result<Vec<DeviceListing>, Box<dyn std::error::Error + Send + Sync>> {
-        let identities = gateway_devices::current();
-        let devices: Vec<Device> = sqlx::query_as::<_, DeviceRow>(
-            "SELECT id, user_agent, push_enabled, last_seen_at, created_at
-             FROM devices ORDER BY last_seen_at DESC",
-        )
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(|row| row.named(&identities))
-        .collect();
+        directory: &DeviceDirectory,
+        caller: Option<&str>,
+    ) -> Result<Vec<DeviceListing>, sqlx::Error> {
+        let now = Utc::now();
+        let workspace: Vec<WorkspaceDevice> = sqlx::query_as(WORKSPACE_DEVICE_SELECT)
+            .fetch_all(pool)
+            .await?;
         let resolved: Vec<(String, String)> = sqlx::query_as(
             "WITH RECURSIVE chain (old_id, id, depth) AS (
                  SELECT a.old_id, a.device_id, 1 FROM device_aliases a
@@ -294,18 +401,61 @@ impl DeviceStore {
         .bind(MAX_ALIAS_HOPS)
         .fetch_all(pool)
         .await?;
-        let mut replaced: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
+        let mut replaced = std::collections::HashMap::<String, Vec<String>>::new();
         for (old_id, id) in resolved {
             replaced.entry(id).or_default().push(old_id);
         }
-        Ok(devices
+        let mut rows: std::collections::BTreeMap<_, _> = workspace
             .into_iter()
-            .map(|device| DeviceListing {
+            .map(|row| (row.row.id.clone(), Some(row)))
+            .collect();
+        for entry in directory
+            .devices()
+            .filter(|d| d.access.is_some() && !directory.revoked(&d.id))
+        {
+            rows.entry(entry.id.clone()).or_default();
+        }
+        let mut listings = Vec::with_capacity(rows.len());
+        for (id, row) in rows {
+            let entry = directory.of(&id).filter(|_| !directory.revoked(&id));
+            let access = entry.and_then(|e| e.access.as_ref());
+            let standing = standing(&id, row.as_ref(), access, directory, caller, now);
+            let opened_in_workspace = row.is_some();
+            let device = if let Some(mut row) = row {
+                row.row.last_seen_at = row.last_activity;
+                row.row.named(directory)
+            } else if let Some(access) = access {
+                let (paired_at, last_seen_at) = access.timestamps();
+                DeviceRow {
+                    id,
+                    user_agent: None,
+                    push_enabled: false,
+                    last_seen_at,
+                    created_at: paired_at.unwrap_or(last_seen_at),
+                }
+                .named(directory)
+            } else {
+                continue;
+            };
+            let description = device
+                .user_agent
+                .as_deref()
+                .map(parse_user_agent)
+                .or_else(|| device.pairing_label.clone())
+                .unwrap_or_else(|| "Unknown device".into());
+            listings.push(DeviceListing {
                 replaced_ids: replaced.remove(&device.id).unwrap_or_default(),
+                description,
+                opened_in_workspace,
+                access: access.cloned(),
+                approval: entry.and_then(|e| e.approval),
+                standing,
+                revoke_via: caller.and_then(|id| RevokeVia::of(entry?, id, directory)),
                 device,
-            })
-            .collect())
+            });
+        }
+        listings.sort_by_key(|d| std::cmp::Reverse(d.device.last_seen_at));
+        Ok(listings)
     }
 
     pub async fn recently_seen(
@@ -446,16 +596,27 @@ impl DeviceStore {
         Ok((device, inserted))
     }
 
-    /// INVARIANT: Rename a device this workspace knows, on the gateway, so the
-    /// name shows in every workspace (ADR 0825). `false` when no such device.
+    /// Rename a workspace record or a device paired here. A relayed caller
+    /// must use the serving gateway's manage hop to rename a pairing there.
     pub async fn rename(
         pool: &PgPool,
         event_bus: &(impl EventEmitter + ?Sized),
         id: &str,
         name: Option<&str>,
         actor: Option<MessageOrigin>,
+        caller: Option<&str>,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let renamed = Self::is_registered(pool, id).await?;
+        let directory = gateway_devices::refresh(pool, event_bus).await?;
+        let paired_here = |id| {
+            directory
+                .of(id)
+                .is_some_and(|d| matches!(d.access, Some(Access::PairedHere { .. })))
+        };
+        let renamed = if paired_here(id) {
+            caller.is_some_and(paired_here)
+        } else {
+            Self::is_registered(pool, id).await?
+        };
         if renamed {
             gateway_devices::rename(id, name).await?;
             event_bus
@@ -503,17 +664,126 @@ impl DeviceStore {
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let removed = Self::delete_row(pool, id).await?;
         if removed {
+            Self::announce_deleted(event_bus, id, actor).await;
+        }
+        Ok(removed)
+    }
+
+    /// Reconcile explicit gateway evidence with subscription state. There is
+    /// one event per changed device, even if it held several subscriptions.
+    pub(crate) async fn purge_revoked_push(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+        directory: &DeviceDirectory,
+    ) -> Result<(), sqlx::Error> {
+        let mut ids = Vec::new();
+        let mut prefixes = Vec::new();
+        for tombstone in directory.tombstones() {
+            match tombstone {
+                Tombstone::PairedHere { id } | Tombstone::Relayed { id } => ids.push(id.as_str()),
+                Tombstone::PairingForgotten { pairing_id } => {
+                    prefixes.push(format!("{pairing_id}:"))
+                }
+            }
+        }
+        if ids.is_empty() && prefixes.is_empty() {
+            return Ok(());
+        }
+        let mut tx = pool.begin().await?;
+        let revoked: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM devices d
+             WHERE (id = ANY($1) OR EXISTS (SELECT 1 FROM unnest($2::text[]) prefix WHERE starts_with(d.id, prefix)))
+               AND (push_enabled OR EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.device_id = d.id))
+             ORDER BY id FOR UPDATE",
+        ).bind(&ids).bind(&prefixes).fetch_all(&mut *tx).await?;
+        if !revoked.is_empty() {
+            sqlx::query(
+                "UPDATE devices SET push_enabled = false WHERE id = ANY($1) AND push_enabled",
+            )
+            .bind(&revoked)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM push_subscriptions WHERE device_id = ANY($1)")
+                .bind(&revoked)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        for device_id in revoked {
             event_bus
                 .emit_or_log(
-                    BusEvent::System(SystemEvent::DeviceDeleted {
-                        device_id: id.to_string(),
-                        actor,
+                    BusEvent::System(SystemEvent::DevicePushChanged {
+                        device_id,
+                        push_enabled: false,
+                        actor: None,
                     }),
-                    "[Devices] DeviceDeleted",
+                    "[Devices] DevicePushChanged",
                 )
                 .await;
         }
+        Ok(())
+    }
+
+    /// Re-check the listing predicate while locking the records. A tombstone
+    /// proves the pairing is gone, not that the workspace record has not been
+    /// used since the user saw it. Compare activity against the list's time;
+    /// an ids-only request can only forget records already unseen for 30 days.
+    pub async fn forget_old_records(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+        directory: &DeviceDirectory,
+        caller: Option<&str>,
+        ids: &[String],
+        observed_at: Option<DateTime<Utc>>,
+        actor: Option<MessageOrigin>,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        if !directory.authoritative() {
+            return Err("the device directory is unknown".into());
+        }
+        let now = Utc::now();
+        let cutoff = observed_at.map_or(now - OLD_RECORD_AGE, |time| time.min(now));
+        let mut tx = pool.begin().await?;
+        // Lock first, then read the push and presence facts in a fresh statement.
+        let locked: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM devices WHERE id = ANY($1) AND id IS DISTINCT FROM $2 ORDER BY id FOR UPDATE",
+        ).bind(ids).bind(caller).fetch_all(&mut *tx).await?;
+        let rows: Vec<WorkspaceDevice> = sqlx::query_as(&format!(
+            "{WORKSPACE_DEVICE_SELECT} WHERE d.id = ANY($1) ORDER BY d.id"
+        ))
+        .bind(&locked)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut removed = Vec::new();
+        for row in rows {
+            let id = &row.row.id;
+            let access = directory.of(id).and_then(|d| d.access.as_ref());
+            if row.last_activity <= cutoff
+                && standing(id, Some(&row), access, directory, caller, now) == DeviceStanding::Old
+                && Self::delete_device_rows(&mut tx, id).await?
+            {
+                removed.push(row.row.id);
+            }
+        }
+        tx.commit().await?;
+        for id in &removed {
+            Self::announce_deleted(event_bus, id, actor.clone()).await;
+        }
         Ok(removed)
+    }
+
+    async fn announce_deleted(
+        bus: &(impl EventEmitter + ?Sized),
+        id: &str,
+        actor: Option<MessageOrigin>,
+    ) {
+        bus.emit_or_log(
+            BusEvent::System(SystemEvent::DeviceDeleted {
+                device_id: id.to_owned(),
+                actor,
+            }),
+            "[Devices] DeviceDeleted",
+        )
+        .await;
     }
 
     /// INVARIANT: Remove every *one-off device* and announce each removal. Returns the
@@ -535,10 +805,8 @@ impl DeviceStore {
         event_bus: &(impl EventEmitter + ?Sized),
         older_than_days: i32,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-        let Some(identities) = gateway_devices::known() else {
-            return Ok(Vec::new());
-        };
-        let identified = identities.identified_ids();
+        let directory = gateway_devices::refresh(pool, event_bus).await?;
+        let identified = directory.identified_ids();
         let mut tx = pool.begin().await?;
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT d.id FROM devices d
@@ -562,15 +830,7 @@ impl DeviceStore {
         tx.commit().await?;
 
         for id in &ids {
-            event_bus
-                .emit_or_log(
-                    BusEvent::System(SystemEvent::DeviceDeleted {
-                        device_id: id.clone(),
-                        actor: None,
-                    }),
-                    "[Devices] DeviceDeleted",
-                )
-                .await;
+            Self::announce_deleted(event_bus, id, None).await;
         }
         Ok(ids)
     }
@@ -644,7 +904,7 @@ impl DeviceStore {
             .await?;
         Self::record_alias(&mut tx, old_id, new_id).await?;
         tx.commit().await?;
-        Self::carry_names_over(pool).await;
+        Self::carry_names_over(pool, event_bus).await;
 
         event_bus
             .emit_or_log(
@@ -663,14 +923,15 @@ impl DeviceStore {
     /// answers to now, when that id has none of its own. The alias row owes the
     /// copy until it lands, so a gateway that is down only delays it: boot and
     /// every gateway signal try again. Never fatal, since the rows already moved.
-    pub async fn carry_names_over(pool: &PgPool) {
-        if let Err(e) = Self::try_carry_names_over(pool).await {
+    pub async fn carry_names_over(pool: &PgPool, event_bus: &(impl EventEmitter + ?Sized)) {
+        if let Err(e) = Self::try_carry_names_over(pool, event_bus).await {
             log_legacy!("[Devices] could not carry device names over yet: {e}");
         }
     }
 
     async fn try_carry_names_over(
         pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let owed: Vec<String> = sqlx::query_scalar(
             "SELECT old_id FROM device_aliases WHERE NOT name_carried ORDER BY created_at",
@@ -680,7 +941,9 @@ impl DeviceStore {
         if owed.is_empty() {
             return Ok(());
         }
-        gateway_devices::load().await?;
+        if gateway_devices::known().is_none() {
+            gateway_devices::refresh(pool, event_bus).await?;
+        }
         for old_id in owed {
             let identities = gateway_devices::current();
             if let (Some(name), Some(new_id)) = (
@@ -954,6 +1217,10 @@ fn parse_os(ua: &str) -> &'static str {
 }
 
 #[cfg(test)]
+#[path = "devices_directory_tests.rs"]
+mod directory_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::prefs;
@@ -1178,7 +1445,7 @@ mod tests {
             "a page-load last-seen refresh must not announce"
         );
 
-        DeviceStore::rename(&pool, &bus, "d1", Some("My MacBook"), None)
+        DeviceStore::rename(&pool, &bus, "d1", Some("My MacBook"), None, None)
             .await
             .unwrap();
         assert_eq!(emitted(&pool, "DeviceRenamed").await, 1);
@@ -1252,7 +1519,7 @@ mod tests {
         DeviceStore::set_push_enabled(pool, bus, id, true, None)
             .await
             .unwrap();
-        DeviceStore::rename(pool, bus, id, Some("My iPhone"), None)
+        DeviceStore::rename(pool, bus, id, Some("My iPhone"), None, None)
             .await
             .unwrap();
         PinnedAppStore::pin(pool, bus, "habit-tracker", "main", id, None)
@@ -1461,7 +1728,7 @@ mod tests {
         DeviceStore::register(&pool, &bus, "new", Some("UA"), None)
             .await
             .unwrap();
-        DeviceStore::rename(&pool, &bus, "new", Some("Desk Mac"), None)
+        DeviceStore::rename(&pool, &bus, "new", Some("Desk Mac"), None, None)
             .await
             .unwrap();
 
@@ -1489,7 +1756,7 @@ mod tests {
         DeviceStore::hand_over(&pool, &bus, "second", "third", None)
             .await
             .unwrap();
-        DeviceStore::rename(&pool, &bus, "third", Some("Phone"), None)
+        DeviceStore::rename(&pool, &bus, "third", Some("Phone"), None, None)
             .await
             .unwrap();
 
@@ -1573,7 +1840,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        DeviceStore::carry_names_over(&pool).await;
+        DeviceStore::carry_names_over(&pool, &bus).await;
 
         assert_eq!(DeviceStore::friendly_name(&pool, "new").await, "Desk Mac");
         assert!(!owed().await);
@@ -1783,7 +2050,7 @@ mod tests {
             .unwrap();
 
         seed_one_off(&pool, &bus, "named").await;
-        DeviceStore::rename(&pool, &bus, "named", Some("My MacBook"), None)
+        DeviceStore::rename(&pool, &bus, "named", Some("My MacBook"), None, None)
             .await
             .unwrap();
 

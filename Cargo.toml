@@ -63,8 +63,10 @@ members = [
     "crates/lucidos-pg-url",
     "crates/lucidos-pi-tools",
     "crates/lucidos-shell-env",
+    "crates/lucidos-stray-signal",
     "crates/lucidos-tailscale",
     "crates/lucidos-update-channel",
+    "crates/lucidos-wire",
     "crates/lucidos-wire-codegen",
 ]
 # Third-party source carried for a patch, never linted or formatted as ours.
@@ -85,6 +87,14 @@ codegen-units = 32
 
 [profile.dev.package."*"]
 debug = false
+
+# Compress large API responses without blocking a debug engine on unoptimised codecs.
+# compression-codecs uses Brotli 8. Tauri's build tools use a different major.
+[profile.dev.package."brotli:8"]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
 
 # GitHub e2e builds (ADR 0536).
 # Our crates build at opt-level 0 so a small change recompiles incrementally:

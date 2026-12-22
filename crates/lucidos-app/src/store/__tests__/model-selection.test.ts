@@ -350,8 +350,8 @@ describe('useModelSelection', () => {
 
 function dualRouted(configured: Record<string, boolean>, defaultProvider: string): ModelChoice {
   return {
-    value: 'claude-opus-5-6',
-    label: 'Opus 5.6',
+    value: 'claude-opus-5-5',
+    label: 'Opus 5.5',
     reasoningEfforts: ['low', 'high', 'xhigh'],
     providers: [
       { value: 'vertex', label: 'Vertex', configured: configured.vertex, reasoningEfforts: ['low', 'high', 'xhigh'] },
@@ -396,10 +396,10 @@ describe('the provider step', () => {
       providerFor: () => 'openrouter', onChange: (p) => patches.push(p),
     });
     expect(selection.effort).toBe('high');
-    expect(selection.label).toBe('Opus 5.6 · High · OpenRouter');
-    selection.pick('claude-opus-5-6|low', 'vertex');
-    expect(patches).toEqual([{ model: 'claude-opus-5-6', reasoningEffort: 'low', provider: 'vertex' }]);
-    expect(pairLabelOf(selection.rows, 'claude-opus-5-6|low', 'vertex')).toBe('Opus 5.6 · Low · Vertex');
+    expect(selection.label).toBe('Opus 5.5 · High · OpenRouter');
+    selection.pick('claude-opus-5-5|low', 'vertex');
+    expect(patches).toEqual([{ model: 'claude-opus-5-5', reasoningEffort: 'low', provider: 'vertex' }]);
+    expect(pairLabelOf(selection.rows, 'claude-opus-5-5|low', 'vertex')).toBe('Opus 5.5 · Low · Vertex');
   });
 
   it('names the backend even when there is no choice to make', () => {
@@ -409,18 +409,18 @@ describe('the provider step', () => {
       onChange: () => {},
     });
     expect(selection.rows[0].providers).toEqual([]);
-    expect(selection.label).toBe('Opus 5.6 · High · Vertex');
+    expect(selection.label).toBe('Opus 5.5 · High · Vertex');
     expect(selection.rows[0].description).toBe('Vertex');
     const described = modelRows([{ ...model, description: 'Fast' }], LUCIDOS);
     expect(described[0].description).toBe('Fast · Vertex');
   });
 
   it('names no backend on a surface that has none', () => {
-    expect(formatPair('Opus 5.6', 'High', null)).toBe('Opus 5.6 · High');
+    expect(formatPair('Opus 5.5', 'High', null)).toBe('Opus 5.5 · High');
   });
 
   it('names a selected model no row offers through labelFor', () => {
-    const offered = { value: 'opus', label: 'Opus 5.6', description: '', reasoningEfforts: ['high'] };
+    const offered = { value: 'opus', label: 'Opus 5.5', description: '', reasoningEfforts: ['high'] };
     const named = useModelSelection({
       models: [offered], vocabulary: LUCIDOS, model: 'claude-opus-5@default', effort: null,
       labelFor: (id) => (id === 'claude-opus-5@default' ? 'Opus 5' : id), onChange: () => {},

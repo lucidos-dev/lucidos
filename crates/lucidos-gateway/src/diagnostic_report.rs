@@ -30,14 +30,16 @@ use lucidos_gateway_diagnostics::{
 use lucidos_gateway_stamp::{
     diagnostic_send,
     owner_approval::{
-        body_sha256_hex, OwnerApprovalBinding, OwnerApprovalCardKind, HEADER_APPROVAL_KEY_ID,
-        HEADER_APPROVAL_NONCE, HEADER_APPROVAL_SIGNATURE, HEADER_APPROVAL_TIMESTAMP,
-        REASON_APPROVAL_ATTESTATION_REQUIRED, REASON_APPROVAL_SIGNATURE_INVALID,
+        body_sha256_hex, OwnerApprovalBinding, OwnerApprovalCardKind,
+        REASON_APPROVAL_ATTESTATION_REQUIRED,
     },
     HEADER_DEVICE_SESSION, HEADER_GATEWAY_STAMP,
 };
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{convert::Infallible, time::Duration};
+use tokio::sync::mpsc;
+
+pub(crate) const SEND_PROGRESS_MEDIA: &str = "application/x-ndjson";
 
 static OPERATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -345,17 +347,6 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn has_approval_headers(headers: &HeaderMap) -> bool {
-    [
-        HEADER_APPROVAL_KEY_ID,
-        HEADER_APPROVAL_NONCE,
-        HEADER_APPROVAL_TIMESTAMP,
-        HEADER_APPROVAL_SIGNATURE,
-    ]
-    .iter()
-    .any(|name| header_str(headers, name).is_some())
-}
-
 fn approval_attestation_required() -> ApiError {
     ApiError::forbidden("Approval attestation is required to export diagnostics")
         .with_reason(REASON_APPROVAL_ATTESTATION_REQUIRED)
@@ -370,26 +361,9 @@ pub(crate) fn verify_owner_export_approval(
     source: &str,
     body: &[u8],
 ) -> Result<(String, String), ApiError> {
-    if !has_approval_headers(headers) {
-        return Err(approval_attestation_required());
-    }
-    let (Some(key_id), Some(nonce), Some(ts_str), Some(signature_b64)) = (
-        header_str(headers, HEADER_APPROVAL_KEY_ID),
-        header_str(headers, HEADER_APPROVAL_NONCE),
-        header_str(headers, HEADER_APPROVAL_TIMESTAMP),
-        header_str(headers, HEADER_APPROVAL_SIGNATURE),
-    ) else {
-        return Err(
-            ApiError::forbidden("Incomplete owner-approval signature headers")
-                .with_reason(REASON_APPROVAL_SIGNATURE_INVALID)
-                .unchanged(),
-        );
-    };
-    let timestamp = ts_str.parse::<u64>().map_err(|_| {
-        ApiError::forbidden("Invalid owner-approval timestamp header")
-            .with_reason(REASON_APPROVAL_SIGNATURE_INVALID)
-            .unchanged()
-    })?;
+    let signed = crate::approval_keys::read_approval_headers(headers)
+        .map_err(ApiError::from)?
+        .ok_or_else(approval_attestation_required)?;
     let body_digest = body_sha256_hex(body);
     let binding = OwnerApprovalBinding {
         card_kind: action.card_kind(),
@@ -404,19 +378,15 @@ pub(crate) fn verify_owner_export_approval(
         .approval_keys()
         .verify_approval_signature(&crate::approval_keys::VerifyApprovalInput {
             device_id,
-            key_id,
-            nonce,
-            timestamp,
-            signature_b64,
+            key_id: signed.key_id,
+            nonce: signed.nonce,
+            timestamp: signed.timestamp,
+            signature_b64: signed.signature_b64,
             binding: &binding,
             now,
         })
-        .map(|_| (body_digest, nonce.to_string()))
-        .map_err(|err| {
-            ApiError::forbidden(err.message())
-                .with_reason(err.reason())
-                .unchanged()
-        })
+        .map(|_| (body_digest, signed.nonce.to_string()))
+        .map_err(ApiError::from)
 }
 
 pub(crate) fn verify_admin_hop_export_approval(
@@ -432,7 +402,10 @@ pub(crate) fn verify_admin_hop_export_approval(
         "/download" => DiagnosticExportAction::Download,
         _ => return Ok(None),
     };
-    if !has_approval_headers(headers) {
+    if matches!(
+        crate::approval_keys::read_approval_headers(headers),
+        Ok(None)
+    ) {
         return Err(approval_attestation_required());
     }
     let request = parse_report_request(body)?;
@@ -456,7 +429,10 @@ fn verify_export_caller_approval(
 ) -> Result<ReportRequest, ApiError> {
     match caller {
         DiagnosticCaller::Local(dev) => {
-            if !has_approval_headers(headers) {
+            if matches!(
+                crate::approval_keys::read_approval_headers(headers),
+                Ok(None)
+            ) {
                 return Err(approval_attestation_required());
             }
             let request = parse_report_request(body)?;
@@ -481,12 +457,68 @@ fn verify_export_caller_approval(
             state
                 .approval_keys()
                 .consume_relayed_nonce(&hop.device_id, &nonce, claim_issued_at, now)
-                .map_err(|err| {
-                    ApiError::forbidden(err.message())
-                        .with_reason(err.reason())
-                        .unchanged()
-                })?;
+                .map_err(ApiError::from)?;
             Ok(request)
+        }
+    }
+}
+
+pub(crate) fn accepts_send_progress(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|entry| {
+            let mut parts = entry.split(';').map(str::trim);
+            parts
+                .next()
+                .is_some_and(|media| media.eq_ignore_ascii_case(SEND_PROGRESS_MEDIA))
+                && parts.all(|part| {
+                    let Some((name, value)) = part.split_once('=') else {
+                        return true;
+                    };
+                    !name.trim().eq_ignore_ascii_case("q")
+                        || value
+                            .trim()
+                            .parse::<f32>()
+                            .is_ok_and(|q| q > 0.0 && q <= 1.0)
+                })
+        })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum SendStage {
+    Collecting,
+    Encrypting,
+    Uploading,
+    Recording,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum SendProgressEvent<'a> {
+    Stage {
+        stage: SendStage,
+    },
+    Done {
+        result: &'a SentResult,
+    },
+    Error {
+        status: u16,
+        error: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        changed: Option<bool>,
+    },
+}
+
+impl SendProgressEvent<'_> {
+    fn emit(self, progress: Option<&mpsc::UnboundedSender<Bytes>>) {
+        if let Some(progress) = progress {
+            let mut line = serde_json::to_vec(&self).expect("diagnostic progress is serializable");
+            line.push(b'\n');
+            let _ = progress.send(line.into());
         }
     }
 }
@@ -497,7 +529,7 @@ async fn send(
     hop_caller: Option<Extension<HopCaller>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<SentResult>, ApiError> {
+) -> Result<Response, ApiError> {
     let caller = owner_caller(&state, device, hop_caller, &headers)?;
     let request = verify_export_caller_approval(
         &state,
@@ -506,7 +538,13 @@ async fn send(
         DiagnosticExportAction::Send,
         &body,
     )?;
-    send_report(state, request, Consent::Device(caller.device_id())).await
+    send_report(
+        state,
+        request,
+        Consent::Device(caller.device_id()),
+        accepts_send_progress(&headers),
+    )
+    .await
 }
 
 enum Consent {
@@ -519,7 +557,7 @@ async fn send_agent(
     local: Option<Extension<AuthenticatedLocalProcess>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<SentResult>, ApiError> {
+) -> Result<Response, ApiError> {
     let refusal = || {
         ApiError::forbidden(
             "An owner-approved diagnostic send must enter through its source engine",
@@ -540,14 +578,15 @@ async fn send_agent(
     ) {
         return Err(refusal());
     }
-    send_report(state, request, Consent::Spent(permission.into())).await
+    send_report(state, request, Consent::Spent(permission.into()), false).await
 }
 
 async fn send_report(
     state: GatewayState,
     request: ReportRequest,
     consent: Consent,
-) -> Result<Json<SentResult>, ApiError> {
+    stream_progress: bool,
+) -> Result<Response, ApiError> {
     let report = Report::new(&state, request)?;
     let receiver = Receiver::resolve(&state, &report.destination)?;
     let permit = OPERATIONS.try_acquire().map_err(|_| busy())?;
@@ -561,13 +600,43 @@ async fn send_report(
             None
         }
     };
+    let (progress, frames) = stream_progress.then(mpsc::unbounded_channel).unzip();
     // INVARIANT: A disconnected caller cannot leave a delivered bundle without a receipt attempt.
-    tokio::spawn(async move {
-        let _permit = permit;
-        deliver(state, report, receiver, device_id).await.map(Json)
-    })
-    .await
-    .map_err(|_| ApiError::internal("The diagnostic send did not complete"))?
+    let delivery = tokio::spawn(async move {
+        let result = deliver(state, report, receiver, device_id, progress.as_ref()).await;
+        drop(permit);
+        let event = match &result {
+            Ok(result) => SendProgressEvent::Done { result },
+            Err(err) => SendProgressEvent::Error {
+                status: err.status().as_u16(),
+                error: err.message(),
+                changed: err.is_unchanged().then_some(false),
+            },
+        };
+        event.emit(progress.as_ref());
+        result
+    });
+    if let Some(frames) = frames {
+        let body = Body::from_stream(futures::stream::unfold(frames, |mut frames| async {
+            frames
+                .recv()
+                .await
+                .map(|line| (Ok::<_, Infallible>(line), frames))
+        }));
+        return Ok((
+            [
+                (header::CONTENT_TYPE, SEND_PROGRESS_MEDIA),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            body,
+        )
+            .into_response());
+    }
+    let result = delivery
+        .await
+        .map_err(|_| ApiError::internal("The diagnostic send did not complete"))??;
+    Ok(Json(result).into_response())
 }
 
 async fn deliver(
@@ -575,7 +644,10 @@ async fn deliver(
     mut report: Report,
     receiver: Receiver,
     device_id: Option<String>,
+    progress: Option<&mpsc::UnboundedSender<Bytes>>,
 ) -> Result<SentResult, ApiError> {
+    let mark = |stage| SendProgressEvent::Stage { stage }.emit(progress);
+    mark(SendStage::Collecting);
     let BuiltReport { bytes, sources } = report.collect(&state).await?;
     let id = SentReport::new_id();
     let claim = || {
@@ -588,18 +660,22 @@ async fn deliver(
     let plain_size = bytes.len();
     let (report_code, size_bytes) = match receiver {
         Receiver::Maintainer => {
+            mark(SendStage::Encrypting);
             let ciphertext = encrypt(bytes).await?;
             let size = ciphertext.size_bytes();
+            mark(SendStage::Uploading);
             (
                 Some(String::from(diagnostic_drop::upload(ciphertext).await?)),
                 size,
             )
         }
         Receiver::Local(target) => {
+            mark(SendStage::Uploading);
             diagnostic_transport::send_local(&state, &target, claim()?, bytes).await?;
             (None, plain_size)
         }
         Receiver::Paired { remote, target } => {
+            mark(SendStage::Uploading);
             diagnostic_transport::send_paired(&state, &remote, &target, claim()?, bytes).await?;
             (None, plain_size)
         }
@@ -613,6 +689,7 @@ async fn deliver(
         sources,
         device_id,
     };
+    mark(SendStage::Recording);
     let recording = record_sent(&state, &report.source, receipt).await;
     Ok(SentResult {
         destination,

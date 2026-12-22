@@ -324,11 +324,69 @@ describe('loadArtifacts keeps the newest answer', () => {
 
   function deferredListing() {
     let answer!: (paths: string[]) => void;
-    const promise = new Promise<{ artifacts: string[] }>(resolve => {
+    let fail!: (error: Error) => void;
+    const promise = new Promise<{ artifacts: string[] }>((resolve, reject) => {
       answer = paths => resolve({ artifacts: paths });
+      fail = reject;
     });
-    return { promise, answer };
+    return { promise, answer, fail };
   }
+
+  async function admitStartup() {
+    const { installRestoreAdmission } = await import('../../utils/restoreAdmission');
+    installRestoreAdmission({ ready: () => true, phase: () => 'admitted', wait: async () => {}, epoch: () => 1 });
+  }
+
+  it('uses the same admitted listing when the first open arrives in flight', async () => {
+    await admitStartup();
+    const first = deferredListing();
+    mockListArtifacts.mockReturnValueOnce(first.promise).mockResolvedValue({ artifacts: [] });
+    const { loadArtifacts, refreshArtifacts } = await import('./artifacts');
+    const startup = loadArtifacts();
+    await vi.waitFor(() => expect(mockListArtifacts).toHaveBeenCalledOnce());
+    refreshArtifacts(1);
+    first.answer([PDF]);
+    await startup;
+    expect(mockListArtifacts).toHaveBeenCalledOnce();
+  });
+
+  it.each(['before idle load', 'during load', 'after failure'])('retries the listing once if first open arrives %s', async (timing) => {
+    await admitStartup();
+    const first = deferredListing();
+    mockListArtifacts.mockReturnValueOnce(first.promise).mockResolvedValue({ artifacts: [PDF] });
+    const { artifacts } = await import('../store');
+    const { loadArtifacts, refreshArtifacts } = await import('./artifacts');
+    if (timing === 'before idle load') {
+      refreshArtifacts(1);
+      expect(mockListArtifacts).not.toHaveBeenCalled();
+    }
+    const startup = loadArtifacts();
+    await vi.waitFor(() => expect(mockListArtifacts).toHaveBeenCalledOnce());
+    if (timing === 'during load') refreshArtifacts(1);
+    first.fail(new Error('listing rejected'));
+    if (timing === 'after failure') {
+      await startup;
+      expect(artifacts.peek().status).toBe('failed');
+      refreshArtifacts(1);
+    }
+    await startup;
+    await vi.waitFor(() => expect(artifacts.peek()).toEqual({ status: 'loaded', data: [PDF] }));
+    expect(mockListArtifacts).toHaveBeenCalledTimes(2);
+  });
+
+  it('defers unsolicited refreshes and coalesces initial demand', async () => {
+    const first = deferredListing();
+    mockListArtifacts.mockReturnValue(first.promise);
+    const { artifacts } = await import('../store');
+    const { ensureArtifactsLoaded, refreshArtifacts } = await import('./artifacts');
+    refreshArtifacts();
+    expect(mockListArtifacts).not.toHaveBeenCalled();
+    ensureArtifactsLoaded();
+    ensureArtifactsLoaded();
+    first.answer([PDF]);
+    await vi.waitFor(() => expect(artifacts.value).toEqual({ status: 'loaded', data: [PDF] }));
+    expect(mockListArtifacts).toHaveBeenCalledOnce();
+  });
 
   it('lists a file announced during the first load', async () => {
     const first = deferredListing();

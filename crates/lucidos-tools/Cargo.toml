@@ -8,7 +8,6 @@ test-support = ["lucidos-core/test-support", "lucidos-engine/test-support"]
 e2e-test-hooks = ["lucidos-engine/e2e-test-hooks"]
 
 [dependencies]
-age = "0.12"
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 async-trait = "0.1"
 axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
@@ -22,7 +21,6 @@ futures = "0.3"
 git2 = { version = "0.20", features = ["vendored-openssl"] }
 glob = "0.3"
 image = "0.25"
-libc = "0.2"
 lucidos-agent-sandbox = { path = "../lucidos-agent-sandbox" }
 lucidos-build-slot = { path = "../lucidos-build-slot" }
 lucidos-capabilities = { path = "../lucidos-capabilities" }
@@ -41,6 +39,7 @@ native-tls = "0.2"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }
+rustix = { version = "1.1", features = ["fs"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

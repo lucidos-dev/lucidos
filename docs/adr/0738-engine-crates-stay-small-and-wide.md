@@ -1,6 +1,6 @@
 # 0738: Keep engine crates small and wide
 
-- **Status**: Accepted, amended 2026-11-20, 2026-12-07, 2026-12-08, 2026-12-13
+- **Status**: Accepted, amended 2026-11-20, 2026-12-07, 2026-12-08, 2026-12-13, 2026-12-19
 - **Date**: 2026-11-19
 
 **Amendment (2026-11-20).** The ceiling was shrink-only at first. That froze
@@ -37,6 +37,13 @@ its hard ceiling, only branches adding lines to that target fail.
 failing. The daily `improvement-loop` skill reads that report and opens
 deduplicated extraction-plan threads (`Improvement proposal: Split <crate>`)
 for over-target crates.
+
+**Amendment (2026-12-19).** A pure tier `-3` wire data crate (`lucidos-wire`,
+[ADR 0913](0913-wire-types-live-in-one-leaf-crate.md)) is exempt from the
+150,000 line new-crate radius cap. It must have zero workspace dependencies.
+Every existing dependent must be a tier-7 leaf, `lucidos-engine-bin`, or a
+front-door crate. Wiring all API leaves and `lucidos-gateway` upfront preserves
+the `gained dependents` ratchet for follow-up endpoint conversions.
 
 ## Context
 

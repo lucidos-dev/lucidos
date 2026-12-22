@@ -6,6 +6,12 @@ root="$(cd "$script_dir/../.." && pwd)"
 # shellcheck source=scripts/lib/e2e_github.sh
 source "$script_dir/../lib/e2e_github.sh"
 
+# The probe, lookup and settlement must read the same public mirror.
+export GH_HOST=github.com
+
+# A raw record separator cannot appear in a JSON body.
+page_boundary=$'\036'
+
 require_account() {
     : "${GH_ACCOUNT_GITHUB_COM:?Set github_account in the main check trigger config}"
     unset GH_TOKEN
@@ -33,35 +39,116 @@ mirror_receives_checks() {
     [ -n "$seen" ]
 }
 
+preflight_refuse() {
+    printf 'reason: %s\n%s\n' "$1" "$2" >&2
+    exit 1
+}
+
+coverage_http() {
+    LC_ALL=C awk -v output="$1" -v page_boundary="$page_boundary" '
+        { sub(/\r$/, "") }
+        /^HTTP\/[0-9.]+ [0-9][0-9][0-9]([[:space:]]|$)/ {
+            status = $2; in_headers = 1; limited = 0
+            if (status != 200) failure = status
+            if (output == "pages") printf "%s", page_boundary
+            next
+        }
+        in_headers {
+            if ($0 == "") in_headers = 0
+            header = tolower($0)
+            if (header ~ /^x-ratelimit-remaining:[[:space:]]*0[[:space:]]*$/ ||
+                header ~ /^retry-after:[[:space:]]*[^[:space:]]/) limited = 1
+            next
+        }
+        status {
+            if (tolower($0) ~ /rate limit exceeded|secondary rate limit/) limited = 1
+            if (output != "status") print
+        }
+        END {
+            if (output != "status") exit
+            if (status == 403 && limited) print 429
+            else if (failure) print failure
+            else if (!in_headers) print status
+        }
+    '
+}
+
+coverage_api() {
+    local endpoint="$1" response status output=body rc=0
+    shift
+    [[ "${1:-}" != --paginate ]] || output=pages
+    response="$(gh api "$endpoint" --include "$@" 2>/dev/null)" || rc=$?
+    status="$(coverage_http status <<<"$response")"
+    case "$status" in
+        429) preflight_refuse github-rate-limited 'GitHub rate-limited the main check probe.' ;;
+        401 | 403 | 404) preflight_refuse workflow-access-denied 'GitHub denied read access for the main check probe.' ;;
+        200) [ "$rc" = 0 ] || preflight_refuse github-api-unavailable 'The GitHub API request did not complete.' ;;
+        *) preflight_refuse github-api-unavailable 'The GitHub API did not return a usable response.' ;;
+    esac
+    coverage_http "$output" <<<"$response"
+}
+
+check_branch_rulesets() {
+    local endpoint="repos/$E2E_GITHUB_REPO/rulesets" pages active id target detail
+    pages="$(coverage_api "$endpoint?includes_parents=true" --paginate)" || exit 1
+    if ! active="$(jq -eRrs --arg page_boundary "$page_boundary" '
+        def summary:
+            (.id | type == "number" and . > 0 and . == floor) and
+            (.target | IN("branch", "tag", "push")) and
+            (.enforcement | IN("active", "disabled", "evaluate"));
+        split($page_boundary)[1:] | map(fromjson) |
+        if length > 0 and all(.[]; type == "array" and all(.[]; summary)) then
+            [.[][] | select(.enforcement == "active" and .target != "tag") | [.id, .target] | @tsv]
+            | unique | join("\n")
+        else error("unreadable rulesets") end
+    ' 2>/dev/null <<<"$pages")"; then
+        preflight_refuse branch-rules-restrict 'Could not verify the branch ruleset list.'
+    fi
+    while IFS=$'\t' read -r id target; do
+        [ -n "$id" ] || continue
+        detail="$(coverage_api "$endpoint/$id")" || exit 1
+        if ! jq -es --argjson id "$id" --arg target "$target" \
+            --arg namespace "refs/heads/$E2E_GITHUB_BRANCH_PREFIX" -f "$script_dir/coverage-rules.jq" \
+            >/dev/null 2>&1 <<<"$detail"; then
+            preflight_refuse branch-rules-restrict 'An active ruleset could restrict a main check push.'
+        fi
+    done <<<"$active"
+}
+
 case "$1" in
     reserve)
         e2e_github_branch "$(e2e_github_run_id)"
         ;;
     preflight)
-        require_account
-        reason="$(e2e_github_unavailable_reason "${2:-$root}" refs/heads/main)"
-        if [[ -n "$reason" ]]; then
-            printf '%s\n' "$reason" >&2
-            exit 1
+        preflight_repo="${2:-$root}"
+        if [[ -z "${GH_ACCOUNT_GITHUB_COM:-}" ]]; then
+            preflight_refuse github-token-unavailable 'Set github_account in the main check trigger config.'
         fi
-        if ! mirror_receives_checks "${2:-$root}"; then
-            echo "The mirror remote does not push to the main check workflow repository." >&2
-            exit 1
+        if ! reason="$(e2e_github_unavailable_reason "$preflight_repo" refs/heads/main 2>/dev/null)" || [[ -n "$reason" ]]; then
+            preflight_refuse github-unavailable 'GitHub mode lacks a local prerequisite.'
         fi
-        if [[ "$(e2e_github_gh api "repos/$E2E_GITHUB_REPO" --jq '.permissions.push' 2>/dev/null)" != true ]]; then
-            echo "The named GitHub account needs push access to the workflow repository." >&2
-            exit 1
+        if ! mirror_receives_checks "$preflight_repo" >/dev/null 2>&1; then
+            preflight_refuse mirror-destination-mismatch 'The mirror remote does not push to the main check workflow repository.'
         fi
-        if [[ "$(e2e_github_gh api "repos/$E2E_GITHUB_REPO/actions/workflows/$E2E_GITHUB_WORKFLOW" --jq '.state' 2>/dev/null)" != active ]]; then
-            echo "The named GitHub account could not verify an active main check workflow." >&2
-            exit 1
+        if ! main_check_git_credentials >/dev/null 2>&1; then
+            preflight_refuse github-token-unavailable 'Could not fetch the configured GitHub token.'
         fi
+        workflow_endpoint="repos/$E2E_GITHUB_REPO/actions/workflows/$E2E_GITHUB_WORKFLOW"
+        workflow="$(coverage_api "$workflow_endpoint")" || exit 1
+        if ! jq -es 'length == 1 and .[0].state == "active"' >/dev/null 2>&1 <<<"$workflow"; then
+            preflight_refuse workflow-inactive 'The named GitHub account could not verify an active main check workflow.'
+        fi
+        runs="$(coverage_api "$workflow_endpoint/runs?per_page=1")" || exit 1
+        if ! jq -es 'length == 1 and (.[0].workflow_runs | type == "array")' >/dev/null 2>&1 <<<"$runs"; then
+            preflight_refuse runs-unreadable 'The main check workflow run list was unreadable.'
+        fi
+        check_branch_rulesets
         probe_branch="$(e2e_github_branch "$(e2e_github_run_id)")"
-        if ! _release_mirror_push "${2:-$root}" "$E2E_GITHUB_REMOTE" \
+        if ! _release_mirror_push "$preflight_repo" "$E2E_GITHUB_REMOTE" \
             --dry-run --no-verify -- "refs/heads/main:refs/heads/$probe_branch" >/dev/null 2>&1; then
-            echo "Git could not authenticate a push to the main check workflow repository." >&2
-            exit 1
+            preflight_refuse git-push-refused 'Git could not authenticate a push to the main check workflow repository.'
         fi
+        printf 'verified\n'
         ;;
     dispatch)
         require_account

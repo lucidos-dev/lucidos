@@ -6,6 +6,7 @@ import { act } from 'preact/test-utils';
 vi.mock('../../../utils/basePath', async (original) => ({
   ...(await original<typeof import('../../../utils/basePath')>()),
   REMOTE_GATEWAY: null,
+  WORKSPACE_ID: 'example',
 }));
 
 import { SettingsView } from '../SettingsView';

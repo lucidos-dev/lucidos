@@ -362,6 +362,32 @@ pub enum SystemEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         moved_to: Option<String>,
     },
+    CommandJudgeRetired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retired: Option<String>,
+        successor: String,
+    },
+    /// INVARIANT: The owner changed the command judge, and the write has committed.
+    /// Waiting gates re-check only from this event.
+    CommandJudgeChanged {
+        /// None when the owner reset the pick to the default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    CommandJudgeFailureObserved {
+        thread_id: Uuid,
+        judge: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<crate::llm::ProviderKind>,
+        reason: String,
+        permanent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggestion: Option<crate::engine::thread_events::permission::JudgeSuggestion>,
+    },
     ThreadsDeleted {
         thread_ids: Vec<Uuid>,
         event_count: i64,
@@ -697,6 +723,17 @@ pub enum SystemEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gateway_span: Option<crate::boot_report::GatewayRestartSpan>,
     },
+    /// INVARIANT: The chain is an allowlist per hop and never carries argv
+    /// (`crate::stray_signal::ProcessHop`).
+    StraySignalReceived {
+        signal: String,
+        sender_pid: i32,
+        sender_uid: u32,
+        chain: crate::stray_signal::SenderChain,
+        overflow: u64,
+        wake_failures: u64,
+        merged_deliveries_possible: bool,
+    },
     EngineVersionActivated {
         build_id: String,
         engine_version: String,
@@ -729,6 +766,25 @@ pub enum SystemEvent {
     },
     FrontendBuildWatchStateChanged {
         sent_at_ms: i64,
+    },
+    /// INVARIANT: The user dismissed a build-watch notice with OK.
+    ///
+    /// `notice_id` is `stop:<stop identity>` for a stopped watcher, or
+    /// `restart:<restart_id>` for a failed restart or failed first build. The
+    /// version status reads a notice as acknowledged once this event names it,
+    /// so OK holds on every device of the workspace and across restarts.
+    FrontendBuildWatchNoticeAcknowledged {
+        notice_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    /// The user tapped Restart build-watch. An audit record of who asked:
+    /// the restart's state lives in `.build-watch/restart.json` and never
+    /// reads from this event.
+    FrontendBuildWatchRestartRequested {
+        restart_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
     },
     ArtifactCreated {
         artifact_path: String,
@@ -1000,6 +1056,8 @@ pub enum SystemEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<MessageOrigin>,
     },
+    /// The serving gateway's directory changed access, approval or revocation evidence.
+    DeviceAccessChanged,
     DevicePushChanged {
         device_id: String,
         push_enabled: bool,
@@ -1847,11 +1905,14 @@ impl SystemEvent {
         "CopilotRemoved",
         "EngineBuildCompleted",
         "EngineBootCompleted",
+        "StraySignalReceived",
         "EngineVersionActivated",
         "ServedFrontendCommitChanged",
         "NotificationCreated",
         "PreferencesChanged",
         "ReleaseNoticeResolved",
+        "FrontendBuildWatchNoticeAcknowledged",
+        "FrontendBuildWatchRestartRequested",
         "ArtifactImported",
         "ArtifactCreated",
         "ArtifactUpdated",
@@ -1896,6 +1957,7 @@ impl SystemEvent {
         "PinnedAppUnpinned",
         "DeviceRegistered",
         "DeviceRenamed",
+        "DeviceAccessChanged",
         "DevicePushChanged",
         "DeviceDeleted",
         "DeviceHandedOver",
@@ -2002,6 +2064,9 @@ impl SystemEvent {
         "ModelSpendCapReached",
         "ModelSpendCapHoldEnded",
         "ModelNotServedObserved",
+        "CommandJudgeFailureObserved",
+        "CommandJudgeRetired",
+        "CommandJudgeChanged",
         "ThreadsDeleted",
         "MemoryCorrected",
         "MemoryExtractionFailed",
@@ -2090,6 +2155,9 @@ impl SystemEvent {
             Self::ModelSpendCapReached { .. } => "ModelSpendCapReached",
             Self::ModelSpendCapHoldEnded { .. } => "ModelSpendCapHoldEnded",
             Self::ModelNotServedObserved { .. } => "ModelNotServedObserved",
+            Self::CommandJudgeFailureObserved { .. } => "CommandJudgeFailureObserved",
+            Self::CommandJudgeRetired { .. } => "CommandJudgeRetired",
+            Self::CommandJudgeChanged { .. } => "CommandJudgeChanged",
             Self::ThreadsDeleted { .. } => "ThreadsDeleted",
             Self::RecoveryProgress { .. } => "RecoveryProgress",
             Self::MemoryCorrected { .. } => "MemoryCorrected",
@@ -2127,12 +2195,17 @@ impl SystemEvent {
             Self::FrontendPreviewStopped { .. } => "FrontendPreviewStopped",
             Self::EngineBuildCompleted { .. } => "EngineBuildCompleted",
             Self::EngineBootCompleted { .. } => "EngineBootCompleted",
+            Self::StraySignalReceived { .. } => "StraySignalReceived",
             Self::EngineVersionActivated { .. } => "EngineVersionActivated",
             Self::ServedFrontendCommitChanged { .. } => "ServedFrontendCommitChanged",
             Self::EngineBuildStateChanged { .. } => "EngineBuildStateChanged",
             Self::EngineVersionStatusChanged { .. } => "EngineVersionStatusChanged",
             Self::FrontendRefreshStateChanged { .. } => "FrontendRefreshStateChanged",
             Self::FrontendBuildWatchStateChanged { .. } => "FrontendBuildWatchStateChanged",
+            Self::FrontendBuildWatchNoticeAcknowledged { .. } => {
+                "FrontendBuildWatchNoticeAcknowledged"
+            }
+            Self::FrontendBuildWatchRestartRequested { .. } => "FrontendBuildWatchRestartRequested",
             Self::DomainEvent { .. } => "DomainEvent",
             Self::ArtifactCreated { .. } => "ArtifactCreated",
             Self::ArtifactUpdated { .. } => "ArtifactUpdated",
@@ -2166,6 +2239,7 @@ impl SystemEvent {
             Self::PinnedAppUnpinned { .. } => "PinnedAppUnpinned",
             Self::DeviceRegistered { .. } => "DeviceRegistered",
             Self::DeviceRenamed { .. } => "DeviceRenamed",
+            Self::DeviceAccessChanged => "DeviceAccessChanged",
             Self::DevicePushChanged { .. } => "DevicePushChanged",
             Self::DeviceDeleted { .. } => "DeviceDeleted",
             Self::DeviceHandedOver { .. } => "DeviceHandedOver",
@@ -2349,6 +2423,9 @@ impl SystemEvent {
         "ModelSpendCapReached",
         "ModelSpendCapHoldEnded",
         "ModelNotServedObserved",
+        "CommandJudgeFailureObserved",
+        "CommandJudgeRetired",
+        "CommandJudgeChanged",
         "ThreadsDeleted",
         "RecoveryProgress",
         "MemoryCorrected",
@@ -2386,12 +2463,15 @@ impl SystemEvent {
         "FrontendPreviewStopped",
         "EngineBuildCompleted",
         "EngineBootCompleted",
+        "StraySignalReceived",
         "EngineVersionActivated",
         "ServedFrontendCommitChanged",
         "EngineBuildStateChanged",
         "EngineVersionStatusChanged",
         "FrontendRefreshStateChanged",
         "FrontendBuildWatchStateChanged",
+        "FrontendBuildWatchNoticeAcknowledged",
+        "FrontendBuildWatchRestartRequested",
         "DomainEvent",
         "ArtifactCreated",
         "ArtifactUpdated",
@@ -2425,6 +2505,7 @@ impl SystemEvent {
         "PinnedAppUnpinned",
         "DeviceRegistered",
         "DeviceRenamed",
+        "DeviceAccessChanged",
         "DevicePushChanged",
         "DeviceDeleted",
         "DeviceHandedOver",
@@ -2588,6 +2669,9 @@ impl SystemEvent {
             | Self::ModelSpendCapReached { .. }
             | Self::ModelSpendCapHoldEnded { .. }
             | Self::ModelNotServedObserved { .. }
+            | Self::CommandJudgeFailureObserved { .. }
+            | Self::CommandJudgeRetired { .. }
+            | Self::CommandJudgeChanged { .. }
             | Self::ThreadsDeleted { .. }
             | Self::RecoveryProgress { .. }
             | Self::RecommendedCleanupStarted { .. }
@@ -2653,6 +2737,7 @@ impl SystemEvent {
             Self::PinnedAppPinned { .. } | Self::PinnedAppUnpinned { .. } => "pinned_app",
             Self::DeviceRegistered { .. }
             | Self::DeviceRenamed { .. }
+            | Self::DeviceAccessChanged
             | Self::DevicePushChanged { .. }
             | Self::DeviceDeleted { .. }
             | Self::DeviceHandedOver { .. } => "device",
@@ -2746,12 +2831,15 @@ impl SystemEvent {
             | Self::FrontendPreviewStopped { .. }
             | Self::EngineBuildCompleted { .. }
             | Self::EngineBootCompleted { .. }
+            | Self::StraySignalReceived { .. }
             | Self::EngineVersionActivated { .. }
             | Self::ServedFrontendCommitChanged { .. }
             | Self::EngineBuildStateChanged { .. }
             | Self::EngineVersionStatusChanged { .. }
             | Self::FrontendRefreshStateChanged { .. }
-            | Self::FrontendBuildWatchStateChanged { .. } => "engine",
+            | Self::FrontendBuildWatchStateChanged { .. }
+            | Self::FrontendBuildWatchNoticeAcknowledged { .. }
+            | Self::FrontendBuildWatchRestartRequested { .. } => "engine",
             Self::EmailMailboxChanged { .. } | Self::EmailSent { .. } => "email",
             Self::ProxyModulesReloaded { .. } => "proxy_modules",
             Self::HandshakeScriptApproved { .. }
@@ -2846,6 +2934,7 @@ impl SystemEvent {
             } => {
                 format!("{}@{}", app_id, device_id)
             }
+            Self::DeviceAccessChanged => "all".to_string(),
             Self::DeviceRegistered { device_id, .. }
             | Self::DeviceRenamed { device_id, .. }
             | Self::DevicePushChanged { device_id, .. }
@@ -2861,7 +2950,9 @@ impl SystemEvent {
             | Self::CredentialScopeInferred { service_name, .. } => service_name.clone(),
             Self::EnvironmentVariableSet { name, .. }
             | Self::EnvironmentVariableDeleted { name, .. } => name.clone(),
-            Self::ReleaseNoticeResolved { notice_id, .. } => notice_id.clone(),
+            Self::ReleaseNoticeResolved { notice_id, .. }
+            | Self::FrontendBuildWatchNoticeAcknowledged { notice_id, .. } => notice_id.clone(),
+            Self::FrontendBuildWatchRestartRequested { restart_id, .. } => restart_id.clone(),
             Self::ModelCreated { id, .. }
             | Self::ModelUpdated { id, .. }
             | Self::ModelDeleted { id, .. } => id.clone(),

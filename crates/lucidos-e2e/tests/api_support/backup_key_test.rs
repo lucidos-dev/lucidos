@@ -132,7 +132,7 @@ async fn backups_wait_for_the_paste_back_and_never_store_the_backup_key() {
         .as_str()
         .expect("a backup key")
         .to_string();
-    assert!(backup_key.starts_with("AGE-SECRET-KEY-1"));
+    assert!(backup_key.starts_with("AGE-SECRET-KEY-PQ-1"));
 
     let status = recipient_status(&client, &api).await;
     assert_eq!(status["pending"], json!(true));
@@ -163,6 +163,7 @@ async fn backups_wait_for_the_paste_back_and_never_store_the_backup_key() {
         .unwrap()
         .to_public()
         .to_string();
+    assert!(expected.starts_with("age1pq1"));
     assert_eq!(status["recipient"], json!(expected));
     assert_eq!(status["pending"], json!(false));
     let resp = put_schedule(&client, &api, "0 0 3 * * *").await;
@@ -317,6 +318,30 @@ async fn a_legacy_key_seals_until_the_switch_and_reveals_behind_a_token() {
         .await
         .expect("reveal failed");
     assert_eq!(gone.status().as_u16(), 404);
+
+    let classic_public = "age1lvyvwawkr0mcnnnncaghunadrqkmuf9e6507x9y920xxpp866cnql7dp2z";
+    let classic_secret =
+        "AGE-SECRET-KEY-1N9JEPW6DWJ0ZQUDX63F5A03GX8QUW7PXDE39N8UYF82VZ9PC8UFS3M7XA9";
+    let resp = client
+        .put(format!("{api}/api/v1/backup/recipient"))
+        .json(&json!({ "recipient": classic_public }))
+        .send()
+        .await
+        .expect("classic own recipient failed");
+    assert_eq!(resp.status().as_u16(), 200);
+    let status: Value = resp.json().await.unwrap();
+    assert_eq!(status["recipient"], json!(classic_public));
+    let verify_resp = post_json(
+        &client,
+        &format!("{api}/api/v1/backup/recipient/verify"),
+        json!({ "backup_key": classic_secret }),
+    )
+    .await;
+    assert_eq!(verify_resp.status().as_u16(), 200);
+    assert_eq!(
+        verify_resp.json::<Value>().await.unwrap()["matches"],
+        json!(true)
+    );
 }
 
 async fn key_token(client: &reqwest::Client, api: &str) -> String {

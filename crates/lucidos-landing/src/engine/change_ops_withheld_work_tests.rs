@@ -2361,6 +2361,13 @@ async fn an_integrated_child_hands_up_hardened_work_and_never_proposes() {
         },
     )
     .await;
+    let parent = crate::test_support::seed_chat_thread(&bus, "parent").await;
+    sqlx::query("UPDATE thread_summaries SET parent_thread_id = $2 WHERE thread_id = $1")
+        .bind(thread_id)
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
     record_planned(
         &pool,
         &repo,
@@ -2418,6 +2425,416 @@ async fn an_integrated_child_hands_up_hardened_work_and_never_proposes() {
         None
     );
 
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn previously_moved_integrated_work_needs_full_hardening_to_propose() {
+    use crate::engine::git_ops::{record_hardened, HardenTier};
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (_tmp, repo, thread) = thread_with_work(&bus).await;
+    sqlx::query("UPDATE thread_summaries SET coding_agent_integrated = TRUE WHERE thread_id = $1")
+        .bind(thread)
+        .execute(&pool)
+        .await
+        .unwrap();
+    mark_planned(&pool, &repo).await;
+    let head = branch_head(&repo).await;
+    let code = files(&["a.txt"]);
+    let repo_str = repo.to_string_lossy();
+    let input = input(thread, &repo_str, "work", &code);
+    record_hardened(&pool, &repo, BRANCH, &head, HardenTier::Fast)
+        .await
+        .unwrap();
+    assert_eq!(
+        hold_of(&pool, &bus, &input).await,
+        Some(ProposalHold::HardeningMissing)
+    );
+    record_hardened(&pool, &repo, BRANCH, &head, HardenTier::Full)
+        .await
+        .unwrap();
+    assert_eq!(hold_of(&pool, &bus, &input).await, None);
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn integration_readiness_holds_approved_work_for_its_parent_without_certifying_it() {
+    use crate::engine::git_ops::{record_planned, HardenCertificate, PlanMarkerKind};
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (_tmp, repo, thread_id) = thread_with_work(&bus).await;
+    let parent = Uuid::new_v4();
+    sqlx::query("UPDATE thread_summaries SET parent_thread_id = $2, coding_agent_integrated = TRUE WHERE thread_id = $1")
+        .bind(thread_id)
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let record = |kind, payload| {
+        bus.emit(BusEvent::Thread {
+            thread_id,
+            event: ThreadEvent::from_stored(kind, payload).unwrap(),
+            meta: EventMeta::NONE,
+        })
+    };
+    let attempt = record(
+        "IntegrationCheckStarted",
+        serde_json::json!({"branch_name": BRANCH}),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .event_id;
+    let head = branch_head(&repo).await;
+    record(
+        "IntegrationReadyRecorded",
+        serde_json::json!({"attempt_id":attempt, "head_sha":head}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    let code = files(&["a.txt"]);
+    let work = input(thread_id, &repo_str, "work", &code);
+    assert!(matches!(
+        hold_of(&pool, &bus, &work).await,
+        Some(ProposalHold::Plan(_))
+    ));
+    record_planned(
+        &pool,
+        &repo,
+        BRANCH,
+        PlanMarkerKind::AcknowledgedSimple,
+        None,
+        Some("test fixture"),
+        &[],
+        "abc",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        hold_of(&pool, &bus, &work).await,
+        Some(ProposalHold::IntegratedIntoParent)
+    );
+    assert!(HardenCertificate::load(&pool, &repo, BRANCH)
+        .await
+        .is_none());
+    assert!(payloads(&pool, thread_id, "ChangeProposed")
+        .await
+        .is_empty());
+    record(
+        "IntegrationCheckStarted",
+        serde_json::json!({"branch_name": BRANCH}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        hold_of(&pool, &bus, &work).await,
+        Some(ProposalHold::HardeningMissing)
+    );
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+async fn emit_id(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) -> Uuid {
+    bus.emit(BusEvent::Thread {
+        thread_id,
+        event,
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .event_id
+}
+
+/// A startup sweep rereads a settled hand-up after its report. Engine wakes
+/// continue the checked attempt; only a later turn's readiness needs new checks.
+#[tokio::test]
+async fn a_checked_hand_up_survives_its_own_report_and_engine_wakes() {
+    use crate::engine::thread_events::{
+        ActorMode, ChildCompletionStatus, EngineReason, EventWaitOutcome, MessageOrigin,
+    };
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (_tmp, repo, child) = thread_with_work(&bus).await;
+    let parent = crate::test_support::seed_chat_thread(&bus, "parent").await;
+    sqlx::query("UPDATE thread_summaries SET parent_thread_id = $2, coding_agent_integrated = TRUE WHERE thread_id = $1")
+        .bind(child)
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    mark_planned(&pool, &repo).await;
+    let attempt = emit_id(
+        &bus,
+        child,
+        ThreadEvent::IntegrationCheckStarted {
+            branch_name: BRANCH.into(),
+        },
+    )
+    .await;
+    emit(
+        &bus,
+        child,
+        ThreadEvent::IntegrationReadyRecorded {
+            attempt_id: attempt,
+            head_sha: branch_head(&repo).await,
+        },
+    )
+    .await;
+    let repo_str = repo.to_string_lossy().to_string();
+    let code = files(&["a.txt"]);
+    let work = input(child, &repo_str, "work", &code);
+    let hold = || hold_of(&pool, &bus, &work);
+    crate::test_support::end_coding_turn(&bus, child).await;
+
+    let expired = MessageOrigin::engine(EngineReason::EventWait {
+        outcome: EventWaitOutcome::Expired,
+        watched: vec!["ChangeProposed".into()],
+        wait_reason: "waiting for review".into(),
+    });
+    for origin in [expired, MessageOrigin::engine(EngineReason::CacheKeepAlive)] {
+        let anchor = emit_id(
+            &bus,
+            child,
+            ThreadEvent::PromptInjected {
+                text: "engine wake".into(),
+                mode: ActorMode::Agent,
+                origin: Some(origin),
+                injected_message_id: None,
+                delivered_event_id: None,
+            },
+        )
+        .await;
+        emit(
+            &bus,
+            child,
+            ThreadEvent::CodingAgentInputRead {
+                input_event_id: anchor,
+                started_turn: true,
+                verbatim: false,
+            },
+        )
+        .await;
+        assert_eq!(
+            hold().await,
+            Some(ProposalHold::IntegratedIntoParent),
+            "an engine wake continues the checked attempt"
+        );
+        crate::test_support::end_coding_turn(&bus, child).await;
+    }
+
+    let report = |reporter: Uuid, summary: &str| ThreadEvent::ChildThreadCompleted {
+        child_thread_id: reporter,
+        never_started: false,
+        child_terminal_event_id: None,
+        child_thread_title: None,
+        status: ChildCompletionStatus::Success,
+        summary: summary.into(),
+        pending_change_ids: vec![],
+        sub_thread_pending_changes: vec![],
+        integrated_branch: None,
+    };
+    emit(&bus, parent, report(child, "checked")).await;
+    assert_eq!(
+        hold().await,
+        Some(ProposalHold::IntegratedIntoParent),
+        "the settled turn's own report keeps its checked hand-up"
+    );
+
+    let beat = || {
+        emit_id(
+            &bus,
+            child,
+            ThreadEvent::PromptInjected {
+                text: "keep warm".into(),
+                mode: ActorMode::Engine,
+                origin: Some(MessageOrigin::engine(EngineReason::CacheKeepAlive)),
+                injected_message_id: None,
+                delivered_event_id: None,
+            },
+        )
+    };
+    let keep_alive = beat().await;
+    emit(
+        &bus,
+        child,
+        ThreadEvent::SessionStarted {
+            sandbox: None,
+            coding_agent: crate::runtime::CodingAgent::ClaudeCode,
+            session_id: String::new(),
+            branch: BRANCH.into(),
+            repo_id: None,
+            coding_agent_kind: Default::default(),
+            coding_agent_folder: String::new(),
+            app_id: None,
+            integrated: true,
+            fork_sha: None,
+            review: None,
+            auto_compact_window: None,
+            auto_compact_arm: None,
+            continuity: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        hold().await,
+        Some(ProposalHold::IntegratedIntoParent),
+        "the session a beat starts opens no judged turn"
+    );
+    emit(
+        &bus,
+        child,
+        ThreadEvent::CodingAgentInputRead {
+            input_event_id: keep_alive,
+            started_turn: true,
+            verbatim: false,
+        },
+    )
+    .await;
+    assert_eq!(
+        hold().await,
+        Some(ProposalHold::IntegratedIntoParent),
+        "a keep-alive after the report starts no judged turn"
+    );
+    let failed = |error: &str| ThreadEvent::ResponseFailed {
+        error: error.into(),
+        spend_cap: None,
+        agent_exit: None,
+        provider_error: None,
+    };
+    emit(&bus, child, failed("ping failed")).await;
+    crate::test_support::end_coding_turn(&bus, child).await;
+    assert_eq!(
+        hold().await,
+        Some(ProposalHold::IntegratedIntoParent),
+        "a failed keep-alive's idle neither judges nor ends the attempt"
+    );
+    beat().await;
+    emit(&bus, child, failed("exited before reading the beat")).await;
+    crate::test_support::end_coding_turn(&bus, child).await;
+    assert_eq!(
+        hold().await,
+        Some(ProposalHold::IntegratedIntoParent),
+        "a beat that fails before its read still claims its failure and idle"
+    );
+
+    let grandchild = crate::test_support::seed_chat_thread(&bus, "grandchild").await;
+    sqlx::query("UPDATE thread_summaries SET parent_thread_id = $2 WHERE thread_id = $1")
+        .bind(grandchild)
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let grandchild_report = emit_id(&bus, child, report(grandchild, "grandchild")).await;
+    emit(
+        &bus,
+        child,
+        ThreadEvent::CodingAgentInputRead {
+            input_event_id: grandchild_report,
+            started_turn: true,
+            verbatim: false,
+        },
+    )
+    .await;
+    assert_eq!(
+        hold().await,
+        Some(ProposalHold::HardeningMissing),
+        "a turn after the report needs new checks"
+    );
+    beat().await;
+    crate::test_support::end_coding_turn(&bus, child).await;
+    assert_eq!(
+        hold().await,
+        Some(ProposalHold::HardeningMissing),
+        "a beat the busy turn skipped does not claim that turn's idle"
+    );
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn integration_ready_work_brought_back_for_apply_needs_full_hardening() {
+    use crate::engine::git_ops::HardenTier;
+    use crate::engine::{agent_host::NoAgentHost, ApplyStatus};
+
+    let (pool, db) = setup_test_db().await;
+    let (hardening_tx, mut hardening_rx) = tokio::sync::mpsc::unbounded_channel();
+    let host = std::sync::Arc::new(NoAgentHost {
+        hardening_tx: Some(hardening_tx),
+        ..Default::default()
+    });
+    let (engine, _workspace) = crate::test_support::boot_mock_engine_with_host(&db, host).await;
+    let bus = &engine.event_bus;
+    let (_tmp, repo, child) = thread_with_work(bus).await;
+    let parent = crate::test_support::seed_chat_thread(bus, "parent").await;
+    sqlx::query("UPDATE thread_summaries SET coding_agent_integrated = TRUE, parent_thread_id = $2 WHERE thread_id = $1")
+        .bind(child)
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    mark_planned(&pool, &repo).await;
+    let head = branch_head(&repo).await;
+    let attempt = bus
+        .emit(BusEvent::Thread {
+            thread_id: child,
+            event: ThreadEvent::IntegrationCheckStarted {
+                branch_name: BRANCH.into(),
+            },
+            meta: EventMeta::NONE,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .event_id;
+    emit(
+        bus,
+        child,
+        ThreadEvent::IntegrationReadyRecorded {
+            attempt_id: attempt,
+            head_sha: head.clone(),
+        },
+    )
+    .await;
+    crate::test_support::end_coding_turn(bus, child).await;
+    let change_id = Uuid::new_v4();
+    let mut snapshot = proposed(change_id, "work", &files(&["a.txt"]), false);
+    if let ThreadEvent::ChangeProposed {
+        repo_root,
+        commit_sha,
+        set_aside,
+        ..
+    } = &mut snapshot
+    {
+        *repo_root = repo.to_string_lossy().into_owned();
+        *commit_sha = Some(head);
+        *set_aside = true;
+    }
+    emit(bus, child, snapshot).await;
+    let service = LandingServiceImpl::for_repo(&engine, repo);
+    assert!(service.apply_change(change_id, None).await.is_err());
+    assert!(hardening_rx.try_recv().is_err());
+    service.bring_back_change(change_id, None).await.unwrap();
+    assert_eq!(
+        crate::engine::integrated::expected_harden_tier(&pool, BRANCH).await,
+        HardenTier::Full
+    );
+    assert_eq!(
+        service.apply_change(change_id, None).await.unwrap().status,
+        ApplyStatus::Hardening
+    );
+    assert_eq!(hardening_rx.try_recv().unwrap(), Some(change_id));
     pool.close().await;
     teardown_test_db(&db).await;
 }
@@ -3479,6 +3896,16 @@ async fn observing_change_proposed_hook_sees_legacy_rejected_exact_sha_without_s
     })
     .await
     .unwrap();
+    // Integration hands up only to a parent.
+    let parent = crate::test_support::seed_chat_thread(bus, "parent").await;
+    let adopted =
+        sqlx::query("UPDATE thread_summaries SET parent_thread_id = $2 WHERE thread_id = $1")
+            .bind(integrated_thread)
+            .bind(parent)
+            .execute(&pool)
+            .await
+            .unwrap();
+    assert_eq!(adopted.rows_affected(), 1);
     record_hardened(&pool, &repo, BRANCH, &head, HardenTier::Fast)
         .await
         .unwrap();

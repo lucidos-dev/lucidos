@@ -11,7 +11,7 @@
 #   ./scripts/harden-suites.sh verdict         # the verdict alone
 #   ./scripts/harden-suites.sh start           # a normal run, when the verdict says RERUN
 #                   [--include-suite <name>]  # repeat to add canonical suites
-#   ./scripts/harden-suites.sh timings         # each suite's start, end and exit, as JSON
+#   ./scripts/harden-suites.sh timings         # suite timings and coverage decision, as JSON
 #   ./scripts/harden-suites.sh certify         # Phase 5: emit exact-head domain evidence
 #
 # `start` selects suites from `git diff main...HEAD`, runs them, and records
@@ -165,15 +165,37 @@ recorded_tier() {
 }
 
 # Record coverage once per round. An unavailable probe keeps the full selection.
-resolve_main_check_coverage() {
-    local answer
-    answer="$(cd "$ROOT" && "${HS_MAIN_CHECK_COVERAGE_CMD:-python3}" \
-        "$SCRIPT_DIR/main-check-factory/coverage.py" 2>/dev/null)" || answer=off
-    if hs_main_check_covers "$answer"; then
-        printf '%s\n' "$answer"
-    else
-        echo off
+record_main_check_coverage() { # <startup-state>
+    local answer mode reason suffix=""
+    # Preserve pairs until validation so duplicate keys cannot grant coverage.
+    if ! answer="$(
+        (cd "$ROOT" && "${HS_MAIN_CHECK_COVERAGE_CMD:-python3}" \
+            "$SCRIPT_DIR/main-check-factory/coverage.py" --json) 2>/dev/null |
+        python3 -I -c '
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    reasons = json.load(source)
+pairs = json.load(sys.stdin, object_pairs_hook=tuple)
+if not isinstance(pairs, tuple) or len(pairs) != 2:
+    sys.exit(1)
+decision = dict(pairs)
+if decision.keys() != {"mode", "reason"}:
+    sys.exit(1)
+mode, reason = decision["mode"], decision["reason"]
+if not isinstance(mode, str) or not isinstance(reason, str) or reasons.get(reason) != mode:
+    sys.exit(1)
+print(mode, reason)
+' "$SCRIPT_DIR/main-check-factory/coverage-reasons.json" 2>/dev/null
+    )"; then
+        answer='off probe-unreadable'
     fi
+    IFS=' ' read -r mode reason <<< "$answer"
+    printf '%s\n' "$reason" > "$1/main-check-reason"
+    printf '%s\n' "$mode" > "$1/main-check-setting"
+    [ "$mode" != off ] || suffix=': full local suites run'
+    printf 'Main check coverage: %s (%s)%s\n' "$mode" "$reason" "$suffix"
 }
 
 # Exports HS_MAIN_CHECK_COVERED from the coverage `start` recorded, so the
@@ -481,7 +503,7 @@ cmd_start() {
     trap 'rm -rf -- "$startup_state"' EXIT
     printf '%s\n' "$includes" | sed '/^$/d' > "$startup_state/included-suites"
     tier="$(resolve_tier)"
-    resolve_main_check_coverage > "$startup_state/main-check-setting"
+    record_main_check_coverage "$startup_state"
     use_recorded_main_check_coverage "$startup_state"
     git -C "$ROOT" rev-parse HEAD > "$startup_state/start-sha"
     git -C "$ROOT" symbolic-ref --quiet --short HEAD > "$startup_state/start-branch" || :
@@ -1140,9 +1162,8 @@ step_timings() { # <name>
         "${queued:-null}" "${start:-null}" "${end:-null}" "${rc:-null}"
 }
 
-# Each suite's timings, and the codegen step's when it ran, as one JSON object
-# for the HardenRunCompleted payload. Queued to start is the wait for the lane
-# or the codegen step.
+# Suite timings and the recorded coverage decision for HardenRunCompleted.
+# Queued to start is the wait for the lane or the codegen step.
 cmd_timings() {
     local s first=1 round=full codegen=null
     if startup_pending || startup_refused || [ ! -f "$STATE/suites" ]; then
@@ -1151,7 +1172,12 @@ cmd_timings() {
     fi
     retry_round && round=retry
     [ ! -f "$STATE/codegen-step.queued" ] || codegen="$(step_timings codegen-step)"
-    printf '{"round": "%s", "mode": "%s", "codegen_step": %s, "suites": {' "$round" "$(cat "$STATE/mode")" "$codegen"
+    printf '{"round": "%s", "mode": "%s", "codegen_step": %s' "$round" "$(cat "$STATE/mode")" "$codegen"
+    if [ -s "$STATE/main-check-reason" ] && [ -s "$STATE/main-check-setting" ]; then
+        printf ', "main_check_coverage": {"mode": "%s", "reason": "%s"}' \
+            "$(cat "$STATE/main-check-setting")" "$(cat "$STATE/main-check-reason")"
+    fi
+    printf ', "suites": {'
     for s in $(running_suites); do
         [ "$first" = 1 ] || printf ', '
         first=0

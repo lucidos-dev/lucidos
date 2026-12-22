@@ -38,6 +38,7 @@ export function createModel(body: {
 export function updateModel(
   id: string,
   body: {
+    restore_revision?: string;
     label?: string;
     provider?: string;
     sort_order?: number;

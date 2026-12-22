@@ -21,22 +21,13 @@ vi.mock('../actions/thread-loading', () => ({
   clearThreadFetchGuards: vi.fn(),
   markLoadedThreadsStale: vi.fn(),
 }));
-vi.mock('../actions/chat-changes', async () => {
-  const actual = await vi.importActual('../actions/chat-changes') as any;
-  return {
-    ...actual,
-    refreshChangesState: vi.fn(),
-  };
-});
-vi.mock('../actions/notifications', () => ({
-  loadUnreadNotifications: vi.fn(),
-}));
-vi.mock('../actions/releaseNotices', () => ({
-  loadReleaseNotices: vi.fn(),
+vi.mock('../bootstrap', () => ({
+  requestBootstrap: vi.fn().mockResolvedValue(undefined),
+  reportBootstrapError: vi.fn(),
 }));
 
 const { checkConnection, handleRestartTimeout } = await import('../actions/connection');
-const { loadReleaseNotices } = await import('../actions/releaseNotices');
+const { requestBootstrap } = await import('../bootstrap');
 const { releaseNoticeDismissed } = await import('../releaseNotices');
 
 const RESTART_FAILURE_TOAST_KEY = 'restart-required';
@@ -100,14 +91,14 @@ describe('restart state survives network reconnect', () => {
     expect(localStorage.getItem(RESTART_LS_KEY)).toBe('true');
   });
 
-  it('re-reads the release notices when the engine restarted under a live page', async () => {
+  it('requests a joined shell snapshot when the engine restarted under a live page', async () => {
     await establishConnection();
-    vi.mocked(loadReleaseNotices).mockClear();
+    vi.mocked(requestBootstrap).mockClear();
 
     mockCheckHealth.mockResolvedValueOnce(loadedHealth({ started_at: RESTARTED_AT }));
     await checkConnection();
 
-    expect(loadReleaseNotices).toHaveBeenCalled();
+    expect(requestBootstrap).toHaveBeenCalledExactlyOnceWith({ gapRepair: expect.any(Function) });
   });
 
   it('lets a notice from the new build raise itself after an earlier dismissal', async () => {

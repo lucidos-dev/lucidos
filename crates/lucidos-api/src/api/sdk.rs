@@ -332,7 +332,7 @@ mod tests {
     fn the_control_theme_part_rule_outruns_the_shared_border_shorthands() {
         let css = sdk_iframe_css();
         let theme_part_pos = css
-            .find(", .lucidos-select-trigger, .text-input {")
+            .find(", .dropdown-trigger, .text-input {")
             .expect("control theme-part rule must be in the served stylesheet");
         for needle in ["\n.dropdown-trigger {", "\n.text-input,"] {
             let pos = css

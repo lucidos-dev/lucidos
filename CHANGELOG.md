@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.70.0 — 2026-12-22
+
+### Added
+
+- **Claude Opus 5.6 and Sonnet 5.6.** Use Claude Opus 5.6 and Sonnet 5.6 on supported routes with pricing and updated automatic defaults. Existing pinned model choices stay unchanged.
+- **Built-in model defaults and restore.** Workspace overrides stay alongside built-in model definitions so custom routes do not hide models from coding-agent menus. In Settings > Models, compare your overrides against the shipped defaults and restore them.
+- **Device access.** Settings > Devices shows where each device is paired, when it was last seen and whether it can approve requests. Revoke access in bulk for devices not seen in 30 days, or clear old workspace records separately.
+- **Approvals during pairing.** Scan a signed QR code to pair a device and set up its approval passkey on the same screen.
+- **Command judge.** If the judge fails, choose another model on the permission card or in Settings. Lucidos rechecks waiting cards when you switch.
+- **Post-quantum keys.** New backup keys use the post-quantum age format by default. Diagnostic reports also support `age1pq1` keys.
+- **Diagnostic progress.** Follow a report as Lucidos prepares, encrypts and uploads it.
+
+### Changed
+
+- **Startup and navigation.** Workspaces open faster, the drawer shows the full Current list sooner, and Archive loads in 500-thread initial and 200-thread follow-up pages per filter. File lists and past changes load when needed.
+- **Desktop pairing.** When the desktop app still has its renewal credential, pairing again keeps the device name, user and existing row.
+- **Permissions.** A standing grant resolves all waiting cards it covers. More read-only shell loops and workspace directory changes run without a judge call.
+- **Reply language.** In Automatic mode, chat and voice follow the language you use in the conversation.
+- **Model choices.** The default chat and coding-agent ladders use updated intelligence ratings for GPT-6.3 Astra and no longer include GPT-6.2 Astra.
+- **Workspace apps.** Dropdowns and expandable sections use the same controls and theme as Lucidos.
+
+### Fixed
+
+- **Notifications and links.** Opening a link or tapping a notification at startup takes you to its destination, even when Lucidos has a saved panel to restore.
+- **iPhone pairing.** A home-screen app installed from the pairing page opens the correct pairing link.
+- **Voice calls.** Speaker echo is less likely to interrupt a reply. If you interrupt while passing a request to the agent, you can retry without repeating the whole request.
+- **Model switching.** You can switch models even when the cost estimate fails.
+- **Coding agents.** Threads paused by an engine switch resume with their queued follow-ups. You can withdraw a queued message before it reaches the agent.
+- **Triggers.** Runs pause when their model fails or a command needs approval. Waiting notices reflect the runs that still need attention.
+- **Reading and touch controls.** The transcript keeps your place as banners load. Long button labels wrap, and controls stay compact on touch screens.
+- **Providers.** Claude handles pauses in streamed replies, Gemini 4 can use its full output limit on Chat Completions routes, and Copilot shows why GitHub rejected a sign-in.
 ## v0.69.0 — 2026-12-18
 
 ### Added

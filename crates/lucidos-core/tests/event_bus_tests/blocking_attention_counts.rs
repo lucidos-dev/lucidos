@@ -482,6 +482,7 @@ async fn cc_permission_lifecycle_propagates_attention_count() {
             summary: "Edit file".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: EventMeta::NONE,
     })
@@ -502,6 +503,7 @@ async fn cc_permission_lifecycle_propagates_attention_count() {
             reason: None,
             persist_scope: None,
             standing_deny: None,
+            covered_by: None,
         },
         meta: EventMeta::NONE,
     })
@@ -598,6 +600,7 @@ async fn mixed_siblings_attention_counts_only_wfua_not_running() {
             summary: "Edit file".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         },
         meta: EventMeta::NONE,
     })

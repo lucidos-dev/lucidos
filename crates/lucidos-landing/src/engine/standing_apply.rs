@@ -1926,6 +1926,7 @@ mod tests {
             summary: "Edit a file".into(),
             auto_resolved: false,
             grant_offer: None,
+            judge_failure: None,
         });
         for event in [&terminal, &diff_flag, &idle, &permission_card] {
             assert_eq!(thread_to_resolve(event), Some(thread_id));

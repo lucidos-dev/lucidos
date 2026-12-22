@@ -415,6 +415,10 @@ fn validate_shadow_reach(value: &str) -> Result<(), String> {
                 // length behind the colour.
                 match color::function_call(&part) {
                     Some((name, _)) if SHADOW_COLOUR_FUNCTIONS.contains(&name) => continue,
+                    Some(("round", args)) => {
+                        lengths.push(shadow_round_px(args)?);
+                        continue;
+                    }
                     Some((name, _)) => {
                         return Err(format!(
                             "uses {name}(), so how far it reaches cannot be checked"
@@ -423,7 +427,7 @@ fn validate_shadow_reach(value: &str) -> Result<(), String> {
                     None => return Err(format!("has a word that cannot be read: `{part}`")),
                 }
             }
-            if let Some(px) = shadow_length_px(&part)? {
+            if let Some((px, _)) = shadow_length(&part)? {
                 lengths.push(px);
             }
         }
@@ -444,10 +448,18 @@ fn validate_shadow_reach(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// INVARIANT: One word of a shadow as a length in px: `None` for a keyword or a colour.
-/// CSS ends a word's first token at a `+`, and at a sign after a number, so
-/// `0+999px` is two lengths. A word that could hide one is refused.
-fn shadow_length_px(part: &str) -> Result<Option<f64>, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShadowLengthUnit {
+    Zero,
+    Px,
+    Rem,
+}
+
+/// INVARIANT: One word of a shadow as a length in px plus its unit class: `None`
+/// for a keyword or a colour. CSS ends a word's first token at a `+`, and at a
+/// sign after a number, so `0+999px` is two lengths. A word that could hide one
+/// is refused.
+fn shadow_length(part: &str) -> Result<Option<(f64, ShadowLengthUnit)>, String> {
     let unreadable = || Err(format!("has a word that cannot be read: `{part}`"));
     let starts_numeric = part
         .chars()
@@ -473,12 +485,49 @@ fn shadow_length_px(part: &str) -> Result<Option<f64>, String> {
         return unreadable();
     };
     match &part[number_len..] {
-        "" if length == 0.0 => Ok(Some(0.0)),
-        "px" => Ok(Some(length)),
-        "rem" | "em" => Ok(Some(length * PX_PER_REM)),
+        "" if length == 0.0 => Ok(Some((0.0, ShadowLengthUnit::Zero))),
+        "px" => Ok(Some((length, ShadowLengthUnit::Px))),
+        "rem" | "em" => Ok(Some((length * PX_PER_REM, ShadowLengthUnit::Rem))),
         _ => Err(format!(
             "reaches {part}, in a unit whose size cannot be checked"
         )),
+    }
+}
+
+/// Evaluates `round([nearest|up|down|to-zero,] <length>, <step>)` in px so a
+/// whole-pixel snapped shadow spread stays within `MAX_SHADOW_PX`.
+/// Mixed-unit operands (`rem`/`em` vs `px`) cannot keep a fixed remainder across
+/// UI scales, so they are bounded by their worst-case rounding overshoot.
+fn shadow_round_px(args: &str) -> Result<f64, String> {
+    let parts: Vec<&str> = args.split(',').map(str::trim).collect();
+    let (strategy, raw_val, raw_step) = match parts.as_slice() {
+        [val, step] => ("nearest", *val, *step),
+        [strategy, val, step] => (*strategy, *val, *step),
+        _ => return Err(format!("uses round({args}), which could not be read")),
+    };
+    let (val, val_unit) = shadow_length(raw_val)?
+        .ok_or_else(|| format!("uses round({args}), whose value is not a length"))?;
+    let (step, step_unit) = shadow_length(raw_step)?
+        .ok_or_else(|| format!("uses round({args}), whose step is not a length"))?;
+    if step <= 0.0 {
+        return Err(format!("uses round({args}), whose step must be positive"));
+    }
+    if val == 0.0 || val_unit == step_unit {
+        let ratio = val / step;
+        return match strategy {
+            "nearest" => Ok((ratio + 0.5).floor() * step),
+            "up" => Ok(ratio.ceil() * step),
+            "down" => Ok(ratio.floor() * step),
+            "to-zero" => Ok(ratio.trunc() * step),
+            _ => Err(format!("uses round({args}), with an unknown strategy")),
+        };
+    }
+    match strategy {
+        "nearest" => Ok(val + val.signum() * (step / 2.0)),
+        "up" => Ok(if val > 0.0 { val + step } else { val }),
+        "down" => Ok(if val < 0.0 { val - step } else { val }),
+        "to-zero" => Ok(val),
+        _ => Err(format!("uses round({args}), with an unknown strategy")),
     }
 }
 

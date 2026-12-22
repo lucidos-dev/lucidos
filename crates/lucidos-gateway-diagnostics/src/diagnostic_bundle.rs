@@ -4,17 +4,19 @@ use lucidos_diagnostic_log::bundle::{
     MAX_EXPANDED_BYTES,
 };
 use lucidos_diagnostic_log::{
+    segment_scan::{self, Item, RecordKey, Window, SCAN_BUDGET_BYTES},
     snapshot::{
         Snapshot, SnapshotRequest, ThreadTimeline, FAILURE_WINDOW_DAYS, MAX_FAILURE_EVENTS,
     },
-    writer::{Record, FILE_NAME, ROTATED_FILE_NAME, SEGMENT_MAX_BYTES},
+    writer::{Record, RETENTION},
     Destination, CLIENT_LOG_DIR, CLIENT_RELAUNCH_LOG_DIR,
 };
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, Read},
+    ops::ControlFlow,
     path::{Path, PathBuf},
 };
 
@@ -25,6 +27,7 @@ pub struct Sources {
     workspace: Option<PathBuf>,
     gateway_build: &'static str,
     pub boot_failure: Option<lucidos_diagnostic_log::Line>,
+    clock: fn() -> DateTime<Utc>,
 }
 impl Sources {
     pub fn new(
@@ -67,6 +70,7 @@ impl Sources {
             workspace: workspace.map(Path::to_path_buf),
             gateway_build,
             boot_failure: None,
+            clock: Utc::now,
         }
     }
 }
@@ -89,108 +93,97 @@ fn push_record(bundle: &mut Bundle, source: Source, record: Record, destination:
         status.invalid_lines += 1;
         return;
     };
-    let message = record.render(destination);
     status.lines += 1;
-    bundle.timeline.push(TimelineLine {
-        ts: ts
-            .with_timezone(&Utc)
-            .to_rfc3339_opts(SecondsFormat::Millis, true),
-        source,
-        pid: record.pid,
-        message,
-    });
+    let line = timeline_line(source, ts.with_timezone(&Utc), record, destination);
+    bundle.timeline.push(line);
 }
 
-fn collect_log(bundle: &mut Bundle, source: Source, dir: Option<&Path>, destination: Destination) {
-    bundle.manifest.sources.entry(source).or_default();
-    let Some(dir) = dir else {
-        bundle.manifest.sources.get_mut(&source).unwrap().missing = Some(Missing::Unsupported);
-        return;
-    };
-    let mut present = false;
-    for name in [ROTATED_FILE_NAME, FILE_NAME] {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = match File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(dir.join(name))
-        {
-            Ok(file)
-                if file
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() <= SEGMENT_MAX_BYTES) =>
-            {
-                present = true;
-                file
-            }
-            Ok(_) => {
-                bundle
-                    .manifest
-                    .sources
-                    .get_mut(&source)
-                    .unwrap()
-                    .unreadable_segments += 1;
-                continue;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                bundle
-                    .manifest
-                    .sources
-                    .get_mut(&source)
-                    .unwrap()
-                    .unreadable_segments += 1;
-                continue;
-            }
-        };
-        let mut reader = BufReader::new(file.take(SEGMENT_MAX_BYTES));
-        loop {
-            let mut bytes = Vec::new();
-            match reader
-                .by_ref()
-                .take(MAX_LINE_BYTES + 1)
-                .read_until(b'\n', &mut bytes)
-            {
-                Ok(0) => break,
-                Ok(_) if bytes.len() as u64 > MAX_LINE_BYTES => {
-                    bundle
-                        .manifest
-                        .sources
-                        .get_mut(&source)
-                        .unwrap()
-                        .invalid_lines += 1;
-                    bundle
-                        .manifest
-                        .sources
-                        .get_mut(&source)
-                        .unwrap()
-                        .unreadable_segments += 1;
-                    break;
-                }
-                Ok(_) => match serde_json::from_slice::<Record>(&bytes) {
-                    Ok(record) => push_record(bundle, source, record, destination),
-                    Err(_) => {
-                        bundle
-                            .manifest
-                            .sources
-                            .get_mut(&source)
-                            .unwrap()
-                            .invalid_lines += 1
-                    }
-                },
-                Err(_) => {
-                    bundle
-                        .manifest
-                        .sources
-                        .get_mut(&source)
-                        .unwrap()
-                        .unreadable_segments += 1;
-                    break;
-                }
-            }
+fn timeline_line(
+    source: Source,
+    ts: DateTime<Utc>,
+    record: Record,
+    destination: Destination,
+) -> TimelineLine {
+    TimelineLine {
+        ts: ts.to_rfc3339_opts(SecondsFormat::Millis, true),
+        source,
+        pid: record.pid,
+        message: record.render(destination),
+    }
+}
+
+/// The newest records of one log, in memory the scan budget bounds. Segments
+/// arrive newest first but run oldest first inside, so a full buffer drops
+/// its oldest record as each newer one arrives.
+#[derive(Default)]
+struct NewestRecords {
+    kept: BTreeMap<RecordKey, TimelineLine>,
+    bytes: usize,
+    dropped: usize,
+}
+
+impl NewestRecords {
+    fn push(&mut self, key: RecordKey, line: TimelineLine, cap: usize) {
+        self.bytes += line.message.len();
+        self.kept.insert(key, line);
+        while self.bytes > cap {
+            let Some((_, oldest)) = self.kept.pop_first() else {
+                break;
+            };
+            self.bytes -= oldest.message.len();
+            self.dropped += 1;
         }
     }
-    let status = bundle.manifest.sources.get_mut(&source).unwrap();
+}
+
+fn collect_log(
+    bundle: &mut Bundle,
+    source: Source,
+    dir: Option<&Path>,
+    destination: Destination,
+    now: DateTime<Utc>,
+    budget: u64,
+) {
+    let status = bundle.manifest.sources.entry(source).or_default();
+    let Some(dir) = dir else {
+        status.missing = Some(Missing::Unsupported);
+        return;
+    };
+    let window = Window {
+        since: now - RETENTION,
+        until: DateTime::<Utc>::MAX_UTC,
+        retained_from: now - RETENTION,
+    };
+    let mut newest = NewestRecords::default();
+    let cap = usize::try_from(budget).unwrap_or(usize::MAX);
+    let scanned = segment_scan::scan(dir, &window, budget, |item| match item {
+        Item::Record { key, record } => {
+            newest.push(key, timeline_line(source, key.0, record, destination), cap);
+            ControlFlow::Continue(())
+        }
+        Item::Invalid => {
+            status.invalid_lines += 1;
+            ControlFlow::Continue(())
+        }
+        Item::TooLong => {
+            status.invalid_lines += 1;
+            status.unreadable_segments += 1;
+            ControlFlow::Break(())
+        }
+    });
+    let present = match scanned {
+        Ok(outcome) => {
+            status.unreadable_segments += outcome.errors.len();
+            status.scan_covered_from = outcome.covered_from;
+            outcome.present
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => {
+            status.unreadable_segments += 1;
+            false
+        }
+    };
+    status.lines += newest.kept.len();
     if status.unreadable_segments > 0 {
         status.missing = Some(Missing::Unreadable);
     } else if !present {
@@ -198,6 +191,8 @@ fn collect_log(bundle: &mut Bundle, source: Source, dir: Option<&Path>, destinat
     } else if status.invalid_lines > 0 {
         status.missing = Some(Missing::Invalid);
     }
+    bundle.manifest.trimmed_lines += newest.dropped;
+    bundle.timeline.extend(newest.kept.into_values());
 }
 
 pub struct BuiltReport {
@@ -263,8 +258,16 @@ pub fn build_report(
         },
         timeline: Vec::new(),
     };
+    let now = (sources.clock)();
     for (source, dir) in &sources.logs {
-        collect_log(&mut bundle, *source, dir.as_deref(), destination);
+        collect_log(
+            &mut bundle,
+            *source,
+            dir.as_deref(),
+            destination,
+            now,
+            SCAN_BUDGET_BYTES,
+        );
     }
     for source in [
         Source::Events,

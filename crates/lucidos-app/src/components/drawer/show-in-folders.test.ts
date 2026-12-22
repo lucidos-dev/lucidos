@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach } from 'vitest';
 import { planFoldersReveal, revealThreadInFolders, setFamilyCollapsed, setSectionCollapsed } from './ThreadDrawer';
-import { computeFamilyGraph, collapsedAncestorIds } from './family-graph';
+import { computeFamilyGraph, computeDrawerCategorization, collapsedAncestorIds, renderedFamilyRows } from './family-graph';
+import { activeArchiveCursor, revealedArchiveIds, _resetArchivePagingForTest } from '../../store/archivePaging';
 import {
     ALL_CHANNELS, preferences, drawerGrouping, selectedOngoingGroup, setDrawerGrouping, setSelectedOngoingGroup,
     setThreadChannelFilter, threadChannelFilter, threadDrawerOpen, threadMap, threadSearchQuery, toasts,
@@ -25,6 +26,7 @@ function makeThread(id: string, opts: ThreadOpts = {}): ThreadState {
         status: 'idle',
         summaryVersion: 0,
         messageCount: 1,
+        hasResponse: true,
         section: opts.section ?? 'inbox',
         activeChildrenCount: 0,
         totalChildrenCount: 0,
@@ -129,6 +131,7 @@ describe('planFoldersReveal', () => {
 
 describe('revealThreadInFolders', () => {
     beforeEach(() => {
+        _resetArchivePagingForTest();
         localStorage.clear();
         toasts.value = [];
         threadDrawerOpen.value = false;
@@ -199,6 +202,28 @@ describe('revealThreadInFolders', () => {
 
         expect(JSON.parse(localStorage.getItem('lucidos-drawer-revealed-archived') ?? '[]')).toEqual(['root']);
         expect(toasts.value).toHaveLength(0);
+    });
+
+    it('reveals an out-of-window search result under its Archive root without moving the cursor', () => {
+        const root = makeThread('root', { section: 'archived' });
+        const child = makeThread('child', { parentId: 'root', section: 'archived' });
+        child.meta.hasResponse = false;
+        threadMap.value = new Map([['root', root], ['child', child]]);
+        setSectionCollapsed('archive', true);
+        const cursor = activeArchiveCursor.value;
+        const archiveRows = () => {
+            const { categorized, familyGraph, decorations } = computeDrawerCategorization(
+                [root, child], ALL.channels, ALL.triggerIds, ALL.repoIds, ALL.appIds,
+                { ...activeArchiveCursor.value, revealedIds: revealedArchiveIds.value },
+            );
+            return renderedFamilyRows(categorized.archive, new Set(), familyGraph, decorations)
+                .map(({ thread, depth }) => [thread.meta.id, depth]);
+        };
+        expect(archiveRows()).toEqual([]);
+        revealThreadInFolders('child');
+        expect(archiveRows()).toEqual([['root', 0], ['child', 1]]);
+        expect(activeArchiveCursor.value).toBe(cursor);
+        expect(JSON.parse(localStorage.getItem('lucidos-drawer-collapsed') ?? '[]')).not.toContain('archive');
     });
 
     it('leaves the filter alone for a filtered-out thread and offers to clear it', () => {

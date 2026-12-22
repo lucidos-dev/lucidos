@@ -15,6 +15,9 @@ use std::time::Duration;
 use tokio::signal;
 
 mod legacy_routes;
+mod stall_probe;
+#[cfg(unix)]
+mod stray_signal;
 mod tcp_boot;
 mod teardown_report;
 mod wiring;
@@ -54,20 +57,6 @@ async fn shutdown_signal(
 
     #[cfg(not(unix))]
     let usr1 = std::future::pending::<()>();
-
-    #[cfg(unix)]
-    let _sigterm_ignorer = tokio::spawn(async {
-        let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM ignorer");
-        loop {
-            sigterm.recv().await;
-            log_legacy!(
-                "[Shutdown] Received SIGTERM — ignored. Use SIGUSR1 to stop \
-                 (web-dev.sh kill_stale_processes / stop.sh / /api/v1/restart \
-                 all do this) or send SIGKILL to force-terminate."
-            );
-        }
-    });
 
     tokio::select! {
         _ = ctrl_c => {},
@@ -321,11 +310,15 @@ async fn own_workspace(
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    stall_probe::spawn();
+    #[cfg(unix)]
+    let stray_signals = stray_signal::install();
     let gateway_span = lucidos_engine::boot_report::GatewayRestartSpan::from_launch_env();
     let launched_as = lucidos_engine::runtime::lucidos_cli::launch_file_id();
     lucidos_engine::net_config::install_crypto_provider();
 
     lucidos_engine::core::load_database_environment();
+    lucidos_engine::gateway_devices::configure_from_launch_env();
 
     lucidos_engine_boot::host_setup::prepare();
 
@@ -699,7 +692,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     shared_engine.start_parent_callback_listener();
     wiring::landing::start_early_drivers(&landing);
     lucidos_engine::gateway_users::enable();
-    lucidos_engine::gateway_devices::enable(shared_engine.pool.clone());
+    lucidos_engine::gateway_devices::enable(
+        shared_engine.pool.clone(),
+        shared_engine.event_bus.clone(),
+    );
     lucidos_engine_boot::follow_main::spawn(&shared_engine);
     wiring::landing::start_post_follow_main_drivers(&landing);
     lucidos_agent_loop::engine::agent_recovery::start_archive_request_resolver(&shared_engine);
@@ -1062,6 +1058,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     shared_engine.record_engine_version_activated().await;
     let _served_frontend_sync =
         lucidos_engine_boot::frontend_tasks::spawn_served_frontend_sync(shared_engine.clone());
+    let _build_watch_tracking =
+        lucidos_engine_boot::frontend_tasks::spawn_build_watch_tracking(shared_engine.clone());
     let _version_status_watch =
         lucidos_engine_boot::version_watch::spawn_version_status_watch(shared_engine.clone());
     lucidos_engine_boot::frontend_tasks::init_frontend_preview(shared_engine.clone());
@@ -1089,17 +1087,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             lucidos_api::api::announce_users_if_changed(
                 &engine.event_bus,
                 lucidos_engine::gateway_users::late_first_answer(),
-            )
-            .await;
-        });
-    }
-
-    if lucidos_engine::gateway_devices::known().is_none() {
-        let engine = shared_engine.clone();
-        tokio::spawn(async move {
-            lucidos_api::api::announce_renamed_devices(
-                &engine.event_bus,
-                lucidos_engine::gateway_devices::late_first_answer().await,
             )
             .await;
         });
@@ -1150,6 +1137,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         socket_draining,
         HTTP_DRAIN,
     ));
+    #[cfg(unix)]
+    if let Some(watch) = stray_signals {
+        stray_signal::record_into(shared_engine.clone(), watch);
+    }
     let shutdown = tokio::spawn(shutdown_signal(
         tcp.handles().to_vec(),
         socket_drain,

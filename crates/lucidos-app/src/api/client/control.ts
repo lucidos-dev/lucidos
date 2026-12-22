@@ -1,5 +1,5 @@
 
-import { workspaceRouteUrlSegment } from '../../utils/basePath';
+import { IS_PICKER, workspaceRouteUrlSegment } from '../../utils/basePath';
 import { deviceIdHeader } from '../../utils/deviceIdHeader';
 import { replaceDocument } from '../../utils/documentNavigation';
 import { landingHash, type WorkspaceLanding } from '../../utils/workspaceLanding';
@@ -71,13 +71,30 @@ export interface WorkspaceListing {
   order: string[];
 }
 
-export async function listWorkspacesWithOrder(): Promise<WorkspaceListing> {
-  const body = await controlJson<Partial<WorkspaceListing>>('/workspaces');
-  return { workspaces: body.workspaces ?? [], order: body.order ?? [] };
+export interface WorkspaceReadOptions {
+  fresh?: boolean;
 }
 
-export async function listWorkspaces(): Promise<WorkspaceStatus[]> {
-  return (await listWorkspacesWithOrder()).workspaces;
+function shareWorkspaceRead<T>(read: () => Promise<T>): (options?: WorkspaceReadOptions) => Promise<T> {
+  let pending: Promise<T> | undefined;
+  return ({ fresh = true } = {}) => {
+    if (IS_PICKER) return read();
+    if (!fresh && pending) return pending;
+    const request = read().finally(() => {
+      if (pending === request) pending = undefined;
+    });
+    pending = request;
+    return request;
+  };
+}
+
+export const listWorkspacesWithOrder = shareWorkspaceRead(async (): Promise<WorkspaceListing> => {
+  const body = await controlJson<Partial<WorkspaceListing>>('/workspaces');
+  return { workspaces: body.workspaces ?? [], order: body.order ?? [] };
+});
+
+export async function listWorkspaces(options?: WorkspaceReadOptions): Promise<WorkspaceStatus[]> {
+  return (await listWorkspacesWithOrder(options)).workspaces;
 }
 
 export async function setWorkspaceOrder(order: readonly string[]): Promise<void> {
@@ -639,10 +656,21 @@ export async function listPairedDevices(gateway: string | null = null): Promise<
   return devices.map(({ operator_id, ...device }) => ({ ...device, user_id: device.user_id ?? operator_id }));
 }
 
-export async function revokePairedDevice(id: string, gateway: string | null = null): Promise<void> {
-  await authJson<void>(gateway, `/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+const pairedDevicePath = (id: string) => `/devices/${encodeURIComponent(id)}`;
+
+export async function renamePairedDevice(id: string, name: string | null, gateway: string): Promise<void> {
+  await authJson<unknown>(gateway, `${pairedDevicePath(id)}/name`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
+  });
 }
 
+export function revokePairedDevice(id: string, gateway: string | null = null): Promise<void> {
+  return authJson<void>(gateway, pairedDevicePath(id), { method: 'DELETE' });
+}
+
+export function revokePairedDeviceIfStale(id: string, gateway: string | null): Promise<void> {
+  return authJson<void>(gateway, `${pairedDevicePath(id)}/revoke-if-stale`, { method: 'POST' });
+}
 
 export interface GatewayUser {
   id: string;
@@ -739,6 +767,7 @@ export interface RemoteGateway {
   name: string;
   address: string;
   pairing_id: string;
+  gateway_id?: string;
   gateway_protocol: number;
   added_at: string;
   last_rotated_at?: string | null;
@@ -876,9 +905,9 @@ export type RemoteGatewayListing = { gateway: string; host?: string; pairing_id?
   | { state: 'unreachable'; reason: string; reason_kind?: 'timeout' | 'refused' | 'tls' | 'revoked' | 'incompatible' }
 );
 
-export function listRemoteWorkspaces(): Promise<RemoteGatewayListing[]> {
-  return gatewayJson<RemoteGatewayListing[]>('/~/api/v1/remote-workspaces');
-}
+export const listRemoteWorkspaces = shareWorkspaceRead(
+  () => gatewayJson<RemoteGatewayListing[]>('/~/api/v1/remote-workspaces'),
+);
 
 export function remoteControlBase(gateway: string): string {
   return `${REMOTE_GATEWAYS}/${encodeURIComponent(gateway)}/control`;

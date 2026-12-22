@@ -4,7 +4,8 @@
 - **Date**: 2026-10-13
 - **Amended by**: [0731: An integrated sub-thread hands off to a successor session like any coding-agent thread](0731-integrated-sub-threads-hand-off.md),
   [0741](0741-integrated-sub-threads-report-decisions-to-the-parent.md),
-  [0829](0829-lane-members-certified-heads.md)
+  [0829](0829-lane-members-certified-heads.md),
+  [0908](0908-integrated-hand-up-checks.md). ADR 0908 replaces the fast tier for modern hand-up with targeted checks and exact commit readiness. The landing thread reviews the combined work. The original fast tier and certificate behavior below remain relevant to older worktrees.
 - **Amends**: [0416](0416-unhardened-work-is-never-proposed.md),
   [0315](0315-incremental-hardening.md)
 

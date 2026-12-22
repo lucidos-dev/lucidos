@@ -20,13 +20,13 @@ vi.mock('./thread-loading', () => ({
   markLoadedThreadsStale: vi.fn(),
 }));
 vi.mock('./chat-changes', () => ({
-  refreshChangesState: vi.fn(),
   clearRestartInFlight: vi.fn(),
   RESTART_LS_KEY: 'lucidos-restart-required',
   RESTART_FAILURE_TOAST_KEY: 'restart-required',
 }));
-vi.mock('./notifications', () => ({
-  loadUnreadNotifications: vi.fn(),
+vi.mock('../bootstrap', () => ({
+  requestBootstrap: vi.fn().mockResolvedValue(undefined),
+  reportBootstrapError: vi.fn(),
 }));
 const postClientLog = vi.fn();
 vi.mock('../../utils/clientLog', () => ({ postClientLog: (...a: unknown[]) => postClientLog(...a) }));

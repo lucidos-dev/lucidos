@@ -109,6 +109,45 @@ async fn the_route_refuses_what_it_cannot_move() {
 }
 
 #[tokio::test]
+async fn the_route_refuses_to_move_an_integrated_child() {
+    let client = user_client().await;
+    let pool = sqlx::PgPool::connect(&db_url()).await.expect("connect db");
+    let (parent, child) = (Uuid::new_v4(), Uuid::new_v4());
+    seed(&pool, parent, None, 0).await;
+    seed(&pool, child, Some(parent), 1).await;
+    sqlx::query(
+        "UPDATE thread_summaries SET is_coding_agent = TRUE, coding_agent_integrated = TRUE, \
+         parent_callback_pending = TRUE WHERE thread_id = $1",
+    )
+    .bind(child)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let resp = post_detach(&client, &child.to_string()).await;
+    assert_eq!(resp.status(), 409);
+    let body: serde_json::Value = resp.json().await.expect("standard error body");
+    assert_eq!(
+        body["error"],
+        "An integrated sub-thread must stay with its parent."
+    );
+    let (still_parent, callback): (Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT parent_thread_id, parent_callback_pending FROM thread_summaries WHERE thread_id = $1",
+    )
+    .bind(child)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((still_parent, callback), (Some(parent), true));
+    assert_eq!(
+        count_events_of_type(&pool, parent, "ChildThreadDetached").await,
+        0
+    );
+
+    cleanup(&pool, &[parent, child]).await;
+}
+
+#[tokio::test]
 async fn the_route_refuses_a_caller_with_no_credential() {
     let pool = sqlx::PgPool::connect(&db_url()).await.expect("connect db");
     let (parent, child) = (Uuid::new_v4(), Uuid::new_v4());

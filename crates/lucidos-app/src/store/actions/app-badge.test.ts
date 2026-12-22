@@ -439,6 +439,27 @@ describe('startCrossWorkspaceBadgeEvents (INV-5, INV-7)', () => {
     stopPicker();
   });
 
+  it('repairs the first hello even when a pre-subscription snapshot is still in flight', async () => {
+    mocks.workspaceId = 'myws';
+    let releaseOld!: (rows: WorkspaceStatus[]) => void;
+    mocks.listWorkspaces.mockReturnValueOnce(new Promise<WorkspaceStatus[]>(resolve => { releaseOld = resolve; }))
+      .mockResolvedValueOnce([workspace('other', 1)]);
+    const early = refreshOtherWorkspacesUnread();
+    const stop = startCrossWorkspaceBadgeEvents();
+    try {
+      FakeEventSource.instances[0].emit({ type: 'StreamHello' });
+      expect(mocks.listWorkspaces).toHaveBeenNthCalledWith(2, { fresh: true });
+      await flushMicrotasks();
+      releaseOld([workspace('other', 8)]);
+      await early;
+      expect(crossWorkspaceUnreadTotal.value).toBe(1);
+    } finally {
+      releaseOld([]);
+      await early;
+      stop();
+    }
+  });
+
   it('refreshes local, remote, lagged, reconnect hello, and gap repair with exact badge parity', async () => {
     mocks.workspaceId = 'myws';
     servedUnreadNotifications.value = { status: 'loaded', data: makeUnread(1) };
@@ -508,8 +529,8 @@ describe('startCrossWorkspaceBadgeEvents (INV-5, INV-7)', () => {
     mocks.listRemoteWorkspaces.mockResolvedValue([]);
     repairGapState();
     await flushMicrotasks();
-    expect(mocks.listWorkspaces).toHaveBeenCalledTimes(5);
-    expect(mocks.listRemoteWorkspaces).toHaveBeenCalledTimes(5);
+    expect(mocks.listWorkspaces.mock.calls).toEqual(Array(5).fill([{ fresh: true }]));
+    expect(mocks.listRemoteWorkspaces.mock.calls).toEqual(Array(5).fill([{ fresh: true }]));
     expect(notificationsMenuUnreadTotal.value).toBe(2);
     expect(crossWorkspaceUnreadTotal.value).toBe(2);
     expect(setAppBadge).toHaveBeenLastCalledWith(2);

@@ -104,13 +104,13 @@ fn is_valid_id(id: &str) -> bool {
 }
 
 pub(super) async fn list_apps(State(state): State<AppState>) -> Response {
-    read_apps(&state).map(Json).into_response()
+    read_apps(&state).await.map(Json).into_response()
 }
 
-pub(super) fn read_apps(
+pub(super) async fn read_apps(
     state: &AppState,
 ) -> Result<impl Serialize, (StatusCode, Json<serde_json::Value>)> {
-    state.app_manager.list_apps().map_err(|e| {
+    state.app_manager.list_apps_async().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -292,7 +292,7 @@ pub(super) async fn read_app_source(
         return (StatusCode::BAD_REQUEST, "Invalid ID").into_response();
     }
 
-    match state.app_manager.read_app_source(&app_id) {
+    match state.app_manager.read_app_source_async(app_id).await {
         Ok(files) => {
             let entries: Vec<serde_json::Value> = files
                 .into_iter()

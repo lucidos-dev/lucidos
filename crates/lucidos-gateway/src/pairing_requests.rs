@@ -20,14 +20,20 @@ fn kind_name(kind: PairingKind) -> &'static str {
 }
 
 pub(crate) fn signal_engines(state: &GatewayState, raised: Option<(PairingKind, &str)>) {
-    let body = raised.map(|(kind, label)| {
-        serde_json::json!({ "raised": { "kind": kind_name(kind), "label": label } })
-    });
+    use crate::engine_signal::Delivery;
+    let (body, delivery) = match raised {
+        Some((kind, label)) => (
+            serde_json::json!({ "raised": { "kind": kind_name(kind), "label": label } }),
+            Delivery::NotifyOnce,
+        ),
+        None => (serde_json::json!({}), Delivery::Refresh),
+    };
     crate::engine_signal::signal_engines(
         state,
         ENGINE_PAIRING_REQUESTS_CHANGED_PATH,
-        Some(body.unwrap_or_else(|| serde_json::json!({}))),
+        Some(body),
         "pairing requests",
+        delivery,
     );
 }
 

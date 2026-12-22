@@ -176,7 +176,7 @@ function ChatRungControl({ folded, rowAttrs, threadId, composeContext, disabledR
       rowAttrs={rowAttrs}
       shown={chat.shown}
       sizerNames={chat.sizerNames}
-      disabledReason={disabledReason}
+      disabledReason={disabledReason ?? (chat.sending ? 'Changing the model and effort' : null)}
       step={{
         prev: chat.steps.prev === null ? null : () => chat.step(-1),
         next: chat.steps.next === null ? null : () => chat.step(1),
@@ -187,6 +187,7 @@ function ChatRungControl({ folded, rowAttrs, threadId, composeContext, disabledR
           label={LUCIDOS_AGENT_LABEL}
           rows={chat.rungList.rows}
           current={chat.rungList.current}
+          disabled={chat.sending}
           header={summary}
           keyboardHolder={holder}
           providerStep={chat.providerStep}

@@ -9,7 +9,7 @@ import { dirname, resolve } from 'node:path';
 import { cssRules } from './css-rule-helpers';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const RULES = cssRules(readFileSync(resolve(here, '../global/host-components.css'), 'utf8'));
+const RULES = cssRules(readFileSync(resolve(here, '../global/shared-components.css'), 'utf8'));
 
 function prop(selector: string, name: string): string | undefined {
   return RULES.find(r => r.selector === selector && r.props.has(name))?.props.get(name);

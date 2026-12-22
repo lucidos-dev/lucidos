@@ -53,10 +53,6 @@ pub fn render_all_with_agents(
             knowhow_blocks::render(repo_root),
         ),
         file(DOCS, "agent-surface.json", agent_surface::render()),
-        GeneratedFile {
-            path: lucidos_wire_codegen::WIRE_FILE.to_string(),
-            contents: lucidos_wire_codegen::render(repo_root),
-        },
         file(
             APP,
             "thread-lifecycle.ts",

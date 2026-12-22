@@ -1,5 +1,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { chatLadder, chatModels, configuredProviders } from '../store';
+import { resolveModel, resolveReasoningEffort } from '../composeSelections';
+import { currentTriggerModel } from './preferences';
 import type { IntelligenceLadder } from '../../api/types';
 
 const getChatLadder = vi.hoisted(() => vi.fn<() => Promise<IntelligenceLadder>>());
@@ -84,6 +86,18 @@ afterEach(() => {
 describe('loadChatLadder', () => {
   const ladder = (source: string) => ({ source }) as IntelligenceLadder;
 
+  it('shows route-resolved defaults on untouched drafts and triggers', async () => {
+    getChatLadder.mockResolvedValue({
+      ...ladder('routes'),
+      default_rung: { model: 'claude-opus-5-5', effort: 'high' },
+      automatic_trigger_model: 'claude-sonnet-5-5',
+    } as IntelligenceLadder);
+    await loadChatLadder();
+    expect(resolveModel('untouched')).toBe('claude-opus-5-5');
+    expect(resolveReasoningEffort('untouched')).toBe('high');
+    expect(currentTriggerModel()).toBe('claude-sonnet-5-5');
+  });
+
   it('loads the ladder into the shared signal', async () => {
     getChatLadder.mockResolvedValue(ladder('first'));
     await loadChatLadder();
@@ -158,15 +172,15 @@ describe('chatModelOptions', () => {
   });
 
   it('offers a dual-routed model when ANY of its backends is configured', () => {
-    const opus = dualRouted('claude-opus-5-6', 'Opus 5.6', ['vertex', 'anthropic']);
+    const opus = dualRouted(DEFAULT_CHAT_MODEL, 'Opus 5.6', ['vertex', 'anthropic']);
     chatModels.value = { status: 'loaded', data: [opus] };
 
     configuredProviders.value = ['anthropic'];
-    expect(chatModelOptions()).toEqual([{ value: 'claude-opus-5-6', label: 'Opus 5.6' }]);
-    expect(resolvedRoute('claude-opus-5-6')?.provider).toBe('anthropic');
+    expect(chatModelOptions()).toEqual([{ value: DEFAULT_CHAT_MODEL, label: 'Opus 5.6' }]);
+    expect(resolvedRoute(DEFAULT_CHAT_MODEL)?.provider).toBe('anthropic');
 
     configuredProviders.value = ['vertex', 'anthropic'];
-    expect(resolvedRoute('claude-opus-5-6')?.provider).toBe('vertex');
+    expect(resolvedRoute(DEFAULT_CHAT_MODEL)?.provider).toBe('vertex');
 
     configuredProviders.value = [];
     expect(chatModelOptions()).toEqual([]);
@@ -185,7 +199,7 @@ describe('chatModelOptions', () => {
 
   it('keeps a model listed when its preferred backend is parked', () => {
     const opus = dualRouted(
-      'claude-opus-5-6',
+      DEFAULT_CHAT_MODEL,
       'Opus 5.6',
       ['vertex', 'anthropic'],
       'anthropic',
@@ -193,13 +207,13 @@ describe('chatModelOptions', () => {
     chatModels.value = { status: 'loaded', data: [opus] };
     configuredProviders.value = ['vertex'];
 
-    expect(chatModelOptions()).toEqual([{ value: 'claude-opus-5-6', label: 'Opus 5.6' }]);
-    expect(resolvedRoute('claude-opus-5-6')?.provider).toBe('anthropic');
+    expect(chatModelOptions()).toEqual([{ value: DEFAULT_CHAT_MODEL, label: 'Opus 5.6' }]);
+    expect(resolvedRoute(DEFAULT_CHAT_MODEL)?.provider).toBe('anthropic');
   });
 
   it('offers the parked backend in a provider step beside the configured one', () => {
     const opus = dualRouted(
-      'claude-opus-5-6',
+      DEFAULT_CHAT_MODEL,
       'Opus 5.6',
       ['vertex', 'anthropic'],
       'anthropic',
@@ -221,7 +235,7 @@ describe('chatModelOptions', () => {
   it('offers no provider step when only one backend is configured', () => {
     chatModels.value = {
       status: 'loaded',
-      data: [dualRouted('claude-opus-5-6', 'Opus 5.6', ['vertex', 'anthropic'])],
+      data: [dualRouted(DEFAULT_CHAT_MODEL, 'Opus 5.6', ['vertex', 'anthropic'])],
     };
     configuredProviders.value = ['anthropic'];
     const [row] = modelRows(lucidosModelChoices(), LUCIDOS_TIER_VOCABULARY);
@@ -259,7 +273,7 @@ describe('chatModelOptions', () => {
   });
 
   it('offers Opus 5.6 and not the retired Opus 5', () => {
-    expect(MODELS).toContainEqual({ value: DEFAULT_CHAT_MODEL, label: 'Opus 5.5' });
+    expect(MODELS).toContainEqual({ value: DEFAULT_CHAT_MODEL, label: 'Opus 5.6' });
     expect(MODELS.some((m) => m.value === 'claude-opus-5' || m.value === 'claude-opus-5[1m]'))
       .toBe(false);
   });
@@ -339,9 +353,9 @@ describe('modelReasoningEfforts', () => {
       status: 'loaded',
       data: [
         {
-          ...model('claude-opus-5-6', 'Opus 5.6'),
+          ...model(DEFAULT_CHAT_MODEL, 'Opus 5.6'),
           routes: [
-            { provider: 'vertex', id: 'claude-opus-5-6', reasoning_efforts: ALL_TIERS },
+            { provider: 'vertex', id: DEFAULT_CHAT_MODEL, reasoning_efforts: ALL_TIERS },
             {
               provider: 'openrouter',
               id: 'anthropic/claude-opus-5-6',
@@ -353,7 +367,7 @@ describe('modelReasoningEfforts', () => {
       ],
     };
     configuredProviders.value = ['vertex', 'openrouter'];
-    expect(modelReasoningEfforts('claude-opus-5-6')).toEqual(LOCAL_TIERS);
+    expect(modelReasoningEfforts(DEFAULT_CHAT_MODEL)).toEqual(LOCAL_TIERS);
   });
 });
 
@@ -457,7 +471,9 @@ describe('displayModelName', () => {
 
   it('tells the two Opus 5 generations apart', () => {
     chatModels.value = { status: 'not-loaded' };
-    expect(displayModelName(DEFAULT_CHAT_MODEL)).toBe('Opus 5.5');
+    expect(displayModelName(DEFAULT_CHAT_MODEL)).toBe('Opus 5.6');
+    expect(displayModelName('claude-opus-5-6[1m]')).toBe('Opus 5.6 (1M)');
+    expect(displayModelName('claude-sonnet-5-6[1m]')).toBe('Sonnet 5.6 (1M)');
     expect(displayModelName('claude-opus-5-5[1m]')).toBe('Opus 5.5 (1M)');
     expect(displayModelName('claude-opus-5[1m]')).toBe('Opus 5 (1M)');
   });
@@ -474,7 +490,7 @@ describe('displayModelName', () => {
 });
 
 describe('the route editor', () => {
-  const opus = dualRouted('claude-opus-5-6', 'Opus 5.6', ['vertex', 'anthropic']);
+  const opus = dualRouted(DEFAULT_CHAT_MODEL, 'Opus 5.6', ['vertex', 'anthropic']);
 
   it('reads a wire id equal to the model id as blank', () => {
     expect(routeDrafts(opus)).toEqual([
@@ -486,25 +502,25 @@ describe('the route editor', () => {
   it('a route save with no picked provider leaves the stored one alone, and null clears it', async () => {
     updateModel.mockClear();
     const drafts = [{ provider: 'vertex', id: '', contextWindow: '' }];
-    await saveModelRoutes('claude-opus-5-6', drafts, undefined);
+    await saveModelRoutes(DEFAULT_CHAT_MODEL, drafts, undefined);
     expect(updateModel.mock.calls[0][1]).not.toHaveProperty('preferred_provider');
-    await saveModelRoutes('claude-opus-5-6', drafts, null);
+    await saveModelRoutes(DEFAULT_CHAT_MODEL, drafts, null);
     expect(updateModel.mock.calls[1][1]).toHaveProperty('preferred_provider', null);
   });
 
   it('remembers a picked backend on the model row, and writes nothing when it already does', async () => {
     updateModel.mockClear();
-    chatModels.value = { status: 'loaded', data: [dualRouted('claude-opus-5-6', 'Opus 5.6', ['vertex', 'anthropic'])] };
-    await rememberProvider('claude-opus-5-6', 'anthropic');
-    expect(updateModel).toHaveBeenCalledWith('claude-opus-5-6', { preferred_provider: 'anthropic' });
+    chatModels.value = { status: 'loaded', data: [dualRouted(DEFAULT_CHAT_MODEL, 'Opus 5.6', ['vertex', 'anthropic'])] };
+    await rememberProvider(DEFAULT_CHAT_MODEL, 'anthropic');
+    expect(updateModel).toHaveBeenCalledWith(DEFAULT_CHAT_MODEL, { preferred_provider: 'anthropic' });
     updateModel.mockClear();
-    chatModels.value = { status: 'loaded', data: [dualRouted('claude-opus-5-6', 'Opus 5.6', ['vertex', 'anthropic'], 'anthropic')] };
-    await rememberProvider('claude-opus-5-6', 'anthropic');
+    chatModels.value = { status: 'loaded', data: [dualRouted(DEFAULT_CHAT_MODEL, 'Opus 5.6', ['vertex', 'anthropic'], 'anthropic')] };
+    await rememberProvider(DEFAULT_CHAT_MODEL, 'anthropic');
     expect(updateModel).not.toHaveBeenCalled();
   });
 
   it('sends only what differs from the defaults', () => {
-    expect(buildRoutes('claude-opus-5-6', [
+    expect(buildRoutes(DEFAULT_CHAT_MODEL, [
       { provider: 'vertex', id: '', contextWindow: '' },
       { provider: 'openrouter', id: 'anthropic/claude-opus-5-6', contextWindow: '200000' },
     ])).toEqual({

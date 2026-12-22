@@ -1,747 +1,468 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../../api/threads', () => ({
-  fetchOlderThreads: vi.fn().mockResolvedValue({ threads: [], family_threads: [], has_more: false }),
-  fetchArchivedCount: vi.fn().mockResolvedValue(0),
-  fetchThreads: vi.fn().mockResolvedValue({
-    saved: [], archive: [], active: [], active_threads: [], composing: [], family_threads: [],
-  }),
-  fetchThreadEvents: vi.fn().mockResolvedValue({ events: [], currentAggregate: null }),
+vi.mock('../../api/threads', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/threads')>(),
+  fetchOlderThreads: vi.fn(),
+  fetchArchivedCount: vi.fn(),
+  fetchFilterFacets: vi.fn(),
+  fetchThreads: vi.fn(),
+  fetchThreadById: vi.fn(),
+  fetchThreadEvents: vi.fn(),
 }));
 vi.mock('../../utils/liveness', () => ({ postClientLog: vi.fn() }));
 
-import { fetchOlderThreads, fetchArchivedCount, fetchThreads } from '../../api/threads';
-import { loadAllThreads, loadOlderThreads, reloadAfterFilterChange, refreshArchivedCount, filterChangedSinceLoad, noteThreadDeleted, ensureThreadInMap, _clearFamilyExtensionIdsForTest, _clearLoadedFilterSelectionForTest, _clearOlderThreadsCursorForTest } from '../actions/thread-loading';
-import { threadMap, threadHasMore, threadLoadingMore, threadChannelFilter, selectedTriggerIds, selectedRepoIds, selectedAppIds, archiveThreadCount, ALL_CHANNELS, awaitedThreadId, focusedThreadId, codingAgentSessionVersion, CODING_AGENT_CHANNEL } from '../store';
+import {
+  ARCHIVE_PAGE_SIZE, fetchOlderThreads, fetchArchivedCount, fetchFilterFacets, fetchThreads, fetchThreadById, fetchThreadEvents,
+  type ThreadSummary, type ThreadsResponse, type OlderThreadsResponse,
+} from '../../api/threads';
+import { computeDrawerCategorization, renderedFamilyRows } from '../../components/drawer/family-graph';
+import { loadAllThreads, refreshArchivedCount, noteThreadDeleted, ensureThreadInMap } from '../actions/thread-loading';
+import { makeThreadAggregate, makeThreadState } from '../actions/threads-test-helpers';
+import { activeArchiveCursor, activeArchiveVisibility, filterChangedSinceLoad, loadOlderThreads, reloadAfterFilterChange, _resetArchivePagingForTest, archivePageLoad, threadHasMore, threadLoadingMore } from '../archivePaging';
+import { appliedThreadFilter } from '../appliedThreadFilter';
+import { threadMap, threadChannelFilter, selectedTriggerIds, selectedRepoIds, selectedAppIds, archiveThreadCount, ALL_CHANNELS, awaitedThreadId, focusedThreadId, codingAgentSessionVersion, CODING_AGENT_CHANNEL, toasts } from '../store';
 import { closeThreadFilterPanel, openThreadFilterPanel } from '../threadFilterPanel';
-import { applySummaryVersion, makeOptimisticThreadState } from '../thread-events';
-import type { ThreadState } from '../thread-events';
-import type { ThreadSummary } from '../../api/threads';
+import { handleEvent } from '../thread-events';
 
 const fetchMock = vi.mocked(fetchOlderThreads);
 const countMock = vi.mocked(fetchArchivedCount);
+const listMock = vi.mocked(fetchThreads);
+const AT = '2026-05-17T00:00:00.000001Z';
+const EARLIER = '2026-05-17T00:00:00Z';
+const LATER = '2026-05-19T00:00:00Z';
+const DEEP = '2025-12-01T00:00:00Z';
+const EMPTY_LIST: ThreadsResponse = { saved: [], archive: [], active: [], active_threads: [], composing: [], family_threads: [] };
+const EMPTY_PAGE: OlderThreadsResponse = { threads: [], family_threads: [], has_more: false };
 
-function summary(over: Partial<ThreadSummary> & { thread_id: string; created_at: string }): ThreadSummary {
+function summary(id: string, createdAt = AT, over: Partial<ThreadSummary> = {}): ThreadSummary {
   return {
-    title: 'Older',
-    channel: 'chat',
-    initiator: 'user',
-    last_activity: over.created_at,
-    message_count: 1,
-    section: 'archived',
-    active_children_count: 0,
-    total_children_count: 0,
-    blocking_descendant_count: 0,
-    attention_descendant_count: 0,
-    archivable_sub_thread_count: 0,
-    live_event_wait_count: 0,
-    status: 'idle',
-    summary_version: 0,
-    coding_agent_change_state: { kind: 'none' },
-    coding_agent_is_external_repo: false,
-    last_revived_at: null,
-    parent_thread_id: null,
-    state: 'active',
-    compose_text: '',
-    compose_images: [],
-    ...over,
+    thread_id: id, created_at: createdAt, title: id, channel: 'chat', initiator: 'user', last_activity: createdAt,
+    message_count: 1, has_response: true, section: 'archived', active_children_count: 0, total_children_count: 0,
+    blocking_descendant_count: 0, attention_descendant_count: 0, archivable_sub_thread_count: 0,
+    live_event_wait_count: 0, status: 'idle', summary_version: 0, coding_agent_change_state: { kind: 'none' },
+    coding_agent_is_external_repo: false, last_revived_at: null, parent_thread_id: null, state: 'active',
+    compose_text: '', compose_images: [], ...over,
   };
 }
 
-function loaded(thread: ThreadState, updatedAt: string): ThreadState {
-  thread.meta.section = 'archived';
-  thread.meta.updatedAt = updatedAt;
-  thread.meta.createdAt = updatedAt;
-  thread.meta.lastUserAction = updatedAt;
-  return thread;
+function fullWindow(at = AT): ThreadSummary[] {
+  return Array.from({ length: 500 }, (_, i) => summary(`base-${String(i).padStart(3, '0')}`, at));
 }
 
-describe('loadOlderThreads', () => {
-  beforeEach(() => {
-    fetchMock.mockClear();
-    fetchMock.mockResolvedValue({ threads: [], family_threads: [], has_more: false });
-    countMock.mockClear();
-    countMock.mockResolvedValue(0);
-    archiveThreadCount.value = 0;
-    threadMap.value = new Map();
-    threadHasMore.value = true;
-    threadLoadingMore.value = false;
-    closeThreadFilterPanel();
-    threadChannelFilter.value = new Set(ALL_CHANNELS);
-    selectedTriggerIds.value = new Set();
-    selectedRepoIds.value = new Set();
-    selectedAppIds.value = new Set();
-    _clearFamilyExtensionIdsForTest();
-    _clearOlderThreadsCursorForTest();
+async function sync(over: Partial<ThreadsResponse> = {}): Promise<void> {
+  listMock.mockResolvedValueOnce({ ...EMPTY_LIST, ...over });
+  await loadAllThreads({ skipFilterFacets: true });
+}
+
+function deferPage() {
+  let land!: (value: OlderThreadsResponse) => void;
+  fetchMock.mockReturnValueOnce(new Promise(resolve => { land = resolve; }));
+  return land;
+}
+
+function matchFacet(repo = 'example-repo') {
+  threadChannelFilter.value = new Set([CODING_AGENT_CHANNEL]);
+  selectedRepoIds.value = new Set([repo]);
+}
+
+function archiveRows() {
+  const filter = appliedThreadFilter.value;
+  const { categorized, familyGraph, decorations } = computeDrawerCategorization(
+    [...threadMap.value.values()], filter.channels, filter.triggerIds, filter.repoIds, filter.appIds,
+    activeArchiveVisibility.value,
+  );
+  return renderedFamilyRows(categorized.archive, new Set(), familyGraph, decorations).map(r => r.thread.meta.id);
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  fetchMock.mockResolvedValue(EMPTY_PAGE);
+  listMock.mockResolvedValue(EMPTY_LIST);
+  countMock.mockResolvedValue(0);
+  vi.mocked(fetchFilterFacets).mockResolvedValue({ triggers: [], repos: [], apps: [] });
+  vi.mocked(fetchThreadById).mockResolvedValue(null);
+  vi.mocked(fetchThreadEvents).mockResolvedValue({ events: [], currentAggregate: null });
+  archiveThreadCount.value = 0;
+  threadMap.value = new Map();
+  focusedThreadId.value = null;
+  awaitedThreadId.value = null;
+  closeThreadFilterPanel();
+  threadChannelFilter.value = new Set(ALL_CHANNELS);
+  selectedTriggerIds.value = new Set();
+  selectedRepoIds.value = new Set();
+  selectedAppIds.value = new Set();
+  _resetArchivePagingForTest();
+  toasts.value = [];
+});
+
+describe('Archive page boundaries', () => {
+  it('surfaces failure without dropping visible rows or advancing the retry cursor', async () => {
+    await sync({ archive: fullWindow() });
+    const before = archiveRows();
+    let rejectPage!: (error: Error) => void;
+    fetchMock.mockReturnValueOnce(new Promise((_, reject) => { rejectPage = reject; }));
+    const first = loadOlderThreads();
+    const loading = archivePageLoad.value.status;
+    const spinnerOwed = threadLoadingMore.value;
+    rejectPage(new Error('Connection interrupted'));
+    expect(await first).toBe(false);
+    expect(loading).toBe('loading');
+    expect(spinnerOwed).toBe(true);
+    expect(archivePageLoad.value).toMatchObject({ status: 'failed', error: 'Connection interrupted' });
+    expect(threadLoadingMore.value).toBe(false);
+    expect(toasts.value).toContainEqual(expect.objectContaining({ message: expect.stringContaining('Connection interrupted') }));
+    expect(archiveRows()).toEqual(before);
+
+    fetchMock.mockResolvedValueOnce({ ...EMPTY_PAGE, threads: [summary('retried', EARLIER)] });
+    expect(await loadOlderThreads()).toBe(true);
+    expect(fetchMock.mock.calls[1]).toEqual(fetchMock.mock.calls[0]);
+    expect(archivePageLoad.value).toMatchObject({ status: 'loaded', data: { floor: { id: 'retried' } } });
+    expect(archiveRows().slice(-1)).toEqual(['retried']);
   });
 
-  it('passes selected trigger ids to fetchOlderThreads when set', async () => {
-    threadChannelFilter.value = new Set(['trigger']);
-    selectedTriggerIds.value = new Set(['trig-a']);
-    const map = new Map<string, ThreadState>();
-    map.set('t1', loaded(makeOptimisticThreadState({
-      id: 't1', title: 'T', channel: 'trigger', initiator: 'system',
-      eventsLoaded: false, triggerId: 'trig-a',
-    }), '2026-01-01T00:00:00Z'));
-    threadMap.value = map;
-
-    await loadOlderThreads();
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      '2026-01-01T00:00:00Z',
-      15,
-      ['trigger'],
-      ['trig-a'],
-      undefined,
-      undefined,
-    );
-  });
-
-  it('passes selected repo ids to fetchOlderThreads when set', async () => {
-    threadChannelFilter.value = new Set(['claude_code']);
-    selectedRepoIds.value = new Set(['repo-a']);
-    const map = new Map<string, ThreadState>();
-    map.set('t1', loaded(makeOptimisticThreadState({
-      id: 't1', title: 'T', channel: 'claude_code', initiator: 'user',
-      eventsLoaded: false, repoId: 'repo-a',
-    }), '2026-01-01T00:00:00Z'));
-    threadMap.value = map;
-
-    await loadOlderThreads();
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      '2026-01-01T00:00:00Z',
-      15,
-      ['coding-agent'],
-      undefined,
-      ['repo-a'],
-      undefined,
-    );
-  });
-
-  it('pages for the selection ON SCREEN while the filter panel covers the list', async () => {
-    threadChannelFilter.value = new Set(['chat']);
-    const map = new Map<string, ThreadState>();
-    map.set('t1', loaded(makeOptimisticThreadState({
-      id: 't1', title: 'T', channel: 'chat', initiator: 'user',
-      eventsLoaded: false,
-    }), '2026-01-01T00:00:00Z'));
-    threadMap.value = map;
-
-    openThreadFilterPanel();
-    threadChannelFilter.value = new Set(['claude_code']);
-    selectedRepoIds.value = new Set(['repo-a']);
-
-    await loadOlderThreads();
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      '2026-01-01T00:00:00Z',
-      15,
-      ['chat'],
-      undefined,
-      undefined,
-      undefined,
-    );
-
-    fetchMock.mockClear();
-    threadHasMore.value = true;
-    closeThreadFilterPanel();
-    await loadOlderThreads();
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      expect.any(String),
-      15,
-      ['coding-agent'],
-      undefined,
-      ['repo-a'],
-      undefined,
-    );
-  });
-
-  it('omits trigger_ids when no triggers are selected', async () => {
-    threadChannelFilter.value = new Set(['chat']);
-    const map = new Map<string, ThreadState>();
-    map.set('t1', loaded(makeOptimisticThreadState({
-      id: 't1', title: 'T', channel: 'chat', initiator: 'user',
-      eventsLoaded: false,
-    }), '2026-01-01T00:00:00Z'));
-    threadMap.value = map;
-
-    await loadOlderThreads();
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      '2026-01-01T00:00:00Z',
-      15,
-      ['chat'],
-      undefined,
-      undefined,
-      undefined,
-    );
-  });
-
-  it('ignores inbox threads when computing the archive cursor (created_at axis)', async () => {
-    const inboxOld = makeOptimisticThreadState({
-      id: 'inbox-old', title: 'Long-lived chat', channel: 'chat', initiator: 'user',
-      eventsLoaded: false, timestamp: '2026-01-01T00:00:00Z',
+  it('uses the oldest Archive row and UUID tie-breaker, not focus, search, or family extensions', async () => {
+    focusedThreadId.value = 'deep-focus';
+    await sync({
+      archive: [...fullWindow(), summary('unarchived', DEEP, { section: 'inbox' })],
+      saved: [summary('saved', DEEP, { saved: true, section: 'inbox' })],
+      focused_thread: summary('deep-focus', DEEP),
+      family_threads: [summary('old-family', DEEP)],
     });
-    inboxOld.meta.section = 'inbox';
-    const archived = makeOptimisticThreadState({
-      id: 'arch', title: 'Archived', channel: 'chat', initiator: 'user',
-      eventsLoaded: false, timestamp: '2026-06-01T00:00:00Z',
-    });
-    archived.meta.section = 'archived';
-    threadMap.value = new Map([['inbox-old', inboxOld], ['arch', archived]]);
-
+    await ensureThreadInMap(summary('old-search-hit', DEEP));
+    expect(archiveRows()).not.toContain('deep-focus');
     await loadOlderThreads();
-
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      '2026-06-01T00:00:00Z', 15, undefined, undefined, undefined, undefined,
-    );
+    expect(fetchMock).toHaveBeenCalledWith(AT, ARCHIVE_PAGE_SIZE, undefined, undefined, undefined, undefined, 'base-000');
   });
 
-  it.each(['composing', 'discarded'] as const)('ignores an archived %s draft when computing the archive cursor', async (state) => {
-    const draft = makeOptimisticThreadState({
-      id: 'draft', title: '', channel: 'chat', initiator: 'user',
-      eventsLoaded: true, state, status: 'idle', timestamp: '2026-05-05T09:02:09Z',
-    });
-    draft.meta.section = 'archived';
-    draft.meta.createdAt = '2026-05-05T09:02:09Z';
-    const archived = loaded(makeOptimisticThreadState({
-      id: 'arch', title: 'Archived', channel: 'chat', initiator: 'user', eventsLoaded: false,
-    }), '2026-06-09T13:19:05Z');
-    archived.meta.section = 'archived';
-    threadMap.value = new Map([['draft', draft], ['arch', archived]]);
-
+  it.each(['channel', 'repo'])('nests a nonmatching %s extension without letting it jump ahead of the previous page', async (scope) => {
+    await sync({ archive: fullWindow() });
+    const match: Partial<ThreadSummary> = scope === 'channel' ? {} : { channel: CODING_AGENT_CHANNEL, cc_repo_id: 'example-repo' };
+    if (scope === 'channel') threadChannelFilter.value = new Set(['chat']);
+    else matchFacet();
+    fetchMock.mockResolvedValueOnce({ ...EMPTY_PAGE, threads: [summary('previous-page', EARLIER, match)], has_more: true });
     await loadOlderThreads();
-
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      '2026-06-09T13:19:05Z', 15, undefined, undefined, undefined, undefined,
-    );
+    const child = summary('extension', LATER, {
+      channel: CODING_AGENT_CHANNEL, cc_repo_id: 'other-repo', parent_thread_id: 'next-page',
+    });
+    fetchMock.mockResolvedValueOnce({ ...EMPTY_PAGE, threads: [summary('next-page', DEEP, match)], family_threads: [child] });
+    await loadOlderThreads();
+    expect(archiveRows().slice(-3)).toEqual(['previous-page', 'next-page', 'extension']);
   });
 
-  it('a failed archived thread participates in the archive cursor (no outlier skipping)', async () => {
-    const oldFailed = makeOptimisticThreadState({
-      id: 'old-failed', title: 'Old failed', channel: 'chat', initiator: 'user',
-      eventsLoaded: false, timestamp: '2026-02-24T00:00:00Z',
-    });
-    oldFailed.meta.section = 'archived';
-    oldFailed.meta.createdAt = '2026-02-24T00:00:00Z';
-    applySummaryVersion(oldFailed.meta, oldFailed.meta.summaryVersion, 'failed');
-    const recent = loaded(makeOptimisticThreadState({
-      id: 'recent', title: 'Recent archived', channel: 'chat', initiator: 'user',
-      eventsLoaded: false,
-    }), '2026-06-26T00:00:00Z');
-    recent.meta.section = 'archived';
-    threadMap.value = new Map([['old-failed', oldFailed], ['recent', recent]]);
-
+  it('keeps microseconds ahead of the UUID tie-breaker', async () => {
+    const archive = fullWindow();
+    archive[1] = summary('zz-older-by-a-microsecond', EARLIER);
+    await sync({ archive });
     await loadOlderThreads();
-
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      '2026-02-24T00:00:00Z', 15, undefined, undefined, undefined, undefined,
-    );
+    expect(fetchMock.mock.calls[0][0]).toBe(EARLIER);
+    expect(fetchMock.mock.calls[0][6]).toBe('zz-older-by-a-microsecond');
   });
 
-  it('a family-extension thread does not advance the cursor on the next page', async () => {
-    const parent = loaded(makeOptimisticThreadState({
-      id: 'parent', title: 'Run nightly', channel: 'trigger', initiator: 'system',
-      eventsLoaded: false,
-    }), '2026-05-17T01:23:00Z');
-    threadMap.value = new Map([['parent', parent]]);
-
-    const oldChildInfo = summary({
-      thread_id: 'old-child',
-      title: 'Build & test',
-      channel: 'claude_code',
-      created_at: '2026-05-16T22:46:00Z',
-      parent_thread_id: 'parent',
-    });
-    const sibling: ThreadSummary = {
-      ...oldChildInfo,
-      thread_id: 'base-1',
-      parent_thread_id: null,
-      created_at: '2026-05-17T00:30:00Z',
-      last_activity: '2026-05-17T00:30:00Z',
-      title: 'Some older sibling',
-    };
-    fetchMock.mockResolvedValueOnce({
-      threads: [sibling],
-      family_threads: [oldChildInfo],
-      has_more: true,
-    });
-    await loadOlderThreads();
-    expect(fetchMock).toHaveBeenLastCalledWith('2026-05-17T01:23:00Z', 15, undefined, undefined, undefined, undefined);
-
-    fetchMock.mockResolvedValueOnce({ threads: [], family_threads: [], has_more: false });
-    await loadOlderThreads();
-    expect(fetchMock).toHaveBeenLastCalledWith('2026-05-17T00:30:00Z', 15, undefined, undefined, undefined, undefined);
+  it('continues below all-unarchived and all-cached pages', async () => {
+    const one = summary('unarchived-a', EARLIER, { section: 'inbox' });
+    const two = summary('unarchived-b', DEEP, { section: 'inbox' });
+    await sync({ archive: [...fullWindow(), one, two] });
+    fetchMock.mockResolvedValueOnce({ ...EMPTY_PAGE, threads: [one, two], has_more: true });
+    expect(await loadOlderThreads()).toBe(true);
+    expect(threadHasMore.value).toBe(true);
+    expect(await loadOlderThreads()).toBe(true);
+    expect(fetchMock.mock.calls[1][0]).toBe(DEEP);
+    expect(fetchMock.mock.calls[1][6]).toBe('unarchived-b');
+    expect(threadHasMore.value).toBe(false);
   });
 
-  it('does not advance the archive pagination cursor past an older thread inserted via ensureThreadInMap', async () => {
-    const recent = loaded(makeOptimisticThreadState({
-      id: 'recent-archived', title: 'Recent', channel: 'chat', initiator: 'user',
-      eventsLoaded: false,
-    }), '2026-05-17T01:23:00Z');
-    threadMap.value = new Map([['recent-archived', recent]]);
-
-    await ensureThreadInMap(summary({
-      thread_id: 'old-search-hit',
-      title: 'Old search hit',
-      created_at: '2026-05-01T00:00:00Z',
-    }));
-
-    fetchMock.mockResolvedValueOnce({ threads: [], family_threads: [], has_more: false });
-    await loadOlderThreads();
-    expect(fetchMock).toHaveBeenLastCalledWith('2026-05-17T01:23:00Z', 15, undefined, undefined, undefined, undefined);
+  it('does not page a short unfiltered window', async () => {
+    await sync({ archive: [summary('archived')] });
+    expect(archiveRows()).toEqual(['archived']);
+    expect(threadHasMore.value).toBe(false);
+    expect(await loadOlderThreads()).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('promotes a family-extension thread to base when natural pagination later returns it', async () => {
-    const parent = loaded(makeOptimisticThreadState({
-      id: 'parent', title: 'P', channel: 'chat', initiator: 'user',
-      eventsLoaded: false,
-    }), '2026-05-17T01:23:00Z');
-    threadMap.value = new Map([['parent', parent]]);
-
-    const oldInfo = summary({
-      thread_id: 'old',
-      title: 'Old',
-      created_at: '2026-05-16T22:46:00Z',
-      parent_thread_id: 'parent',
-    });
-    fetchMock.mockResolvedValueOnce({ threads: [{ ...oldInfo, thread_id: 'mid', last_activity: '2026-05-17T00:30:00Z', parent_thread_id: null }], family_threads: [oldInfo], has_more: true });
-    await loadOlderThreads();
-
-    fetchMock.mockResolvedValueOnce({
-      threads: [oldInfo, { ...oldInfo, thread_id: 'mid-2', last_activity: '2026-05-16T23:30:00Z', parent_thread_id: null }],
-      family_threads: [],
-      has_more: false,
-    });
-    await loadOlderThreads();
-
-    fetchMock.mockResolvedValueOnce({ threads: [], family_threads: [], has_more: false });
-    threadHasMore.value = true;
-    await loadOlderThreads();
-    expect(fetchMock).toHaveBeenLastCalledWith('2026-05-16T22:46:00Z', 15, undefined, undefined, undefined, undefined);
+  it('keeps a legacy engine page visible and does not mistake its smaller window for exhaustion', async () => {
+    await sync({ archive: [summary('legacy-start', AT, { has_response: undefined })] });
+    expect(archiveRows()).toEqual(['legacy-start']);
+    fetchMock.mockResolvedValueOnce({ ...EMPTY_PAGE, threads: [summary('legacy-older', DEEP, { has_response: undefined })] });
+    expect(await loadOlderThreads()).toBe(true);
+    expect(archiveRows()).toEqual(['legacy-start', 'legacy-older']);
+    expect(threadHasMore.value).toBe(false);
   });
 
-  it('pages BELOW a page that held nothing new, instead of calling the archive exhausted', async () => {
-    const arch = loaded(makeOptimisticThreadState({
-      id: 'arch', title: 'Oldest loaded archived', channel: 'chat', initiator: 'user',
-      eventsLoaded: false,
-    }), '2026-06-01T00:00:00Z');
-    const alreadyHere = ['inbox-a', 'inbox-b'].map((id, i) => {
-      const t = loaded(makeOptimisticThreadState({
-        id, title: id, channel: 'chat', initiator: 'user', eventsLoaded: false,
-      }), i === 0 ? '2026-05-20T00:00:00Z' : '2026-05-10T00:00:00Z');
-      t.meta.section = 'inbox';
-      return t;
-    });
-    threadMap.value = new Map([['arch', arch], ...alreadyHere.map(t => [t.meta.id, t] as const)]);
-
-    fetchMock.mockResolvedValueOnce({
-      threads: [
-        summary({ thread_id: 'inbox-a', created_at: '2026-05-20T00:00:00Z', section: 'inbox' }),
-        summary({ thread_id: 'inbox-b', created_at: '2026-05-10T00:00:00Z', section: 'inbox' }),
-      ],
-      family_threads: [],
-      has_more: true,
-    });
-    expect(await loadOlderThreads(), 'the server answered, so the page landed').toBe(true);
-    expect(fetchMock).toHaveBeenLastCalledWith('2026-06-01T00:00:00Z', 15, undefined, undefined, undefined, undefined);
-    expect(threadHasMore.value, 'a page of familiar rows is not the end of the archive').toBe(true);
-
-    fetchMock.mockResolvedValueOnce({ threads: [], family_threads: [], has_more: false });
-    await loadOlderThreads();
-    expect(fetchMock).toHaveBeenLastCalledWith('2026-05-10T00:00:00Z', 15, undefined, undefined, undefined, undefined);
-    expect(threadHasMore.value, 'an empty page IS the end').toBe(false);
-  });
-
-  it('reports whether a page landed, so the drawer fill loop knows to ask again', async () => {
-    const arch = loaded(makeOptimisticThreadState({
-      id: 'arch', title: 'A', channel: 'chat', initiator: 'user', eventsLoaded: false,
-    }), '2026-06-01T00:00:00Z');
-    threadMap.value = new Map([['arch', arch]]);
-
-    threadLoadingMore.value = true;
-    expect(await loadOlderThreads(), 'a declined call fetched nothing').toBe(false);
-
-    threadLoadingMore.value = false;
-    fetchMock.mockResolvedValueOnce({
-      threads: [summary({ thread_id: 'arch', created_at: '2026-06-01T00:00:00Z' })],
-      family_threads: [],
-      has_more: true,
-    });
-    expect(await loadOlderThreads(), 'a landed page always moves the cursor').toBe(true);
-  });
-
-  it('keeps a thread inserted while the page was in flight', async () => {
-    const seed = loaded(makeOptimisticThreadState({
-      id: 'seed', title: 'Seed', channel: 'chat', initiator: 'user',
-      eventsLoaded: false,
-    }), '2026-01-01T00:00:00Z');
-    seed.meta.section = 'archived';
-    threadMap.value = new Map([['seed', seed]]);
-
-    let landPage!: (v: { threads: ThreadSummary[]; family_threads: never[]; has_more: boolean }) => void;
-    fetchMock.mockReturnValueOnce(new Promise((resolve) => { landPage = resolve; }));
+  it('merges newer cached summaries and does not overwrite newer SSE state or a draft created mid-fetch', async () => {
+    await sync({ archive: fullWindow() });
+    await ensureThreadInMap(summary('cached', DEEP));
+    await ensureThreadInMap(summary('newer-live', DEEP, { summary_version: 3 }));
+    const land = deferPage();
     const inFlight = loadOlderThreads();
-    expect(fetchMock, 'the request must be in flight for the race to exist').toHaveBeenCalledTimes(1);
-
-    threadMap.value = new Map([
-      ...threadMap.value,
-      ['draft', makeOptimisticThreadState({
-        id: 'draft', title: '', channel: 'chat', initiator: 'user',
-        eventsLoaded: true, state: 'composing', status: 'idle',
-      })],
-    ]);
-
-    landPage({
-      threads: [summary({ thread_id: 'older', created_at: '2025-12-01T00:00:00Z' })],
-      family_threads: [],
-      has_more: false,
-    });
+    threadMap.value = new Map(threadMap.value).set('draft', makeThreadState('draft', { meta: { state: 'composing' } }));
+    const mapBefore = threadMap.value;
+    land({ ...EMPTY_PAGE, threads: [
+      summary('cached', DEEP, { title: 'Updated', summary_version: 2, has_response: false }),
+      summary('newer-live', DEEP, { title: 'Stale title', summary_version: 2, has_response: false, section: 'inbox' }),
+    ] });
     await inFlight;
-
-    expect(threadMap.value.has('draft'), 'a draft created mid-fetch must survive the page landing').toBe(true);
-    expect(threadMap.value.has('older'), 'the fetched page still lands').toBe(true);
+    expect(threadMap.value).not.toBe(mapBefore);
+    expect(threadMap.value.get('cached')?.meta).toMatchObject({ title: 'Updated', hasResponse: false, summaryVersion: 2 });
+    expect(threadMap.value.get('newer-live')?.meta).toMatchObject({ title: 'newer-live', section: 'archived', hasResponse: true, summaryVersion: 3 });
+    expect(threadMap.value.has('draft')).toBe(true);
   });
+});
 
-  it('reloadAfterFilterChange eagerly fetches matching threads when none are loaded (archived-only repo facet)', async () => {
-    threadChannelFilter.value = new Set(['claude_code']);
-    selectedRepoIds.value = new Set(['45d9a172-a23e-484b-bf3b-d6a0f9a7983f']);
-    threadMap.value = new Map();
-    threadHasMore.value = false;
-
+describe('Archive filter coverage', () => {
+  it.each([
+    { name: 'trigger', apply: () => { threadChannelFilter.value = new Set(['trigger']); selectedTriggerIds.value = new Set(['nightly']); }, params: [['trigger'], ['nightly'], undefined, undefined] },
+    { name: 'repo', apply: () => matchFacet(), params: [['coding-agent'], undefined, ['example-repo'], undefined] },
+    { name: 'app', apply: () => { threadChannelFilter.value = new Set([CODING_AGENT_CHANNEL]); selectedAppIds.value = new Set(['example-app']); }, params: [['coding-agent'], undefined, undefined, ['example-app']] },
+  ])('starts a fresh $name facet from now even with matching cached threads', async ({ apply, params }) => {
+    await sync({ archive: fullWindow() });
+    apply();
+    await ensureThreadInMap(summary('cached-outlier', DEEP));
     await reloadAfterFilterChange();
-
-    expect(fetchMock).toHaveBeenCalledOnce();
-    const [before, limit, sources, triggerIds, repoIds, appIds] = fetchMock.mock.calls[0];
-    expect(sources).toEqual(['coding-agent']);
-    expect(repoIds).toEqual(['45d9a172-a23e-484b-bf3b-d6a0f9a7983f']);
-    expect(triggerIds).toBeUndefined();
-    expect(appIds).toBeUndefined();
-    expect(limit).toBe(15);
-    expect(typeof before).toBe('string');
+    expect(fetchMock).toHaveBeenCalledWith(expect.any(String), ARCHIVE_PAGE_SIZE, ...params, undefined);
+    expect(Date.parse(fetchMock.mock.calls[0][0])).toBeGreaterThan(Date.parse(AT));
   });
 
-  it('falls back to current time when filter matches no loaded thread, so archive is reachable', async () => {
-    selectedTriggerIds.value = new Set(['gone-1']);
-    threadChannelFilter.value = new Set(['trigger']);
-    const map = new Map<string, ThreadState>();
-    map.set('t1', loaded(makeOptimisticThreadState({
-      id: 't1', title: 'T', channel: 'trigger', initiator: 'system',
-      eventsLoaded: false, triggerId: 'other',
-    }), '2026-01-01T00:00:00Z'));
-    threadMap.value = map;
-
+  it('pages the selection on screen while the filter panel edits another selection', async () => {
+    await sync({ archive: fullWindow() });
+    threadChannelFilter.value = new Set(['chat']);
+    openThreadFilterPanel();
+    matchFacet();
     await loadOlderThreads();
-
-    expect(fetchMock).toHaveBeenCalledOnce();
-    const [before, , sources, triggerIds] = fetchMock.mock.calls[0];
-    expect(sources).toEqual(['trigger']);
-    expect(triggerIds).toEqual(['gone-1']);
-    expect(typeof before).toBe('string');
-    expect(before).not.toBe('2026-01-01T00:00:00Z');
+    expect(fetchMock).toHaveBeenCalledWith(AT, ARCHIVE_PAGE_SIZE, ['chat'], undefined, undefined, undefined, 'base-000');
+    closeThreadFilterPanel();
+    await loadOlderThreads();
+    expect(fetchMock).toHaveBeenLastCalledWith(expect.any(String), ARCHIVE_PAGE_SIZE, ['coding-agent'], undefined, ['example-repo'], undefined, undefined);
   });
 
-  it('refreshArchivedCount fetches the filter-scoped count and stores it', async () => {
-    threadChannelFilter.value = new Set(['claude_code']);
-    selectedRepoIds.value = new Set(['repo-x']);
+  it('keeps a sparse facet from moving the unfiltered cursor or leaking a no-response row into Archive', async () => {
+    await sync({ archive: fullWindow() });
+    matchFacet();
+    fetchMock.mockResolvedValueOnce({ ...EMPTY_PAGE, threads: [
+      summary('no-reply-run', LATER, { channel: CODING_AGENT_CHANNEL, cc_repo_id: 'example-repo', has_response: false }),
+      summary('remote-run', DEEP, { channel: CODING_AGENT_CHANNEL, cc_repo_id: 'example-repo' }),
+    ] });
+    await reloadAfterFilterChange();
+    expect(archiveRows()).toEqual(['no-reply-run', 'remote-run']);
+    selectedRepoIds.value = new Set();
+    threadChannelFilter.value = new Set(ALL_CHANNELS);
+    expect(archiveRows()).not.toContain('no-reply-run');
+    expect(archiveRows()).not.toContain('remote-run');
+    await loadOlderThreads();
+    expect(fetchMock.mock.calls[1][6]).toBe('base-000');
+  });
+
+  it('discards a superseded page and retries only the latest selection', async () => {
+    await sync({ archive: fullWindow() });
+    const land = deferPage();
+    const inFlight = loadOlderThreads();
+    matchFacet('earlier-repo');
+    const queued = reloadAfterFilterChange();
+    matchFacet('latest-repo');
+    const latest = reloadAfterFilterChange();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    land({ ...EMPTY_PAGE, threads: [summary('superseded', DEEP)] });
+    expect(await inFlight).toBe(false);
+    await Promise.all([queued, latest]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][4]).toEqual(['latest-repo']);
+    expect(threadMap.value.has('superseded')).toBe(false);
+    expect(filterChangedSinceLoad()).toBe(false);
+  });
+
+  it('resyncs a busy facet even though the selection has not changed', async () => {
+    matchFacet();
+    fetchMock.mockResolvedValueOnce({ ...EMPTY_PAGE, threads: [summary('first')], has_more: true });
+    await reloadAfterFilterChange();
+    const land = deferPage();
+    const older = loadOlderThreads();
+    await sync({ archive: fullWindow() });
+    expect(filterChangedSinceLoad()).toBe(true);
+    const retry = reloadAfterFilterChange();
+    land({ ...EMPTY_PAGE, threads: [summary('stale', DEEP)] });
+    await Promise.all([older, retry]);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[2][6]).toBeUndefined();
+    expect(threadMap.value.has('stale')).toBe(false);
+  });
+
+  it('settles an empty channel selection without making an unfiltered fetch', async () => {
+    threadChannelFilter.value = new Set();
+    await reloadAfterFilterChange();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(threadHasMore.value).toBe(false);
+    expect(filterChangedSinceLoad()).toBe(false);
+  });
+});
+
+describe('Archive resync', () => {
+  it.each([false, true])('preserves overlapping coverage (channel only: %s), but replays from the new window', async (channelOnly) => {
+    const window = fullWindow();
+    window[499] = summary('newest', LATER);
+    await sync({ archive: window });
+    if (channelOnly) threadChannelFilter.value = new Set(['chat']);
+    fetchMock.mockResolvedValueOnce({ ...EMPTY_PAGE, threads: [summary('cached-tail', DEEP)], has_more: true });
+    await loadOlderThreads();
+    const newWindow = fullWindow(LATER);
+    newWindow[0] = window[499];
+    await sync({ archive: newWindow });
+    expect(activeArchiveCursor.value.floor?.createdAt).toBe(LATER);
+    expect(activeArchiveCursor.value.displayFloor?.id).toBe('cached-tail');
+    expect(archiveRows()).toContain('cached-tail');
+    await loadOlderThreads();
+    expect(fetchMock.mock.calls[1][0]).toBe(LATER);
+  });
+
+  it('uses the newer window floor when the previous display floor is not as old', async () => {
+    await sync({ archive: fullWindow(LATER) });
+    await sync({ archive: fullWindow(EARLIER) });
+    expect(activeArchiveCursor.value.displayFloor?.createdAt).toBe(EARLIER);
+  });
+
+  it('does not carry old coverage across a disjoint resync, but keeps the focused family revealed', async () => {
+    await sync({ archive: fullWindow() });
+    fetchMock.mockResolvedValueOnce({ ...EMPTY_PAGE, threads: [summary('cached-tail', DEEP)], has_more: true });
+    await loadOlderThreads();
+    focusedThreadId.value = 'focused-child';
+    await sync({
+      archive: fullWindow(LATER),
+      focused_thread: summary('focused-child', DEEP, { parent_thread_id: 'focused-root' }),
+      family_threads: [summary('focused-root', DEEP)],
+    });
+    expect(activeArchiveCursor.value.displayFloor?.createdAt).toBe(LATER);
+    expect(archiveRows().slice(-2)).toEqual(['focused-root', 'focused-child']);
+    expect(archiveRows()).not.toContain('cached-tail');
+  });
+
+  it.each([false, true])('joins a cached facet tail only after the from-now page overlaps (overlap: %s)', async (overlap) => {
+    matchFacet();
+    const run = (id: string, at: string) => summary(id, at, { channel: CODING_AGENT_CHANNEL, cc_repo_id: 'example-repo', has_response: false });
+    await sync({ archive: fullWindow(LATER) });
+    fetchMock.mockResolvedValueOnce({ ...EMPTY_PAGE, threads: [run('prev-top', AT), run('prev-tail', DEEP)], has_more: true });
+    await reloadAfterFilterChange();
+    await sync({ archive: fullWindow(LATER) });
+    expect(activeArchiveCursor.value.floor).toBeNull();
+    expect(archiveRows()).toEqual(['prev-top', 'prev-tail']);
+    fetchMock.mockRejectedValueOnce(new Error('network'));
+    await reloadAfterFilterChange();
+    expect(archiveRows()).toEqual(['prev-top', 'prev-tail']);
+    const newRuns = Array.from({ length: ARCHIVE_PAGE_SIZE }, (_, i) => run(`new-${i}`, LATER));
+    if (overlap) newRuns[newRuns.length - 1] = run('prev-top', AT);
+    fetchMock.mockResolvedValueOnce({ ...EMPTY_PAGE, threads: newRuns, has_more: true });
+    await reloadAfterFilterChange();
+    expect(archiveRows().includes('prev-tail')).toBe(overlap);
+    expect(activeArchiveCursor.value.floor?.createdAt).toBe(overlap ? AT : LATER);
+  });
+
+  it('refreshes a locally unarchived row archived offline outside the new window', async () => {
+    await sync({ archive: [summary('offline', DEEP, { section: 'inbox' })] });
+    vi.mocked(fetchThreadById).mockResolvedValueOnce(summary('offline', DEEP, { summary_version: 1 }));
+    await sync({ archive: fullWindow() });
+    expect(fetchThreadById).toHaveBeenCalledWith('offline');
+    expect(threadMap.value.get('offline')?.meta.section).toBe('archived');
+    expect(archiveRows()).not.toContain('offline');
+  });
+
+  it('shows a first live reply after the row is archived', async () => {
+    await sync({ archive: [summary('first-reply', LATER, { section: 'inbox', has_response: false })] });
+    const map = threadMap.value;
+    const reply = handleEvent(map, 'first-reply', 1, { type: 'ResponseGenerated', text: 'Done' }, LATER, undefined,
+      makeThreadAggregate('first-reply', { summaryVersion: 1, section: 'inbox', hasResponse: true }));
+    expect(reply.metaChanged).toBe(true);
+    handleEvent(map, 'first-reply', 2, { type: 'ThreadArchived' }, LATER, undefined,
+      makeThreadAggregate('first-reply', { summaryVersion: 2, section: 'archived', hasResponse: true }));
+    expect(archiveRows()).toEqual(['first-reply']);
+  });
+});
+
+describe('Archive counts', () => {
+  it('fetches the active filter count and stores it', async () => {
+    matchFacet();
     countMock.mockResolvedValueOnce(518);
-
     await refreshArchivedCount();
-
-    expect(countMock).toHaveBeenCalledOnce();
-    const [sources, triggerIds, repoIds, appIds] = countMock.mock.calls[0];
-    expect(sources).toEqual(['coding-agent']);
-    expect(repoIds).toEqual(['repo-x']);
-    expect(triggerIds).toBeUndefined();
-    expect(appIds).toBeUndefined();
+    expect(countMock).toHaveBeenCalledWith(['coding-agent'], undefined, ['example-repo'], undefined);
     expect(archiveThreadCount.value).toBe(518);
   });
 
-  it('refreshArchivedCount counts the whole pile when no filter is active', async () => {
-    countMock.mockResolvedValueOnce(4761);
-
-    await refreshArchivedCount();
-
-    const [sources, triggerIds, repoIds, appIds] = countMock.mock.calls[0];
-    expect(sources).toBeUndefined();
-    expect(triggerIds).toBeUndefined();
-    expect(repoIds).toBeUndefined();
-    expect(appIds).toBeUndefined();
-    expect(archiveThreadCount.value).toBe(4761);
-  });
-
-  it('refreshArchivedCount keeps the previous count when the fetch fails (best-effort)', async () => {
+  it('keeps the previous count on failure', async () => {
     archiveThreadCount.value = 4761;
     countMock.mockRejectedValueOnce(new Error('network'));
-
     await refreshArchivedCount();
-
     expect(archiveThreadCount.value).toBe(4761);
   });
 
-  it('refreshArchivedCount reports an empty archive when the channel filter is empty', async () => {
+  it('does not fetch a count for an empty selection', async () => {
     threadChannelFilter.value = new Set();
     archiveThreadCount.value = 99;
-
     await refreshArchivedCount();
-
     expect(countMock).not.toHaveBeenCalled();
     expect(archiveThreadCount.value).toBe(0);
   });
 });
 
-describe('filterChangedSinceLoad', () => {
-  beforeEach(() => {
-    fetchMock.mockClear();
-    fetchMock.mockResolvedValue({ threads: [], family_threads: [], has_more: false });
-    countMock.mockClear();
-    countMock.mockResolvedValue(0);
-    threadMap.value = new Map();
-    threadHasMore.value = true;
-    threadLoadingMore.value = false;
-    closeThreadFilterPanel();
-    threadChannelFilter.value = new Set(ALL_CHANNELS);
-    selectedTriggerIds.value = new Set();
-    selectedRepoIds.value = new Set();
-    selectedAppIds.value = new Set();
-    _clearFamilyExtensionIdsForTest();
-    _clearOlderThreadsCursorForTest();
-    _clearLoadedFilterSelectionForTest();
-  });
-
-  it('is true until a window has been fetched at all', () => {
+describe('loadAllThreads', () => {
+  it('stamps a cold unfiltered boot, but does not settle a pending facet', async () => {
     expect(filterChangedSinceLoad()).toBe(true);
-  });
-
-  it('goes quiet once a reload has fetched against the current selection', async () => {
-    await reloadAfterFilterChange();
+    await sync();
     expect(filterChangedSinceLoad()).toBe(false);
-  });
-
-  it('reports a selection the loaded window was never fetched against', async () => {
-    await reloadAfterFilterChange();
-    threadChannelFilter.value = new Set(['chat']);
+    matchFacet();
+    await sync();
     expect(filterChangedSinceLoad()).toBe(true);
   });
 
-  it('keeps reporting it until the reload actually happens, however often it is asked', async () => {
-    await reloadAfterFilterChange();
-    selectedRepoIds.value = new Set(['repo-a']);
-
-    expect(filterChangedSinceLoad()).toBe(true);
-    expect(filterChangedSinceLoad()).toBe(true);
-    expect(filterChangedSinceLoad()).toBe(true);
-
-    await reloadAfterFilterChange();
-    expect(filterChangedSinceLoad()).toBe(false);
-  });
-
-  it('survives a resync: loadAllThreads must not clear a pending change', async () => {
-    await reloadAfterFilterChange();
-    selectedRepoIds.value = new Set(['repo-a']);
-    expect(filterChangedSinceLoad()).toBe(true);
-
+  it('skips facets when bootstrap owns the read but keeps a queued standalone refresh', async () => {
+    await loadAllThreads({ skipFilterFacets: true });
+    expect(fetchFilterFacets).not.toHaveBeenCalled();
+    const bootstrapList = loadAllThreads({ skipFilterFacets: true });
     await loadAllThreads();
-
-    expect(filterChangedSinceLoad(), 'a resync must not settle a selection it never fetched').toBe(true);
+    await loadAllThreads({ skipFilterFacets: true });
+    await bootstrapList;
+    expect(fetchThreads).toHaveBeenCalledTimes(3);
+    expect(fetchFilterFacets).toHaveBeenCalledOnce();
   });
 
-  it('stamps on a cold boot, so the first mount is not a filter change', async () => {
-    expect(filterChangedSinceLoad()).toBe(true);
-    await loadAllThreads();
-    expect(filterChangedSinceLoad()).toBe(false);
+  it('does not queue a second startup list when the health probe wins the race', async () => {
+    const startup = loadAllThreads({ skipFilterFacets: true });
+    await expect(loadAllThreads({ skipFilterFacets: true, ifIdle: true })).resolves.toBe(false);
+    await startup;
+    expect(fetchThreads).toHaveBeenCalledTimes(1);
+    expect(fetchFilterFacets).not.toHaveBeenCalled();
   });
 
-  it('does not stamp what a declined call never fetched', async () => {
-    threadLoadingMore.value = true;
-    selectedRepoIds.value = new Set(['repo-b']);
-
-    await reloadAfterFilterChange();
-
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(filterChangedSinceLoad(), 'a declined fetch settles nothing').toBe(true);
-  });
-
-  it('stamps the selection the page was FETCHED for, not whatever is current when it lands', async () => {
-    threadChannelFilter.value = new Set(['chat']);
-    let landPage!: (v: { threads: never[]; family_threads: never[]; has_more: boolean }) => void;
-    fetchMock.mockReturnValueOnce(new Promise((resolve) => { landPage = resolve; }));
-
-    const inFlight = loadOlderThreads();
-    expect(fetchMock, 'the request must be in flight for the race to exist').toHaveBeenCalledTimes(1);
-    selectedRepoIds.value = new Set(['repo-b']);
-    landPage({ threads: [], family_threads: [], has_more: false });
-    await inFlight;
-
-    expect(filterChangedSinceLoad(), 'the new selection was never fetched, so it still owes a reload').toBe(true);
-    expect(threadHasMore.value, "pagination must stay armed for the selection that was never paged").toBe(true);
-  });
-
-  it('notices each facet axis on its own', async () => {
-    for (const move of [
-      () => { threadChannelFilter.value = new Set(['trigger']); },
-      () => { selectedTriggerIds.value = new Set(['trig-a']); },
-      () => { selectedRepoIds.value = new Set(['repo-a']); },
-      () => { selectedAppIds.value = new Set(['app-a']); },
-    ]) {
-      await reloadAfterFilterChange();
-      expect(filterChangedSinceLoad()).toBe(false);
-      move();
-      expect(filterChangedSinceLoad()).toBe(true);
-    }
-  });
-});
-
-describe('loadOlderThreads: the answers the drawer and the filter rely on', () => {
-  beforeEach(() => {
-    fetchMock.mockClear();
-    fetchMock.mockResolvedValue({ threads: [], family_threads: [], has_more: false });
-    threadMap.value = new Map();
-    threadHasMore.value = true;
-    threadLoadingMore.value = false;
-    threadChannelFilter.value = new Set(ALL_CHANNELS);
-    selectedTriggerIds.value = new Set();
-    selectedRepoIds.value = new Set();
-    selectedAppIds.value = new Set();
-    _clearFamilyExtensionIdsForTest();
-    _clearOlderThreadsCursorForTest();
-    _clearLoadedFilterSelectionForTest();
-  });
-
-  function archivedWindow(): void {
-    const arch = loaded(makeOptimisticThreadState({
-      id: 'arch', title: 'Oldest loaded archived', channel: 'chat', initiator: 'user', eventsLoaded: false,
-    }), '2026-06-01T00:00:00Z');
-    threadMap.value = new Map([['arch', arch]]);
-  }
-
-  it('an empty landed page answers true, so the fill loop reads the server as having answered', async () => {
-    archivedWindow();
-    fetchMock.mockResolvedValueOnce({ threads: [], family_threads: [], has_more: false });
-
-    expect(await loadOlderThreads()).toBe(true);
-    expect(threadHasMore.value).toBe(false);
-  });
-
-  it('a page fetched for a selection the reader has since left cannot disarm pagination for the new one', async () => {
-    threadChannelFilter.value = new Set(['chat']);
-    let landPage!: (v: unknown) => void;
-    fetchMock.mockReturnValueOnce(new Promise((resolve) => { landPage = resolve as (v: unknown) => void; }));
-
-    const inFlight = loadOlderThreads();
-    selectedRepoIds.value = new Set(['repo-b']);
-    landPage({
-      threads: [summary({ thread_id: 'old-1', created_at: '2026-05-01T00:00:00Z' })],
-      family_threads: [],
-      has_more: false,
-    });
-    await inFlight;
-
-    expect(threadHasMore.value).toBe(true);
-  });
-
-  it('a selection is not settled while its page is still in flight', async () => {
-    threadChannelFilter.value = new Set(['chat']);
-    let landPage!: (v: unknown) => void;
-    fetchMock.mockReturnValueOnce(new Promise((resolve) => { landPage = resolve as (v: unknown) => void; }));
-
-    const inFlight = loadOlderThreads();
-    expect(filterChangedSinceLoad(), 'nothing has settled the selection yet').toBe(true);
-    landPage({ threads: [], family_threads: [], has_more: false });
-    await inFlight;
-
-    expect(filterChangedSinceLoad()).toBe(false);
-  });
-});
-
-describe('loadAllThreads: what a sync keeps and what it refreshes', () => {
-  const EMPTY_LIST = { saved: [], archive: [], active: [], active_threads: [], composing: [], family_threads: [] };
-
-  beforeEach(() => {
-    threadMap.value = new Map();
-    focusedThreadId.value = null;
-    awaitedThreadId.value = null;
-    vi.mocked(fetchThreads).mockReset();
-    vi.mocked(fetchThreads).mockResolvedValue(EMPTY_LIST as never);
-  });
-
-  it('does not resurrect a thread deleted this session when a list read that predates the delete lands', async () => {
+  it('does not resurrect a row if a list read that predates the delete lands', async () => {
     noteThreadDeleted('gone-1');
-    vi.mocked(fetchThreads).mockResolvedValueOnce({
-      ...EMPTY_LIST,
-      active_threads: [summary({ thread_id: 'gone-1', created_at: '2026-06-01T00:00:00Z', section: 'inbox' })],
-    } as never);
-
-    await loadAllThreads();
-
+    await sync({ active_threads: [summary('gone-1', AT, { section: 'inbox' })] });
     expect(threadMap.value.has('gone-1')).toBe(false);
   });
 
-  it('keeps a queued spawn the reader is awaiting focused while the list has no row for it yet', async () => {
+  it('keeps focus on a queued spawn while the list has no row for it yet', async () => {
     awaitedThreadId.value = 'queued-1';
     focusedThreadId.value = 'queued-1';
-
-    await loadAllThreads();
-
+    await sync();
     expect(focusedThreadId.value).toBe('queued-1');
-    awaitedThreadId.value = null;
+    expect(awaitedThreadId.value).toBe('queued-1');
   });
 
-  it('bumps the coding-agent session version after a reload, since the menu refetches only on the bump', async () => {
+  it('bumps the coding-agent session version, since the menu refetches on the bump', async () => {
     focusedThreadId.value = 'cc-1';
-    vi.mocked(fetchThreads).mockResolvedValueOnce({
-      ...EMPTY_LIST,
-      active_threads: [summary({ thread_id: 'cc-1', created_at: '2026-06-01T00:00:00Z', section: 'inbox', channel: CODING_AGENT_CHANNEL })],
-    } as never);
     const before = codingAgentSessionVersion.value;
-
-    await loadAllThreads();
-
+    await sync({ active_threads: [summary('cc-1', AT, { section: 'inbox', channel: CODING_AGENT_CHANNEL })] });
     expect(codingAgentSessionVersion.value).toBe(before + 1);
   });
 
-  it('keeps the coding agents a thread already holds when an older engine omits them from its summary', async () => {
-    const agents = [{ id: 'cc-a' }] as unknown as NonNullable<ThreadState['meta']['codingAgents']>;
-    const existing = makeOptimisticThreadState({
-      id: 'cc-2', title: 'Held', channel: 'chat', initiator: 'user', eventsLoaded: false,
-    });
-    existing.meta.codingAgents = agents;
+  it('keeps recorded coding agents if a summary omits them', async () => {
+    const agents = ['claude-code', 'pi'] as const;
+    const existing = makeThreadState('cc-2', { meta: { codingAgents: [...agents] } });
     threadMap.value = new Map([['cc-2', existing]]);
-    vi.mocked(fetchThreads).mockResolvedValueOnce({
-      ...EMPTY_LIST,
-      active_threads: [summary({ thread_id: 'cc-2', created_at: '2026-06-01T00:00:00Z', section: 'inbox' })],
-    } as never);
-
-    await loadAllThreads();
-
-    expect(threadMap.value.get('cc-2')!.meta.codingAgents).toEqual(agents);
-  });
-});
-
-describe('loadAllThreads: a first send the engine has not recorded keeps its local state', () => {
-  beforeEach(() => {
-    threadMap.value = new Map();
-    focusedThreadId.value = null;
-    vi.mocked(fetchThreads).mockReset();
-    vi.mocked(fetchThreads).mockResolvedValue({ saved: [], archive: [], active: [], active_threads: [], composing: [], family_threads: [] } as never);
+    await sync({ active_threads: [summary('cc-2', AT, { section: 'inbox' })] });
+    expect(threadMap.value.get('cc-2')?.meta.codingAgents).toEqual(agents);
   });
 
   it('does not let a list read flip an unsent first message back to the compose view', async () => {
-    const pending = makeOptimisticThreadState({
-      id: 'first-1', title: 'Unsent', channel: 'chat', initiator: 'user', eventsLoaded: false,
+    const pending = makeThreadState('first-1', {
+      pendingUserMessages: [{ text: 'hello', eventId: 'send-1', created: AT }],
     });
-    pending.meta.state = 'active';
-    pending.pendingUserMessages = [{ text: 'hello' } as unknown as ThreadState['pendingUserMessages'][number]];
     threadMap.value = new Map([['first-1', pending]]);
-    vi.mocked(fetchThreads).mockResolvedValueOnce({
-      saved: [], archive: [], active: [], composing: [], family_threads: [],
-      active_threads: [summary({ thread_id: 'first-1', created_at: '2026-06-01T00:00:00Z', section: 'inbox', state: 'composing' })],
-    } as never);
-
-    await loadAllThreads();
-
-    expect(threadMap.value.get('first-1')!.meta.state).toBe('active');
+    await sync({ active_threads: [summary('first-1', AT, { section: 'inbox', state: 'composing' })] });
+    expect(threadMap.value.get('first-1')?.meta.state).toBe('active');
   });
 });

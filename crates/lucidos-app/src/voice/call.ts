@@ -3,7 +3,7 @@ import {
   SPEECH_GATE_SHUT,
   type SpeechGateSettings,
   type SpeechGateState,
-  echoFilter,
+  classifyCapture,
   frameEnergy,
   stepSpeechGate,
 } from './speechGate';
@@ -75,6 +75,7 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
   let socket: CallSocket | null = null;
   let audio: AudioDevice | null = null;
   let captions: ReturnType<typeof followCaptions> | undefined;
+  let classifier: ReturnType<typeof classifyCapture> | undefined;
   let gate: SpeechGateState = SPEECH_GATE_SHUT;
   let quietFrames = Infinity;
   let reply = 1;
@@ -93,6 +94,7 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
   let setup: AbortController | undefined;
 
   function input(next: CallInput): void {
+    if ((next.kind === 'toggle' || next.kind === 'leave') && isLive(state.phase)) classifier?.flush();
     const step = stepCall(state, next);
     state = step.state;
     options.onState(state);
@@ -197,10 +199,13 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
     };
     let device: AudioDevice;
     try {
-      const clean = echoFilter();
+      classifier = classifyCapture(captured, CAPTURE_FRAME_MS, gateSettings, active => {
+        const control: ClientControl = { type: 'capture_window', active };
+        socket?.sendText(JSON.stringify(control));
+      });
       device = await options.ports.openAudio(
         (mic, speaker) => {
-          if (mine === generation) captured(speaker ? clean(mic, speaker) : mic);
+          if (mine === generation && hearsTheCaller(state.phase)) classifier?.capture(mic, speaker);
         },
         options.microphone?.() ?? null,
         (message) => {
@@ -304,10 +309,9 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
     options.onProblem(carried ? CALL_REFUSED : NO_ROUTE_FOR_A_CALL);
   }
 
-  function captured(samples: Float32Array): void {
-    if (!hearsTheCaller(state.phase)) return;
-    const pcm = floatToPcm16(samples);
-    const rms = frameEnergy(samples);
+  function captured(samples: Float32Array | null): SpeechGateState {
+    if (!hearsTheCaller(state.phase)) return gate;
+    const rms = samples ? frameEnergy(samples) : 0;
     const wasOpen = gate.open;
     gate = stepSpeechGate(gate, rms, gateSettings);
     if (pendingCut) {
@@ -330,7 +334,8 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
     } else if (!gate.open) {
       quietFrames++;
     }
-    route(pcm);
+    if (samples) route(floatToPcm16(samples));
+    return gate;
   }
 
   function settleTheCut(sustained: boolean): void {
@@ -380,6 +385,7 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
     dropTheHold();
     captions?.close();
     captions = undefined;
+    classifier = undefined;
     gate = SPEECH_GATE_SHUT;
     quietFrames = Infinity;
     cut = false;

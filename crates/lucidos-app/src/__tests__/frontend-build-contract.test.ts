@@ -1,6 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadConfigFromFile } from 'vite';
 import tsconfig from '../../tsconfig.json';
+import sdkTsconfig from '../../../../packages/lucidos-sdk/tsconfig.json';
+import { sdkBundleBuildOptions } from '../../../../packages/lucidos-sdk/sdkBundle.build.mjs';
 
 const fs = await vi.importActual<{
   mkdtemp(prefix: string): Promise<string>;
@@ -20,11 +22,9 @@ type BuildPlugin = {
 const PLACEHOLDER = '__LUCIDOS_BUILD_ID__';
 const CONFIG_LOAD_TIMEOUT_MS = 20_000;
 const aliases = {
-  '@lucidos/appearance': 'appearance.ts',
   '@lucidos/event-stream': 'eventStream.ts',
   '@lucidos/find': 'find.ts',
   '@lucidos/font-faces': 'fontFaces.ts',
-  '@lucidos/geometry': 'geometry.ts',
   '@lucidos/link-press-guard': 'linkPressGuard.ts',
   '@lucidos/one-sound': 'oneSound.ts',
   '@lucidos/pull-to-refresh': 'pullToRefresh.ts',
@@ -49,15 +49,30 @@ describe('frontend build contracts', { timeout: VITE_CONFIG_BUNDLE_TIMEOUT_MS },
   afterAll(async () => { if (out) await fs.rm(out, { recursive: true, force: true }); });
 
   it('resolves shared SDK subpaths directly to their own modules in Vite and tsc', async () => {
-    const viteAliases = (await config()).resolve?.alias;
+    const loaded = await config();
+    const viteAliases = loaded.resolve?.alias;
     expect(viteAliases).toBeDefined();
     const lookup = (name: string) => Array.isArray(viteAliases)
       ? viteAliases.find(({ find }) => find === name)?.replacement
       : (viteAliases as Readonly<Record<string, string>> | undefined)?.[name];
-    for (const [name, file] of Object.entries(aliases)) {
-      const target = `packages/lucidos-sdk/src/${file}`;
+    const checkHost = (name: string, target: string) => {
       expect(lookup(name)?.endsWith(`/${target}`), name).toBe(true);
-      expect(tsconfig.compilerOptions.paths[name as keyof typeof aliases], name).toEqual([`../../${target}`]);
+      expect(tsconfig.compilerOptions.paths[name as keyof typeof tsconfig.compilerOptions.paths], name)
+        .toEqual([`../../${target}`]);
+    };
+    for (const [name, file] of Object.entries(aliases)) checkHost(name, `packages/lucidos-sdk/src/${file}`);
+    const sdkAliases = sdkBundleBuildOptions().alias;
+    expect(sdkAliases['@lucidos/dropdown-core']).toBe('./packages/lucidos-sdk/src/DropdownCore.tsx');
+    for (const [name, path] of Object.entries(sdkAliases)) {
+      expect(sdkTsconfig.compilerOptions.paths[name as keyof typeof sdkTsconfig.compilerOptions.paths], name)
+        .toEqual([path.replace('./packages/lucidos-sdk/', './')]);
+      if (name !== '@lucidos/motion') checkHost(name, path.slice(2));
+    }
+    type TestProject = { resolve?: { alias?: Record<string, string> }; test?: { name?: string } };
+    const { projects = [] } = (loaded as { test?: { projects?: TestProject[] } }).test ?? {};
+    const sdkTestAliases = projects.find(project => project.test?.name === 'sdk')?.resolve?.alias ?? {};
+    for (const [name, path] of Object.entries(sdkAliases)) {
+      expect((sdkTestAliases[name] ?? lookup(name))?.endsWith(path.slice(1)), `sdk tests resolve ${name}`).toBe(true);
     }
   }, CONFIG_LOAD_TIMEOUT_MS);
 

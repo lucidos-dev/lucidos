@@ -1,5 +1,5 @@
 use super::LucidosEngine;
-use crate::engine::engine_version::{BuildState, FrontendBuildWatchStopped};
+use crate::engine::engine_version::BuildState;
 use crate::engine::frontend_snapshot;
 use chrono::{DateTime, Utc};
 use lucidos_owner_lock::{build_watch, ConsumerLock};
@@ -56,30 +56,64 @@ fn read_build_succeeded_since(served_dir: &Path, since: DateTime<Utc>) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BuildWatchState {
+pub(crate) enum BuildWatchState {
     Running,
     Stopped,
     Unknown,
 }
 
-/// INVARIANT: The build-watch's state for the checkout that owns `served_dir`, read from
-/// the watch lock beside the status file [`read_build_failure`] uses. The
-/// watcher takes that lock blocking, so the probe can never make it lose.
-fn read_build_watch_state(served_dir: &Path) -> BuildWatchState {
+/// The identity helper the launcher, the stop and this tracker share, relative
+/// to the app directory, so all three read the watcher by one rule.
+pub(crate) const BUILD_WATCH_IDENTITY: &str = "../../scripts/lib/build_watch_identity.sh";
+
+const BUILD_WATCH_STATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A watcher that predates start tokens (`legacy`) runs until it stops. A dead
+/// leader whose child still holds the lock (`orphaned`) publishes nothing, so
+/// it reads as stopped, as does a holder outside the record.
+fn build_watch_state_of(leader_state: &str) -> BuildWatchState {
+    match leader_state.trim() {
+        "alive" | "legacy" => BuildWatchState::Running,
+        "orphaned" | "held_outside" | "gone" => BuildWatchState::Stopped,
+        _ => BuildWatchState::Unknown,
+    }
+}
+
+/// The build-watch's state for the checkout that owns `served_dir`, from the
+/// identity helper's `state` command. A helper that could not run, or did not
+/// answer in time, reads as unknown, never as stopped.
+async fn read_build_watch_state(served_dir: &Path) -> BuildWatchState {
     let Some(app) = served_dir.parent() else {
         return BuildWatchState::Unknown;
     };
-    if !build_watch::dir(app).is_dir() {
+    let dir = build_watch::dir(app);
+    if !dir.is_dir() {
         return BuildWatchState::Unknown;
     }
-    match lucidos_owner_lock::is_held(&build_watch::watch_lock_path(app)) {
-        Ok(true) => BuildWatchState::Running,
-        Ok(false) => BuildWatchState::Stopped,
-        Err(_) => BuildWatchState::Unknown,
+    let mut helper = tokio::process::Command::new("bash");
+    helper
+        .arg(app.join(BUILD_WATCH_IDENTITY))
+        .arg("state")
+        .arg(&dir)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(BUILD_WATCH_STATE_TIMEOUT, helper.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            build_watch_state_of(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => BuildWatchState::Unknown,
     }
 }
 
 const BUILD_WATCH_STOPPED_GRACE: Duration = Duration::from_secs(60);
+
+/// A stop that outlasted its grace: since when, and the watcher's exit cause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StopReport {
+    pub since_ms: i64,
+    pub cause: Option<String>,
+}
 
 #[derive(Default)]
 pub struct BuildWatchTracker {
@@ -87,24 +121,24 @@ pub struct BuildWatchTracker {
 }
 
 impl BuildWatchTracker {
-    fn observe(
+    pub(crate) fn observe(
         &mut self,
         state: BuildWatchState,
         now: Instant,
         now_ms: i64,
         cause: Option<String>,
-    ) -> Option<FrontendBuildWatchStopped> {
+    ) -> Option<StopReport> {
         if state != BuildWatchState::Stopped {
             self.stopped_since = None;
             return None;
         }
         let (since, since_ms) = *self.stopped_since.get_or_insert((now, now_ms));
         (now.duration_since(since) >= BUILD_WATCH_STOPPED_GRACE)
-            .then_some(FrontendBuildWatchStopped { since_ms, cause })
+            .then_some(StopReport { since_ms, cause })
     }
 }
 
-fn read_build_watch_exit_cause(source: &Path) -> Option<String> {
+pub(crate) fn read_build_watch_exit_cause(source: &Path) -> Option<String> {
     let record = std::fs::read_to_string(build_watch_dir(source)?.join("exit.json")).ok()?;
     let record: serde_json::Value = serde_json::from_str(&record).ok()?;
     let cause = record.get("cause")?.as_str()?.trim();
@@ -237,7 +271,6 @@ pub(crate) trait FrontendRefreshExt {
     async fn emit_served_frontend_advanced(&self);
     fn warn_once_if_frontend_worktree_pinned(&self, source: &Path);
     async fn sync_served_frontend_if_safe(self: &Arc<Self>);
-    async fn track_frontend_build_watch(&self, tracker: &mut BuildWatchTracker);
 }
 
 impl FrontendRefreshExt for LucidosEngine {
@@ -447,7 +480,8 @@ impl FrontendRefreshExt for LucidosEngine {
             if Instant::now() >= deadline {
                 let in_worktree = crate::paths::path_is_in_cc_worktree(&source);
                 let build_error = read_build_failure(&source);
-                let watch_stopped = read_build_watch_state(&source) == BuildWatchState::Stopped;
+                let watch_stopped =
+                    read_build_watch_state(&source).await == BuildWatchState::Stopped;
                 // INVARIANT: Decided at the deadline rather than on the first green build,
                 // so a build queued behind it has had time to move the id.
                 if !in_worktree && !watch_stopped && read_build_succeeded_since(&source, applied_at)
@@ -717,48 +751,18 @@ impl FrontendRefreshExt for LucidosEngine {
         self.advance_served_snapshot(&handle, &source, &workspace, generation)
             .await;
     }
-
-    async fn track_frontend_build_watch(&self, tracker: &mut BuildWatchTracker) {
-        if !self.newer_version_visible() {
-            return;
-        }
-        let boot = boot_service(self);
-        let Some(source) = boot.served_frontend_source.get() else {
-            return;
-        };
-        let state = read_build_watch_state(source);
-        let cause = (state == BuildWatchState::Stopped)
-            .then(|| read_build_watch_exit_cause(source))
-            .flatten();
-        let sent_at_ms = crate::engine::now_epoch_millis();
-        let next = tracker.observe(state, Instant::now(), sent_at_ms, cause);
-        {
-            let mut reported = boot.frontend_build_watch_stopped.lock().unwrap();
-            if *reported == next {
-                return;
-            }
-            *reported = next;
-        }
-
-        use crate::engine::event_bus::{BusEvent, SystemEvent};
-        self.event_bus
-            .emit_or_log(
-                BusEvent::System(SystemEvent::FrontendBuildWatchStateChanged { sent_at_ms }),
-                "[Frontend] FrontendBuildWatchStateChanged",
-            )
-            .await;
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         applying_git_gate, build_failure_reason, build_succeeded_since, build_watch_consumer_lock,
-        frontend_advance_is_safe, live_refresh_elapsed, peer_git_gate, read_build_failure,
-        read_build_succeeded_since, read_build_watch_state, source_rebuilt, BuildState,
-        BuildWatchState,
+        build_watch_state_of, frontend_advance_is_safe, live_refresh_elapsed, peer_git_gate,
+        read_build_failure, read_build_succeeded_since, read_build_watch_state, source_rebuilt,
+        BuildState, BuildWatchState, BUILD_WATCH_IDENTITY,
     };
     use lucidos_owner_lock::{build_watch, OwnerLock};
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -993,27 +997,91 @@ mod tests {
     }
 
     #[test]
-    fn the_watch_state_is_read_from_the_watch_lock_beside_the_served_dist() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = dir.path();
-        std::fs::create_dir_all(build_watch::dir(app)).unwrap();
+    fn each_leader_state_maps_to_one_tracker_state() {
+        for (leader, expected) in [
+            ("alive\n", BuildWatchState::Running),
+            ("legacy", BuildWatchState::Running),
+            ("orphaned", BuildWatchState::Stopped),
+            ("held_outside", BuildWatchState::Stopped),
+            ("gone", BuildWatchState::Stopped),
+            ("unknown", BuildWatchState::Unknown),
+            ("", BuildWatchState::Unknown),
+        ] {
+            assert_eq!(build_watch_state_of(leader), expected, "{leader:?}");
+        }
+    }
 
-        std::fs::write(build_watch::dir(app).join("status.json"), r#"{"ok": true}"#).unwrap();
-        std::fs::write(build_watch::pid_path(app), std::process::id().to_string()).unwrap();
+    /// A checkout with copies of the identity helper and the two libraries it
+    /// sources, laid out as the tracker resolves them from the served `dist/`.
+    fn checkout_with_identity_helper() -> (tempfile::TempDir, std::path::PathBuf) {
+        let project = tempfile::tempdir().unwrap();
+        let lib = project.path().join("scripts/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let repo_lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/lib");
+        for name in ["build_watch_identity.sh", "ps_tools.sh", "flock.sh"] {
+            std::fs::copy(repo_lib.join(name), lib.join(name)).unwrap();
+        }
+        let app = project.path().join("crates/lucidos-app");
+        std::fs::create_dir_all(build_watch::dir(&app)).unwrap();
+        (project, app)
+    }
+
+    fn own_start_token(app: &Path) -> String {
+        let out = std::process::Command::new("bash")
+            .arg(app.join(BUILD_WATCH_IDENTITY))
+            .args(["token", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_watch_state_follows_the_recorded_leader_beside_the_served_dist() {
+        let (_project, app) = checkout_with_identity_helper();
+        let dist = app.join("dist");
+        let state_dir = build_watch::dir(&app);
         assert_eq!(
-            read_build_watch_state(&app.join("dist")),
+            read_build_watch_state(&dist).await,
             BuildWatchState::Stopped
         );
 
-        let _watcher = OwnerLock::acquire(&build_watch::watch_lock_path(app)).unwrap();
+        std::fs::write(build_watch::pid_path(&app), std::process::id().to_string()).unwrap();
+        let _holder = OwnerLock::acquire(&build_watch::watch_lock_path(&app)).unwrap();
         assert_eq!(
-            read_build_watch_state(&app.join("dist")),
+            read_build_watch_state(&dist).await,
+            BuildWatchState::Stopped,
+            "a held lock whose pid file names no watcher is a holder outside the record"
+        );
+
+        std::fs::write(state_dir.join("pid.start"), own_start_token(&app)).unwrap();
+        assert_eq!(
+            read_build_watch_state(&dist).await,
             BuildWatchState::Running
         );
 
+        std::fs::write(
+            state_dir.join("pid.start"),
+            "lstart:a process started earlier\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_build_watch_state(&dist).await,
+            BuildWatchState::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_cannot_run_reads_as_unknown() {
+        let (project, app) = checkout_with_identity_helper();
+        std::fs::remove_file(project.path().join("scripts/lib/build_watch_identity.sh")).unwrap();
+        assert_eq!(
+            read_build_watch_state(&app.join("dist")).await,
+            BuildWatchState::Unknown
+        );
         let bare = tempfile::tempdir().unwrap();
         assert_eq!(
-            read_build_watch_state(&bare.path().join("dist")),
+            read_build_watch_state(&bare.path().join("dist")).await,
             BuildWatchState::Unknown
         );
     }

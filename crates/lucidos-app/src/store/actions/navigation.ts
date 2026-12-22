@@ -1,4 +1,4 @@
-import { readWindowItem, removeWindowItem, writeWindowItem } from '../../utils/windowStorage';
+import { OPEN_APP_KEY, OPEN_FILE_PREVIEW_KEY, readWindowItem, removeWindowItem, writeWindowItem } from '../../utils/windowStorage';
 import { signal, computed, effect } from '@preact/signals';
 import {
   activeMenuItem,
@@ -14,6 +14,11 @@ import { MENU_ITEMS } from '../types';
 import { inAppBrowserRenders, normalizeUrl } from './artifacts';
 import { inAppBrowserAvailable } from './preferences';
 import { revealContentPane } from './pane';
+import {
+  isPersistedPanelRestoreSuppressed,
+  pendingPersistedPanelDrain,
+  restorePersistedPanel,
+} from '../persistedPanelRestore';
 
 export const NAV_KEY = 'lucidos-nav-history';
 
@@ -195,14 +200,14 @@ function restoreState(entry: NavEntry): void {
     const overlay = suppressUrlPreview ? null : migrated.overlay;
     panelOverlay.value = overlay;
     if (overlay?.type === 'file-preview') {
-      writeWindowItem('file-preview-open', overlay.path);
+      writeWindowItem(OPEN_FILE_PREVIEW_KEY, overlay.path);
     } else {
-      removeWindowItem('file-preview-open');
+      removeWindowItem(OPEN_FILE_PREVIEW_KEY);
     }
     if (overlay?.type === 'app-ui') {
-      writeWindowItem('app-window-open', overlay.app.id);
+      writeWindowItem(OPEN_APP_KEY, overlay.app.id);
     } else {
-      removeWindowItem('app-window-open');
+      removeWindowItem(OPEN_APP_KEY);
     }
     if (overlay?.type === 'url-preview') {
       webviewInitialUrl.value = normalizeUrl(overlay.url);
@@ -227,7 +232,44 @@ function saveNavState(): void {
   } catch {  }
 }
 
-function ensureInitialized(): void {
+function isPersistedPanelOverlay(overlay: PanelOverlay): boolean {
+  return overlay?.type === 'app-ui' || overlay?.type === 'file-preview';
+}
+
+function restoreInitialEntry(entry: NavEntry, cursor: number): void {
+  if (!isPersistedPanelOverlay(entry.overlay)) {
+    restoreState(entry);
+    return;
+  }
+  if (isPersistedPanelRestoreSuppressed()) {
+    const keepOverlay = panelOverlay.peek();
+    restoreState({
+      ...entry,
+      overlay: keepOverlay && !isPersistedPanelOverlay(keepOverlay) ? keepOverlay : null,
+      wipPreviewThreadId: null,
+    });
+    return;
+  }
+  if (pendingPersistedPanelDrain()) {
+    _restoring = true;
+    try {
+      const migrated = migrateEntry(entry as unknown as Record<string, unknown>);
+      const menuItem = (MENU_ITEMS as readonly string[]).includes(migrated.menuItem) ? migrated.menuItem : 'files';
+      activeMenuItem.value = menuItem;
+      writeWindowItem('lucidos-active-menu-item', menuItem);
+      settingsSubview.value = migrated.settingsSubview;
+    } finally {
+      _restoring = false;
+    }
+    restorePersistedPanel(() => {
+      if (navCursor.peek() === cursor) restoreState(entry);
+    });
+    return;
+  }
+  restoreState(entry);
+}
+
+function ensureInitialized(restoreCurrent = true): void {
   if (_initialized) return;
   _initialized = true;
   try {
@@ -238,7 +280,7 @@ function ensureInitialized(): void {
         const migrated = (stack as unknown as Record<string, unknown>[]).map(migrateEntry);
         navStack.value = migrated;
         navCursor.value = cursor;
-        restoreState(migrated[cursor]);
+        if (restoreCurrent) restoreInitialEntry(migrated[cursor], cursor);
         return;
       }
     }
@@ -286,7 +328,7 @@ export function navGoTo(index: number): void {
 }
 
 export function pushNavState(): void {
-  ensureInitialized();
+  ensureInitialized(false);
   if (_restoring) return;
   const result = pushEntry(navStack.value, navCursor.value, captureState());
   if (result) {
@@ -297,7 +339,7 @@ export function pushNavState(): void {
 }
 
 export function replaceNavState(): void {
-  ensureInitialized();
+  ensureInitialized(false);
   if (_restoring) return;
   if (navCursor.value < 0 || navCursor.value >= navStack.value.length) return;
   const newStack = [...navStack.value];

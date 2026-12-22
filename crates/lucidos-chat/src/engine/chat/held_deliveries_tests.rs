@@ -53,6 +53,8 @@ async fn child_report(bus: &EventBus, thread_id: Uuid) -> Uuid {
         bus,
         thread_id,
         ThreadEvent::ChildThreadCompleted {
+            never_started: false,
+            child_terminal_event_id: None,
             child_thread_id: Uuid::new_v4(),
             child_thread_title: Some("Step 5".into()),
             status: ChildCompletionStatus::Success,

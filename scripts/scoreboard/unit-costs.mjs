@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { deriveChanges, dropReemits, mergeEvidence, unionLength, USER_WAITS } from './stage-rules.mjs';
 import { LUCIDOS_STAGE_MAP, MAIN_CHECK_OUTCOMES, mainCheckVerdicts } from './lucidos-stage-map.mjs';
 import { frontendRefreshBreakdown } from './frontend-refresh.mjs';
@@ -26,6 +27,7 @@ const COMMIT_KINDS = ['feat', 'fix', 'perf', 'refactor', 'test', 'docs', 'chore'
 const DAY_MS = 86_400_000;
 
 const NOT_FAILED_EXITS = new Set([0, 72, 75]);
+const COVERAGE_MODES_BY_REASON = JSON.parse(readFileSync(new URL('../main-check-factory/coverage-reasons.json', import.meta.url), 'utf8'));
 
 function landsCode(row) {
   return row.change.landedAt != null && row.change.content !== 'plan-only';
@@ -676,6 +678,21 @@ function finishedStep(step) {
   return step?.end != null && step.exit != null && step.exit !== '';
 }
 
+function mainCheckCoverage(fullRounds) {
+  const by_mode = {};
+  let unrecorded = 0;
+  for (const { main_check_coverage: decision } of fullRounds) {
+    const { mode, reason } = decision ?? {};
+    if (typeof reason !== 'string' || !Object.hasOwn(COVERAGE_MODES_BY_REASON, reason) || COVERAGE_MODES_BY_REASON[reason] !== mode) {
+      unrecorded++;
+      continue;
+    }
+    const reasons = (by_mode[mode] ??= {});
+    reasons[reason] = (reasons[reason] ?? 0) + 1;
+  }
+  return { by_mode, unrecorded };
+}
+
 export function suiteTimings(events, { observedAt, days, cargoSuites, slotLabels }) {
   const until = Date.parse(observedAt);
   const since = until - days * DAY_MS;
@@ -722,6 +739,7 @@ export function suiteTimings(events, { observedAt, days, cargoSuites, slotLabels
     suite, collectLaneWait(fullRounds, suite, { cargo, slotLabels, releases }),
   ]);
   return {
+    main_check_coverage: mainCheckCoverage(fullRounds),
     lane_waits: Object.fromEntries(laneWaits.filter(([, wait]) => wait !== null)),
     shapes: Object.fromEntries(
       Object.entries(shapes).map(([shape, e]) => [shape, { span_s: summarize(e.spans), failing: e.failing, first_fail_to_verdict_s: summarize(e.failToVerdict) }]),

@@ -153,7 +153,7 @@ mod test_catalog_impl {
             value: PrefValue::AgentModel {
                 allowed_hint: "a model id Claude Code offers",
             },
-            default: PrefDefault::Value("claude-opus-5-5"),
+            default: PrefDefault::Value("claude-opus-5-6"),
             description: "test",
             side_effect: PrefSideEffect::None,
         };
@@ -929,36 +929,36 @@ async fn each_surface_s_pairs_that_are_on_form_a_frontier_apart_from_its_shipped
 }
 
 #[test]
-fn neon_coding_bands_distinguish_measured_and_estimated_efforts() {
-    for effort in ["low", "medium", "high", "xhigh"] {
-        let pair = estimate_of("gemini-4-neon", effort).expect("Neon effort has estimates");
-        assert_eq!(pair.coding_estimated, effort != "xhigh");
+fn gemini_coding_bands_distinguish_measured_and_estimated_efforts() {
+    for model in ["gemini-4-neon", "gemini-4-hydrogen"] {
+        for effort in ["low", "medium", "high", "xhigh"] {
+            let pair = estimate_of(model, effort).expect("Gemini effort has estimates");
+            assert_eq!(pair.coding_estimated, matches!(effort, "low" | "medium"));
+        }
     }
 }
 
 #[test]
-fn the_claude_code_ladder_climbs_haiku_then_sonnet_to_fable_high() {
+fn the_claude_code_ladder_follows_the_shipped_frontier() {
     let ladder = effective_ladder(cc_surface(), None, everything_offered);
     assert_eq!(
         pairs_of(&ladder),
         [
             "claude-haiku-5-5=low",
             "claude-haiku-5-5=medium",
-            "claude-haiku-5-5=high",
-            "claude-haiku-5-5=xhigh",
-            "claude-sonnet-5-5=high",
-            "claude-opus-5-5=medium",
-            "claude-fable-5-2=low",
-            "claude-opus-5-5=high",
-            "claude-fable-5-2=medium",
-            "claude-opus-5-5=xhigh",
-            "claude-fable-5-2=high",
+            "claude-sonnet-5-6=low",
+            "claude-sonnet-5-6=medium",
+            "claude-opus-5-6=low",
+            "claude-opus-5-6=medium",
+            "claude-opus-5-6=high",
+            "claude-opus-5-6=xhigh",
+            "claude-opus-5-6=max",
         ]
     );
 }
 
 #[test]
-fn the_codex_ladder_climbs_luna_then_sol_to_astra_xhigh() {
+fn the_codex_ladder_climbs_luna_then_sol_to_astra_max() {
     let ladder = effective_ladder(codex_surface(), None, everything_offered);
     assert_eq!(
         pairs_of(&ladder),
@@ -971,20 +971,21 @@ fn the_codex_ladder_climbs_luna_then_sol_to_astra_xhigh() {
             "gpt-6.2-sol=medium",
             "gpt-6.2-sol=high",
             "gpt-6.2-sol=xhigh",
-            "gpt-6.2-astra=high",
-            "gpt-6.2-astra=xhigh",
+            "gpt-6.3-astra=high",
+            "gpt-6.3-astra=max",
         ]
     );
 }
 
 #[test]
 fn removing_an_offer_restores_previously_dominated_pairs() {
-    let no_haiku = |model: &str, _: &str| model != "claude-haiku-5-5";
-    let ladder = effective_ladder(cc_surface(), None, no_haiku);
+    let predecessors =
+        |model: &str, _: &str| model != "claude-haiku-5-5" && !model.ends_with("-5-6");
+    let ladder = effective_ladder(cc_surface(), None, predecessors);
     assert_eq!(
         pairs_of(&ladder)[..2],
         ["claude-sonnet-5-5=low", "claude-sonnet-5-5=medium"],
-        "Sonnet low and medium return when Haiku is unavailable"
+        "Sonnet 5.5 low and medium return without Haiku or the 5.6 models"
     );
 }
 
@@ -1145,8 +1146,8 @@ fn the_served_intelligence_rungs_show_every_shipped_pair_with_the_off_ones_marke
         cc_surface().shipped_pairs().len()
     );
     assert_eq!(ladder.pairs(), ladder.shipped_intelligence_rungs);
-    assert!(!served_intelligence_rung(&ladder, "claude-sonnet-5-5", "low").on);
-    assert!(served_intelligence_rung(&ladder, "claude-sonnet-5-5", "high").on);
+    assert!(!served_intelligence_rung(&ladder, "claude-sonnet-5-5", "xhigh").on);
+    assert!(served_intelligence_rung(&ladder, "claude-sonnet-5-6", "low").on);
     assert!(!ladder.customised);
 }
 
@@ -1210,7 +1211,7 @@ fn the_prompt_bar_lists_the_override_and_the_default_intelligence_rung() {
 fn under_an_override_an_off_pair_follows_the_shipped_pair_before_it() {
     let ladder = served(
         cc_surface(),
-        Some("claude-fable-5-2=max, claude-haiku-5-5=low, claude-opus-5-5=medium"),
+        Some("claude-opus-5-6=max, claude-haiku-5-5=low, claude-opus-5-5=medium"),
         "medium",
         0.0,
     );
@@ -1222,7 +1223,7 @@ fn under_an_override_an_off_pair_follows_the_shipped_pair_before_it() {
     assert_eq!(
         order[..4],
         [
-            "claude-fable-5-2=max",
+            "claude-opus-5-6=max",
             "claude-haiku-5-5=low",
             "claude-haiku-5-5=medium off",
             "claude-haiku-5-5=high off",
@@ -1242,7 +1243,7 @@ fn a_one_million_twin_is_the_same_intelligence_rung_as_its_base_model() {
         base
     );
     assert!(ladder
-        .check_pick(&IntelligenceRung::new("claude-sonnet-5-5[1m]", "high"))
+        .check_pick(&IntelligenceRung::new("claude-sonnet-5-6[1m]", "low"))
         .is_ok());
 }
 
@@ -1254,14 +1255,19 @@ fn an_off_intelligence_rung_is_served_but_refused_naming_every_one_that_is_on() 
     let err = ladder.check_pick(&off).unwrap_err();
     assert!(err.contains("claude-sonnet-5-5=max is not a rung"), "{err}");
     assert!(!err.contains("claude-fable-5-2=max"), "{err}");
-    assert!(err.contains("claude-fable-5-2=high"), "{err}");
-    assert!(!err.contains("claude-sonnet-5-5=low"), "{err}");
+    assert!(err.contains("claude-opus-5-6=high"), "{err}");
+    assert!(!err.contains("claude-sonnet-5-5=xhigh"), "{err}");
     assert!(err.contains("lucidos intelligence-ladder"), "{err}");
 }
 
 #[test]
 fn an_agent_pick_of_a_refused_model_names_the_swap() {
-    let ladder = served(cc_surface(), None, "medium", 0.0);
+    let ladder = served(
+        cc_surface(),
+        Some("claude-fable-5-2=high, claude-opus-5-5=medium"),
+        "medium",
+        0.0,
+    );
     let fable = IntelligenceRung::new("claude-fable-5-2", "high");
     let cc = cc_id();
     let fable_refused =
@@ -1351,6 +1357,42 @@ fn swap_suggestions_are_the_nearest_intelligence_rungs_on_another_model() {
 }
 
 #[test]
+fn the_switch_suggestion_prefers_the_failing_models_own_provider() {
+    use crate::llm::model_registry::ProviderKind;
+    let ladder = served(cc_surface(), None, "medium", 0.0);
+    let failing = opus_at("medium");
+    let nearest = ladder.swap_suggestions(&failing, |_| false);
+    let far = nearest.last().unwrap().model.clone();
+    let on_failing_provider = |model: &str| {
+        Some(if model == failing.model || model == far {
+            ProviderKind::Anthropic
+        } else {
+            ProviderKind::OpenRouter
+        })
+    };
+    let pick = ladder
+        .switch_suggestion(&failing, on_failing_provider)
+        .unwrap();
+    assert_eq!(pick.model, far, "the failing model's provider wins");
+    assert_eq!(pick.provider, ProviderKind::Anthropic);
+
+    let failing_unrouted = |model: &str| (model != failing.model).then_some(ProviderKind::Vertex);
+    let pick = ladder
+        .switch_suggestion(&failing, failing_unrouted)
+        .unwrap();
+    assert_eq!(pick.model, nearest[0].model, "else the nearest served rung");
+    assert_eq!(pick.reasoning_effort.as_deref(), Some(&*nearest[0].effort));
+    assert_ne!(pick.model, failing.model);
+
+    assert_eq!(
+        ladder.switch_suggestion(&failing, |model| (model == failing.model)
+            .then_some(ProviderKind::Anthropic)),
+        None,
+        "no suggestion when nothing else is served"
+    );
+}
+
+#[test]
 fn setting_the_intelligence_rungs_keeps_the_asked_order_and_refuses_a_bad_list() {
     let ladder = served(cc_surface(), None, "medium", 0.0);
     let haiku = IntelligenceRung::new("claude-haiku-5-5", "low");
@@ -1375,13 +1417,13 @@ fn removing_a_model_turns_off_its_intelligence_rungs_but_never_the_default_or_th
     let ladder = served(cc_surface(), None, "medium", 0.0);
     let default = "claude-opus-5-5";
     let left = ladder
-        .intelligence_rungs_without("claude-fable-5-2", Some(default))
+        .intelligence_rungs_without("claude-sonnet-5-6", Some(default))
         .unwrap();
     assert!(!left.is_empty());
     assert!(left
         .iter()
-        .all(|p| !p.model.starts_with("claude-fable-5-2")));
-    assert_eq!(left, ladder.on_without_model("claude-fable-5-2"));
+        .all(|p| !p.model.starts_with("claude-sonnet-5-6")));
+    assert_eq!(left, ladder.on_without_model("claude-sonnet-5-6"));
 
     let refusal = |model: &str| {
         ladder
@@ -1462,14 +1504,15 @@ fn a_cost_band_reads_on_the_finer_grid() {
 }
 
 #[test]
-fn an_explicit_historical_pair_keeps_its_cost_band() {
+fn an_explicit_historical_pair_without_evidence_has_no_cost_band() {
     let chat = served(
         LadderSurface::Chat,
         Some("gpt-6-astra=medium"),
         "medium",
         0.0,
     );
-    assert_eq!(cost_label(&chat, "gpt-6-astra", "medium"), "1.1×");
+    let historical = served_intelligence_rung(&chat, "gpt-6-astra", "medium");
+    assert!(historical.on && !historical.estimated && historical.cost.is_none());
 }
 
 #[test]
@@ -1488,18 +1531,18 @@ fn the_bands_follow_the_reference_intelligence_rung() {
     let at_medium = served(cc_surface(), None, "medium", 0.0);
     assert_eq!(cost_label(&at_medium, "claude-opus-5-5", "medium"), "1.0×");
     assert_eq!(cost_label(&at_medium, "claude-opus-5-5", "max"), "4.0×");
-    assert_eq!(cost_label(&at_medium, "claude-haiku-5-5", "low"), "0.02×");
+    assert_eq!(cost_label(&at_medium, "claude-haiku-5-5", "low"), "0.06×");
     assert_eq!(
         intelligence_label(&at_medium, "claude-opus-5-5", "medium"),
         "1.0×"
     );
     assert_eq!(
         intelligence_label(&at_medium, "claude-opus-5-5", "max"),
-        "1.21×"
+        "1.25×"
     );
     assert_eq!(
         intelligence_label(&at_medium, "claude-haiku-5-5", "low"),
-        "0.33×"
+        "0.29×"
     );
     let at_high = served(cc_surface(), None, "high", 0.0);
     assert_eq!(cost_label(&at_high, "claude-opus-5-5", "high"), "1.0×");
@@ -1545,22 +1588,17 @@ fn the_coding_ladder_keeps_a_models_unmeasured_efforts_rising() {
         "claude-opus-5-5",
         &["low", "medium", "high", "xhigh"],
     );
-    let opus_band = |effort: &str| {
-        served_intelligence_rung(&ladder, "claude-opus-5-5", effort)
-            .intelligence
-            .clone()
-    };
-    assert_eq!(
-        opus_band("max"),
-        opus_band("xhigh"),
-        "Opus max reads as xhigh"
-    );
+    for effort in ["low", "medium", "high", "xhigh", "max"] {
+        let opus = estimate_of("claude-opus-5-5", effort).expect("Opus has estimates");
+        assert_eq!(opus.coding_estimated, !matches!(effort, "medium" | "max"));
+    }
+    assert_efforts_rise(&ladder, "claude-opus-5-5", &["xhigh", "max"]);
     let codex = served(codex_surface(), None, "medium", 0.0);
     assert_efforts_rise(&codex, "gpt-6-luna", &["low", "medium", "high", "xhigh"]);
-    assert_efforts_rise(&codex, "gpt-6.2-astra", &["low", "medium", "high", "max"]);
+    assert_efforts_rise(&codex, "gpt-6.3-astra", &["low", "medium", "high", "max"]);
     assert_eq!(
-        intelligence_label(&codex, "gpt-6.2-astra", "xhigh"),
-        intelligence_label(&codex, "gpt-6.2-astra", "max")
+        intelligence_label(&codex, "gpt-6.3-astra", "high"),
+        intelligence_label(&codex, "gpt-6.3-astra", "xhigh")
     );
 }
 
@@ -1607,9 +1645,9 @@ fn a_pair_with_no_estimate_has_no_band() {
 fn the_long_prompt_share_prices_in_only_a_model_with_a_long_tier() {
     let base = served(cc_surface(), None, "medium", 0.0);
     let long = served(cc_surface(), None, "medium", 0.8);
-    assert_eq!(cost_label(&long, "claude-haiku-5-5", "low"), "0.07×");
-    assert_eq!(cost_label(&long, "claude-haiku-5-5", "max"), "0.6×");
-    assert_eq!(cost_label(&long, "claude-sonnet-5-5", "high"), "0.6×");
+    assert_eq!(cost_label(&long, "claude-haiku-5-5", "low"), "0.25×");
+    assert_eq!(cost_label(&long, "claude-haiku-5-5", "max"), "3.2×");
+    assert_eq!(cost_label(&long, "claude-sonnet-5-5", "high"), "0.7×");
     assert_eq!(
         served_intelligence_rung(&long, "claude-haiku-5-5", "low").time,
         served_intelligence_rung(&base, "claude-haiku-5-5", "low").time,
@@ -1816,14 +1854,17 @@ async fn the_shipped_claude_code_default_is_an_intelligence_rung_on_the_shipped_
     let registry = test_coding_agent_registry();
     assert_eq!(
         default_implementer_with_registry(&pool, &registry, &cc_id()).await,
-        Some(opus_medium())
+        Some(DefaultImplementer {
+            model: "claude-opus-5-6".into(),
+            effort: Some("medium".into())
+        })
     );
     let ladder = load_with_registry(&pool, &registry, &routes, cc_surface()).await;
     assert!(
         ladder.intelligence_rungs.iter().any(|r| r.on
             && r.is_default
             && r.intelligence.is_some()
-            && r.model == "claude-opus-5-5"
+            && r.model == "claude-opus-5-6"
             && r.effort == "medium"),
         "the default reads as an on rung of the ladder, with a band"
     );
@@ -1863,27 +1904,29 @@ async fn the_shipped_codex_default_is_an_intelligence_rung_on_the_shipped_codex_
 }
 
 #[tokio::test]
-async fn astra_intelligence_rung_reaches_the_picker_only_after_opt_in() {
+async fn unestimated_astra_efforts_reach_the_picker_only_after_opt_in() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
     let mut routes = seeded_routes(&pool).await;
     routes.configured = vec![ProviderKind::OpenAi];
     let registry = test_coding_agent_registry();
     let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
-    for (surface, key, effort, expected_efforts) in [
+    for (surface, key, model, effort, expected_efforts) in [
         (
             LadderSurface::Chat,
             prefs::INTELLIGENCE_LADDER_CHAT.key(),
+            "gpt-6.2-astra",
             "max",
             &["low", "medium", "high", "xhigh", "max"][..],
         ),
         (
             codex_surface(),
             registry.ladder_pref_key(&codex_id()).unwrap(),
+            "gpt-6.3-astra",
             "persistent",
             &["low", "medium", "high", "xhigh", "max", "persistent"][..],
         ),
     ] {
-        let astra = IntelligenceRung::new("gpt-6.3-astra", effort);
+        let astra = IntelligenceRung::new(model, effort);
         let load = || load_with_registry(&pool, &registry, &routes, surface.clone());
         let before = load().await;
         let rows: Vec<_> = before
@@ -1898,9 +1941,8 @@ async fn astra_intelligence_rung_reaches_the_picker_only_after_opt_in() {
             expected_efforts,
             "Astra offers every supported effort in Settings on {surface:?}"
         );
-        assert!(rows
-            .iter()
-            .all(|row| !row.on && !row.estimated && !row.is_default && row.intelligence.is_none()));
+        let unestimated = rows.iter().find(|row| row.effort == effort).unwrap();
+        assert!(!unestimated.estimated && unestimated.intelligence.is_none());
         let picker_has_astra = |ladder: &IntelligenceLadder| {
             ladder
                 .on_intelligence_rungs()
@@ -1947,6 +1989,91 @@ async fn astra_intelligence_rung_reaches_the_picker_only_after_opt_in() {
             .unwrap();
         assert!(!picker_has_astra(&load().await));
     }
+    crate::test_support::teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn astra_joins_available_frontiers_on_its_shipped_surfaces() {
+    let (pool, db_name) = crate::test_support::setup_test_db().await;
+    let mut routes = seeded_routes(&pool).await;
+    let registry = test_coding_agent_registry();
+    let has_banded_astra = |ladder: &IntelligenceLadder| {
+        ladder
+            .intelligence_rungs
+            .iter()
+            .any(|r| r.on && r.model == "gpt-6.3-astra" && r.estimated && r.intelligence.is_some())
+    };
+    for surface in all_surfaces() {
+        let ships_astra = surface != cc_surface() && surface != pi_surface();
+        let shipped = surface.shipped_pairs();
+        assert_eq!(
+            shipped.iter().any(|r| r.on && r.model == "gpt-6.3-astra"),
+            ships_astra,
+            "{surface:?}"
+        );
+        assert!(shipped.iter().all(|r| !r.on || r.model != "gpt-6.2-astra"));
+        let ladder = load_with_registry(&pool, &registry, &routes, surface.clone()).await;
+        assert_eq!(has_banded_astra(&ladder), ships_astra, "{surface:?}");
+    }
+    for (surface, provider) in [
+        (LadderSurface::Chat, ProviderKind::OpenAi),
+        (codex_surface(), ProviderKind::ChatGptPlan),
+        (pi_surface(), ProviderKind::OpenAi),
+        (copilot_surface(), ProviderKind::GitHubCopilot),
+    ] {
+        routes.configured = vec![provider];
+        let ladder = load_with_registry(&pool, &registry, &routes, surface.clone()).await;
+        assert!(has_banded_astra(&ladder), "{surface:?} with {provider:?}");
+    }
+    crate::test_support::teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_saved_unestimated_codex_default_keeps_its_available_efforts() {
+    let (pool, db_name) = crate::test_support::setup_test_db().await;
+    let routes = seeded_routes(&pool).await;
+    let registry = test_coding_agent_registry();
+    let codex = codex_id();
+    let model_key = registry.default_model_pref_key(&codex).unwrap();
+    let default = IntelligenceRung::new("gpt-6.2-astra", "medium");
+    crate::test_support::seed_preference(&pool, model_key, &default.model)
+        .await
+        .unwrap();
+    let load = || load_with_registry(&pool, &registry, &routes, codex_surface());
+    let automatic = load().await;
+    assert_eq!(automatic.default_intelligence_rung.as_ref(), Some(&default));
+    let astra_rows: Vec<_> = automatic
+        .intelligence_rungs
+        .iter()
+        .filter(|r| r.model == default.model)
+        .collect();
+    assert_eq!(
+        astra_rows
+            .iter()
+            .map(|r| r.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+    assert!(astra_rows.iter().all(|r| r.on && !r.estimated));
+
+    let custom = IntelligenceRung::new("gpt-6.2-sol", "high");
+    let ladder_key = registry.ladder_pref_key(&codex).unwrap();
+    let saved = custom.to_string();
+    crate::test_support::seed_preference(&pool, ladder_key, &saved)
+        .await
+        .unwrap();
+    let customised = load().await;
+    assert_eq!(
+        customised.default_intelligence_rung.as_ref(),
+        Some(&default)
+    );
+    assert_eq!(customised.pairs(), [custom, default]);
+    assert_eq!(
+        crate::core::preferences::read_pref_optional(&pool, ladder_key)
+            .await
+            .as_deref(),
+        Some(saved.as_str())
+    );
     crate::test_support::teardown_test_db(&db_name).await;
 }
 
@@ -2226,7 +2353,7 @@ async fn an_agents_chat_pick_is_bound_to_the_chat_ladder() {
     };
     assert_eq!(check(None, None).await, Ok(()), "no pick is the default");
     assert_eq!(
-        check(Some("claude-opus-5-5[1m]"), Some("medium")).await,
+        check(Some("claude-opus-5-6[1m]"), Some("medium")).await,
         Ok(())
     );
     let err = check(Some("claude-sonnet-5-5"), Some("low"))
@@ -2236,7 +2363,7 @@ async fn an_agents_chat_pick_is_bound_to_the_chat_ladder() {
         err.contains("claude-sonnet-5-5=low is not a rung on the Lucidos Agent"),
         "{err}"
     );
-    assert!(err.contains("claude-fable-5-2=max"), "{err}");
+    assert!(err.contains("claude-opus-5-6=max"), "{err}");
     let err = check(Some("claude-sonnet-5-5"), None).await.unwrap_err();
     assert!(
         err.contains("claude-sonnet-5-5=high"),
@@ -2568,6 +2695,124 @@ async fn vertex_chat_defaults_to_neon_and_respects_availability_and_pins() {
 }
 
 #[tokio::test]
+async fn claude_defaults_step_down_only_for_fresh_selections() {
+    use ProviderKind::{Anthropic, ClaudeGateway, GitHubCopilot, OpenAi, OpenRouter, Vertex};
+    struct Listing;
+    #[async_trait::async_trait]
+    impl crate::llm::LlmProvider for Listing {
+        async fn chat(
+            &self,
+            _: Vec<crate::llm::Message>,
+            _: Vec<crate::llm::provider::ToolDefinition>,
+            _: crate::llm::ModelSelection<'_>,
+            _: Option<&str>,
+            _: Option<crate::llm::TokenCallback>,
+            _: crate::llm::metered::CallToken,
+        ) -> Result<crate::llm::provider::LlmResponse, Box<dyn std::error::Error + Send + Sync>>
+        {
+            unreachable!()
+        }
+        async fn route_available(
+            &self,
+            kind: ProviderKind,
+            model: &str,
+            _: &str,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(kind != ClaudeGateway || model == "claude-sonnet-5-5")
+        }
+    }
+    let (pool, db) = crate::test_support::setup_test_db().await;
+    let mut routes = seeded_routes(&pool).await;
+    assert_eq!(
+        trigger_model_override(
+            &pool,
+            &routes.registry,
+            |kind| kind == ClaudeGateway,
+            Some(&Listing),
+            None
+        )
+        .await
+        .as_deref(),
+        Some("claude-sonnet-5-5")
+    );
+    for (providers, opus, sonnet) in [
+        (vec![GitHubCopilot], "claude-opus-5-5", "claude-sonnet-5-5"),
+        (
+            vec![GitHubCopilot, Anthropic],
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+        ),
+        (vec![OpenRouter], "claude-opus-5-6", "claude-sonnet-5-6"),
+        (vec![Vertex], "gemini-4-neon", "claude-sonnet-5-6"),
+        (vec![Vertex, OpenAi], "claude-opus-5-6", "claude-sonnet-5-6"),
+    ] {
+        routes.configured = providers;
+        let mut offer = ChatOffer::load(&pool, routes.clone()).await;
+        assert_eq!(default_chat_selection(&pool, &offer).await.model, opus);
+        let served = serde_json::to_value(load_chat_with_offer(&pool, &offer, None).await).unwrap();
+        assert_eq!(served["automatic_trigger_model"], sonnet);
+        let api = load_with_registry(
+            &pool,
+            &test_coding_agent_registry(),
+            &routes,
+            LadderSurface::Chat,
+        )
+        .await;
+        assert_eq!(api.automatic_trigger_model.as_deref(), Some(sonnet));
+        let configured = |kind| routes.configured.contains(&kind);
+        assert_eq!(
+            trigger_model_override(&pool, &routes.registry, configured, None, None)
+                .await
+                .as_deref(),
+            Some(sonnet)
+        );
+        if configured(Vertex) {
+            let ledger = crate::llm::not_served::NotServedLedger::default();
+            ledger.mark(Vertex, sonnet);
+            let router = crate::llm::RoutingProvider::new(
+                crate::llm::RoutingBackends {
+                    vertex: Some(std::sync::Arc::new(Listing)),
+                    ..Default::default()
+                },
+                routes.registry.clone(),
+                opus.into(),
+            )
+            .observing(ledger);
+            assert_eq!(
+                trigger_model_override(&pool, &routes.registry, configured, Some(&router), None)
+                    .await
+                    .as_deref(),
+                Some("claude-sonnet-5-5")
+            );
+            assert_eq!(
+                trigger_model_override(
+                    &pool,
+                    &routes.registry,
+                    configured,
+                    Some(&router),
+                    Some(sonnet)
+                )
+                .await
+                .as_deref(),
+                Some(sonnet)
+            );
+            offer
+                .unavailable_routes
+                .insert((Vertex, "claude-opus-5-6".into()));
+            assert_eq!(
+                default_chat_selection(&pool, &offer).await.model,
+                if configured(OpenAi) {
+                    "claude-opus-5-5"
+                } else {
+                    opus
+                }
+            );
+        }
+    }
+    crate::test_support::teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn automatic_chat_defaults_share_routes_efforts_and_preserve_pins() {
     let (pool, db) = crate::test_support::setup_test_db().await;
     let mut routes = seeded_routes(&pool).await;
@@ -2581,7 +2826,14 @@ async fn automatic_chat_defaults_share_routes_efforts_and_preserve_pins() {
         let default = default_chat_selection(&pool, &offer).await;
         assert_eq!(
             default.intelligence_rung(),
-            Some(IntelligenceRung::new("gpt-6.2-sol", "medium"))
+            Some(IntelligenceRung::new(
+                if provider == ProviderKind::OpenRouter {
+                    "claude-opus-5-6"
+                } else {
+                    "gpt-6.2-sol"
+                },
+                "medium"
+            ))
         );
         let ladder = load(&pool, &routes, LadderSurface::Chat).await;
         assert_eq!(
@@ -2595,18 +2847,20 @@ async fn automatic_chat_defaults_share_routes_efforts_and_preserve_pins() {
             .iter()
             .filter(|row| row.model == astra)
             .collect();
-        let efforts = if provider == ProviderKind::OpenRouter {
-            &["low", "medium", "high"][..]
-        } else {
-            &["low", "medium", "high", "xhigh", "max"][..]
-        };
         assert_eq!(
             rows.iter()
                 .map(|row| row.effort.as_str())
                 .collect::<Vec<_>>(),
-            efforts
+            ["low", "medium", "high", "xhigh", "max"]
         );
-        assert!(rows.iter().all(|row| !row.on && row.intelligence.is_none()));
+        assert!(rows
+            .iter()
+            .all(|row| row.estimated && row.intelligence.is_some()));
+        assert!(rows.iter().any(|row| row.on), "{provider:?} Astra frontier");
+        assert!(rows
+            .iter()
+            .filter(|row| row.on)
+            .all(|row| offer.available(astra, &row.effort)));
         assert!(offer.available(astra, "high"));
         assert_eq!(
             offer.available(astra, "max"),
@@ -2761,6 +3015,36 @@ fn customised_ladders_keep_the_offered_default_on() {
         None,
     );
     assert_eq!(unavailable.pairs(), vec![low]);
+}
+
+#[tokio::test]
+async fn workspace_override_excludes_skipped_retirements_from_new_chat_choices() {
+    let (pool, db) = crate::test_support::setup_test_db().await;
+    sqlx::query(
+        "UPDATE models SET successor=NULL WHERE id IN ('gemini-3.8-flash','gemini-4-argon')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut routes = seeded_routes(&pool).await;
+    routes.configured = vec![ProviderKind::Vertex];
+    let offer = ChatOffer::load(&pool, routes.clone()).await;
+    for id in ["gemini-3.8-flash", "gemini-4-argon"] {
+        assert!(!offer.offers(id, "medium"));
+        assert!(offer.available_route(id).is_none());
+        assert!(check_agent_pick(
+            &pool,
+            &routes,
+            LadderSurface::Chat,
+            Some(id),
+            Some("medium"),
+            None
+        )
+        .await
+        .is_err());
+    }
+    pool.close().await;
+    crate::test_support::teardown_test_db(&db).await;
 }
 
 #[tokio::test]
@@ -2989,7 +3273,7 @@ async fn the_copilot_ladder_exposes_fusion_default_and_shipped_single_models() {
     );
     assert_eq!(
         ladder.reference,
-        Some(IntelligenceRung::new("claude-opus-5-5", "medium")),
+        Some(IntelligenceRung::new("claude-opus-5-6", "medium")),
         "unbanded Fusion default falls back reference to the banded legacy default"
     );
     let mut expected: Vec<IntelligenceRung> = pairs
@@ -3178,12 +3462,12 @@ fn banded_default_model_does_not_enable_unshipped_efforts() {
         surface.clone(),
         &OfferAll::for_surface(&surface),
         None,
-        Some(IntelligenceRung::new("gpt-6-sol", "max").into()),
+        Some(IntelligenceRung::new("gpt-6.3-astra", "max").into()),
         None,
         None,
     );
     assert!(ladder
-        .check_pick(&IntelligenceRung::new("gpt-6-sol", "medium"))
+        .check_pick(&IntelligenceRung::new("gpt-6.3-astra", "persistent"))
         .is_err());
 }
 

@@ -104,6 +104,7 @@ pub fn slow_relay_line(
 #[derive(Clone, Debug)]
 pub struct ReceiveClock {
     arrived: Instant,
+    pub kind: Label,
     pub verify: StageMs,
     pub contract: StageMs,
     pub engine_first_byte: StageMs,
@@ -113,6 +114,7 @@ impl ReceiveClock {
     pub fn start() -> Self {
         ReceiveClock {
             arrived: Instant::now(),
+            kind: Label("-"),
             verify: StageMs::default(),
             contract: StageMs::default(),
             engine_first_byte: StageMs::default(),
@@ -133,11 +135,12 @@ impl ReceiveClock {
 
     fn slow_line(&self, total: Duration) -> Line {
         line!(
-            "[Gateway] slow relayed receive total={} verify={} contract={} engine_first_byte={}",
+            "[Gateway] slow relayed receive total={} verify={} contract={} engine_first_byte={} kind={}",
             StageMs(Some(total)),
             self.verify,
             self.contract,
-            self.engine_first_byte
+            self.engine_first_byte,
+            self.kind
         )
     }
 }

@@ -1137,6 +1137,8 @@ mod tests {
                     &mut tx,
                     parent,
                     &crate::engine::thread_events::ThreadEvent::ChildThreadCompleted {
+                        never_started: false,
+                        child_terminal_event_id: None,
                         child_thread_id: stopped,
                         child_thread_title: None,
                         status: crate::engine::thread_events::ChildCompletionStatus::Interrupted,

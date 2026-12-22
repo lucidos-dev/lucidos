@@ -4,15 +4,18 @@ import { changes, appliedChanges, changeIsReady, changesHasMore, changesLoadingM
 import { applyPhaseOf, isBatchMember } from '../../store/actions/applyProgress';
 import { LANE_PLACE_LABEL, LANE_THREAD_TIP, LANE_WAITING_FOR_LANDER_LABEL } from '../../store/actions/landingLane';
 import { removeFromLandingLane } from '../../store/actions/laneControls';
-import { applySingleChange, discardSingleChange, applyAllChanges, discardAllChanges, revertChange, loadMoreChanges, armStandingApply, disarmStandingApply, armStandingApplies, disarmStandingApplies, standingApplyTooltip, refreshChangesState, APPLY_NEW_VERSION_TOOLTIP } from '../../store/actions/chat-changes';
+import { applySingleChange, discardSingleChange, revertChange, armStandingApply, disarmStandingApply, standingApplyTooltip, ensureChangesHistoryLoaded, refreshChangesState, APPLY_NEW_VERSION_TOOLTIP } from '../../store/actions/chat-changes';
+import { loadMoreChanges } from '../../store/actions/changeHistoryPagination';
+import { applyAllChanges, discardAllChanges, armStandingApplies, disarmStandingApplies } from '../../store/actions/changesViewBulkActions';
 import { viewChangeDiff } from '../../store/actions/repositories';
 import { focusThreadOrBootstrap } from '../../store/actions/threads';
 import type { Change } from '../../api/client';
 import { formatTimeAgo } from '../../utils/formatTime';
 import { formatFileCount } from '../../utils/formatFileCount';
 import { isInteractiveTarget } from '../../utils/dom';
-import { useDelayedFlag, useDelayedLoading } from '../../hooks/useDelayedLoading';
+import { useDelayedFlag } from '../../hooks/useDelayedLoading';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
+import { requireSliceRefresh } from '../../store/bootstrapSliceLoads';
 import { LoadableError } from '../shared/LoadableError';
 import { ListSkeletonOf, useSkeleton, SkText, SkBlock } from '../shared/Skeleton';
 import { LoadingFade } from '../shared/LoadingFade';
@@ -318,7 +321,8 @@ export function openChangeThread(change: Change): void {
 
 export function ChangesView() {
   const sentinelRef = useRef<HTMLDivElement>(null);
-  usePanelRefresh('changes', refreshChangesState);
+  useEffect(ensureChangesHistoryLoaded, []);
+  usePanelRefresh('changes', () => { return requireSliceRefresh('changes_state', refreshChangesState); });
   const busyIds = useSignal<Map<string, LocalRowAction>>(new Map());
 
   const guardedAction = useCallback((id: string, kind: LocalRowAction, action: (id: string) => Promise<void>) => {
@@ -340,6 +344,8 @@ export function ChangesView() {
   const readyCollapsed = collapsedChangesSectionIds.value.has('ready');
   const notFinishedCollapsed = collapsedChangesSectionIds.value.has('not-finished');
   const appliedCollapsed = collapsedChangesSectionIds.value.has('applied');
+  const allLoaded = pendingLoadable.status === 'loaded' && appliedLoadable.status === 'loaded';
+  const showLoading = useDelayedFlag(!allLoaded && pendingLoadable.status !== 'failed' && appliedLoadable.status !== 'failed');
 
   useEffect(() => {
     const sentinel = sentinelRef.current;
@@ -352,13 +358,7 @@ export function ChangesView() {
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [hasMore, appliedCollapsed]);
-
-  const showLoading = useDelayedLoading(pendingLoadable);
-
-  const allLoaded =
-    pendingLoadable.status === 'loaded' &&
-    appliedLoadable.status === 'loaded';
+  }, [allLoaded, hasMore, appliedCollapsed]);
   const armedThreadIds = standingApplyThreadIds.value;
   const sections = pendingLoadable.status === 'loaded'
     ? pendingSections(pendingLoadable.data, armedThreadIds, applyAllInProgress.value, inFlightChangeIds.value)

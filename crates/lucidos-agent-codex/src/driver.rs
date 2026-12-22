@@ -182,6 +182,22 @@ impl CodingAgentDriver for CodexDriver {
         Some("openai")
     }
 
+    fn context_window(&self, model: &str) -> Option<usize> {
+        let row = model_registry::routing_for(&self.model_registry, model)?;
+        let mut routes = row.native().routes.iter().filter(|r| {
+            matches!(
+                r.provider,
+                model_registry::ProviderKind::ChatGptPlan | model_registry::ProviderKind::OpenAi
+            )
+        });
+        let native = routes.clone().next()?;
+        Some(
+            routes
+                .find_map(|r| r.context_window)
+                .unwrap_or_else(|| model_registry::context_window_from_prefix(&native.wire_id)),
+        )
+    }
+
     fn model_options(&self) -> Arc<[CcMenuOption]> {
         crate::models::codex_model_options(&self.model_registry).into()
     }

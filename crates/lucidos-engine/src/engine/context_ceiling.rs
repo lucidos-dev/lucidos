@@ -207,6 +207,7 @@ pub async fn record_capture_crossing(
     thread_id: Uuid,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let pool = bus.pool();
+    let mut tx = crate::engine::session_capture_sql::begin_latest_capture_read(pool).await?;
     let (reached, opening): (bool, Option<serde_json::Value>) = sqlx::query_as(&format!(
         "SELECT EXISTS (SELECT 1 FROM events WHERE thread_id = $1 \
            AND event_type = 'ContextCeilingReached' AND {scope}), \
@@ -216,8 +217,9 @@ pub async fn record_capture_crossing(
         capture = crate::engine::session_capture_sql::current_session_capture_sql("$1"),
     ))
     .bind(thread_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     if reached {
         return Ok(());
     }

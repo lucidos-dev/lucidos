@@ -5,7 +5,7 @@ import { gapRefreshedVersion } from '../eventGap';
 import { IS_PICKER, WORKSPACE_ID } from '../../utils/basePath';
 import { isTauri } from '../../utils/platform';
 import { setDockBadge } from '../../utils/tauri';
-import { listRemoteWorkspaces, listWorkspaces, type WorkspaceStatus } from '../../api/client/control';
+import { listRemoteWorkspaces, listWorkspaces, type WorkspaceReadOptions, type WorkspaceStatus } from '../../api/client/control';
 import { computeUnreadBadgeTotal } from '../../utils/notificationRows';
 import { mergeRemoteListings, type RemoteGatewayView } from '../../utils/remoteWorkspaces';
 
@@ -54,16 +54,16 @@ export const crossWorkspaceUnreadTotal = unreadBadgeTotal;
 
 export const notificationsMenuUnreadTotal = unreadBadgeTotal;
 
-export async function refreshOtherWorkspacesUnread(): Promise<void> {
+export async function refreshOtherWorkspacesUnread(options?: WorkspaceReadOptions): Promise<void> {
   if (IS_PICKER || !badgesEveryWorkspace()) return;
-  await Promise.all([refreshLocalPeers(), refreshRemotePeers()]);
+  await Promise.all([refreshLocalPeers(options), refreshRemotePeers(options)]);
 }
 
-async function refreshLocalPeers(): Promise<void> {
+async function refreshLocalPeers(options?: WorkspaceReadOptions): Promise<void> {
   const seq = ++refreshSeq;
   let rows: WorkspaceStatus[];
   try {
-    rows = await listWorkspaces();
+    rows = await listWorkspaces(options);
   } catch (e) {
     console.warn('[app-badge] cross-workspace unread refresh failed; keeping the last total', e);
     return;
@@ -73,10 +73,10 @@ async function refreshLocalPeers(): Promise<void> {
   syncWorkspaceAppBadge();
 }
 
-async function refreshRemotePeers(): Promise<void> {
+async function refreshRemotePeers(options?: WorkspaceReadOptions): Promise<void> {
   const seq = ++remoteRefreshSeq;
   try {
-    const listings = await listRemoteWorkspaces();
+    const listings = await listRemoteWorkspaces(options);
     if (seq !== remoteRefreshSeq) return;
     remotePeerWorkspaces.value = mergeRemoteListings(remotePeerWorkspaces.value, listings);
     syncWorkspaceAppBadge();
@@ -102,6 +102,7 @@ interface BadgeEventFrame {
 export function startCrossWorkspaceBadgeEvents(): () => void {
   if (IS_PICKER || !badgesEveryWorkspace()) return () => {};
 
+  const fresh = { fresh: true };
   const es = typeof EventSource === 'function' ? new EventSource(BADGE_EVENTS_URL) : null;
   if (es) {
     es.onmessage = (event: MessageEvent) => {
@@ -114,18 +115,18 @@ export function startCrossWorkspaceBadgeEvents(): () => void {
       switch (frame.type) {
         case 'StreamHello':
         case 'Lagged':
-          void refreshOtherWorkspacesUnread();
+          void refreshOtherWorkspacesUnread(fresh);
           break;
         case 'LocalChanged':
-          void refreshLocalPeers();
+          void refreshLocalPeers(fresh);
           break;
         case 'RemoteChanged':
-          void refreshRemotePeers();
+          void refreshRemotePeers(fresh);
           break;
       }
     };
   } else {
-    void refreshOtherWorkspacesUnread();
+    void refreshOtherWorkspacesUnread({ fresh: false });
   }
 
   let initialGap = true;
@@ -136,7 +137,7 @@ export function startCrossWorkspaceBadgeEvents(): () => void {
       return;
     }
     untracked(() => {
-      void refreshOtherWorkspacesUnread();
+      void refreshOtherWorkspacesUnread(fresh);
     });
   });
 

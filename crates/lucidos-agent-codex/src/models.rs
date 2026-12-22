@@ -125,6 +125,47 @@ pub fn codex_sign_in_suggestion(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lucidos_engine::llm::model_registry;
+    #[test]
+    fn historical_pin_uses_native_window_fallback() {
+        use lucidos_engine::runtime::agent_driver::CodingAgentDriver;
+        let registry = lucidos_engine::llm::model_registry_db::migrated_test_registry();
+        let id = "gpt-5.4";
+        for route in &mut registry.write().unwrap().get_mut(id).unwrap().routes {
+            route.context_window = Some(128_000);
+        }
+        assert_eq!(
+            model_registry::context_window_for(&registry, id, Some(ProviderKind::OpenAi), |_| true),
+            128_000
+        );
+        let driver = crate::CodexDriver::new().with_model_registry(registry);
+        assert_eq!(driver.context_window(id), Some(400_000));
+    }
+
+    #[test]
+    fn workspace_override_cannot_redirect_coding() {
+        let registry = lucidos_engine::llm::model_registry_db::migrated_test_registry();
+        let id = "gpt-6.3-astra";
+        registry
+            .write()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .routes
+            .retain(|r| r.provider == ProviderKind::GitHubCopilot);
+        use lucidos_engine::runtime::agent_driver::CodingAgentDriver;
+        registry.write().unwrap().get_mut(id).unwrap().routes[0].context_window = Some(128_000);
+        let driver = crate::CodexDriver::new().with_model_registry(registry.clone());
+        assert_eq!(driver.context_window(id), Some(1_050_000));
+        assert_eq!(
+            codex_model_options(&registry)
+                .iter()
+                .filter(|o| o.value == id)
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn codex_sign_in_suggestion_supports_mcp_and_omits_model_login() {
         assert!(codex_sign_in_suggestion(
