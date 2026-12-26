@@ -1,0 +1,4 @@
+id = "software-factory-plan-rule"
+version = "0.2.0"
+name = "Software Factory Plan and Hardening Rules"
+description = "Checks plan approval and exact-snapshot hardening before proposing, applying, or landing Lucidos changes."

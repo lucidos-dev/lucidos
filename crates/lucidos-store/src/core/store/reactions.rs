@@ -1,0 +1,184 @@
+use crate::engine::thread_events::{ReactionTarget, Reactor, ThreadEvent};
+use crate::gateway_users::UserSnapshot;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+pub fn human(users: &UserSnapshot, device: &str) -> Reactor {
+    Reactor::Human {
+        device_id: device.into(),
+        user_id: users.user_of_device(device).map(|u| u.id),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Owner {
+    User(String),
+    Device(String),
+    Agent(Uuid),
+}
+
+fn owner(users: &UserSnapshot, reactor: &Reactor) -> Owner {
+    match reactor {
+        Reactor::Agent { thread_id } => Owner::Agent(*thread_id),
+        Reactor::Human {
+            user_id: Some(id), ..
+        } => Owner::User(users.canonical_user_id(id).into()),
+        Reactor::Human {
+            device_id,
+            user_id: None,
+        } => users
+            .user_of_device(device_id)
+            .map_or_else(|| Owner::Device(device_id.clone()), |u| Owner::User(u.id)),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReactionGroup {
+    pub reaction_event_ids: Vec<Uuid>,
+    pub target: ReactionTarget,
+    pub emoji: String,
+    pub label: String,
+    pub mine: bool,
+    pub created: DateTime<Utc>,
+}
+
+pub struct Addition {
+    pub id: Uuid,
+    pub target: ReactionTarget,
+    pub emoji: String,
+    pub wakes: bool,
+    owner: Owner,
+    created: DateTime<Utc>,
+}
+
+pub struct Reactions<'a> {
+    users: &'a UserSnapshot,
+    additions: Vec<Addition>,
+    by_id: HashMap<Uuid, usize>,
+    requests: HashMap<(Owner, String), usize>,
+    removed: HashSet<Uuid>,
+}
+
+impl<'a> Reactions<'a> {
+    fn new(users: &'a UserSnapshot) -> Self {
+        Self {
+            users,
+            additions: vec![],
+            by_id: HashMap::new(),
+            requests: HashMap::new(),
+            removed: HashSet::new(),
+        }
+    }
+
+    pub async fn load(
+        conn: &mut sqlx::PgConnection,
+        thread: Uuid,
+        users: &'a UserSnapshot,
+    ) -> Result<Self, Error> {
+        let mut history = Self::new(users);
+        let rows = sqlx::query_as::<_, super::ThreadEventRow>(
+            "SELECT id AS event_id, sequence, created, event_type, payload FROM events
+             WHERE thread_id = $1 AND event_type IN ('ReactionAdded','ReactionJoined','ReactionRemoved') ORDER BY sequence"
+        ).bind(thread).fetch_all(conn).await?;
+        for row in rows {
+            history.apply(
+                row.event_id,
+                row.created,
+                ThreadEvent::from_stored(&row.event_type, row.payload)?,
+            )?;
+        }
+        Ok(history)
+    }
+
+    fn apply(&mut self, id: Uuid, created: DateTime<Utc>, event: ThreadEvent) -> Result<(), Error> {
+        match event {
+            ThreadEvent::ReactionAdded {
+                target,
+                emoji,
+                reactor,
+                wakes,
+                request_id,
+            } => {
+                let index = self.additions.len();
+                let owner = owner(self.users, &reactor);
+                self.by_id.insert(id, index);
+                self.requests.insert((owner.clone(), request_id), index);
+                self.additions.push(Addition {
+                    id,
+                    target,
+                    emoji,
+                    owner,
+                    wakes,
+                    created,
+                });
+            }
+            ThreadEvent::ReactionJoined {
+                reaction_event_id,
+                request_id,
+            } => {
+                let index = *self
+                    .by_id
+                    .get(&reaction_event_id)
+                    .ok_or("missing joined reaction")?;
+                self.requests
+                    .insert((self.additions[index].owner.clone(), request_id), index);
+            }
+            ThreadEvent::ReactionRemoved { reaction_event_ids } => {
+                self.removed.extend(reaction_event_ids)
+            }
+            _ => return Err("unexpected reaction history event".into()),
+        }
+        Ok(())
+    }
+
+    pub fn retry(&self, reactor: &Reactor, key: &str) -> Option<&Addition> {
+        self.requests
+            .get(&(owner(self.users, reactor), key.into()))
+            .map(|i| &self.additions[*i])
+    }
+
+    fn active(&self) -> impl Iterator<Item = &Addition> {
+        self.additions
+            .iter()
+            .filter(|a| !self.removed.contains(&a.id))
+    }
+
+    pub fn groups(&self, viewer: &Reactor) -> Vec<ReactionGroup> {
+        let viewer = owner(self.users, viewer);
+        let mut groups = Vec::<ReactionGroup>::new();
+        let mut positions = HashMap::new();
+        for a in self.active() {
+            let index = positions
+                .entry((&a.owner, a.target, &a.emoji))
+                .or_insert_with(|| {
+                    let label = match &a.owner {
+                        Owner::Agent(_) => "Agent".into(),
+                        Owner::Device(_) => "Device".into(),
+                        Owner::User(id) => self
+                            .users
+                            .user_of_id(id)
+                            .map_or_else(|| "User".into(), |u| u.name),
+                    };
+                    groups.push(ReactionGroup {
+                        reaction_event_ids: vec![],
+                        target: a.target,
+                        emoji: a.emoji.clone(),
+                        label,
+                        mine: a.owner == viewer,
+                        created: a.created,
+                    });
+                    groups.len() - 1
+                });
+            groups[*index].reaction_event_ids.push(a.id);
+        }
+        groups
+    }
+}
+
+#[cfg(test)]
+#[path = "reactions_tests.rs"]
+mod tests;

@@ -1,0 +1,18 @@
+[
+  { "name": "page-ready", "message": { "type": "page-ready", "protocol": 1 } },
+  { "name": "pairing-secret-requested", "message": { "type": "pairing-secret-requested" } },
+  { "name": "keyboard-owned", "message": { "type": "keyboard-owned" } },
+  { "name": "change-server-shown", "message": { "type": "change-server-shown", "shown": true } },
+  { "name": "change-server-hidden", "message": { "type": "change-server-shown", "shown": false } },
+  { "name": "change-server-requested", "message": { "type": "change-server-requested" } },
+  { "name": "call-started", "message": { "type": "call-started" } },
+  { "name": "call-ended", "message": { "type": "call-ended" } },
+  {
+    "name": "newer-page-extra-field",
+    "same_as": "call-started",
+    "message": { "type": "call-started", "from_a_newer_page": { "nested": [1, 2] } }
+  },
+  { "name": "newer-page-message", "same_as": "unknown", "message": { "type": "from-a-newer-page", "value": 7 } },
+  { "name": "missing-field", "same_as": "unknown", "message": { "type": "change-server-shown" } },
+  { "name": "no-type", "same_as": "unknown", "message": { "value": 7 } }
+]

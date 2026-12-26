@@ -1,0 +1,55 @@
+# The iOS shell's Xcode project (ADR 0938). `xcodegen --spec ios/project.yml`
+# writes ios/Lucidos.xcodeproj and ios/App/Info.plist. Neither is committed.
+name: Lucidos
+options:
+  deploymentTarget:
+    iOS: "16.4"
+packages:
+  ShellCore:
+    path: ShellCore
+targets:
+  Lucidos:
+    type: application
+    platform: iOS
+    sources:
+      - path: App/Sources
+      - path: App/Resources
+    dependencies:
+      - package: ShellCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lucidos.ios
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Lucidos
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
+        # A call goes on when the phone locks.
+        UIBackgroundModes:
+          - audio
+        # A server on the user's own network may speak plain http.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoadsInWebContent: true
+        NSCameraUsageDescription: Lucidos uses the camera to scan your machine's QR and to take photos for your messages.
+        NSMicrophoneUsageDescription: Lucidos uses the microphone for your voice calls.
+        NSLocalNetworkUsageDescription: Lucidos connects to your machine when it is on the same network.
+        # iOS closes an app without this text when the share sheet saves a picture.
+        NSPhotoLibraryAddUsageDescription: Lucidos saves a downloaded picture to Photos when you choose that.

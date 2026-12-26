@@ -1,0 +1,64 @@
+import { test, expect } from './fixtures';
+import { fileURLToPath } from 'node:url';
+import { clearAllThreads, psql } from './db-helpers';
+import { apiRequest, assertHealthy, navigateToApp, newThread, pickComposeDestination, sendMessage, waitForActionPanel } from './helpers';
+
+const key = 'coding_agent_claude_path';
+const scope = `key = '${key}' AND device_id IS NULL`;
+let previous: string;
+
+test.afterEach(() => {
+  psql(`BEGIN; DELETE FROM preferences WHERE ${scope};
+    INSERT INTO preferences SELECT * FROM json_populate_recordset(NULL::preferences, '${previous.replaceAll("'", "''")}'::json); COMMIT;`);
+});
+
+test.beforeEach(async ({ page }) => {
+  previous = psql(`SELECT COALESCE(json_agg(p), '[]'::json) FROM preferences p WHERE ${scope}`);
+  const value = fileURLToPath(new URL('./fake-claude-code/claude.mjs', import.meta.url));
+  expect((await apiRequest(page).put(`/api/v1/preferences?key=${key}`, { data: { value } })).ok()).toBe(true);
+  clearAllThreads();
+  await assertHealthy(page);
+  await navigateToApp(page);
+  await newThread(page);
+  await pickComposeDestination(page);
+});
+
+test('reacting to a reply wakes without a new message and survives reload', async ({ page }) => {
+  await sendMessage(page, 'Say exactly: "Ready for reactions"');
+  await waitForActionPanel(page, 'Archive', 120_000);
+  const messages = page.locator('.reaction-row[data-side=message]');
+  const replies = page.locator('.reaction-row[data-side=reply]');
+  await expect(messages.getByLabel('Add reaction')).toBeVisible();
+  const add = replies.first().getByLabel('Add reaction');
+  await add.click();
+  const picker = page.getByRole('dialog', { name: 'Add reaction' });
+  const search = picker.getByPlaceholder('Search emoji');
+  await search.fill('qqqqqqqq');
+  await expect(picker.getByText('No emoji matches')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(picker).toBeHidden();
+  await add.click();
+  await search.fill('thumbs up');
+  await picker.getByRole('button', { name: 'thumbs up', exact: true }).click();
+  const chip = replies.first().getByLabel('Show reactions: 👍');
+  await expect(chip).toBeVisible();
+  await expect(replies).toHaveCount(2, { timeout: 60_000 });
+  await expect(messages).toHaveCount(1);
+  await page.reload();
+  await chip.click();
+  const details = page.getByRole('dialog', { name: 'Reactions' });
+  await expect(details.getByText('You', { exact: true })).toBeVisible();
+  await details.getByRole('button', { name: 'Remove' }).click();
+  await expect(details).toBeHidden();
+  await expect(chip).toHaveCount(0);
+});
+
+test('a CLI reaction alone completes without an empty reply', async ({ page }) => {
+  await sendMessage(page, 'Probe reaction-only CLI');
+  await waitForActionPanel(page, 'Archive', 120_000);
+  await page.locator('.reaction-row[data-side=message]').getByLabel('Show reactions: 👍').click();
+  await expect(page.getByRole('dialog', { name: 'Reactions' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(0);
+  await expect(page.locator('.reaction-row[data-side=reply]')).toHaveCount(0);
+  await expect(page.getByText(/finished without writing a reply/i)).toHaveCount(0);
+});

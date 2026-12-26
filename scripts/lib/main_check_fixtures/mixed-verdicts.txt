@@ -1,0 +1,30 @@
+══ engine-macos (GitHub) ══
+ERROR: the engine-macos shard uploaded no artifact, so it produced no verdict.
+── engine-macos exit code: 76 ──
+
+══ scripts (GitHub) ══
+Error: scripts runner stopped before printing a test name
+── scripts exit code: 1 ──
+
+══ browser: chromium (GitHub) ══
+ERROR: the chromium-2-3 shard uploaded no artifact, so it produced no verdict.
+ERROR: the chromium-3-3 shard's apt setup failed (exit 77), so it tested nothing.
+Running 1 test using 1 worker
+
+  1) [chromium] › e2e/chat.spec.ts:12:3 › sends a message
+
+    Error: message never arrived
+
+  1 failed
+    [chromium] › e2e/chat.spec.ts:12:3 › sends a message
+── chromium total: 1 tests over 1 invocation(s) ──
+
+── Per-project exit codes ──
+  chromium: 1
+
+── Shard verdicts ──
+  engine-macos engine - no-verdict 76 missing-artifact
+  scripts scripts - fail 1 -
+  chromium-1-3 browser chromium fail 1 -
+  chromium-2-3 browser chromium no-verdict 76 missing-artifact
+  chromium-3-3 browser chromium no-verdict 76 setup-failed:apt

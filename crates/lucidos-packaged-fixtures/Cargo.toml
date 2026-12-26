@@ -1,0 +1,25 @@
+[package]
+name = "lucidos-packaged-fixtures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Fixtures for the packaged browser journeys (`crates/lucidos-app/e2e/packaged/`).
+# `seal_fixture` reads the scope's embedded Postgres through the gateway's storage
+# crate and seals an archive through the engine's snapshot crate. Only a tier 8
+# tool may reach both, and nothing depends on this one.
+
+[[bin]]
+name = "seal_fixture"
+path = "src/main.rs"
+
+[dependencies]
+lucidos-gateway-constants = { path = "../lucidos-gateway-constants" }
+lucidos-gateway-storage = { path = "../lucidos-gateway-storage" }
+lucidos-home = { path = "../lucidos-home" }
+lucidos-secret-store = { path = "../lucidos-secret-store" }
+lucidos-snapshot = { path = "../lucidos-snapshot" }
+lucidos-store = { path = "../lucidos-store" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

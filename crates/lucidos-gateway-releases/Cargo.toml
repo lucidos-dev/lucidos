@@ -1,0 +1,27 @@
+[package]
+name = "lucidos-gateway-releases"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The gateway's release surface (ADR 0738): the release check that polls the
+# update feeds, the staged Local feed it reads, and the update relay. It builds
+# on `lucidos-gateway-base` alone among gateway crates. Like the gateway, it has
+# NO dependency on `lucidos-engine` (ADR 0014).
+
+[dependencies]
+lucidos-gateway-base = { path = "../lucidos-gateway-base" }
+lucidos-home = { path = "../lucidos-home" }
+lucidos-installs = { path = "../lucidos-installs" }
+lucidos-update-channel = { path = "../lucidos-update-channel" }
+chrono = { version = "0.4", features = ["serde"] }
+fs2 = "0.4"
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+lucidos-local-token = { path = "../lucidos-local-token", features = ["client", "test-support"] }
+tempfile = "3"

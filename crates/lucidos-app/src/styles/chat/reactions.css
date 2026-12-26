@@ -1,0 +1,57 @@
+.reaction-row {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-xs);
+    padding-block: var(--space-xs);
+    width: 100%;
+}
+
+.reaction-row .pill-bar-btn {
+    padding: var(--space-xs) var(--space-sm);
+    font-size: var(--font-size-md);
+    border: 1px solid transparent;
+}
+
+.reaction-row .pill-bar-btn[data-mine] {
+    border-color: var(--accent);
+}
+
+.reaction-row .reaction-add {
+    width: 1.5rem;
+    height: 1.5rem;
+    border-radius: var(--radius-round);
+    border: 1px solid var(--border-color);
+    color: var(--text-secondary);
+    font-size: var(--font-size-xl);
+}
+
+.emoji-picker {
+    width: min(21rem, var(--anchored-popover-fit));
+}
+
+.emoji-picker .anchored-popover-body {
+    display: flex;
+    flex-direction: column;
+}
+
+.emoji-picker .search-field {
+    flex-shrink: 0;
+}
+
+.emoji-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(2.25rem, 1fr));
+    max-height: min(16rem, 38dvh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--focus-ring-width);
+    margin-top: var(--space-sm);
+}
+
+.emoji-grid .icon-btn {
+    height: 2.25rem;
+    width: 100%;
+    font-size: var(--font-size-2xl);
+}
