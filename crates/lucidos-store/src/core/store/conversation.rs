@@ -17,9 +17,10 @@ impl EventStore {
             .await?
             .ok_or_else(|| format!("Event not found: {}", event_id))?;
 
-        let events = self
+        let mut events = self
             .get_conversation_events_until(target_event.thread_id, target_event.created)
             .await?;
+        crate::core::oauth_event_content::mask_thread_rows(&self.pool, &mut events).await?;
 
         let mut messages: Vec<ConversationMessage> = Vec::new();
         let mut current_steps: Vec<Step> = Vec::new();

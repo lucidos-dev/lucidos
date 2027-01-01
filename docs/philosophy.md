@@ -280,10 +280,10 @@ reaching the parts a person never sees: ownership that only works inside one
 vendor's runtime is a license with extra steps. So the client is the web
 platform and nothing else. One HTML, CSS and JavaScript build serves every
 device, installed from the browser as a PWA on a phone and loaded into the
-operating system's own webview by the macOS app. There is no Swift, Kotlin, Java
-or C# anywhere in the tree, and the native code that does exist (Apple's
-notification and window APIs, reached from Rust through `objc2`) is a shim
-behind that one build, never a second implementation of it. The wire is the same
+operating system's own webview by the macOS app and the iOS shell. The native
+code that exists is a shim around that one build, never a second implementation
+of it. On the Mac it reaches Apple's notification and window APIs from Rust. On
+the iPhone it is a small Swift shell. The wire is the same
 choice made again: HTTP, Server-Sent Events, Web Push, OAuth with PKCE, git,
 PostgreSQL, and a deep-link mechanism that is an ordinary HTTPS URL into the
 engine's own URL space
@@ -310,10 +310,12 @@ and the workarounds in
 are the receipt.
 
 A thin native shell closes most of that gap without a second client. It is the
-same build in the platform's webview, with native code only for the push and
-background-work gaps already named above. That is the shim this principle
-already allows, and an iOS shell is on the roadmap. A second, native client
-would close the gap too, and spend the reason any of this is ours.
+same build in the platform's webview. Native code covers only what a page cannot
+do for itself: push, background work, keyboard timing, the microphone and the
+audio session. The iOS shell is being built that way
+([ADR 0938](https://github.com/lucidos-dev/lucidos/blob/main/docs/adr/0938-ios-shell-is-swift-around-one-webview.md)).
+A second, native client would close the gap too, and spend the reason any of
+this is ours.
 
 **The bill is real, but ownership is not the only thing it buys.** The same
 choice is also the better product, for two reasons that would hold even if

@@ -1,3 +1,4 @@
+use super::guarded::{GuardedEntries, Span};
 use super::*;
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use std::collections::HashMap;
@@ -84,13 +85,147 @@ pub async fn ff_main_to_branch(
     ff_main_to_locked(held, repo_root, &branch_sha, &main_sha).await
 }
 
+async fn attached_to_main(repo: &Path) -> Result<bool, String> {
+    let out = git_cmd(&["symbolic-ref", "-q", "HEAD"], repo).await?;
+    match out.status.code() {
+        Some(0) if !out.stdout.is_empty() => Ok(out.stdout == b"refs/heads/main\n"),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "Cannot determine HEAD: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+pub(super) async fn sync_command(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = git_cmd_await_lock_file(args, repo).await?;
+    if !out.status.success() {
+        return Err(format!(
+            "{}: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// INVARIANT: No `-q`. Quiet mode also silences the index-lock error, so the
+/// lock wait never sees a collision. Exit 1 only reports edited files, and
+/// git still writes the refreshed stat info.
+pub(super) async fn refresh_index(repo: &Path) -> Result<(), String> {
+    let out = git_cmd_await_lock_file(&["update-index", "--refresh"], repo).await?;
+    match out.status.code() {
+        Some(0 | 1) => Ok(()),
+        _ => Err(format!(
+            "update-index: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+async fn preflight_sync(
+    repo: &Path,
+    old: &str,
+    new: &str,
+    attached: Result<bool, String>,
+) -> Result<bool, String> {
+    let attached = attached?;
+    let head = sync_command(repo, &["rev-parse", "--verify", "HEAD"]).await?;
+    if head.trim_ascii().is_empty() {
+        return Err("Cannot resolve HEAD before fast-forward".into());
+    }
+    if !attached || head.trim_ascii() != old.as_bytes() {
+        return Ok(false);
+    }
+    refresh_index(repo)
+        .await
+        .map_err(|e| format!("The working tree could not be synced: {e}"))?;
+    // Two-way read-tree restores missing files. Check both sides of renames as separate paths.
+    let deleted = sync_command(repo, &["ls-files", "--deleted", "-z"]).await?;
+    if !deleted.is_empty() {
+        let missing: std::collections::HashSet<_> = deleted.split(|b| *b == 0).collect();
+        let changed = sync_command(
+            repo,
+            &["diff", "--name-only", "--no-renames", "-z", old, new, "--"],
+        )
+        .await?;
+        let overlaps: Vec<_> = changed
+            .split(|b| *b == 0)
+            .filter(|path| !path.is_empty() && missing.contains(path))
+            .map(String::from_utf8_lossy)
+            .collect();
+        if !overlaps.is_empty() {
+            return Err(format!(
+                "Cannot merge: the repository has uncommitted changes. Deleted: {}",
+                overlaps.join(", ")
+            ));
+        }
+    }
+    sync_command(repo, &["read-tree", "-m", "-u", "-n", old, new])
+        .await
+        .map_err(|e| {
+            if is_lock_file_collision(&e) {
+                format!("The working tree could not be synced: {e}")
+            } else {
+                format!("Cannot merge: the repository has uncommitted changes. {e}")
+            }
+        })?;
+    Ok(true)
+}
+
+async fn sync_advanced_main(
+    repo: &Path,
+    old: &str,
+    new: &str,
+    two_way: bool,
+    guarded: Option<&GuardedEntries>,
+) -> Result<(), String> {
+    if two_way
+        && two_way_sync(repo, old, new, guarded).await.is_ok()
+        && matches!(attached_to_main(repo).await, Ok(true))
+    {
+        return Ok(());
+    }
+    // INVARIANT: Once main moves, a stale tree looks like deletions to the next data commit.
+    // Reattach and resync if the two-way update failed or HEAD switched branches.
+    force_checkout_main(repo).await
+}
+
+async fn two_way_sync(
+    repo: &Path,
+    old: &str,
+    new: &str,
+    guarded: Option<&GuardedEntries>,
+) -> Result<(), String> {
+    if let Some(entries) = guarded {
+        entries.place(repo).await?;
+    }
+    sync_command(repo, &["read-tree", "-m", "-u", old, new]).await?;
+    if let Some(entries) = guarded {
+        entries.sweep_empty_folders().await;
+    }
+    Ok(())
+}
+
+async fn force_checkout_main(repo: &Path) -> Result<(), String> {
+    let guarded = GuardedEntries::prepare(repo, Span::CheckoutTo("main")).await?;
+    if let Some(entries) = &guarded {
+        entries.place(repo).await?;
+    }
+    sync_command(repo, &["checkout", "-f", "main"]).await?;
+    if let Some(entries) = &guarded {
+        entries.sweep_empty_folders().await;
+    }
+    Ok(())
+}
+
 /// INVARIANT: Fast-forward refs/heads/main to `branch_sha` using update-ref, then sync the
 /// repo-root working tree to it. Works whether HEAD is detached or on a branch.
 /// Returns (pre_sha, post_sha) on success.
 ///
-/// The repo lock spans the ref move AND the tree sync, so no workspace repo
-/// writer runs between them. A `main` moved by a git command outside the engine
-/// fails the merge-base check or `update-ref`'s old-value guard, loudly.
+/// The repo lock spans the ref move and tree sync, but scripts can still write.
+/// On the expected main checkout, preflight rejects overlaps and a two-way sync
+/// keeps unrelated edits. `update-ref` checks the old value before moving main.
 pub async fn ff_main_to_locked(
     _held: &WorkspaceRepoLock,
     repo_root: &Path,
@@ -114,6 +249,20 @@ pub async fn ff_main_to_locked(
         .into());
     }
 
+    let two_way = preflight_sync(
+        repo_root,
+        main_sha,
+        branch_sha,
+        attached_to_main(repo_root).await,
+    )
+    .await?;
+    let commits = Span::Commits {
+        old: main_sha,
+        new: branch_sha,
+    };
+    let guarded = GuardedEntries::prepare(repo_root, commits)
+        .await
+        .map_err(|e| format!("Cannot merge: {e}"))?;
     match git_cmd(
         &["update-ref", "refs/heads/main", branch_sha, main_sha],
         repo_root,
@@ -121,32 +270,9 @@ pub async fn ff_main_to_locked(
     .await
     {
         Ok(o) if o.status.success() => {
-            // INVARIANT: update-ref only moves the ref pointer -- it doesn't touch the working
-            // tree or index. `checkout -f main` both attaches HEAD to main (in case
-            // it was detached, e.g. by a failed `pull --rebase`) and resets the
-            // working tree + index to match the new main.
-            //
-            // This sync MUST land. `main` is already advanced, so a repo-root
-            // tree left at the old commit reads as "every merged file deleted".
-            // The next `commit_all_dirty` would commit exactly that deletion.
-            // The repo lock keeps the engine's own writers out, but a git
-            // process outside the engine can still hold the index lock. So the
-            // sync waits out a lock-file holder instead of failing on the first
-            // collision. `ensure_head_on_main` is NOT a safety net for it: it
-            // only aborts a stale rebase and re-attaches a detached HEAD.
-            let sync_err =
-                match git_cmd_await_lock_file(&["checkout", "-f", "main"], repo_root).await {
-                    Ok(o) if o.status.success() => None,
-                    Ok(o) => Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-                    Err(e) => Some(e),
-                };
-            // INVARIANT: A sync that still fails after the lock-file waits FAILS the merge
-            // rather than reporting a clean apply over a tree it knows is stale.
-            // A failed apply is recoverable: main carries the commits, so a
-            // re-apply takes the already-merged idempotent path. Silently
-            // reverting the merged files is not. Logged as well as returned,
-            // because the Tier-3 fast path discards the Err.
-            if let Some(err) = sync_err {
+            if let Err(err) =
+                sync_advanced_main(repo_root, main_sha, branch_sha, two_way, guarded.as_ref()).await
+            {
                 let short = &branch_sha[..branch_sha.floor_char_boundary(8)];
                 log_legacy!(
                     "[Changes] ERROR: checkout -f main after update-ref failed: {}. main advanced to {} but the repo-root working tree did not, so this merge is reported as failed rather than left to be silently reverted by the next auto-commit of data/.",
@@ -167,6 +293,50 @@ pub async fn ff_main_to_locked(
         )
         .into()),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod sync_boundary_tests {
+    use super::*;
+    use common::{git_ok, make_test_repo};
+
+    #[tokio::test]
+    async fn an_unanswered_head_probe_stops_preflight() {
+        let (_tmp, repo) = make_test_repo().await;
+        let old = git_ok(&repo, &["rev-parse", "main"]).await;
+        assert!(preflight_sync(&repo, &old, &old, Err("timeout".into()))
+            .await
+            .is_err());
+        assert_eq!(git_ok(&repo, &["rev-parse", "main"]).await, old);
+    }
+
+    #[tokio::test]
+    async fn a_branch_switch_or_failed_sync_after_preflight_reattaches_main() {
+        for switch in [true, false] {
+            let (_tmp, repo) = make_test_repo().await;
+            let old = git_ok(&repo, &["rev-parse", "main"]).await;
+            git_ok(&repo, &["checkout", "-b", "feature"]).await;
+            std::fs::write(repo.join("init.txt"), "merged").unwrap();
+            git_ok(&repo, &["commit", "-am", "edit"]).await;
+            let new = git_ok(&repo, &["rev-parse", "HEAD"]).await;
+            git_ok(&repo, &["checkout", "main"]).await;
+            let two_way = preflight_sync(&repo, &old, &new, attached_to_main(&repo).await)
+                .await
+                .unwrap();
+            assert!(two_way);
+            if switch {
+                git_ok(&repo, &["checkout", "-b", "other"]).await;
+            } else {
+                std::fs::write(repo.join("init.txt"), "overlap").unwrap();
+            }
+            git_ok(&repo, &["update-ref", "refs/heads/main", &new, &old]).await;
+            sync_advanced_main(&repo, &old, &new, two_way, None)
+                .await
+                .unwrap();
+            assert!(attached_to_main(&repo).await.unwrap());
+            assert_eq!(std::fs::read(repo.join("init.txt")).unwrap(), b"merged");
+        }
     }
 }
 
@@ -408,7 +578,9 @@ pub fn push_main_in_background(repo_root: &Path, bus: &EventBus) {
     let repo_root = repo_root.to_path_buf();
     let bus = bus.clone();
     tokio::spawn(async move {
-        if let Some(reason) = push_main(&repo_root).await {
+        let push =
+            crate::ports::git::with_git_workspace(&repo_root, bus.pool(), push_main(&repo_root));
+        if let Some(reason) = push.await {
             log_legacy!("[Changes] Push main to origin failed: {}", reason);
             bus.emit_or_log(
                 BusEvent::System(SystemEvent::MainPushFailed {
@@ -452,7 +624,7 @@ async fn push_main_impl(repo_root: &Path) -> Option<String> {
         PushOutcome::Rejected(e) => Some(format!(
             "origin/main has moved, so main was not pushed: {e}"
         )),
-        PushOutcome::Failed(e) => Some(e),
+        PushOutcome::Refused(e) | PushOutcome::Failed(e) => Some(e),
     }
 }
 
@@ -590,21 +762,25 @@ pub async fn ensure_head_on_main(repo_root: &Path) {
         .or_unknown(true);
     if !head_ok {
         log_legacy!("[Changes] HEAD is detached -- re-attaching to main");
-        match git_cmd_await_lock_file(&["checkout", "-f", "main"], repo_root).await {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => log_legacy!(
-                "[Changes] Failed to re-attach HEAD: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            ),
-            Err(e) => log_legacy!("[Changes] Failed to re-attach HEAD: {}", e),
+        if let Err(e) = force_checkout_main(repo_root).await {
+            log_legacy!("[Changes] Failed to re-attach HEAD: {}", e);
         }
     }
 }
 
-pub async fn detect_origin_default_branch(repo_root: &Path) -> Option<String> {
-    if !origin_remote(repo_root).await.or_unknown(false) {
-        log_legacy!("[Changes] No 'origin' remote found -- will branch from HEAD");
-        return None;
+pub async fn detect_origin_default_branch(repo_root: &Path) -> Result<Option<String>, String> {
+    match origin_remote(repo_root).await {
+        GitAnswer::Yes => {}
+        GitAnswer::No => {
+            log_legacy!("[Changes] No 'origin' remote found -- will branch from HEAD");
+            return Ok(None);
+        }
+        GitAnswer::Unknown => {
+            return Err(format!(
+                "Could not tell whether {} has an origin remote, so no starting branch was chosen. Try again.",
+                repo_root.display()
+            ))
+        }
     }
 
     match git_cmd(&["fetch", "origin"], repo_root).await {
@@ -632,6 +808,16 @@ pub async fn detect_origin_default_branch(repo_root: &Path) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
     match current_branch.as_deref() {
+        Some(b)
+            if b == local_branch
+                && git_alone_cannot_write(repo_root, "HEAD", &remote_ref).await != Ok(false) =>
+        {
+            log_legacy!(
+                "[Changes] Not fast-forwarding {}: git may not write every file it changes -- worktree will branch from {}",
+                local_branch,
+                remote_ref
+            );
+        }
         Some(b) if b == local_branch => {
             match git_cmd(&["merge", "--ff-only", &remote_ref], repo_root).await {
                 Ok(o) if o.status.success() => log_legacy!(
@@ -675,7 +861,7 @@ pub async fn detect_origin_default_branch(repo_root: &Path) -> Option<String> {
         }
     }
 
-    Some(remote_ref)
+    Ok(Some(remote_ref))
 }
 
 /// INVARIANT: Resolve the git ref a freshly-spawned coding-agent worktree must branch from.
@@ -690,14 +876,18 @@ pub async fn detect_origin_default_branch(repo_root: &Path) -> Option<String> {
 ///   [`detect_origin_default_branch`], or `None` when there is no `origin`
 ///   remote — external repos legitimately branch from the user's checked-out
 ///   `HEAD` in that case (there is no canonical local default to prefer).
+///   A probe that could not run is an error, never "no origin".
 /// - **Lucidos-source repo**: the workspace's local default branch via
 ///   [`default_local_branch`] (`main` / `master` / …). Always `Some`, so a
 ///   Lucidos-source spawn can never silently fall back to `HEAD`.
-pub async fn resolve_worktree_base(repo_root: &Path, is_external_repo: bool) -> Option<String> {
+pub async fn resolve_worktree_base(
+    repo_root: &Path,
+    is_external_repo: bool,
+) -> Result<Option<String>, String> {
     if is_external_repo {
         detect_origin_default_branch(repo_root).await
     } else {
-        Some(default_local_branch(repo_root).await)
+        Ok(Some(default_local_branch(repo_root).await))
     }
 }
 
@@ -803,7 +993,7 @@ impl RefFacts {
         facts
     }
 
-    fn local(&self, branch: &str) -> Option<&str> {
+    pub fn local(&self, branch: &str) -> Option<&str> {
         self.shas
             .get(&format!("refs/heads/{branch}"))
             .map(String::as_str)

@@ -28,6 +28,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_profile_linked_elsewhere_loads_unless_agents_may_not_see_it() {
+        let ws = workspace_with_profile(None);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().canonicalize().unwrap();
+        std::fs::write(target.join("me.md"), "Likes tea.").unwrap();
+        let link = ws
+            .path()
+            .join(crate::core::ARTIFACTS_DIR)
+            .join(USER_PROFILE_ARTIFACT);
+        std::os::unix::fs::symlink(target.join("me.md"), link).unwrap();
+        let cache = UserProfileCache::load_from_workspace(ws.path());
+        assert_eq!(cache.snapshot().await, "Likes tea.");
+
+        std::fs::create_dir_all(ws.path().join(".lucidos")).unwrap();
+        lucidos_home::private::replace_paths(
+            &lucidos_home::private::workspace_paths_file(ws.path()),
+            &[],
+            &[target],
+        )
+        .unwrap();
+        cache
+            .artifact_written_on_disk(ws.path(), USER_PROFILE_ARTIFACT)
+            .await;
+        assert_eq!(cache.snapshot().await, "");
+    }
+
+    #[tokio::test]
     async fn writing_the_profile_replaces_the_cached_content() {
         let ws = workspace_with_profile(Some("old"));
         let cache = UserProfileCache::load_from_workspace(ws.path());

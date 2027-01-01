@@ -28,6 +28,7 @@ pub(crate) async fn open_turn(bus: &EventBus, thread_id: Uuid, origin: MessageOr
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "work".into(),
@@ -93,8 +94,11 @@ impl AskedCard {
 
 pub async fn ask_prepared(bus: &EventBus, thread_id: Uuid, request_id: &str) -> AskedCard {
     let ask = serde_json::json!([{ "question": request_id }]);
+    let tool = format!("toolu-{}", Uuid::new_v4());
     let PreparedAsk::Request { request, questions } =
-        prepared_ask(bus.pool(), thread_id, &ask).await.unwrap()
+        prepared_ask(bus.pool(), thread_id, &tool, &ask)
+            .await
+            .unwrap()
     else {
         panic!("the ask names a prepared request");
     };
@@ -104,7 +108,7 @@ pub async fn ask_prepared(bus: &EventBus, thread_id: Uuid, request_id: &str) -> 
     )
     .unwrap()
     .remove(0);
-    let tool_use_id = format!("toolu-{}#q0", Uuid::new_v4());
+    let tool_use_id = crate::engine::question_parsing::synth_question_id(&tool, 0);
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::UserQuestionAsked {
@@ -216,13 +220,26 @@ pub async fn assert_snapshot_grant_expired(bus: &EventBus, thread: Uuid) {
     assert!(live_create(bus, thread, "tour-film-a").await.is_none());
 }
 
-pub(crate) fn agent_headers(thread_id: Option<Uuid>) -> HeaderMap {
+pub fn agent_headers(thread_id: Option<Uuid>) -> HeaderMap {
     init_agent_origin_secret("permission-request-test-secret".to_string());
     let mut h = HeaderMap::new();
     let token = mint_agent_origin_token(thread_id, 0, None)
         .expect("the secret is installed above, so minting cannot fail");
     h.insert(HEADER_AGENT_ORIGIN_TOKEN, token.parse().unwrap());
     h
+}
+
+pub(crate) fn agent_post_request(
+    uri: &str,
+    headers: HeaderMap,
+    body: &serde_json::Value,
+) -> axum::http::Request<axum::body::Body> {
+    let mut request = axum::http::Request::post(uri)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    request.headers_mut().extend(headers);
+    request
 }
 
 #[cfg(feature = "test-support")]

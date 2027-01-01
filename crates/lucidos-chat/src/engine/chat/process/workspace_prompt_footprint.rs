@@ -403,11 +403,14 @@ mod tests {
         assert_eq!(apps.len(), 20, "the fixture's apps must all load");
         let apps_section = build_apps_section(&apps);
 
+        let access = crate::core::agent_sandbox::FileAccessCheck::for_workspace(root);
         let knowhow = crate::core::KnowhowStore::load_summaries(
+            &access,
             &root.join("data/knowhow"),
             crate::core::KnowhowListDepth::FilesAndGroups,
         );
-        let app_knowhow = crate::core::KnowhowStore::load_app_summaries(&root.join("data/apps"));
+        let app_knowhow =
+            crate::core::KnowhowStore::load_app_summaries(&access, &root.join("data/apps"));
         assert_eq!(knowhow.len(), 12);
         assert_eq!(app_knowhow.len(), 1);
         let knowhow_section = build_knowhow_section(&knowhow, &app_knowhow);
@@ -948,6 +951,7 @@ mod tests {
         .unwrap();
 
         let dirs = crate::core::knowhow::KnowhowDirs {
+            access: crate::core::agent_sandbox::FileAccessCheck::for_workspace(tmp.path()),
             shared: None,
             local,
             apps: Some(apps),

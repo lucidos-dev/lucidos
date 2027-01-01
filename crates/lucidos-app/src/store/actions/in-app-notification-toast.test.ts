@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { DeepLinkTarget } from './notification-deeplink';
 
 const isPageActiveMock = vi.fn(() => true);
@@ -26,6 +26,10 @@ function target(opts: {
     tap: { kind: 'modal' },
   };
 }
+
+beforeAll(async () => {
+  await importModule();
+}, 30_000);
 
 beforeEach(() => {
   isPageActiveMock.mockReset().mockReturnValue(true);

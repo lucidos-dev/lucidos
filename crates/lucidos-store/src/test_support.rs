@@ -4,6 +4,7 @@
 pub static DIAGNOSTIC_QUERY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 use crate::core::store::MIGRATOR;
+use crate::engine::event_bus::{BusEvent, SystemEvent};
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
 use sqlx::postgres::PgPool;
 use std::path::PathBuf;
@@ -16,6 +17,9 @@ pub(crate) fn migrator() -> &'static sqlx::migrate::Migrator {
 pub(crate) fn set_agent_database_url(url: String) {
     crate::core::set_agent_database_url(url);
 }
+
+#[path = "test_support_git.rs"]
+mod history;
 
 #[path = "test_support_db.rs"]
 mod db;
@@ -31,12 +35,31 @@ pub use db::{
     install_agent_database_url, offline_pool, setup_test_db, teardown_test_db, test_db_url,
     MockEventEmitter, AGENT_DATABASE_URL,
 };
+pub use history::{commit_count, git_history};
 pub use llm::{JudgmentChatStub, RecordedRequest, ScriptedProvider};
 
 impl crate::engine::PooledEventEmitter for MockEventEmitter {
     fn pool(&self) -> &PgPool {
         self.pool()
             .expect("MockEventEmitter::with_pool is required when calling pool()")
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::engine::SystemMutationEmitter for MockEventEmitter {
+    async fn emit_system_with_boxed_mutation(
+        &self,
+        event: SystemEvent,
+        mutation: crate::engine::SystemMutation,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut tx = crate::engine::PooledEventEmitter::pool(self)
+            .begin()
+            .await?;
+        mutation(&mut tx).await?;
+        db::insert_system_event(&mut tx, Uuid::new_v4(), &event, None).await?;
+        tx.commit().await?;
+        self.record(BusEvent::System(event));
+        Ok(())
     }
 }
 
@@ -179,6 +202,7 @@ pub async fn refuse_event_type(pool: &PgPool, event_type: &str) {
 pub fn message_received(text: &str) -> ThreadEvent {
     ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.into(),
@@ -494,6 +518,7 @@ pub mod source_scan {
             "lucidos-scheduler",
             "lucidos-git",
             "lucidos-guard",
+            "lucidos-mcp",
             "lucidos-landing",
             "lucidos-event-wait",
             "lucidos-events",

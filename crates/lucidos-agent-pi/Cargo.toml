@@ -3,6 +3,9 @@ name = "lucidos-agent-pi"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 lucidos-core = { path = "../lucidos-core" }
 lucidos-diagnostic-log = { path = "../lucidos-diagnostic-log" }

@@ -1,5 +1,6 @@
 """Assertions for e2e-packaged.sh's already-running, disposable workspace."""
 
+import hashlib
 import json
 import secrets
 import ssl
@@ -13,7 +14,7 @@ from pathlib import Path
 
 
 def credential_helper():
-    """Single migration seam for script credential delivery and assertion."""
+    """How an owner-approved handshake script receives its credential (ADR 0698)."""
     return '''def credential():
     import os
     value = os.environ.get("CRED_PACKAGED_SMOKE")
@@ -80,16 +81,19 @@ def run(base, token_file, cafile):
             "auth_type": "api_key", "auth_value": secret,
         })
         script = "scripts/auth/packaged-smoke.py"
-        request("data/" + script, "PUT", credential_helper() + '''
+        handshake_source = credential_helper() + '''
 import json
 print(json.dumps({"headers": {"Authorization": "Bearer " + credential()}, "expires_in": 60}))
-''', text=True)
+'''
+        request("data/" + script, "PUT", handshake_source, text=True)
         request("data/config/apis.json", "PUT", json.dumps({"packaged-smoke": {
             "base_url": upstream, "auth": {"pipeline": [{
                 "type": "script_handshake", "script": script, "credential": "packaged-smoke",
             }]},
         }}), text=True)
-        request("handshake-scripts/approve", "POST", {"path": script})
+        request("handshake-scripts/approve", "POST", {
+            "path": script, "sha256": hashlib.sha256(handshake_source.encode()).hexdigest(),
+        })
         states = request("handshake-scripts")["scripts"]
         if not any(s["path"] == "data/" + script and s["approved"] for s in states):
             raise RuntimeError("handshake approval did not land")
@@ -100,13 +104,15 @@ print(json.dumps({"headers": {"Authorization": "Bearer " + credential()}, "expir
                 raise RuntimeError("fake upstream did not authenticate the handshake request")
         print("PASS: approved packaged script_handshake authenticated through proxy", flush=True)
 
-        # Scheduled scripts use the same build_script_env_vars credential path
-        # as run_python. No LLM or developer-host Python can satisfy this case.
+        # A scheduled script gets the same environment as run_python, including
+        # LUCIDOS_PROXY_URL. It holds no secret: the engine proxy adds it (ADR 0698).
+        # No LLM or developer-host Python can satisfy this case.
         script = "triggers/packaged-smoke/scripts/run.py"
-        source = credential_helper() + f'''
+        source = f'''
+import os
 import urllib.request
 client = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
-req = urllib.request.Request({upstream + "/python"!r}, headers={{"Authorization": "Bearer " + credential()}})
+req = urllib.request.Request(os.environ["LUCIDOS_PROXY_URL"] + "/packaged-smoke/python")
 with client.open(req, timeout=10) as response:
     if response.read().decode() != {nonce!r}:
         raise RuntimeError("unexpected upstream response")
@@ -131,7 +137,7 @@ print("packaged credential use succeeded")
                 with lock:
                     if "/python" not in received:
                         raise RuntimeError("script finished without authenticated credential use")
-                print("PASS: packaged Python script received and used its credential", flush=True)
+                print("PASS: packaged Python script used its credential through the proxy", flush=True)
                 break
             time.sleep(0.25)
         else:

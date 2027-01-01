@@ -179,6 +179,7 @@ async fn test_cc_idle_multi_sibling_parent_count_remains_at_running_count() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "fan out".into(),
@@ -204,6 +205,7 @@ async fn test_cc_idle_multi_sibling_parent_count_remains_at_running_count() {
             thread_id: cid,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "child".into(),
@@ -289,6 +291,7 @@ async fn test_cc_idle_with_waiting_for_user_answer_sibling_keeps_count() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "fan out".into(),
@@ -314,6 +317,7 @@ async fn test_cc_idle_with_waiting_for_user_answer_sibling_keeps_count() {
             thread_id: cid,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "child".into(),

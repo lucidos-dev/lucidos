@@ -130,6 +130,7 @@ const NOT_SECRETS: &[(&str, &str)] = &[
     ("claude_gateway_accounts", "token_expiry"),
     ("chatgpt_plan_accounts", "token_expiry"),
     ("email_accounts", "oauth_account_id"),
+    ("guided_origin_credentials", "credential_id"),
     ("mcp_servers", "env_credentials"),
     ("oauth_accounts", "token_expiry"),
     ("raw_credential_grants", "oauth_provider"),

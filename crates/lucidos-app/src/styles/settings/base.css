@@ -53,6 +53,32 @@
     margin: 0 0 0.5rem;
 }
 
+.settings-section.this-app-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-md);
+    padding: var(--space-md);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-surface);
+}
+
+.this-app-server {
+    display: grid;
+    gap: var(--space-xs);
+    min-width: 0;
+}
+
+.this-app-host {
+    color: var(--text-muted);
+    font-size: var(--font-size-xs);
+    overflow-wrap: anywhere;
+}
+
+.this-app-card > .action-btn {
+    flex: none;
+}
+
 .gateway-pairing-card {
     display: grid;
     gap: var(--space-md);
@@ -186,6 +212,11 @@
     cursor: pointer;
 }
 
+.settings-row input[type="range"],
+.ladder-share-controls input[type="range"] {
+    height: var(--touch-row-height, auto);
+}
+
 .settings-row.nav-focus-stuck {
     padding: 0.375rem;
     margin: 0.125rem -0.375rem;
@@ -207,6 +238,19 @@
 
 .settings-row > .settings-row-label:empty {
     display: none;
+}
+
+.agent-sandbox-apparmor-note {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.agent-sandbox-apparmor-note pre {
+    white-space: pre-wrap;
+}
+
+body:not(.is-touch) .agent-sandbox-apparmor-note .code-block-copy-btn {
+    opacity: 1;
 }
 
 .settings-row:has(> .settings-text-input) {
@@ -412,6 +456,12 @@
     gap: var(--space-xs);
 }
 
+.model-route-moves {
+    display: flex;
+    gap: var(--space-xs);
+    margin-left: auto;
+}
+
 .model-route-row .settings-text-input {
     flex: 1 1 10rem;
     min-width: 0;
@@ -599,4 +649,29 @@
 
 .model-restore > .settings-row {
     padding-inline: var(--tap-reach-inline);
+}
+
+@media (--phone-layout) {
+    .settings-row {
+        row-gap: max(var(--compact-control-reach) + var(--space-sm), 2 * var(--compact-control-reach));
+        padding-block: var(--compact-control-reach);
+    }
+
+    .settings-row-options {
+        row-gap: calc(2 * var(--compact-control-reach));
+    }
+
+    .model-manager-meta > :is(.action-btn, .icon-btn) {
+        margin-block: calc(var(--compact-control-reach) - var(--space-xs));
+    }
+
+    .settings-row,
+    .settings-nav-row,
+    .settings-disclosure-toggle {
+        min-height: var(--icon-tap-target);
+    }
+
+    .settings-nav-row {
+        position: relative;
+    }
 }

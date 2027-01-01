@@ -3,11 +3,15 @@ use std::time::Duration;
 
 use chrono::Utc;
 use lucidos_core::core::event_subscription::EventSubscription;
-use lucidos_core::core::raw_credential_grants::RawCredentialGrantStore;
+use lucidos_core::core::raw_credential_grants::{
+    GrantSubject, GrantTarget, RawCredentialGrantStore,
+};
 use lucidos_core::core::store::EventWaitSummary;
 use lucidos_core::engine::event_bus_test_support::emit_thread_message;
-use lucidos_engine::engine::event_bus::{BusEvent, EventBus};
+use lucidos_engine::core::NewAppKind;
+use lucidos_engine::engine::event_bus::{BusEvent, EmittedEvent, EventBus, SystemEvent};
 use lucidos_engine::engine::raw_credential_ask::request_app_access;
+use lucidos_engine::engine::raw_credential_cleanup;
 use lucidos_engine::engine::thread_events::{AnswerKind, EventMeta, MessageOrigin, ThreadEvent};
 use lucidos_engine::engine::worktree_cleanup::{ActiveThreads, EngineActiveThreads};
 use lucidos_engine::engine::LucidosEngine;
@@ -310,4 +314,362 @@ async fn app_card_case() {
     engine.pool().close().await;
     pool.close().await;
     teardown_test_db(&db).await;
+}
+
+const APP: &str = "music-player";
+
+struct AppCards {
+    engine: Arc<LucidosEngine>,
+    _workspace: tempfile::TempDir,
+    pool: PgPool,
+    db: String,
+    home: Uuid,
+}
+
+impl AppCards {
+    async fn new() -> Self {
+        let (pool, db) = setup_test_db().await;
+        let (engine, workspace) = boot_mock_engine(&db).await;
+        EventWaitServiceImpl::register(&engine).await;
+        seed_device(&pool, "phone", None, Some("Test iPhone")).await;
+        let home =
+            lucidos_engine::engine::home_thread::ensure_home_thread(&engine.event_bus, &pool)
+                .await
+                .unwrap();
+        let cards = Self {
+            engine,
+            _workspace: workspace,
+            pool,
+            db,
+            home,
+        };
+        cards.create(APP).await;
+        cards
+    }
+
+    fn app_dir(&self, app_id: &str) -> std::path::PathBuf {
+        self.engine.workspace_path().join("data/apps").join(app_id)
+    }
+
+    async fn create(&self, app_id: &str) -> EmittedEvent {
+        let mut rx = self.engine.event_bus.subscribe();
+        self.engine
+            .app_manager
+            .create_app(
+                &self.engine.event_bus,
+                app_id,
+                "Music Player",
+                "Plays music",
+                "<h1>",
+                NewAppKind::App,
+            )
+            .await
+            .unwrap();
+        loop {
+            let emitted = rx.recv().await.unwrap();
+            if matches!(
+                emitted.typed,
+                BusEvent::System(SystemEvent::AppCreated { .. })
+            ) {
+                return emitted;
+            }
+        }
+    }
+
+    async fn delete(&self, app_id: &str) {
+        self.engine
+            .app_manager
+            .delete_app(&self.engine.event_bus, app_id, None)
+            .await
+            .unwrap();
+    }
+
+    fn remove_by_hand(&self, app_id: &str) {
+        std::fs::remove_dir_all(self.app_dir(app_id)).unwrap();
+    }
+
+    async fn ask(&self, app_id: &str) -> Vec<String> {
+        request_app_access(&self.engine.event_bus, "spotify", app_id, "Music Player")
+            .await
+            .unwrap();
+        self.cards(app_id).await
+    }
+
+    async fn cards(&self, app_id: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT payload->>'tool_use_id' FROM events \
+             WHERE event_type IN ('UserQuestionAsked', 'UserQuestionQueued') \
+               AND payload->'permission_request'->>'breadth' = $1 \
+             GROUP BY 1 ORDER BY min(sequence)",
+        )
+        .bind(serde_json::to_string(&("app-token", app_id, "spotify")).unwrap())
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn answers(&self, card: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT payload->'answer'->>'kind' FROM events \
+             WHERE event_type = 'UserQuestionAnswered' AND payload->>'tool_use_id' = $1",
+        )
+        .bind(card)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn allow(&self, card: &str) {
+        let options: serde_json::Value = sqlx::query_scalar(
+            "SELECT payload->'options' FROM events WHERE event_type = 'UserQuestionAsked' \
+             AND payload->>'tool_use_id' = $1",
+        )
+        .bind(card)
+        .fetch_one(&self.pool)
+        .await
+        .expect("the card is on screen");
+        let option_id = options
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["label"] == "Always for this app")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        lucidos_engine::engine::agent_question::answer_pending_question(
+            &self.engine,
+            self.home,
+            card.to_string(),
+            AnswerKind::Selected { option_id },
+            Some(phone()),
+        )
+        .await;
+        assert_eq!(self.answers(card).await, ["Selected"]);
+    }
+
+    async fn grant(&self, app_id: &str) {
+        RawCredentialGrantStore::grant(
+            &self.pool,
+            &self.engine.event_bus,
+            &GrantTarget::Oauth {
+                provider: "spotify".into(),
+            },
+            &GrantSubject::App {
+                app_id: app_id.into(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    async fn allowed(&self, app_id: &str) -> bool {
+        RawCredentialGrantStore::app_allowed(&self.pool, "spotify", app_id)
+            .await
+            .unwrap()
+    }
+
+    async fn granted_apps(&self) -> Vec<String> {
+        sqlx::query_scalar("SELECT app_id FROM raw_credential_grants ORDER BY app_id")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn event(&self, event: SystemEvent) -> EmittedEvent {
+        let mut rx = self.engine.event_bus.subscribe();
+        self.engine
+            .event_bus
+            .emit(BusEvent::System(event))
+            .await
+            .unwrap();
+        rx.recv().await.unwrap()
+    }
+
+    async fn clean_after(&self, emitted: &EmittedEvent) {
+        raw_credential_cleanup::handle_event(&self.engine, emitted).await;
+    }
+
+    async fn done(self) {
+        self.engine.pool().close().await;
+        self.pool.close().await;
+        teardown_test_db(&self.db).await;
+    }
+}
+
+fn unrelated_removal() -> SystemEvent {
+    SystemEvent::AppDeleted {
+        app_id: "unrelated".into(),
+        kind: None,
+        actor: None,
+    }
+}
+
+fn on_engine<F: std::future::Future<Output = ()> + 'static>(name: &'static str, case: fn() -> F) {
+    lucidos_engine::test_support::run_on_engine_runtime(name, case);
+}
+
+#[test]
+fn an_answer_to_a_removed_apps_card_grants_nothing() {
+    on_engine(
+        "an_answer_to_a_removed_apps_card_grants_nothing",
+        stale_answer_case,
+    );
+}
+
+async fn stale_answer_case() {
+    let t = AppCards::new().await;
+    let old = t.ask(APP).await.remove(0);
+    t.delete(APP).await;
+    t.create(APP).await;
+    let cards = t.ask(APP).await;
+    assert_eq!(cards.len(), 2, "the new app gets a card of its own");
+    t.allow(&old).await;
+    assert!(!t.allowed(APP).await);
+    assert!(t.granted_apps().await.is_empty());
+    t.done().await;
+}
+
+#[test]
+fn a_card_that_was_queued_before_the_removal_grants_nothing() {
+    on_engine(
+        "a_card_that_was_queued_before_the_removal_grants_nothing",
+        queued_card_case,
+    );
+}
+
+async fn queued_card_case() {
+    let t = AppCards::new().await;
+    t.create("clock").await;
+    let blocker = t.ask("clock").await.remove(0);
+    let queued = t.ask(APP).await.remove(0);
+    t.delete(APP).await;
+    t.create(APP).await;
+    t.allow(&blocker).await;
+    lucidos_engine::engine::card_queue::release(&t.engine, t.home)
+        .await
+        .unwrap();
+    assert_eq!(
+        t.ask(APP).await.len(),
+        2,
+        "posting it late makes it no newer"
+    );
+    t.allow(&queued).await;
+    assert!(!t.allowed(APP).await);
+    assert!(t.allowed("clock").await);
+    t.done().await;
+}
+
+#[test]
+fn an_app_removed_by_hand_and_created_again_starts_with_nothing() {
+    on_engine(
+        "an_app_removed_by_hand_and_created_again_starts_with_nothing",
+        by_hand_case,
+    );
+}
+
+async fn by_hand_case() {
+    let t = AppCards::new().await;
+    t.create("clock").await;
+    t.grant("clock").await;
+    let old = t.ask(APP).await.remove(0);
+    for app in [APP, "clock"] {
+        t.remove_by_hand(app);
+        let created = t.create(app).await;
+        t.clean_after(&created).await;
+        if app == APP {
+            assert_eq!(t.answers(&old).await, ["Superseded"]);
+            assert!(
+                t.allowed("clock").await,
+                "another app's creation ends nothing"
+            );
+            let cards = t.ask(APP).await;
+            assert_eq!(cards.len(), 2);
+            t.clean_after(&created).await;
+            assert!(
+                t.answers(&cards[1]).await.is_empty(),
+                "the new app's own card stays"
+            );
+        }
+    }
+    assert!(!t.allowed("clock").await);
+    assert!(t.granted_apps().await.is_empty());
+    t.done().await;
+}
+
+#[test]
+fn the_start_ends_every_grant_whose_app_is_gone() {
+    on_engine("the_start_ends_every_grant_whose_app_is_gone", start_case);
+}
+
+async fn start_case() {
+    let t = AppCards::new().await;
+    for app in ["by-hand", "reused"] {
+        t.create(app).await;
+        t.grant(app).await;
+    }
+    t.grant(APP).await;
+    let card = t.ask("clock").await.remove(0);
+    t.remove_by_hand("by-hand");
+    t.delete("reused").await;
+    t.create("reused").await;
+
+    let task = raw_credential_cleanup::spawn(t.engine.clone());
+    for _ in 0..200 {
+        if !t.answers(&card).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    task.abort();
+    assert_eq!(t.answers(&card).await, ["Superseded"]);
+    assert_eq!(t.granted_apps().await, [APP], "a live app keeps its grant");
+    assert!(t.allowed(APP).await);
+    let revoked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE event_type = 'RawCredentialAccessRevoked'",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(revoked, 2, "one event for each revoke");
+    t.done().await;
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_ends_no_grant() {
+    on_engine("a_folder_that_cannot_be_read_ends_no_grant", unknown_case);
+}
+
+async fn unknown_case() {
+    let t = AppCards::new().await;
+    t.create("linked").await;
+    let target = tempfile::tempdir().unwrap();
+    let away = target.path().join("disk");
+    std::fs::rename(t.app_dir("linked"), &away).unwrap();
+    std::os::unix::fs::symlink(&away, t.app_dir("linked")).unwrap();
+    t.grant("linked").await;
+    t.grant(APP).await;
+
+    std::fs::rename(&away, target.path().join("unplugged")).unwrap();
+    t.clean_after(&t.event(unrelated_removal()).await).await;
+    assert_eq!(
+        t.granted_apps().await,
+        ["linked", APP],
+        "a disk that is away"
+    );
+
+    let apps = t.engine.workspace_path().join("data/apps");
+    let aside = apps.with_extension("aside");
+    std::fs::rename(&apps, &aside).unwrap();
+    t.clean_after(&t.event(unrelated_removal()).await).await;
+    assert_eq!(t.granted_apps().await, ["linked", APP], "no apps folder");
+
+    std::fs::rename(&aside, &apps).unwrap();
+    t.remove_by_hand(APP);
+    t.clean_after(&t.event(unrelated_removal()).await).await;
+    assert_eq!(t.granted_apps().await, ["linked"]);
+    t.done().await;
 }

@@ -478,3 +478,25 @@ fn only_an_upright_bold_face_counts_as_bold() {
     assert!(font(&[("400", FaceStyle::Normal), ("700", FaceStyle::Normal)]).has_bold());
     assert!(font(&[("100 900", FaceStyle::Normal)]).has_bold());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_font_folder_swapped_for_a_link_is_not_read() {
+    for swapped in [MANIFEST_FILE, "a.woff2"] {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let text = manifest("sans", &["a.woff2"]);
+        for root in [outside.path(), dir.path()] {
+            install(root, "brand", &text, &[("a.woff2", WOFF2)]);
+        }
+        let font = dir.path().join("brand");
+        let (link, target) = (font.clone(), outside.path().join("brand"));
+        super::super::pinned_path::swap_hook::before_next_use(&font.join(swapped), move || {
+            std::fs::rename(&link, link.with_extension("aside")).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        });
+        let fonts = list_in(dir.path());
+        assert!(font.is_symlink(), "{swapped}: the swap never ran");
+        assert!(reason_for(&fonts, "ws-brand").contains("cannot be read"));
+    }
+}

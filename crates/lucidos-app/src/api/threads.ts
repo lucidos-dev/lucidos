@@ -49,6 +49,7 @@ export interface ThreadSummary {
   hold?: ThreadHoldSummary;
   read_requested?: boolean;
   reply_seen_devices?: string[];
+  read_request_generation?: number;
   apply_in_flight?: boolean;
   live_event_wait_count: number;
   live_event_waits?: EventWaitSummary[];
@@ -224,11 +225,19 @@ export async function detachThread(threadId: string): Promise<void> {
     await throwIfNotOk(res);
 }
 
-export async function markReplySeen(threadId: string, summaryVersion: number): Promise<void> {
+export interface ReplySighting {
+    summaryVersion: number;
+    readRequestGeneration?: number;
+}
+
+export async function markReplySeen(threadId: string, sighting: ReplySighting): Promise<void> {
     const res = await mutatingFetch(`${API}/threads/${encodeURIComponent(threadId)}/read-request/seen`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ summary_version: summaryVersion }),
+        body: JSON.stringify({
+            summary_version: sighting.summaryVersion,
+            read_request_generation: sighting.readRequestGeneration,
+        }),
     });
     await throwIfNotOk(res);
 }

@@ -19,6 +19,10 @@ export interface ModelRequest {
   body: Record<string, unknown>;
 }
 
+function modelPathSegment(id: string): string {
+  return encodeURIComponent(id).replace(/%40/g, '@');
+}
+
 export async function modelRequest(value: ModelPickerValue, options: ModelRequestOptions): Promise<ModelRequest> {
   const registry = await request<{ models: RegistryModel[] }>('/models');
   const selection = resolveSelection(modelChoices(registry.models, { callableOnly: true }), value);
@@ -38,7 +42,7 @@ export async function modelRequest(value: ModelPickerValue, options: ModelReques
     case 'vertex-anthropic': {
       const wire = route.id.replace(/\[1m\]$/, '');
       if (protocol === 'vertex-anthropic') {
-        path = `/publishers/anthropic/models/${encodeURIComponent(wire)}:${stream ? 'streamRawPredict' : 'rawPredict'}`;
+        path = `/publishers/anthropic/models/${modelPathSegment(wire)}:${stream ? 'streamRawPredict' : 'rawPredict'}`;
       } else {
         path = '/messages';
       }
@@ -49,7 +53,7 @@ export async function modelRequest(value: ModelPickerValue, options: ModelReques
       break;
     }
     case 'vertex-google':
-      path = `/publishers/google/models/${encodeURIComponent(route.id)}:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
+      path = `/publishers/google/models/${modelPathSegment(route.id)}:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
       body.contents = options.messages.map(message => ({
         role: message.role === 'assistant' ? 'model' : 'user', parts: [{ text: message.content }],
       }));

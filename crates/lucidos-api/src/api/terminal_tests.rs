@@ -514,3 +514,36 @@ async fn the_type_route_refuses_the_switch_off_an_app_page_an_agent_and_a_busy_s
         .await;
     teardown_test_db(&db).await;
 }
+
+#[tokio::test]
+async fn a_shell_gets_the_owners_variables_and_not_an_agents() {
+    use crate::core::EnvironmentVariableStore;
+    use crate::engine::thread_events::{agent_tool_actor, device_actor};
+
+    let (_pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let state = permission_test_state(engine, workspace.path().to_path_buf()).await;
+    let thread_id = seed_chat_thread(&state.engine.event_bus, "hello").await;
+    for (name, author) in [
+        ("MY_TOOL_HOME", device_actor(PHONE)),
+        ("PROMPT_COMMAND", agent_tool_actor(thread_id)),
+        ("GIT_SSH_COMMAND", agent_tool_actor(thread_id)),
+    ] {
+        EnvironmentVariableStore::upsert(&state.engine.event_bus, name, "v", Some(author))
+            .await
+            .unwrap();
+    }
+
+    let (cwd, env) = shell_start(&state, thread_id).await.unwrap();
+
+    assert_eq!(cwd, workspace.path().join("data"));
+    let value = |name: &str| {
+        env.iter()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, value)| value.to_str())
+    };
+    assert_eq!(value("MY_TOOL_HOME"), Some("v"));
+    assert_eq!(value("PROMPT_COMMAND"), None);
+    assert_eq!(value("GIT_SSH_COMMAND"), None);
+    teardown_test_db(&db).await;
+}

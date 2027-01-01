@@ -32,9 +32,25 @@ outside `artifacts/`), so an open app showing that file re-reads it.
 background script feeds an app, end it with `lucidos data write` for the file the
 app reads. See `system-knowhow/building-an-app/visual-quality-bar-make-it-look-sleek-an.md` § Live data.
 
+**Edits made before a command are committed first.** Before `run_python`,
+`run_bash` or either background tool starts, Lucidos commits the edits in
+`data/` that nobody committed. Git-ignored files are left out. So a command that
+overwrites a file leaves the earlier version in history.
+
+This is best effort and never stops the command. Lucidos skips it while Git has
+staged entries, a conflict or an unfinished merge or rebase, and when `data/` is
+a link. It also skips it when the scan or the wait for the repository takes over
+5 seconds. The reply then says that earlier edits may not be in history. For a
+background tool that text is in the `note` field. What a background or bash
+command writes itself is not committed when it ends.
+
 Artifact announcements resolve the writer from the calling thread when the staged write commits.
 An unattended trigger's announced files remain on disk and in history but do not become workspace memory leaves.
 A person joining the trigger thread changes attribution for later writes only.
+
+Finished background Bash output is masked before it can be drained or replayed.
+Do not print or pass credentials through tool output; exact-value redaction is a
+backstop, not a way to send secrets, and cannot recognize arbitrary encodings.
 
 ## The drain pattern: never poll with `time.sleep`
 
@@ -241,7 +257,8 @@ see `agent-sandbox` for the boundary and secret-read outcome guidance.
 The floor reads command text and workspace paths, so a program that builds a
 target at runtime can escape its text checks. Beneath it, each of these calls
 runs in the OS agent sandbox, which no command text escapes. What the sandbox
-hides and what fails inside it: the `agent-sandbox` knowhow. Agents
+hides and what fails inside it: the `agent-sandbox` knowhow. That covers shell
+startup files and user services, which no command or background task can change. Agents
 may report cleanup candidates. A protected workspace deletion needs a paired
 device and its exact typed name. A harness may delete only an ephemeral entry
 whose registration minted its owner token.
@@ -261,7 +278,7 @@ While the command guard is on, which is the default, every `run_bash` / `run_bas
   - **deletes/overwrites files outside the workspace**.
 
   Such a command **pauses and shows the user a permission card**, and the thread waits like `ask_user_question`. If the user allows, the command runs. If they deny (or pick "Allow for this thread" / "Always allow" for similar commands), a tool result tells you the outcome. A denied command was NOT run. Don't retry it: explain what you intended, or choose a side-effect-free alternative.
-- **In-workspace deletion/overwrite → runs, with a one-click Undo.** Destroying files *inside* the workspace (`rm -rf data/tmp`, clobbering `data/artifacts/x`) is recoverable, so the guard doesn't prompt. It snapshots the workspace, runs the command, and leaves a one-click **Undo** on the command's card. You need do nothing. Undo removes files the command created and restores files it deleted or overwrote. It keeps any file edited since the command ran.
+- **In-workspace deletion/overwrite → runs, after a safety copy.** Destroying files *inside* the workspace (`rm -rf data/tmp`, clobbering `data/artifacts/x`) is recoverable, so the guard doesn't prompt. It copies the workspace onto a git ref, then runs the command. The tool result names the ref and the command that restores a path. See [Bring back a deleted file](#bring-back-a-deleted-file).
 
 A trigger's irreversible command runs when the trigger's program grant covers it. If the guard can offer a covering grant, an intent run pauses on a permission request in its own thread. A notification links it. Allow once or Always allow carries the run on, and Don't allow ends it. A script run fails instead, and its request offers to grant the program and run again.
 
@@ -275,11 +292,11 @@ A Bash program grant can cover a command that starts with a proven move into the
 
 On either card, Always deny ends the run and saves a *trigger deny*. Later runs that need the program then end at once, with no card. The upgrade review asks the owner to allow scopes from recorded runs. See `system-knowhow/triggers/grouping-triggers.md` § Program grants.
 
-**An MCP server's start command is checked too.** The guard reads an MCP server setup (`mcp` tool, `setup`) as the command line the server spawns. A server reruns that command on every start, so a dangerous one asks rather than taking the Undo lane. With the guard on, an `enable` or `start` of an unapproved registered server asks too. The guard judges that line with env values masked.
+**An MCP server's start command is checked too.** The guard reads an MCP server setup (`mcp` tool, `setup`) as the command line the server spawns. A server reruns that command on every start, so a dangerous one asks rather than running after a safety copy. With the guard on, an `enable` or `start` of an unapproved registered server asks too. The guard judges that line with env values masked.
 
 Each yes is remembered for that exact line, so the same server never asks twice. A changed command, argument or env value asks again. `lucidos mcp start` from a shell approves nothing, so an unapproved line is still refused. `mcp(action="list")` shows each server's line, whether it is approved, and the static check's verdict.
 
-The guard is deliberately narrow. These all run with no prompt: reads anywhere on the machine (outside the workspace too, by design), a plain `curl https://…` GET, writes under `data/`, and redirects to `/dev/null`. An in-workspace deletion runs with the Undo described above.
+The guard is deliberately narrow. These all run with no prompt: reads anywhere on the machine (outside the workspace too, by design), a plain `curl https://…` GET, writes under `data/`, and redirects to `/dev/null`. An in-workspace deletion runs after the safety copy described above.
 
 The fast path checks Python imports against a computation allowlist. Code with an unlisted import, or a tool call that installs packages, goes to the judge. The guard can still prove a literal `subprocess` call by checking the shell command it runs.
 
@@ -297,5 +314,26 @@ A gated command on a trigger fails the run. The failure text ends with a `Decisi
 
 **With the judge off, the static pass decides alone.** In chat it asks about shapes it cannot prove safe, such as command substitutions, path-qualified heads, and preambles that can inject code. It also asks about Python that installs packages, shells out, or uses a network or mail library.
 
-An unknown head such as `cargo build` can still run. An in-workspace deletion keeps the Undo lane unless the same command holds one of those ambiguous shapes.
+An unknown head such as `cargo build` can still run. An in-workspace deletion still runs after a safety copy unless the same command holds one of those ambiguous shapes.
 
+### Bring back a deleted file
+
+The guard keeps each safety copy for 30 days, on a git ref in the workspace repository. The user has no button for it, so restore on request.
+
+1. **Find the copy.** The tool result of the deleting command names its ref. From another thread, list every copy with its date, thread and tool:
+
+   ```bash
+   git log --no-walk --glob='refs/lucidos/command-checkpoints/*' --format='%S %cI %s'
+   ```
+
+   Pick the copy taken just before the deletion. Check it with `git ls-tree -r --name-only <ref> -- <path>`.
+2. **Compare first.** If the path exists now, read the saved version with `git show <ref>:<path>`. Ask the user before you replace the current file.
+3. **Restore, from the workspace root.** This works for a file or a folder. `--overlay` keeps files that were added to the folder later. `--literal-pathspecs` stops a name like `report[1].csv` from also matching `report1.csv`. Quote a path that holds spaces or brackets.
+
+   ```bash
+   git --literal-pathspecs restore --overlay --source=<ref> --worktree -- <path>
+   ```
+
+4. **Say what you restored.**
+
+**A copy has limits.** It holds no git-ignored file and nothing outside the workspace. It does not exist when the tool result says that no copy could be saved, or when the command guard is off. Then say that you have no copy.

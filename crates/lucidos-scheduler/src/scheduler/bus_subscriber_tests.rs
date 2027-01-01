@@ -484,6 +484,28 @@ async fn a_recorded_fire_excludes_its_trigger_from_the_replay() {
 }
 
 #[tokio::test]
+async fn deleting_a_source_event_with_its_fire_record_never_fires_the_trigger_again() {
+    let (pool, db) = setup_test_db().await;
+    let mut h = Harness::new(&pool, vec![event_trigger("t-build", "BuildObserved")]).await;
+
+    let event_id = emit_build_observed(&h.bus).await;
+    record_fire(&h.bus, "t-build", event_id).await;
+    sqlx::query(
+        "DELETE FROM events WHERE id = $1 \
+         OR payload->'data'->'request'->>'source_event_id' = $1::text",
+    )
+    .bind(event_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    h.lag().await;
+
+    assert!(h.recorder.woken_for(event_id).is_empty());
+    drop(h);
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn an_interrupted_fire_retry_keeps_its_source_event_excluded_from_replay() {
     let (pool, db) = setup_test_db().await;
     let mut h = Harness::new(&pool, vec![event_trigger("t-build", "BuildObserved")]).await;
@@ -696,6 +718,7 @@ async fn a_stored_row_dispatches_exactly_like_its_live_frame() {
             thread_id: Uuid::new_v4(),
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "fired".into(),

@@ -5,11 +5,11 @@ use crate::engine::change_ops::{
 };
 use crate::engine::coding_turn_end::send_awaited_prompt;
 use crate::engine::git_ops::{
-    auto_commit_preserving_marker, auto_commit_safe_files_if_dirty, branch_changed_files_checked,
-    branch_head_sha, catchup_and_ff_to_main, catchup_and_ff_to_main_pinned, commit_worktree_or_err,
+    auto_commit_preserving_marker, branch_changed_files_checked, branch_head_sha,
+    catchup_and_ff_to_main, catchup_and_ff_to_main_pinned, commit_worktree_or_err,
     commits_in_range, default_local_branch, describe_branch_changes, files_have_client_update,
     files_require_restart, git_answer, git_answer_when_ok, git_cmd, git_ran_ok, has_branch_commits,
-    lands_plan_files_only, push_main_in_background, resolution_merged_main,
+    lands_plan_files_only, lock_clean_main, push_main_in_background, resolution_merged_main,
     worktree_current_branch, HardenCertificate, HardenTier,
 };
 use crate::engine::in_place_merge::emit_apply_now_ended;
@@ -33,6 +33,70 @@ pub(crate) fn apply_inactivity_limit_ms(is_persistent: bool) -> i64 {
     .0
 }
 
+pub(super) async fn apply_activity_floor(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    idle: bool,
+    previous: i64,
+    now: i64,
+) -> i64 {
+    match crate::engine::ports::landing::hardening_parked(pool, thread_id, !idle).await {
+        Ok(true) => now,
+        Ok(false) => previous,
+        Err(e) => {
+            log_legacy!("[ApplyNow] hardening read for {thread_id} failed: {e}");
+            previous
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SessionWatch {
+    persistent: bool,
+    idle: bool,
+    last_event_ms: i64,
+}
+
+impl SessionWatch {
+    /// INVARIANT: Hardening outlives the session Apply Now prompted. An idle
+    /// exit or a review wake replaces it, so activity is read from whichever
+    /// session the thread has now.
+    pub(super) fn read(
+        session: Option<&crate::engine::types::AgentSession>,
+        started_last_event_ms: i64,
+    ) -> Self {
+        match session {
+            Some(s) => Self {
+                persistent: s.is_persistent_reasoning(),
+                idle: s.is_waiting,
+                last_event_ms: started_last_event_ms
+                    .max(s.last_event_at.load(std::sync::atomic::Ordering::Relaxed)),
+            },
+            None => Self {
+                persistent: false,
+                idle: true,
+                last_event_ms: started_last_event_ms,
+            },
+        }
+    }
+}
+
+pub(super) async fn apply_stall_minutes(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    watch: SessionWatch,
+    floor: &mut i64,
+    now: i64,
+) -> Option<i64> {
+    *floor = apply_activity_floor(pool, thread_id, watch.idle, *floor, now).await;
+    apply_inactivity_timeout_minutes(
+        now,
+        watch.last_event_ms,
+        *floor,
+        apply_inactivity_limit_ms(watch.persistent),
+    )
+}
+
 pub(crate) fn apply_inactivity_timeout_minutes(
     now_ms: i64,
     last_event_at_ms: i64,
@@ -48,13 +112,10 @@ pub(crate) fn apply_inactivity_timeout_minutes(
     }
 }
 
-async fn commit_after_prompt_turn(
-    answered: tokio::sync::oneshot::Receiver<InputAnswered>,
+async fn commit_snapshot(
     worktree_path: &Path,
     context: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    wait_for_prompt_turn(answered, context).await?;
-
     crate::engine::git_ops::commit_worktree_or_err(
         worktree_path,
         &format!("Coding agent changes ({})", context),
@@ -253,7 +314,7 @@ pub(crate) impl LucidosEngine {
             ));
             let claim_for_inner = tracked_claim.clone();
             let panic_result = std::panic::AssertUnwindSafe(async {
-                let apply_started_ms = now_epoch_millis();
+                let mut activity_floor = now_epoch_millis();
                 let inner_fut = engine.apply_now_inner(
                     thread_id,
                     &worktree_path,
@@ -270,22 +331,19 @@ pub(crate) impl LucidosEngine {
                     match tokio::time::timeout(Duration::from_secs(30), &mut inner_fut).await {
                         Ok(result) => break result,
                         Err(_) => {
-                            let is_persistent = engine
-                                .agent_sessions
-                                .lock()
-                                .await
-                                .get(&thread_id)
-                                .is_some_and(
-                                    crate::engine::types::AgentSession::is_persistent_reasoning,
-                                );
-                            let inactivity_limit_ms = apply_inactivity_limit_ms(is_persistent);
-                            let last_ms = last_event_at.load(std::sync::atomic::Ordering::Relaxed);
-                            if let Some(minutes) = apply_inactivity_timeout_minutes(
+                            let watch = SessionWatch::read(
+                                engine.agent_sessions.lock().await.get(&thread_id),
+                                last_event_at.load(std::sync::atomic::Ordering::Relaxed),
+                            );
+                            if let Some(minutes) = apply_stall_minutes(
+                                engine.pool(),
+                                thread_id,
+                                watch,
+                                &mut activity_floor,
                                 now_epoch_millis(),
-                                last_ms,
-                                apply_started_ms,
-                                inactivity_limit_ms,
-                            ) {
+                            )
+                            .await
+                            {
                                 break Err(format!(
                                     "Apply timed out — no CC activity for {} minutes",
                                     minutes,
@@ -421,10 +479,32 @@ pub(crate) impl LucidosEngine {
     async fn wait_and_commit(
         &self,
         answered: tokio::sync::oneshot::Receiver<InputAnswered>,
+        thread_id: Uuid,
+        wakes: &mut tokio::sync::broadcast::Receiver<crate::engine::event_bus::EmittedEvent>,
         worktree_path: &Path,
         context: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        commit_after_prompt_turn(answered, worktree_path, context).await
+        use crate::engine::ports::landing::{
+            read_hardening_settle, wait_until_settled, HARDEN_TURN_SETTLE_LIMIT,
+        };
+        wait_for_prompt_turn(answered, context).await?;
+        let quiet = wait_until_settled(
+            || read_hardening_settle(&self.pool, thread_id, &self.agent_sessions),
+            wakes,
+            |event| match &event.typed {
+                crate::engine::event_bus::BusEvent::Thread { thread_id: t, .. } => *t == thread_id,
+                crate::engine::event_bus::BusEvent::System(_) => false,
+            },
+            HARDEN_TURN_SETTLE_LIMIT,
+        )
+        .await;
+        if !quiet {
+            return Err(format!(
+                "wait_and_commit ({context}): the thread did not settle after hardening"
+            )
+            .into());
+        }
+        commit_snapshot(worktree_path, context).await
     }
 
     async fn ensure_repo_root_clean_for_apply_now(
@@ -434,13 +514,16 @@ pub(crate) impl LucidosEngine {
         repo_root: &Path,
         actor: &Option<MessageOrigin>,
     ) -> bool {
-        self.commit_dirty_logged("Coding agent changes", "apply_now auto-commit")
-            .await;
-        let dirty = {
-            let _main = crate::engine::git_ops::MAIN_LOCKS.lock_main().await;
-            auto_commit_safe_files_if_dirty(repo_root).await
-        };
-        if dirty {
+        if lock_clean_main(
+            &crate::engine::git_ops::MAIN_LOCKS,
+            &self.artifact_manager,
+            repo_root,
+            None,
+            "apply_now:repo_clean_check",
+        )
+        .await
+        .is_err()
+        {
             let msg = "Cannot merge: the repository has uncommitted changes. Commit or stash them first, then try again.";
             self.emit_apply_failed(thread_id, change_id, msg, actor.clone(), None)
                 .await;
@@ -653,9 +736,16 @@ pub(crate) impl LucidosEngine {
                 &changed_files,
             )
             .await;
+            let mut wakes = self.event_bus.subscribe();
             let answered = self.request_hardening_in_session(thread_id, msg_tx).await?;
-            self.wait_and_commit(answered, worktree_path, "waiting for hardening")
-                .await?;
+            self.wait_and_commit(
+                answered,
+                thread_id,
+                &mut wakes,
+                worktree_path,
+                "waiting for hardening",
+            )
+            .await?;
 
             snapshot_sha = branch_head_sha(worktree_path, "HEAD")
                 .await
@@ -1536,6 +1626,7 @@ pub(crate) impl LucidosEngine {
                 self.maybe_emit_app_ui_refresh(&kind_ctx, &change.files, actor.as_ref())
                     .await;
                 self.emit_entity_events_for_change_apply(
+                    std::path::Path::new(&change.repo_root),
                     &change.files,
                     Some(pre_sha),
                     Some(post_sha),
@@ -2184,12 +2275,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_commit_failure_after_the_prompt_turn_is_an_err_not_an_ok() {
+    async fn a_commit_failure_after_hardening_is_an_err_not_an_ok() {
         let not_a_repo = tempfile::tempdir().unwrap();
-        let (answer, answered) = tokio::sync::oneshot::channel();
-        answer.send(InputAnswered::TurnEnded).unwrap();
-
-        let err = commit_after_prompt_turn(answered, not_a_repo.path(), "waiting for hardening")
+        let err = commit_snapshot(not_a_repo.path(), "waiting for hardening")
             .await
             .expect_err("a worktree git cannot read is not a committed snapshot");
         assert!(
@@ -2265,11 +2353,13 @@ mod tests {
             "async fn ensure_repo_root_clean_for_apply_now(",
             "async fn ask_resolved_apply_hooks(",
         );
-        let lock = position(
-            helper,
-            "let _main = crate::engine::git_ops::MAIN_LOCKS.lock_main().await;",
-        );
-        assert!(lock < position(helper, "auto_commit_safe_files_if_dirty(repo_root)"));
+        assert!(helper.contains("lock_clean_main("));
+        assert!(!helper.contains("commit_dirty_logged"));
+        let gate = include_str!("../../../../lucidos-engine/src/engine/git_ops.rs");
+        let merge = position(gate, "locks.lock_merge_named(");
+        let repo = position(gate, "locks.lock_repo_named(");
+        assert!(position(gate, "artifacts.prepare_dirty()") < merge);
+        assert!(merge < repo && repo < position(gate, "check_main_tree(repo)"));
 
         let body = source_between(
             "async fn apply_now_inner(",
@@ -2360,6 +2450,19 @@ mod tests {
         position(body, "let recovery_started_ms = now_epoch_millis();");
         let call = &body[position(body, "apply_inactivity_timeout_minutes(")..];
         assert!(call[..200].contains("recovery_started_ms"));
+    }
+
+    #[test]
+    fn apply_now_commits_only_after_the_hardening_turn_settles() {
+        let body = source_between(
+            "async fn wait_and_commit(",
+            "async fn ensure_repo_root_clean_for_apply_now(",
+        );
+        let settle = position(body, "read_hardening_settle(");
+        assert!(
+            settle < position(body, "commit_snapshot("),
+            "a quiet projection precedes the resumed turn's own commit and proposal"
+        );
     }
 
     #[tokio::test]

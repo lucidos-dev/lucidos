@@ -91,6 +91,7 @@ pub fn make_message_received_with_origin(
         reasoning_effort: reasoning_effort.map(|s| s.to_string()),
         provider: provider.map(|s| s.to_string()),
         origin,
+        reaction_event_id: None,
         voice_session_id,
     })
 }

@@ -95,6 +95,25 @@ struct TrashRow {
     restore_available: bool,
     #[serde(default)]
     machine_made: bool,
+    #[serde(default)]
+    warning: Option<String>,
+}
+
+impl TrashRow {
+    fn restore_refusal(&self) -> Option<String> {
+        if self.restore_available {
+            return None;
+        }
+        let mut why = format!(
+            "Trash entry `{}` cannot be restored. Its status is `{}`.",
+            self.id, self.status
+        );
+        if let Some(warning) = &self.warning {
+            why.push(' ');
+            why.push_str(warning);
+        }
+        Some(why)
+    }
 }
 
 enum Outcome {
@@ -516,14 +535,8 @@ async fn restore(
         .find(|row| row.id == id)
         .ok_or_else(|| ApiError::not_found(format!("No Trash entry `{id}` exists.")))?;
     refuse_unless_machine_made(Action::RestoreWorkspace, row.machine_made)?;
-    if !row.restore_available {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "Trash entry `{id}` cannot be restored: it holds no database copy. Deleting \
-                 a machine-made workspace keeps none."
-            ),
-        ));
+    if let Some(why) = row.restore_refusal() {
+        return Err(ApiError::new(StatusCode::CONFLICT, why));
     }
     let call = Call {
         verb: Action::RestoreWorkspace,

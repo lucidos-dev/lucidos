@@ -115,8 +115,10 @@ fn card_examples(plan: bool, other: bool, recommended: bool, paying: bool) -> St
     out
 }
 
+pub(crate) const OPTION_BOUND_RECIPE: &str = "Prepare the card with the repository's option-bound approval recipe when it has one: a re-ask is a new proposal, so it needs a newly prepared card.";
+
 pub(crate) fn card_shape(reading: crate::successor::ContextReading, flags: &str) -> String {
-    use crate::successor::ContextReading;
+    use crate::successor::{CeilingReason, ContextReading, StayReason};
     let plan = flags
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -127,18 +129,28 @@ pub(crate) fn card_shape(reading: crate::successor::ContextReading, flags: &str)
     } else {
         ""
     };
+    let no_handoff = match &reading {
+        ContextReading::Read {
+            can_hand_off: false,
+            stay_reason: Some(reason),
+            ..
+        } => format!("Offer no handoff: {}.", StayReason::describe(Some(*reason))),
+        _ => "Offer no handoff because the engine reading is unavailable or handoff is blocked."
+            .to_string(),
+    };
     let floor = || {
         if plan {
-            format!("Use your normal user question tool with `Approve`, `Commit plan for later` and a real fork if any. Follow-up questions may choose the successor backend and rung. A typed reply requests changes. Offer no handoff because the engine reading is unavailable or handoff is blocked.{plan_only}")
+            format!("Use your normal user question tool with `Approve`, `Commit plan for later` and a real fork if any. Follow-up questions may choose the successor backend and rung. A typed reply requests changes. {no_handoff} {OPTION_BOUND_RECIPE}{plan_only}")
         } else {
-            "Use the flow's own question and options if it asks one here; otherwise carry on. Offer no handoff because the engine reading is unavailable or handoff is blocked.".to_string()
+            format!("Use the flow's own question and options if it asks one here; otherwise carry on. {no_handoff}")
         }
     };
     let ContextReading::Read {
         input_tokens,
         can_hand_off: true,
         pays,
-        past_ceiling,
+        stay_reason,
+        ceiling,
         implementer,
         ladder,
     } = reading
@@ -148,21 +160,37 @@ pub(crate) fn card_shape(reading: crate::successor::ContextReading, flags: &str)
     let Some(ladder) = ladder else {
         return floor();
     };
-    let paying = pays || past_ceiling;
+    let paying = pays || ceiling.is_some();
     let others: Vec<&str> = ladder
         .other_backend_ladders
         .iter()
         .filter(|l| !l.intelligence_rungs.is_empty())
         .map(|l| l.surface.as_str())
         .collect();
-    let lead = if past_ceiling {
-        "This session is past its context ceiling: recommend a fresh session whatever the estimate says."
-    } else if pays {
-        "The handoff estimate says a fresh session pays here: recommend a fresh session."
-    } else if plan {
-        "The handoff estimate says a fresh session does not pay here. Offer a fresh session, but recommend staying here."
-    } else {
-        "The handoff estimate says a fresh session does not pay here. Recommend one only for a lower rung that fits the work."
+    let lead = match ceiling {
+        Some(reason @ CeilingReason::Past) => format!(
+            "{}: recommend a fresh session whatever the estimate says.",
+            reason.describe()
+        ),
+        Some(reason @ CeilingReason::Ahead) => format!(
+            "{}: recommend a fresh session, and say why on the card.",
+            reason.describe()
+        ),
+        None if pays => {
+            "The handoff estimate says a fresh session pays here: recommend a fresh session."
+                .to_string()
+        }
+        None => {
+            let advice = if plan {
+                "Offer a fresh session, but recommend staying here."
+            } else {
+                "Recommend a fresh session only for a lower rung that fits the work."
+            };
+            format!(
+                "Why to stay: {}. {advice}",
+                StayReason::describe(stay_reason)
+            )
+        }
     };
     let raise = if !plan && !paying && ladder.has_higher_intelligence_rung() {
         " If no lower rung fits and hard or long work needs more intelligence, recommend one or two rungs above this thread, never the top."
@@ -189,6 +217,11 @@ pub(crate) fn card_shape(reading: crate::successor::ContextReading, flags: &str)
         )
     };
     let question_flow = "Use your normal user question tool. Offer a short set of relevant choices, not every rung. You may ask multiple questions, such as backend first and rung next. Each question has at most four options. The following shapes are single-question examples, not an exhaustive questionnaire.";
+    let question_flow = if plan {
+        format!("{question_flow} {OPTION_BOUND_RECIPE}")
+    } else {
+        question_flow.to_string()
+    };
     let choice_policy = if plan {
         PLAN_IMPLEMENTER_CHOICE
     } else {
@@ -233,6 +266,7 @@ pub(crate) fn card_shape(reading: crate::successor::ContextReading, flags: &str)
         }
     }
     out.push_str(&format!("\n{}", fresh_session_handoff(flags)));
+    out.push_str(&format!("\n\nThis reading is from now. If you work on first, a plan review included, run `lucidos successor offer --ask {flags}` again just before you ask."));
     out.push_str(&format!("\n\nVerdict: {lead}{raise}"));
     out
 }
@@ -392,10 +426,7 @@ pub(crate) fn cmd_mark(
         MarkKind::Plan(p) if status == reqwest::StatusCode::OK => {
             println!("Plan approval carried forward: {} ({}). Continue implementation.", branch, p);
         }
-        MarkKind::Plan(p) => println!(
-            "Plan recorded (awaiting approval): {} ({}). Run the approval checkpoint in the `implementation-plan` skill (§ Asking for approval) and offer the options it prints. Ask with your question tool (`AskUserQuestion` on Claude Code, `ask_user_question` on Codex), not in prose. Put the plan summary on the card's question itself, with the user journey steps and the picked pictures, and the ask on its last line: the user never sees a message that also calls a tool. On a re-ask, carry what changed. Run `lucidos planned approve` only after the user taps an approving option or types a plain approval. A typed question or suggestion is a request for changes: revise the plan, run `lucidos planned mark --plan` again, and ask again.",
-            branch, p
-        ),
+        MarkKind::Plan(p) => println!("{}", plan_recorded_text(&branch, p)),
         MarkKind::Simple(r) => println!("Simple change acknowledged: {} ({})", branch, r),
         MarkKind::SecurityFix { reason, files } => println!(
             "Bounded security fix recorded: {} ({}). Confined to {} file(s): {}. Apply refuses this branch if it touches anything else, so re-run this command with the full list if the fix has to grow. The lane is for an UNATTENDED run only, and it requires a regression test that fails without your fix: if either is untrue, write a plan instead and get it approved.",
@@ -406,6 +437,12 @@ pub(crate) fn cmd_mark(
         ),
     }
     Ok(())
+}
+
+fn plan_recorded_text(branch: &str, path: &str) -> String {
+    format!(
+        "Plan recorded (awaiting approval): {branch} ({path}). Run the approval checkpoint in the `implementation-plan` skill (§ Asking for approval) and offer the options it prints. Ask with your question tool (`AskUserQuestion` on Claude Code, `ask_user_question` on Codex), not in prose. {OPTION_BOUND_RECIPE} Put the plan summary on the card's question itself, with the user journey steps and the picked pictures, and the ask on its last line: the user never sees a message that also calls a tool. On a re-ask, carry what changed. Run `lucidos planned approve` only after the user taps an approving option or types a plain approval. A typed question or suggestion is a request for changes: revise the plan, run `lucidos planned mark --plan` again, and ask again."
+    )
 }
 
 fn implementation_approved_text(branch: &str) -> String {
@@ -544,13 +581,15 @@ pub(crate) fn cmd_state(ws: &Workspace) -> Result<(), BoxError> {
 mod tests {
     use super::*;
     use crate::intelligence_ladder::{IntelligenceRung, Ladder};
-    use crate::successor::{ContextReading, Implementer};
+    use crate::successor::{CeilingReason, ContextReading, Implementer};
+
+    const PLAN: &str = "docs/plans/plan.md";
 
     #[test]
     fn plan_checks_skip_absent_scripts() {
         let repo = tempfile::tempdir().unwrap();
         run_git(repo.path(), &["init"]).unwrap();
-        check_plan_gates(repo.path(), "unused", "docs/plans/plan.md").unwrap();
+        check_plan_gates(repo.path(), "unused", PLAN).unwrap();
     }
 
     #[test]
@@ -558,10 +597,9 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         run_git(root, &["init"]).unwrap();
-        let plan = "docs/plans/plan.md";
         std::fs::create_dir_all(root.join("docs/plans")).unwrap();
-        std::fs::write(root.join(plan), "Plan text.").unwrap();
-        run_git(root, &["add", plan]).unwrap();
+        std::fs::write(root.join(PLAN), "Plan text.").unwrap();
+        run_git(root, &["add", PLAN]).unwrap();
         run_git(
             root,
             &[
@@ -606,7 +644,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = check_plan_gates(&cwd, "HEAD", plan)
+        let error = check_plan_gates(&cwd, "HEAD", PLAN)
             .unwrap_err()
             .to_string();
         assert!(error.contains("Plan marker refused"), "{error}");
@@ -615,8 +653,8 @@ mod tests {
         assert!(error.contains("scanner crashed"), "{error}");
         assert!(error.contains("missing section"), "{error}");
 
-        std::fs::write(worktree.join(plan), "Uncommitted revision.").unwrap();
-        let error = check_plan_gates(&cwd, "HEAD", plan)
+        std::fs::write(worktree.join(PLAN), "Uncommitted revision.").unwrap();
+        let error = check_plan_gates(&cwd, "HEAD", PLAN)
             .unwrap_err()
             .to_string();
         assert!(
@@ -664,7 +702,8 @@ mod tests {
                 input_tokens: Some(240_000),
                 can_hand_off: true,
                 pays,
-                past_ceiling: false,
+                stay_reason: None,
+                ceiling: None,
                 implementer: Some(Implementer {
                     coding_agent: "claude-code".into(),
                     model: Some("m-b".into()),
@@ -706,6 +745,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_plan_ask_route_names_the_option_bound_recipe() {
+        let recorded = plan_recorded_text("feature", PLAN);
+        assert!(
+            recorded.contains("option-bound approval recipe"),
+            "{recorded}"
+        );
+        assert!(
+            recorded.contains("a re-ask is a new proposal"),
+            "{recorded}"
+        );
+        for reading in [
+            reading(Some(true), Some(ladder(Some(1)))),
+            reading(Some(false), Some(ladder(Some(1)))),
+            ContextReading::Unknown,
+        ] {
+            let card = card_shape(reading, FLAGS);
+            assert!(card.contains("option-bound approval recipe"), "{card}");
         }
     }
 
@@ -778,21 +838,26 @@ mod tests {
             let mut other = ladder(None);
             other.surface = alternative.into();
             own.other_backend_ladders.push(other);
-            for (pays, past_ceiling) in [(false, false), (true, false), (false, true)] {
+            for (pays, reason) in [
+                (false, None),
+                (true, None),
+                (false, Some(CeilingReason::Past)),
+                (true, Some(CeilingReason::Ahead)),
+            ] {
                 let mut context = reading(Some(pays), Some(own.clone()));
                 if let ContextReading::Read {
                     implementer,
-                    past_ceiling: ceiling,
+                    ceiling,
                     ..
                 } = &mut context
                 {
                     implementer.as_mut().unwrap().coding_agent = current.into();
-                    *ceiling = past_ceiling;
+                    *ceiling = reason;
                 }
                 let text = card_shape(context, FLAGS);
                 assert!(text.contains("Always offer X"));
                 let examples = text.split("Default option codes,").nth(1).unwrap();
-                assert!(examples.contains(if pays || past_ceiling {
+                assert!(examples.contains(if pays || reason.is_some() {
                     "R, X, A, P"
                 } else {
                     "A, R, X, P"
@@ -868,21 +933,26 @@ mod tests {
     #[test]
     fn offered_shapes_end_with_the_verdict() {
         for flags in [FLAGS, "--at successor-choice"] {
-            for (pays, past) in [(false, false), (true, false), (false, true)] {
+            for (pays, reason) in [
+                (false, None),
+                (true, None),
+                (false, Some(CeilingReason::Past)),
+                (true, Some(CeilingReason::Ahead)),
+            ] {
                 let mut context = reading(Some(pays), Some(ladder(Some(0))));
-                if let ContextReading::Read { past_ceiling, .. } = &mut context {
-                    *past_ceiling = past;
+                if let ContextReading::Read { ceiling, .. } = &mut context {
+                    *ceiling = reason;
                 }
                 let text = card_shape(context, flags);
                 let tail = text.lines().rev().take(10).collect::<Vec<_>>().join("\n");
-                assert!(tail.contains(if past {
-                    "past its context ceiling"
+                assert!(tail.contains(if let Some(reason) = reason {
+                    reason.describe()
                 } else if pays {
                     "fresh session pays here"
                 } else {
                     "fresh session does not pay here"
                 }));
-                if flags != FLAGS && !pays && !past {
+                if flags != FLAGS && !pays && reason.is_none() {
                     assert!(text
                         .lines()
                         .last()

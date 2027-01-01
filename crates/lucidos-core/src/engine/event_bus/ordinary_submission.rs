@@ -58,6 +58,7 @@ impl EventBus {
                 return Err("ordinary_actor_mismatch".into());
             }
         }
+        let masks = lucidos_store::core::credentials::stored_oauth_values(self.pool()).await?;
         let mut append = self.begin_append().await?;
         Self::lock_thread_append(&mut append.tx, thread_id).await?;
         lock_ordinary_message(&mut append.tx, message_id).await?;
@@ -109,7 +110,7 @@ impl EventBus {
         let compose =
             crate::core::store::consume_compose_slot(&mut *append.tx, thread_id, text, images)
                 .await?;
-        let receipt = OrdinarySubmissionReceipt {
+        let mut receipt = OrdinarySubmissionReceipt {
             event_id: message_id,
             entry_id: Uuid::new_v4(),
             compose,
@@ -118,7 +119,7 @@ impl EventBus {
             MessageOrigin::Device { device_id } => Some(device_id.clone()),
             _ => None,
         };
-        let event = SystemEvent::OrdinarySubmissionAccepted {
+        let mut event = SystemEvent::OrdinarySubmissionAccepted {
             thread_id,
             message_event_id: message_id,
             entry_id: receipt.entry_id,
@@ -127,6 +128,13 @@ impl EventBus {
             compose: receipt.compose.clone(),
             actor: Some(actor),
         };
+        // INVARIANT: The canonical intent is the exact retry proof. If it
+        // contains a credential, refuse rather than persist or rewrite it.
+        super::oauth_redaction::redact_admission_event(&mut event, &masks)?;
+        if let SystemEvent::OrdinarySubmissionAccepted { compose, .. } = &event {
+            receipt.compose.clone_from(compose);
+        }
+        drop(masks);
         let registration =
             self.register_accepted_input_turn(receipt.entry_id, thread_id, message_id, turn, order);
         let committed = self

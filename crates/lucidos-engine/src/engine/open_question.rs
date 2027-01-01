@@ -18,6 +18,8 @@ pub struct OpenQuestion {
 pub struct OpenRequest {
     pub awaited: bool,
     pub words_answer: bool,
+    /// The card lists several acts, so its text can be very long.
+    pub batch: bool,
 }
 
 impl OpenRequest {
@@ -26,6 +28,7 @@ impl OpenRequest {
         let has = |key: &str| request.get(key).is_some_and(|v| !v.is_null());
         Some(Self {
             awaited: has("prepared"),
+            batch: has("batch"),
             words_answer: !has("prepared")
                 && !has("unattested_act")
                 && request["action"] != "use-raw-credential"
@@ -41,6 +44,7 @@ impl From<&PermissionRequest> for OpenRequest {
     fn from(request: &PermissionRequest) -> Self {
         Self {
             awaited: request.prepared.is_some(),
+            batch: request.batch.is_some(),
             words_answer: request.words_answer(),
         }
     }

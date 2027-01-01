@@ -4,13 +4,17 @@ import { sourceGeneration } from '../../utils/restoreSourceGeneration';
 import { toFailed } from '../../store/types';
 import { codingAgentSessionVersion, configuredProviders, HEALTH_PROBE_TIMEOUT_MS, intelligenceLadderVersion } from '../../store/store';
 import { API, ApiError, json, mutatingFetch, mutatingFetchIdempotent, throwIfNotOk } from './_core';
-import type { DiffFile } from '../../store/store';
 import type { AnswerKind, AllowScope } from '../../store/thread-events';
 import type { Loadable } from '../../store/types';
 import type { Band, ChatRequestBody, CodingAgent } from '../types';
 import { SIDE_QUESTION_TIMEOUT_MS } from '@lucidos/engine-constants';
 import type { ComposeReportWire } from '../../store/composeReport';
 const loadApprovalKey = () => import('../../store/approvalKey');
+
+export type AgentSandboxAppArmor = { executable: string | null } & (
+  | { kind: 'missing-profile'; profile: { filename: string; text: string } | null }
+  | { kind: 'profile-denied'; profile: string; step: string; starting_profile?: string }
+);
 
 export interface HealthInfo {
   status: string;
@@ -30,6 +34,8 @@ export interface HealthInfo {
   agent_sandbox_unavailable?: string | null;
   agent_sandbox_truncation_unguarded?: boolean;
   agent_sandbox_metadata_unguarded?: boolean;
+  agent_sandbox_apparmor?: AgentSandboxAppArmor | null;
+  agent_sandbox_docker_reachable?: boolean;
 }
 
 export type HealthProbe = Loadable<HealthInfo> | { status: 'stopped' };
@@ -471,21 +477,6 @@ export async function postMcpPermissionConsent(
   await throwIfNotOk(resp);
 }
 
-
-export async function postCommandCheckpointUndo(checkpointId: string): Promise<void> {
-  const resp = await mutatingFetch(`${API}/command-checkpoint/undo`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ checkpoint_id: checkpointId }),
-  });
-  await throwIfNotOk(resp);
-}
-
-export async function getCommandCheckpointDiff(
-  checkpointId: string,
-): Promise<{ files: DiffFile[]; reclaimed: boolean }> {
-  return json(`${API}/command-checkpoint/diff?checkpoint_id=${encodeURIComponent(checkpointId)}`);
-}
 
 export async function getCcAllowedTools(): Promise<string> {
   const body = await json<{ contents: string }>(`${API}/cc-allowed-tools`);

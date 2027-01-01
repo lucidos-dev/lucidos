@@ -10,6 +10,7 @@ import { LANE_PLACE_LABEL, LANE_WAITING_FOR_LANDER_LABEL } from '../../store/act
 import { cancelLaneBatch, removeFromLandingLane } from '../../store/actions/laneControls';
 import {
   LANE_GATHERING_LABEL,
+  LANE_WAITING_FOR_MODEL_LABEL,
   LANE_WAITING_FOR_ORIGIN_LABEL,
   LANE_STEP_LABEL,
   liveLandingLaneView,
@@ -179,6 +180,13 @@ function laneStatusLines(body: LaneView, props: ActivityGroupProps): VNode[] {
     lines.push(
       <div key="waiting-for-origin" class="brand-menu-activity-position" data-role="lane-waiting-for-origin">
         {LANE_WAITING_FOR_ORIGIN_LABEL}: {body.waitingForOrigin}
+      </div>,
+    );
+  }
+  if (body.waitingForModel) {
+    lines.push(
+      <div key="waiting-for-model" class="brand-menu-activity-position" data-role="lane-waiting-for-model">
+        {LANE_WAITING_FOR_MODEL_LABEL}: {body.waitingForModel}
       </div>,
     );
   }

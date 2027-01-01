@@ -4,6 +4,7 @@ use std::sync::Arc;
 use lucidos_events::engine::chat_image::is_llm_supported_image_mime;
 
 use super::image_decode;
+use super::pinned_path::PinnedPath;
 
 pub use lucidos_store::core::blobs::{
     blob_path, classify_unsupported_image, compute_hash, describe_unsupported_image, ext_for_mime,
@@ -81,7 +82,7 @@ fn preview_cache_path(workspace: &Path, hash: &str, max_edge: u32) -> PathBuf {
         .join(format!("{hash}-{max_edge}.{PREVIEW_EXT}"))
 }
 
-fn preview_blob(path: PathBuf, hash: &str, byte_size: u64) -> ResolvedBlob {
+fn preview_blob(path: PinnedPath, hash: &str, byte_size: u64) -> ResolvedBlob {
     ResolvedBlob {
         hash: hash.to_string(),
         mime: PREVIEW_MIME.to_string(),
@@ -100,12 +101,12 @@ pub fn get_or_create_preview(
         None => return Ok(None),
     };
 
-    let cache_path = preview_cache_path(workspace, hash, max_edge);
-    if let Ok(meta) = std::fs::metadata(&cache_path) {
+    let cache_path = PinnedPath::resolve(preview_cache_path(workspace, hash, max_edge))?;
+    if let Ok(meta) = std::fs::metadata(cache_path.real()) {
         return Ok(Some(preview_blob(cache_path, hash, meta.len())));
     }
 
-    let original_bytes = std::fs::read(&original.path)?;
+    let original_bytes = original.path.read()?;
     let (mime, img) = match decode_image_with_orientation(&original_bytes) {
         Ok(decoded) => decoded,
         Err(_) => return Ok(Some(original)),
@@ -136,17 +137,7 @@ pub fn get_or_create_preview(
             .map_err(|e| BlobError::Io(std::io::Error::other(e)))?;
     }
 
-    if let Some(parent) = cache_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    // INVARIANT: Per-call nonce in the tmp filename so two concurrent requests for the
-    // same uncached hash don't share a tmp path — without it, the first to
-    // rename takes the file out from under the second, whose own rename
-    // then fails with ENOENT and surfaces as 500.
-    let nonce = uuid::Uuid::new_v4().simple();
-    let tmp = cache_path.with_file_name(format!(".tmp-{hash}-{max_edge}-{nonce}.{PREVIEW_EXT}"));
-    std::fs::write(&tmp, &buf)?;
-    std::fs::rename(&tmp, &cache_path)?;
+    cache_path.write_atomic(&buf)?;
 
     Ok(Some(preview_blob(cache_path, hash, buf.len() as u64)))
 }
@@ -305,7 +296,7 @@ mod tests {
             .join("data/blobs")
             .join(&expected_hash[..2])
             .join(format!("{expected_hash}.png"));
-        assert_eq!(resolved.path, expected_path);
+        assert_eq!(resolved.path.named(), expected_path);
         assert!(expected_path.exists(), "blob file must exist on disk");
         let on_disk = std::fs::read(&expected_path).unwrap();
         assert_eq!(on_disk, bytes, "on-disk bytes must equal input");
@@ -318,8 +309,8 @@ mod tests {
         let first = write_blob(dir.path(), &bytes).unwrap();
         let second = write_blob(dir.path(), &bytes).unwrap();
         assert_eq!(first, second, "second write returns identical Resolved");
-        assert!(first.path.exists());
-        let parent = first.path.parent().unwrap();
+        assert!(first.path.real().exists());
+        let parent = first.path.real().parent().unwrap();
         let entries: Vec<_> = std::fs::read_dir(parent)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -430,7 +421,7 @@ mod tests {
             } else {
                 assert_eq!(preview.mime, "image/jpeg");
                 assert_eq!(
-                    sniff_image_mime(&std::fs::read(preview.path).unwrap()),
+                    sniff_image_mime(&preview.path.read().unwrap()),
                     Some("image/jpeg")
                 );
             }
@@ -517,7 +508,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bytes = png_bytes();
         let written = write_blob(dir.path(), &bytes).unwrap();
-        let on_disk = std::fs::read(&written.path).unwrap();
+        let on_disk = written.path.read().unwrap();
         assert_eq!(compute_hash(&on_disk), compute_hash(&bytes));
     }
 
@@ -528,6 +519,71 @@ mod tests {
         let written = write_blob(dir.path(), &bytes).unwrap();
         let resolved = resolve_blob(dir.path(), &written.hash).expect("resolve after write");
         assert_eq!(resolved, written);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_is_no_stored_image_but_a_moved_folder_still_holds_them() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let hidden = outside.path().join("hidden.txt");
+        std::fs::write(&hidden, "hidden words").unwrap();
+        let hash = "a".repeat(64);
+        let planted = blob_path(dir.path(), &hash, "png");
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        symlink(&hidden, &planted).unwrap();
+        assert!(resolve_blob(dir.path(), &hash).is_none());
+        assert!(read_blob_as_base64(dir.path(), &hash).is_none());
+        assert!(matches!(
+            get_or_create_preview(dir.path(), &hash, 2048),
+            Ok(None)
+        ));
+
+        let bytes = png_bytes();
+        let planted = blob_path(dir.path(), &compute_hash(&bytes), "png");
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        symlink(outside.path().join("new.png"), &planted).unwrap();
+        assert!(write_blob(dir.path(), &bytes).is_err());
+        assert!(!outside.path().join("new.png").exists());
+        std::fs::remove_file(&planted).unwrap();
+
+        let blobs = dir.path().join(BLOBS_SUBDIR);
+        std::fs::rename(&blobs, outside.path().join("disk")).unwrap();
+        symlink(outside.path().join("disk"), &blobs).unwrap();
+        let written = write_blob(dir.path(), &bytes).unwrap();
+        assert_eq!(resolve_blob(dir.path(), &written.hash), Some(written));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_stored_image_is_read_or_written_through_a_swapped_folder() {
+        let bytes = png_bytes();
+        let hash = compute_hash(&bytes);
+        for write in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let file = blob_path(dir.path(), &hash, "png");
+            let folder = file.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&folder).unwrap();
+            if !write {
+                write_blob(dir.path(), &bytes).unwrap();
+                std::fs::write(outside.path().join(format!("{hash}.png")), "hidden").unwrap();
+            }
+            let (link, target) = (folder.clone(), outside.path().to_path_buf());
+            crate::core::pinned_path::swap_hook::before_next_use(&file, move || {
+                std::fs::rename(&link, link.with_extension("aside")).unwrap();
+                std::os::unix::fs::symlink(target, link).unwrap();
+            });
+            let refused = match write {
+                true => write_blob(dir.path(), &bytes).is_err(),
+                false => read_blob_as_base64(dir.path(), &hash).is_none(),
+            };
+            assert!(folder.is_symlink(), "write={write}: the swap never ran");
+            assert!(refused, "write={write}");
+            let left = std::fs::read_dir(outside.path()).unwrap().count();
+            assert_eq!(left, usize::from(!write), "write={write}");
+        }
     }
 
     #[test]
@@ -586,7 +642,10 @@ mod tests {
             "large image: distinct preview file"
         );
         assert_eq!(preview.mime, "image/jpeg", "preview is always JPEG");
-        assert!(preview.path.exists(), "preview file must exist on disk");
+        assert!(
+            preview.path.real().exists(),
+            "preview file must exist on disk"
+        );
         assert!(
             preview.byte_size < written.byte_size,
             "preview should be smaller than original ({} >= {})",
@@ -594,7 +653,7 @@ mod tests {
             written.byte_size
         );
 
-        let preview_bytes = std::fs::read(&preview.path).unwrap();
+        let preview_bytes = preview.path.read().unwrap();
         let img = image::load_from_memory(&preview_bytes).expect("decode preview jpeg");
         assert_eq!(
             (img.width(), img.height()),
@@ -612,14 +671,20 @@ mod tests {
         let first = get_or_create_preview(dir.path(), &written.hash, 2048)
             .unwrap()
             .unwrap();
-        let mtime_first = std::fs::metadata(&first.path).unwrap().modified().unwrap();
+        let mtime_first = std::fs::metadata(first.path.real())
+            .unwrap()
+            .modified()
+            .unwrap();
 
         std::thread::sleep(std::time::Duration::from_millis(20));
 
         let second = get_or_create_preview(dir.path(), &written.hash, 2048)
             .unwrap()
             .unwrap();
-        let mtime_second = std::fs::metadata(&second.path).unwrap().modified().unwrap();
+        let mtime_second = std::fs::metadata(second.path.real())
+            .unwrap()
+            .modified()
+            .unwrap();
 
         assert_eq!(first.path, second.path);
         assert_eq!(

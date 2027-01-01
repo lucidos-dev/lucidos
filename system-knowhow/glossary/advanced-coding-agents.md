@@ -16,7 +16,9 @@ The call a gateway makes to each *remote gateway* after it pushes a new `main`, 
 See also: *follow main*, *gateway pairing*.
 
 ### Lane batch
-The changes a *landing lane* pass could not land cleanly onto `main`, resolving together in one *lane thread*. At most one resolves at a time. The batch lands whole, one merge commit per change, or fails whole. A failed batch leaves every member pending and *apply-ready*, and nothing queues it again until Apply is pressed. Announced by `LaneBatchStarted`, and ended by `LaneBatchLanded` or `LaneBatchFailed`. Cancel one with `POST /api/v1/changes/lane/cancel`.
+The changes a *landing lane* pass could not land cleanly onto `main`, resolving together in one *lane thread*. At most one resolves at a time. The batch lands whole, one merge commit per change, or fails whole.
+
+A lost connection to the AI model does not fail it: the batch stays open and retries until the model answers (ADR 0953). A failed batch leaves every member pending and *apply-ready*, and nothing queues it again until Apply is pressed. Announced by `LaneBatchStarted`, and ended by `LaneBatchLanded` or `LaneBatchFailed`. Cancel one with `POST /api/v1/changes/lane/cancel`.
 
 An *Apply All* press's conflicts form one batch, since the lane waits until the press has handed over every change.
 
@@ -28,7 +30,9 @@ The *coding-agent thread* the engine opens for a *lane batch*, titled for what i
 
 When its turn ends cleanly, the batch lands. A message you send while it works gets its own turn first. If `main` moved meanwhile and conflicts with its work, it gets one more turn to merge `main`.
 
-**Stop** ends its turn and keeps everything, as on any thread: the batch stays open with its worktree, and your next message or **Continue** carries it on. The lane's **Cancel** fails the batch. So do a failed turn, a turn that cannot start, and discarding, archiving or deleting the thread, even while it sits idle. A crash leaves it a Continue, and no second batch starts meanwhile.
+**Stop** pauses the batch and keeps its worktree, branch and hardening progress. If the agent fails, the batch pauses too. Fix the cause, then press **Try again** or **Continue**, or send a message in the same thread. Only a lost connection to the model triggers automatic retries. No second batch starts meanwhile.
+
+The lane's **Cancel** ends the batch. So does closing, archiving or deleting the lane thread. Setup can still fail before the agent takes over. If the batch failed, the closed thread tells you why and where to apply the changes again.
 
 ### Main check
 A GitHub run on a stripped copy of `main` after changes landed (ADR 0464). It runs the engine, crates and script suites on Linux and macOS, and every e2e suite, and gates nothing: `main` never waits for it. The owner-authorized Software Factory trigger dispatches and settles runs after a landing or a *follow main* update. It catches up on its schedule and opens one *main repair* for a red verdict. In the source checkout, `python3 scripts/main-check-factory/status.py --json` reads the range, findings, and repair owner in the Factory workspace.

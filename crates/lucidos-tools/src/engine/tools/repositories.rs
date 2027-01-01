@@ -7,6 +7,7 @@ use crate::engine::event_bus::EventBus;
 pub(crate) async fn manage_repositories_impl(
     pool: &sqlx::PgPool,
     event_bus: &EventBus,
+    workspace: &std::path::Path,
     args: &serde_json::Value,
     thread_id: Uuid,
 ) -> ToolTextResult {
@@ -17,7 +18,7 @@ pub(crate) async fn manage_repositories_impl(
 
     match action {
         "list" => list_repositories(pool).await,
-        "add" => add_repository(pool, event_bus, args, thread_id).await,
+        "add" => add_repository(pool, event_bus, workspace, args, thread_id).await,
         "remove" => remove_repository(pool, event_bus, args, thread_id).await,
         other => Err(format!(
             "Error: unknown action '{}'. Use 'add', 'list', or 'remove'.",
@@ -52,6 +53,7 @@ async fn list_repositories(pool: &sqlx::PgPool) -> ToolTextResult {
 async fn add_repository(
     pool: &sqlx::PgPool,
     event_bus: &EventBus,
+    workspace: &std::path::Path,
     args: &serde_json::Value,
     thread_id: Uuid,
 ) -> ToolTextResult {
@@ -73,11 +75,12 @@ async fn add_repository(
         ));
     }
 
-    let git_check = tokio::process::Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .current_dir(&expanded)
-        .output()
-        .await;
+    lucidos_home::private::repository::require_public(workspace, std::path::Path::new(&expanded))
+        .map_err(|e| format!("Error: {e}"))?;
+
+    let git_check =
+        crate::core::git::git_cmd(&["rev-parse", "--git-dir"], std::path::Path::new(&expanded))
+            .await;
     match git_check {
         Ok(o) if !o.status.success() => {
             return Err(format!(
@@ -211,9 +214,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
 
-        let out = manage_repositories_impl(&pool, &bus, &add_args(tmp.path()), Uuid::new_v4())
-            .await
-            .expect("add succeeds");
+        let out = manage_repositories_impl(
+            &pool,
+            &bus,
+            tmp.path(),
+            &add_args(tmp.path()),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("add succeeds");
         assert!(out.contains("Example"), "tool result names the repo: {out}");
 
         let repo = RepositoryStore::get_by_name(&pool, "Example")
@@ -234,6 +243,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_refuses_a_repository_that_reaches_into_a_private_folder() {
+        use crate::core::git::test_support::PrivateRepos;
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _callback_rx) = EventBus::new(pool.clone());
+        let workspace = tempfile::tempdir().unwrap();
+        let repos = PrivateRepos::new(workspace.path()).await;
+
+        for (shape, repo) in &repos.reaching {
+            let told = manage_repositories_impl(
+                &pool,
+                &bus,
+                workspace.path(),
+                &add_args(repo),
+                Uuid::new_v4(),
+            )
+            .await;
+            let refused = told.expect_err(shape);
+            assert!(
+                refused.contains("in a private folder"),
+                "{shape}: {refused}"
+            );
+        }
+        assert!(RepositoryStore::list(&pool).await.unwrap().is_empty());
+        let added: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = 'RepositoryAdded'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(added, 0);
+
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
     async fn list_abbreviates_a_path_under_the_home_directory() {
         let home = std::env::var("HOME").expect("HOME is set for the test run");
         let (pool, db_name) = setup_test_db().await;
@@ -249,6 +292,7 @@ mod tests {
         let out = manage_repositories_impl(
             &pool,
             &bus,
+            std::path::Path::new("/"),
             &serde_json::json!({ "action": "list" }),
             Uuid::new_v4(),
         )
@@ -270,9 +314,15 @@ mod tests {
         let (bus, _callback_rx) = EventBus::new(pool.clone());
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
-        manage_repositories_impl(&pool, &bus, &add_args(tmp.path()), Uuid::new_v4())
-            .await
-            .unwrap();
+        manage_repositories_impl(
+            &pool,
+            &bus,
+            tmp.path(),
+            &add_args(tmp.path()),
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
         let repo = RepositoryStore::get_by_name(&pool, "Example")
             .await
             .unwrap()
@@ -281,6 +331,7 @@ mod tests {
         let out = manage_repositories_impl(
             &pool,
             &bus,
+            std::path::Path::new("/"),
             &serde_json::json!({ "action": "list" }),
             Uuid::new_v4(),
         )
@@ -302,7 +353,7 @@ mod tests {
         init_git_repo(tmp.path());
         let thread_id = Uuid::new_v4();
 
-        manage_repositories_impl(&pool, &bus, &add_args(tmp.path()), thread_id)
+        manage_repositories_impl(&pool, &bus, tmp.path(), &add_args(tmp.path()), thread_id)
             .await
             .unwrap();
 
@@ -337,7 +388,7 @@ mod tests {
         init_git_repo(tmp.path());
         let thread_id = Uuid::new_v4();
 
-        manage_repositories_impl(&pool, &bus, &add_args(tmp.path()), thread_id)
+        manage_repositories_impl(&pool, &bus, tmp.path(), &add_args(tmp.path()), thread_id)
             .await
             .unwrap();
         let repo_id = RepositoryStore::get_by_name(&pool, "Example")
@@ -349,6 +400,7 @@ mod tests {
         manage_repositories_impl(
             &pool,
             &bus,
+            std::path::Path::new("/"),
             &serde_json::json!({ "action": "remove", "name": "Example" }),
             thread_id,
         )
@@ -377,9 +429,15 @@ mod tests {
         let (bus, _callback_rx) = EventBus::new(pool.clone());
         let tmp = tempfile::tempdir().unwrap();
 
-        let err = manage_repositories_impl(&pool, &bus, &add_args(tmp.path()), Uuid::new_v4())
-            .await
-            .expect_err("a non-git path is rejected");
+        let err = manage_repositories_impl(
+            &pool,
+            &bus,
+            tmp.path(),
+            &add_args(tmp.path()),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect_err("a non-git path is rejected");
         assert!(err.contains("not a git repository"), "{err}");
 
         let count: i64 =
@@ -400,6 +458,7 @@ mod tests {
         let err = manage_repositories_impl(
             &pool,
             &bus,
+            std::path::Path::new("/"),
             &serde_json::json!({ "action": "remove", "name": "ghost" }),
             Uuid::new_v4(),
         )

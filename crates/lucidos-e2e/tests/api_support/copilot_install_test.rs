@@ -277,7 +277,9 @@ async fn copilot_settings_recovers_interrupted_install_and_remove_deletes_and_em
     let fixture = Fixture::new(true);
     let client = user_client().await;
 
-    // Seed a staged managed release + profiles directory + interrupted attempt journal.
+    // Seed what an interrupted first install leaves: a staged release that
+    // `current` never pointed at, a profiles directory and the attempt journal.
+    // Once a copy works, Settings hides the interruption (`error_matters`).
     let release_dir = fixture.root.join("releases/0.0.1");
     let archive_dir = release_dir.join("copilot");
     fs::create_dir_all(&archive_dir).unwrap();
@@ -290,8 +292,6 @@ async fn copilot_settings_recovers_interrupted_install_and_remove_deletes_and_em
         json!({ "version": "0.0.1", "sha256": "0".repeat(64) }).to_string(),
     )
     .unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("releases/0.0.1/copilot", fixture.root.join("current")).unwrap();
     fs::create_dir(fixture.root.join("profiles")).unwrap();
     fs::write(
         fixture.root.join("attempt.json"),
@@ -300,6 +300,7 @@ async fn copilot_settings_recovers_interrupted_install_and_remove_deletes_and_em
     .unwrap();
 
     let interrupted = status().await;
+    assert_eq!(interrupted["state"], "not-installed", "{interrupted}");
     assert!(
         interrupted["last_error"]
             .as_str()

@@ -1,6 +1,6 @@
 use crate::support::{
     base_url, db_url, poll_thread_summary_by_marker, poll_threads_until_archive, unique_marker,
-    user_client,
+    user_client, with_pool_room,
 };
 
 #[tokio::test]
@@ -267,19 +267,24 @@ async fn test_pin_into_a_custom_folder() {
         .await
         .expect("Failed to connect to E2E workspace database");
     let marker = unique_marker("api-folder");
-    client
-        .post(format!("{}/api/v1/chat/stream", base_url()))
-        .json(&serde_json::json!({
-            "message": format!("Say exactly: \"folder-api {marker}\""),
-            "mode": "human",
-        }))
-        .send()
-        .await
-        .expect("Chat request failed");
-    let thread_id = poll_thread_summary_by_marker(&pool, &marker, 30)
-        .await
-        .thread_id
-        .to_string();
+    let chat = client.clone();
+    let thread_id = with_pool_room(&client, async move {
+        let resp = chat
+            .post(format!("{}/api/v1/chat/stream", base_url()))
+            .json(&serde_json::json!({
+                "message": format!("Say exactly: \"folder-api {marker}\""),
+                "mode": "human",
+            }))
+            .send()
+            .await
+            .expect("Chat request failed");
+        assert_eq!(resp.status(), 200);
+        poll_thread_summary_by_marker(&pool, &marker, 30)
+            .await
+            .thread_id
+            .to_string()
+    })
+    .await;
 
     let prefs_url = format!("{}/api/v1/preferences?key=thread_folders", base_url());
     let put = client

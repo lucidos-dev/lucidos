@@ -19,6 +19,7 @@ import { installStrayFileDropGuard } from './utils/strayFileDrop';
 import { publishScrollbarGutter } from './utils/scrollbarGutter';
 import { installSafeAreaFloor } from './utils/safeAreaFloor';
 import { installStatusBarBlurClearance } from './utils/statusBarBlurClearance';
+import { announcePageReady } from './utils/iosShell';
 import { isTouchDevice } from './utils/viewport';
 import { isIOSPwa, isTauri, isTauriPreGatewayEntry } from './utils/platform';
 import { invoke, windowReadyToShow } from './utils/tauri';
@@ -82,6 +83,8 @@ if (!IS_PICKER && !isTauriPreGatewayEntry() && STANDALONE_APP_ID === null) {
     }
   });
 }
+
+announcePageReady();
 
 if (isTouchDevice()) {
   document.body.classList.add('is-touch');

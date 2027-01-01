@@ -17,7 +17,7 @@ export interface ExchangeError {
 
 export function exchangeError(exchange: Exchange): ExchangeError | null {
   for (const { event } of exchange.steps) {
-    if (event.type === 'ResponseFailed') return { message: event.error, agentExit: event.agent_exit, providerError: event.provider_error, spendCap: event.spend_cap, eventId: event._eventId };
+    if (event.type === 'ResponseFailed' || event.type === 'SupersededRunFailed') return { message: event.error, agentExit: event.agent_exit, providerError: event.provider_error, spendCap: event.spend_cap, eventId: event._eventId };
   }
   return null;
 }

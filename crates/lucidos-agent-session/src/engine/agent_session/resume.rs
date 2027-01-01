@@ -176,6 +176,13 @@ impl RunResume {
     }
 }
 
+/// What a run starts with: the input it carries, and the backend chosen for it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RunStart<'a> {
+    pub carried_event_ids: &'a [uuid::Uuid],
+    pub coding_agent: crate::engine::thread_events::CodingAgent,
+}
+
 pub(super) async fn resolve_run_resume(
     pool: &sqlx::PgPool,
     changes: &crate::core::changes_projection::ChangesProjection,
@@ -183,12 +190,23 @@ pub(super) async fn resolve_run_resume(
     kind: RunKind,
     caller_session_id: Option<String>,
     pinned_config_dir: Option<&str>,
+    start: RunStart<'_>,
 ) -> Result<RunResume, sqlx::Error> {
+    let RunStart {
+        carried_event_ids,
+        coding_agent,
+    } = start;
     let pending_handoff = if kind == RunKind::Resolution {
         None
     } else {
         let claim = crate::engine::handoff_state::lock_handoff(pool, thread_id).await?;
-        let pending = crate::engine::pending_handoff::pending_handoff(pool, thread_id).await?;
+        let pending = match crate::engine::pending_handoff::pending_handoff(pool, thread_id).await?
+        {
+            Some(pending) => Some(pending),
+            None => handoff_whose_start_failed(pool, thread_id, carried_event_ids)
+                .await?
+                .filter(|handoff| handoff.coding_agent == coding_agent),
+        };
         claim.commit().await?;
         pending
     };
@@ -197,6 +215,7 @@ pub(super) async fn resolve_run_resume(
     } else {
         None
     };
+    let start_fresh = pending_handoff.is_some() || blocking_policy.is_some();
     let (session_id, branch) = match kind {
         RunKind::Ordinary => {
             resolve_resume_context(
@@ -205,11 +224,11 @@ pub(super) async fn resolve_run_resume(
                 thread_id,
                 caller_session_id,
                 pinned_config_dir,
-                pending_handoff.is_some() || blocking_policy.is_some(),
+                start_fresh,
             )
             .await
         }
-        RunKind::Lane if pending_handoff.is_some() => (None, None),
+        RunKind::Lane if start_fresh => (None, None),
         RunKind::Lane | RunKind::Resolution => (caller_session_id, None),
     };
     Ok(RunResume {
@@ -218,6 +237,50 @@ pub(super) async fn resolve_run_resume(
         session_id,
         branch,
     })
+}
+
+/// INVARIANT: A failed start closes the handoff before its successor records a session.
+/// A retry that carries the input that opened it resumes that handoff, whoever sent it.
+/// A retry of any later input never does, nor a retry on another backend.
+async fn handoff_whose_start_failed(
+    pool: &sqlx::PgPool,
+    thread_id: uuid::Uuid,
+    carried_event_ids: &[uuid::Uuid],
+) -> Result<Option<crate::engine::pending_handoff::PendingHandoff>, sqlx::Error> {
+    if carried_event_ids.is_empty() {
+        return Ok(None);
+    }
+    let payload: Option<serde_json::Value> = sqlx::query_scalar(&format!(
+        "SELECT handoff.payload FROM events handoff \
+          WHERE handoff.thread_id = $1 AND handoff.event_type = 'SessionHandedOff' \
+            AND handoff.sequence > {floor} \
+            AND handoff.sequence = (SELECT MAX(latest.sequence) FROM events latest \
+                 WHERE latest.thread_id = $1 AND latest.event_type = 'SessionHandedOff') \
+            AND (SELECT opening.id FROM events opening \
+                 WHERE opening.thread_id = $1 AND opening.event_type = 'MessageReceived' \
+                   AND opening.sequence > handoff.sequence \
+                 ORDER BY opening.sequence LIMIT 1) = ANY($2) \
+            AND NOT EXISTS (SELECT 1 FROM events handoff_end \
+                 WHERE handoff_end.thread_id = $1 AND handoff_end.event_type <> 'ResponseFailed' \
+                   AND {ends})",
+        floor = crate::restore_floor_sql!(),
+        ends = crate::engine::handoff_sql::ends_handoff_sql("handoff_end", "handoff"),
+    ))
+    .bind(thread_id)
+    .bind(carried_event_ids)
+    .fetch_optional(pool)
+    .await?;
+    Ok(payload.and_then(|payload| {
+        serde_json::from_value(payload)
+            .inspect_err(|e| {
+                log_legacy!(
+                    "[Successor] unreadable SessionHandedOff on {}: {}",
+                    thread_id,
+                    e
+                )
+            })
+            .ok()
+    }))
 }
 
 const API_ERROR_BUDGET_RESET_EVENTS: &str = "'MessageReceived', 'ResponseGenerated'";

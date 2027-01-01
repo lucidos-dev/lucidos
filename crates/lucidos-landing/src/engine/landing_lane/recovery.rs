@@ -24,6 +24,14 @@ pub(crate) enum LaneRecord {
     },
     BatchEnded(Uuid),
     BatchFailureRequested(BatchFailure),
+    MissingMergesRetried {
+        batch_id: Uuid,
+    },
+    IntegrationPaused {
+        batch_id: Uuid,
+        head_sha: String,
+        notification_id: Uuid,
+    },
     ArrivalsHeld {
         batch_id: Uuid,
         age_secs: u64,
@@ -65,7 +73,9 @@ pub(crate) fn fold(records: &[LaneRecord], is_pending: impl Fn(Uuid) -> bool) ->
                 *lane_thread_id,
                 members.clone(),
             )),
-            LaneRecord::BatchFailureRequested(_) => {}
+            LaneRecord::BatchFailureRequested(_)
+            | LaneRecord::MissingMergesRetried { .. }
+            | LaneRecord::IntegrationPaused { .. } => {}
             LaneRecord::BatchEnded(batch_id) => {
                 if let Some(batch) = lane.end_batch(*batch_id) {
                     for member in batch.members().filter(|m| m.remote.is_some()) {
@@ -85,6 +95,8 @@ pub(crate) fn fold(records: &[LaneRecord], is_pending: impl Fn(Uuid) -> bool) ->
 pub(crate) struct LaneRestore {
     pub(crate) lane: Lane,
     pub(super) remote_failure: Option<BatchFailure>,
+    pub(crate) missing_merges_retried: HashSet<Uuid>,
+    pub(crate) integration_pauses: HashMap<(Uuid, String), Uuid>,
     pub(crate) opened_here: HashSet<Uuid>,
     pub(crate) stranded: Vec<Uuid>,
     pub(crate) hold_age_secs: Option<u64>,
@@ -112,8 +124,33 @@ impl LaneRestore {
                 _ => None,
             })
         });
+        let mut missing_merges_retried = HashSet::new();
+        let mut integration_pauses = HashMap::new();
+        if let Some(batch) = lane.resolving() {
+            for record in records {
+                match record {
+                    LaneRecord::MissingMergesRetried { batch_id }
+                        if *batch_id == batch.batch_id =>
+                    {
+                        missing_merges_retried.insert(*batch_id);
+                    }
+                    LaneRecord::IntegrationPaused {
+                        batch_id,
+                        head_sha,
+                        notification_id,
+                    } if *batch_id == batch.batch_id => {
+                        integration_pauses
+                            .entry((*batch_id, head_sha.clone()))
+                            .or_insert(*notification_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
         Self {
             remote_failure,
+            missing_merges_retried,
+            integration_pauses,
             hold_age_secs,
             lane,
             opened_here: records
@@ -138,6 +175,8 @@ fn stranded(records: &[LaneRecord], lane: &Lane, is_pending: impl Fn(Uuid) -> bo
             LaneRecord::BatchStarted { .. }
             | LaneRecord::BatchEnded(_)
             | LaneRecord::BatchFailureRequested(_)
+            | LaneRecord::MissingMergesRetried { .. }
+            | LaneRecord::IntegrationPaused { .. }
             | LaneRecord::ArrivalsHeld { .. }
             | LaneRecord::ArrivalsReleased(_) => continue,
         };
@@ -151,34 +190,40 @@ fn stranded(records: &[LaneRecord], lane: &Lane, is_pending: impl Fn(Uuid) -> bo
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LaneThreadState {
     NotOpened,
     Finished,
     /// INVARIANT: A turn was cut off, stopped or failed, or waits on a question. Agent
     /// recovery and the thread's own Continue own it from here.
     Unfinished,
+    /// INVARIANT: Its latest run failed because the AI model was unreachable, and nothing
+    /// started or asked to continue since. Carries that run's error.
+    ModelUnreachable(String),
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BatchRecovery {
     OpenLaneThread,
     Land,
     /// INVARIANT: Wait for the lane thread: a user switch resumes it, and a crash leaves
     /// it a Continue. The lane opens no second batch meanwhile.
     AwaitLaneThread,
+    WaitForModel(String),
     Fail,
 }
 
 /// INVARIANT: The open batch's next step after a restart. Never a second resolution:
 /// a crashed lane thread is never resumed by the lane, only by its own
-/// cause-gated recovery or a Continue.
+/// cause-gated recovery or a Continue. A run that ended because the model was
+/// unreachable did not crash, so the lane retries it.
 pub(crate) fn batch_recovery(thread: LaneThreadState) -> BatchRecovery {
     match thread {
         LaneThreadState::NotOpened => BatchRecovery::OpenLaneThread,
         LaneThreadState::Finished => BatchRecovery::Land,
         LaneThreadState::Unfinished => BatchRecovery::AwaitLaneThread,
+        LaneThreadState::ModelUnreachable(reason) => BatchRecovery::WaitForModel(reason),
         LaneThreadState::Closed => BatchRecovery::Fail,
     }
 }
@@ -467,5 +512,42 @@ mod tests {
         let lane = fold(&history, all_pending);
         assert!(lane.resolving().is_none());
         assert_eq!(lane.place(id(2)), Place::Absent);
+    }
+
+    #[test]
+    fn restore_folds_missing_merges_retry_and_integration_pauses_for_open_batch() {
+        let notif_a = Uuid::from_bytes([1; 16]);
+        let notif_b = Uuid::from_bytes([2; 16]);
+        let open_history = [
+            LaneRecord::Queued(member(1)),
+            started(vec![member(1)]),
+            LaneRecord::MissingMergesRetried { batch_id: BATCH },
+            LaneRecord::IntegrationPaused {
+                batch_id: BATCH,
+                head_sha: "head-a".into(),
+                notification_id: notif_a,
+            },
+            LaneRecord::IntegrationPaused {
+                batch_id: BATCH,
+                head_sha: "head-b".into(),
+                notification_id: notif_b,
+            },
+        ];
+        let restore = LaneRestore::of(&open_history, all_pending);
+        assert!(restore.missing_merges_retried.contains(&BATCH));
+        assert_eq!(
+            restore.integration_pauses.get(&(BATCH, "head-a".into())),
+            Some(&notif_a)
+        );
+        assert_eq!(
+            restore.integration_pauses.get(&(BATCH, "head-b".into())),
+            Some(&notif_b)
+        );
+
+        let mut ended_history = open_history.to_vec();
+        ended_history.push(LaneRecord::BatchEnded(BATCH));
+        let ended = LaneRestore::of(&ended_history, all_pending);
+        assert!(ended.missing_merges_retried.is_empty());
+        assert!(ended.integration_pauses.is_empty());
     }
 }

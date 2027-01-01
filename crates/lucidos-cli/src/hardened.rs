@@ -92,16 +92,23 @@ pub(crate) fn run_git(cwd: &std::path::Path, args: &[&str]) -> Result<String, Bo
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-pub(crate) fn cmd_mark(ws: &Workspace, tier: Tier) -> Result<(), BoxError> {
+pub(crate) fn cmd_mark(
+    ws: &Workspace,
+    tier: Tier,
+    review_cycle: Option<&str>,
+) -> Result<(), BoxError> {
     let cwd = std::env::current_dir().map_err(|e| format!("Failed to read cwd: {}", e))?;
     let (repo_root, branch, head_sha) = git_context(&cwd)?;
     let url = format!("{}/api/v1/internal/mark-hardened", ws.base_url());
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "repo_root": repo_root.to_string_lossy(),
         "branch_name": branch,
         "head_sha": head_sha,
         "tier": tier.as_wire(),
     });
+    if let Some(cycle) = review_cycle {
+        body["review_cycle"] = cycle.into();
+    }
     let resp = http_client()?
         .post(&url)
         .json(&body)
@@ -182,22 +189,37 @@ pub(crate) fn query_state(ws: &Workspace) -> Result<HardenedState, BoxError> {
 pub(crate) fn fetch_marker(
     ws: &Workspace,
 ) -> Result<(String, String, serde_json::Value), BoxError> {
-    fetch_for_branch(ws, "hardened-state")
+    fetch_for_branch(ws, "hardened-state", None)
+}
+
+pub(crate) fn cmd_coverage(ws: &Workspace, review_cycle: Option<&str>) -> Result<(), BoxError> {
+    let (_, _, body) = fetch_for_branch(ws, "review-coverage", review_cycle)?;
+    println!("{body}");
+    Ok(())
 }
 
 fn fetch_for_branch(
     ws: &Workspace,
     route: &str,
+    review_cycle: Option<&str>,
 ) -> Result<(String, String, serde_json::Value), BoxError> {
     let cwd = std::env::current_dir().map_err(|e| format!("Failed to read cwd: {}", e))?;
-    let (repo_root, branch, _head_sha) = git_context(&cwd)?;
+    let (repo_root, branch, head_sha) = git_context(&cwd)?;
     let url = format!("{}/api/v1/internal/{}", ws.base_url(), route);
+    let repo = repo_root.to_string_lossy();
+    let mut params = vec![
+        ("repo_root", repo.as_ref()),
+        ("branch_name", branch.as_str()),
+    ];
+    if route == "review-coverage" {
+        params.push(("head_sha", &head_sha));
+        if let Some(cycle) = review_cycle {
+            params.push(("review_cycle", cycle));
+        }
+    }
     let resp = http_client()?
         .get(&url)
-        .query(&[
-            ("repo_root", repo_root.to_string_lossy().as_ref()),
-            ("branch_name", branch.as_str()),
-        ])
+        .query(&params)
         .send_with_connect_retry()
         .map_err(|e| format!("GET {} failed: {}", url, e))?;
     let status = resp.status();
@@ -259,7 +281,7 @@ fn review_base(body: &serde_json::Value) -> &str {
 }
 
 pub(crate) fn cmd_reviewed_heads(ws: &Workspace) -> Result<(), BoxError> {
-    let (url, _branch, body) = fetch_for_branch(ws, "reviewed-heads")?;
+    let (url, _branch, body) = fetch_for_branch(ws, "reviewed-heads", None)?;
     let heads = body
         .get("heads")
         .and_then(|v| v.as_array())

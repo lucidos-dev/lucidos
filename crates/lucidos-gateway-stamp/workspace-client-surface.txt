@@ -1,4 +1,4 @@
-version 5
+version 6
 minimum 5
 nest /api/v1
 route /:app_id/ get
@@ -51,8 +51,6 @@ route /coding-agents/updates get
 route /coding-agents/updates/check post
 route /coding-agents/updates/install-all post
 route /coding-agents/updates/skip post
-route /command-checkpoint/diff get
-route /command-checkpoint/undo post
 route /command-judge put
 route /command-judge/waiting-gate get
 route /command-permission/consent post
@@ -106,6 +104,7 @@ route /engine/gateway-control post
 route /engine/host-log-transfer/:id/execute post
 route /engine/host-log-transfer/:id/status post
 route /engine/host-log-transfer/prepare post
+route /engine/origin-access post
 route /engine/rebuild post
 route /engine/version-status get
 route /env-vars delete,get,post,put
@@ -161,11 +160,14 @@ route /internal/permission-prompt post
 route /internal/planned-state get
 route /internal/request-app-capture-for-test post
 route /internal/restart-intent post
+route /internal/review-coverage get
 route /internal/reviewed-heads get
 route /internal/seed-change-for-test post
+route /internal/seed-review-for-test post
 route /internal/start-plan post
 route /knowhow get
 route /knowhow/read get
+route /maintenance/oauth-history-repair post
 route /mcp-allowed-tools get,put
 route /mcp-permission/consent post
 route /mcp/auto-approve put
@@ -175,6 +177,7 @@ route /mcp/servers/:id delete
 route /mcp/servers/:id/disabled-tools patch
 route /mcp/servers/:id/start post
 route /mcp/servers/:id/stop post
+route /media/shape get
 route /memory/correct-by-id post
 route /memory/embedding-model-status get
 route /memory/entries get
@@ -246,7 +249,11 @@ route /providers/github-copilot/device/start post
 route /providers/github-copilot/sign-out post
 route /providers/github-copilot/status get
 route /proxy-modules/reload post
+route /proxy-single-attempt/:name post
+route /proxy-single-attempt/:name/ post
+route /proxy-single-attempt/:name/*path post
 route /proxy-url any
+route /proxy-url-single-attempt post
 route /proxy/:name any
 route /proxy/:name/ any
 route /proxy/:name/*path any
@@ -307,7 +314,6 @@ route /threads/:id/blobs post
 route /threads/:id/compose put
 route /threads/:thread_id/answer-question post
 route /threads/:thread_id/archive post
-route /threads/:thread_id/automation-pause delete,post
 route /threads/:thread_id/background-tasks post
 route /threads/:thread_id/background-tasks/:task_id get
 route /threads/:thread_id/background-tasks/:task_id/stop post
@@ -338,6 +344,8 @@ route /threads/:thread_id/liveness get
 route /threads/:thread_id/mcp-servers/:id/disable post
 route /threads/:thread_id/mcp-servers/:id/enable post
 route /threads/:thread_id/messages get
+route /threads/:thread_id/reactions get,post
+route /threads/:thread_id/reactions/remove post
 route /threads/:thread_id/read-request post
 route /threads/:thread_id/read-request/seen post
 route /threads/:thread_id/submit-draft post
@@ -528,10 +536,13 @@ event system InternalFaultRecorded
 event system KnowhowRead
 event system LaneArrivalsHeld
 event system LaneArrivalsReleased
+event system LaneBatchBaseVerified
 event system LaneBatchFailed
 event system LaneBatchFailureRequested
 event system LaneBatchLanded
 event system LaneBatchStarted
+event system LaneIntegrationPaused
+event system LaneMissingMergesRetried
 event system LanguageSet
 event system MainCheckAbandoned
 event system MainCheckFailed
@@ -544,6 +555,7 @@ event system MainCheckSuperseded
 event system MainFollowRefused
 event system MainFollowed
 event system MainPushFailed
+event system MainTrusted
 event system McpLaunchApproved
 event system McpServerDisabledToolsChanged
 event system McpServerRegistered
@@ -552,6 +564,7 @@ event system McpServerStopped
 event system McpServerUpdated
 event system MemoryCorrected
 event system MemoryExtractionFailed
+event system MemoryRebuildEnded
 event system MemoryRebuildProgress
 event system ModelCreated
 event system ModelDeleted
@@ -699,6 +712,7 @@ event thread ChildThreadCompleted
 event thread ChildThreadDetached
 event thread ChildThreadStopped
 event thread ChildrenCountChanged
+event thread CodingAgentAutoCommitFailed
 event thread CodingAgentBillingObserved
 event thread CodingAgentCommandAnswered
 event thread CodingAgentCommandReceived
@@ -719,8 +733,6 @@ event thread CodingAgentThreadSpawned
 event thread CodingAgentToolCalled
 event thread CodingAgentToolResult
 event thread CodingAgentUserMessageSent
-event thread CommandCheckpointReverted
-event thread CommandCheckpointed
 event thread CommandJudgeRechecked
 event thread CommandPermissionRequested
 event thread CommandPermissionResolved
@@ -787,6 +799,11 @@ event thread ProposalWithheld
 event thread PushNotificationRequested
 event thread QuestionCardPrepared
 event thread QueuedMessageRemoved
+event thread ReactionAdded
+event thread ReactionContextAttached
+event thread ReactionJoined
+event thread ReactionRemoved
+event thread ReactionWakeFolded
 event thread ResponseAborted
 event thread ResponseCanceled
 event thread ResponseFailed
@@ -810,6 +827,7 @@ event thread SpokenReplyGenerated
 event thread SuccessorOfferDeclined
 event thread SuccessorRequested
 event thread SuccessorThreadSpawned
+event thread SupersededRunFailed
 event thread TerminalCommandSuggested
 event thread TerminalExited
 event thread TerminalOpened
@@ -853,5 +871,5 @@ event thread WidgetUnpinned
 event thread WorkDelegated
 event thread WorkingUnderstandingWritten
 event thread WorktreeCleaned
-wire crates/lucidos-app/src/generated/thread-event-wire.ts e3fd75d61da2754488000ca272bd409ac1cdbcb779c8d3630c3f3b06dca9208e
-wire crates/lucidos-app/src/generated/thread-lifecycle.ts a8a93727bc5b11d67da60c124ddad03dd6b69ec6edb66256c814f9d263e89b59
+wire crates/lucidos-app/src/generated/thread-event-wire.ts 86f31e1d83064c106f17b46d420e8603eec8904f4a259dc05303982eb04d06d1
+wire crates/lucidos-app/src/generated/thread-lifecycle.ts 089f61de5f8b0bc84ba5717f549318971789f72e97168ff64e3f637b71dd87b4

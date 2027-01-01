@@ -15,13 +15,11 @@ use crate::engine::permission::batch;
 use crate::engine::permission::standing_deny;
 use crate::engine::permission::tool_grants::AnsweredBy;
 use crate::engine::permission::{PermissionRequest, Resolution};
-use crate::engine::thread_events::{AllowScope, EventMeta, MessageOrigin};
-use crate::mcp::McpManager;
+use crate::engine::thread_events::{AllowScope, CardGrant, EventMeta, MessageOrigin};
 use crate::ports::guard::{
     BatchError, BatchItemRequest, BoxError, Catastrophe, CodingAgentPermissionInput,
-    CommandCheckpointOrigin, CommandGuardCtx, CommandKind, CommandSite, GuardDecision, GuardHost,
-    GuardService, McpAsk, McpManagerHandle, PendingCheckpoint, PermissionPromptOutcome,
-    StaticVerdict, TrustedHeads,
+    CommandGuardCtx, CommandKind, CommandSite, GuardDecision, GuardHost, GuardService, McpAsk,
+    McpManagerHandle, PermissionPromptOutcome, StaticVerdict, TrustedHeads,
 };
 use crate::triggers::TriggerConfig;
 
@@ -35,20 +33,16 @@ fn secret_check_failed(check: &str, err: &tokio::task::JoinError) -> bool {
 /// Live implementation of [`GuardService`] backed by `lucidos-guard`.
 pub struct LiveGuardService {
     host: Arc<dyn GuardHost>,
-    mcp: Arc<McpManager>,
+    mcp: Arc<dyn McpManagerHandle>,
 }
 
 impl LiveGuardService {
-    pub fn new(host: Arc<dyn GuardHost>, mcp: Arc<McpManager>) -> Self {
+    pub fn new(host: Arc<dyn GuardHost>, mcp: Arc<dyn McpManagerHandle>) -> Self {
         Self { host, mcp }
     }
 
     pub fn host(&self) -> &Arc<dyn GuardHost> {
         &self.host
-    }
-
-    pub fn mcp(&self) -> &Arc<McpManager> {
-        &self.mcp
     }
 }
 
@@ -101,43 +95,6 @@ impl GuardService for LiveGuardService {
             &paths,
         )
         .await
-    }
-
-    async fn finalize_command_checkpoint(
-        &self,
-        pending: PendingCheckpoint,
-        thread_id: Uuid,
-        meta: &EventMeta,
-    ) {
-        command_permission::finalize_command_checkpoint(
-            self.host.as_ref(),
-            pending,
-            thread_id,
-            meta,
-        )
-        .await;
-    }
-
-    async fn undo_command_checkpoint(
-        &self,
-        checkpoint_id: &str,
-        origin: CommandCheckpointOrigin,
-        actor: Option<MessageOrigin>,
-    ) -> Result<(), String> {
-        command_permission::undo_command_checkpoint(
-            self.host.as_ref(),
-            checkpoint_id,
-            origin,
-            actor,
-        )
-        .await
-    }
-
-    async fn command_checkpoint_origin(
-        &self,
-        checkpoint_id: &str,
-    ) -> Result<Option<CommandCheckpointOrigin>, String> {
-        command_permission::command_checkpoint_origin(self.host.pool(), checkpoint_id).await
     }
 
     async fn resolve_command_permission(
@@ -347,7 +304,7 @@ impl GuardService for LiveGuardService {
         request_id: String,
         allowed: bool,
         reason: Option<String>,
-        persist_scope: Option<AllowScope>,
+        grant: CardGrant,
         standing_deny: Option<String>,
         meta: EventMeta,
         log_context: &str,
@@ -358,7 +315,7 @@ impl GuardService for LiveGuardService {
             request_id,
             allowed,
             reason,
-            persist_scope,
+            grant,
             standing_deny,
             meta,
             log_context,
@@ -495,6 +452,7 @@ mod tests {
         BlockingTestHook, BlockingTestState, RuntimeTimerHandshake, BLOCKING_TEST_STATE,
     };
     use crate::llm::tool_names as tn;
+    use crate::ports::guard::NoopMcpManager;
     use crate::test_host::TestGuardHost;
     use crate::test_support::{seed_chat_thread, setup_test_db, teardown_test_db};
     use std::collections::HashMap;
@@ -508,14 +466,9 @@ mod tests {
     ) {
         let (pool, db) = setup_test_db().await;
         let workspace = tempfile::tempdir().unwrap();
-        let host = TestGuardHost::new(pool.clone(), workspace.path().to_path_buf());
-        let mcp = Arc::new(McpManager::new(
-            pool,
-            host.event_bus.clone(),
-            workspace.path().to_path_buf(),
-        ));
+        let host = TestGuardHost::new(pool, workspace.path().to_path_buf());
         (
-            LiveGuardService::new(host.clone(), mcp),
+            LiveGuardService::new(host.clone(), Arc::new(NoopMcpManager)),
             host,
             workspace,
             db,

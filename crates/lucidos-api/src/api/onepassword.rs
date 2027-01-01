@@ -31,7 +31,10 @@ pub(super) struct SaveOnepasswordRequest {
     cli_path: String,
 }
 
-async fn require_owner(state: &AppState, headers: &HeaderMap) -> Result<MessageOrigin, ApiError> {
+pub(super) async fn require_owner(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<MessageOrigin, ApiError> {
     let act = "manage the 1Password service account";
     if !reveal_request_allowed(headers, RefererRule::Required) {
         log_legacy!("[1Password] refused a service account request from an app document");
@@ -183,8 +186,10 @@ pub(super) fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::permission_requests::test_fixtures::agent_headers;
     use crate::api::permission_requests::tests::permission_test_state;
     use crate::test_support::{boot_mock_engine, in_engine_child, setup_test_db, teardown_test_db};
+    use tower::ServiceExt;
 
     #[tokio::test]
     async fn every_token_route_refuses_a_caller_that_is_not_the_owner() {
@@ -225,5 +230,54 @@ mod tests {
             assert_eq!(refusal.message, gate.message);
         }
         teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn the_general_delete_route_never_removes_the_service_account() {
+        let (pool, db) = setup_test_db().await;
+        let (engine, workspace) = boot_mock_engine(&db).await;
+        let mut ids = Vec::new();
+        for (name, auth_type) in [
+            (SERVICE_NAME, AuthType::OnepasswordServiceAccount),
+            ("example", AuthType::Bearer),
+        ] {
+            let saved = CredentialStore::upsert(
+                &pool,
+                &engine.event_bus,
+                name,
+                &[],
+                auth_type,
+                "value",
+                None,
+                None,
+                None,
+            );
+            ids.push(saved.await.unwrap());
+        }
+        let state = permission_test_state(engine, workspace.path().to_path_buf()).await;
+        let app = crate::api::settings::router().with_state(state);
+        let delete = |id: uuid::Uuid| {
+            let request = axum::http::Request::delete(format!("/credentials?id={id}"));
+            let app = app.clone();
+            async move {
+                let mut request = request.body(axum::body::Body::empty()).unwrap();
+                *request.headers_mut() = agent_headers(Some(uuid::Uuid::new_v4()));
+                let response = app.oneshot(request).await.unwrap();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+                serde_json::from_slice::<serde_json::Value>(&body.unwrap()).unwrap()
+            }
+        };
+
+        let account = delete(ids[0]).await;
+        let other = delete(ids[1]).await;
+        let kept = CredentialStore::get_by_id(&pool, ids[0]).await.unwrap();
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+        assert_eq!(account["success"], false, "{account}");
+        let reason = account["error"].as_str().unwrap();
+        assert!(reason.contains("Settings, Accounts, 1Password"), "{reason}");
+        assert!(kept.is_some());
+        assert_eq!(other["success"], true, "{other}");
     }
 }

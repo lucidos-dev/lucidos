@@ -9,8 +9,10 @@ If a needed concept genuinely isn't in either glossary, add it here (if dev-only
 ## Terms
 
 ### Event history generation
-A workspace counter that advances when event history or stored values used for
-event masking change. Sequence pages also carry the restore identity and floor.
+A workspace counter that invalidates projection checkpoints after event edits,
+event removal, direct agent inserts, or stored secret writes that can change
+masking. Routine OAuth token refresh does not advance it. Sequence pages also
+carry the restore identity and floor.
 
 ### Projection checkpoint
 A sealed copy of a folded event prefix. A local trigger can open it while its
@@ -111,6 +113,9 @@ The `ext_agent_host_id` a workspace sends with every Sign in with ChatGPT reques
 The OAuth client id OpenAI issues a workspace on its first Sign in with ChatGPT (`oaiapp_...`). The first sign-in sends `client_id=dynamic_agent_client`, which is never stored. The callback carries the issued id, and the gateway forwards it to the engine (ADR 0622). The engine stores it in `Registration::client_id` and sends it on every later sign-in, refresh and revoke. A callback naming a different id is refused before any token request. Only forgetting the account (`ChatGptPlanAccountStore::forget_account`) clears it, and the next sign-in registers afresh.
 
 Lucidos ships no client id of its own. See ADR 0636.
+
+### Cache affinity
+An opaque per-thread key that helps OpenAI route Responses requests to the same prompt cache. Lucidos derives it from the thread id without sending that id as metadata. It sends the same key in `prompt_cache_key`, `session-id` and `x-client-request-id` on direct OpenAI and ChatGPT plan Responses calls. Copilot does not use this key. Rust: `ModelSelection::cache_affinity` and `openai_wire::thread_affinity_key`.
 
 ### Auto-compact trial (mechanism)
 The user-facing *auto-compact trial* is defined in `system-knowhow/glossary.md`. The arm is SHA-256 over the *thread family* root's uuid, and a workspace `CLAUDE_CODE_AUTO_COMPACT_WINDOW` records as arm `override`. Under `ab` a thread keeps the arm its first `SessionStarted` recorded, so a detach that moves its root does not move it.
@@ -518,7 +523,8 @@ died showing (`store/restoreGuard.ts`). Focusing a thread while the page is visi
 `"<threadId> <windowId>"` to `lucidos-restore-guard`, in *window-scoped
 storage*. The marker clears once the page stays visible for
 `RESTORE_GUARD_SURVIVAL_MS`, on `pagehide`, or when the page hides, and arms
-again when it returns. A launch that finds the marker naming the stored focus
+again on return. Planned restarts, including committed app updates, disarm it.
+A launch that finds the marker naming the stored focus
 *withholds* it: it lands on Home and offers the thread once in a "Started on
 Home" toast. A window can inherit another window's marker through the shared
 seed. When that window turns out to be alive, the launch releases the thread
@@ -1134,7 +1140,9 @@ Every recorded cause also becomes the stack's `last_error`, so it doubles as the
 The second engine-reported case is a **wiped database**: the *migration marker* names this database, yet `_sqlx_migrations` is gone (ADR 0481). Migrating would boot a blank workspace, so the engine refuses. The message says to restore the latest backup, then to ask the restored workspace's Lucidos Agent to copy newer files across. It also names the marker file to delete to start empty. The running engine reports the same failure when its health probe sees the table missing twice in a row, then exits.
 
 ### Migration marker
-The file `<workspace>/.lucidos/database-migrated`, naming the database the engine last migrated successfully as `<cluster system_identifier>/<database>` (`core/migration_marker.rs`, ADR 0481). Before migrating, a marker naming this database in this cluster, plus a missing `_sqlx_migrations` table, is a *boot failure*: the schema was wiped. A missing marker, or one naming another database or cluster, never blocks. A flow that recreates a workspace's database under a surviving `.lucidos/` deletes the marker. `restore-archive` excludes `.lucidos/`, so a restored workspace starts without one.
+The file `<workspace>/.lucidos/database-migrated`, naming the database the engine last migrated successfully as `<cluster system_identifier>/<database>` (`core/migration_marker.rs`, ADR 0481). Before migrating, a marker naming this database in this cluster, plus a missing `_sqlx_migrations` table, is a *boot failure*: the schema was wiped. To the engine, a missing marker, or one naming another database or cluster, never blocks. A flow that recreates a workspace's database under a surviving `.lucidos/` deletes the marker.
+
+On the Docker backend the gateway reads the marker first (ADR 0971). A marker that names this workspace's database in another cluster stops an open, an import and a removal. So does one whose database is missing from this cluster, except that an interrupted removal may finish. The gateway writes the marker itself after an import, a restore from backup and a restore from Trash. `database_marker` in `crates/lucidos-gateway-constants` owns the file for both.
 
 ### Service crash-loop report
 What the packaged client's *boot splash* says instead of its wait counter, once the *always-on service* has started three times inside one wait. Built by `crash_loop_label` in `crates/lucidos-app/src/desktop.rs` (ADR 0120). Three lines: how many times it has started without coming up, the reason the gateway or the service gave, and the path to `<app-data>/logs/engine-service.err.log`. One layer above a *boot failure*. That is a workspace that will not start; this is the service hosting every workspace not starting at all.
@@ -1376,7 +1384,7 @@ Four rules make the kinds coherent, and each has a test:
 
 **A wait row says its outcome once.** Its subject is a `Waiting for` chip in every state, with the agent's reason on the line under it. Only the state word changes, so a live one carries the deadline rather than repeating "waiting". It never names the event that matched: the row records the arming, and the delivery card names the arrival. The UI never says *event wait*, which is the internal name.
 
-**The card is lighter than `.step-note-card`**, and the ranking is the surviving half of a rule that used to forbid the box outright. The heavy box is what an inline *affordance* earns, such as the command-guard checkpoint with its Undo. So an event row lifts on `--bg-secondary` with a hairline, not the tertiary fill and full border. A record never looks like something you can act on. It was unboxed until 2026-08-10 on the stricter reading of that rule. In the transcript that put the subject, the facts and the fold on three loose lines between the step list and the prose.
+**The card is lighter than an inline affordance**, such as a *permission card*. An event row lifts on `--bg-secondary` with a hairline, not the tertiary fill and full border. A record never looks like something you can act on.
 
 **Two rows carry actions**: an open form request (Open) and a change resolution (Diff, Revert).
 
@@ -1861,6 +1869,10 @@ Four writers:
 - `ProposalWithheld` writes the reason, and leaves `proposed` alone.
 - A turn start (`CodingAgentUserMessageSent`, `PromptInjected`, `ContinuationRequested`) clears the reason.
 
+### Turn marker
+
+A standalone trailing HTML comment that a coding agent uses to declare a read decision or suggest an auto-commit subject. `lucidos-turn-markers` parses the suffix outside code fences and keeps it out of the visible reply.
+
 ### UnproposedReason
 Why a turn end left branch work unproposed, in `thread_events/cause.rs`. It maps every `ProposalHold` to a reason (`PlanMissing`, `PlanAwaitingApproval`, `OutsideBound`, `HardeningMissing`) and adds `TurnIncomplete`, so the hold reasons have one definition. A migration test pins the `CHECK` values to its serde names. `NULL` in the column means no turn end withheld the work: running, a live event wait, an external repo, or set aside.
 
@@ -1944,23 +1956,15 @@ A note a *coding agent* writes into its own per-user memory directory, outside b
 Knowledge goes in git instead, as `CLAUDE.md` or `.claude/rules/` for a convention, and the workspace's own knowhow via `lucidos data write` for a workspace fact. Only the two Lucidos-source prompt flavors carry the rule. An external repo keeps its own conventions, and an *app worktree* is the user's workspace git. Unrelated to Lucidos's own long-term memory, which *memory recall* and *memory search* (system-knowhow glossary) name: those read `data/`, which is exactly what a memory file is not.
 
 ### Command checkpoint
-The `ReversibleDanger`-lane snapshot pair, undo and diff (ADR 0002, Phase 4 and the 2026-08-06 addendum) in `engine/git_ops/checkpoint.rs`.
+The `ReversibleDanger`-lane safety copy (ADRs 0002 and 0948), in `engine/git_ops/checkpoint.rs`.
 
-Both images are taken the same way and both respect `.gitignore`. Each is a non-invasive `git add -A` + `write-tree` + `commit-tree` through a throwaway `GIT_INDEX_FILE`. The repo's real index and working tree are never touched.
+`create_command_checkpoint` takes one snapshot before the command, onto `refs/lucidos/command-checkpoints/<id>`. It runs `git add -A`, `write-tree` and `commit-tree` through a throwaway `GIT_INDEX_FILE`. The repo's real index and working tree are never touched. The commit message names the thread and the tool, never the command text, so no secret reaches git.
 
-- The **pre** image sits on `refs/lucidos/command-checkpoints/<id>`, taken before the command (`create_command_checkpoint`).
-- The **post** image sits on `refs/lucidos/command-post-images/<id>`, taken after it (`create_command_post_image`).
+The guard returns `GuardDecision::ProceedCheckpointed` with a note. The agentic loop appends the note to the tool result on success, failure and cancel. It names the ref and the restore command (`command_checkpoint_restore_command`). When the snapshot failed, the command still runs and the note says that no copy exists.
 
-`diff_checkpoint_effects` diffs the pair into `CheckpointEffects { restores, created }` via `git diff-tree -r -z --no-renames`. That diff is what makes the created set knowable. The guard emits `CommandCheckpointed` **after** the command, and only when those effects are non-empty. An empty diff means the command changed nothing git-visible, because its target was ignored. Both refs are then dropped and no card is shown.
+`prune_expired_checkpoints` reclaims copies older than `CHECKPOINT_RETENTION_SECS`, each time a new one is taken.
 
-`LucidosEngine::undo_command_checkpoint` (HTTP `POST /api/v1/command-checkpoint/undo`) runs `revert_command_effects`, then emits `CommandCheckpointReverted`. The route first resolves the checkpoint's thread with `command_checkpoint_origin` and asks the thread-reach gate as `Revert` (`authorize_checkpoint_undo`). The revert works in the reverse of the command's order:
-
-1. `remove_created_files` deletes each created file that git still calls unchanged against the post image. It asks through a throwaway index: `read-tree` from the post tree, an index-wide `update-index --refresh`, then `diff-files`. It prunes the directories that leaves empty.
-2. `restore_command_checkpoint` writes back, from the pre image, only the paths the command deleted, overwrote or retyped. An overwritten file must still match the post image, and a deleted one must still be absent. A later edit is kept. A checkpoint with no post image restores the whole pre image instead.
-
-Removing first is what lets a file swapped for a directory, or the reverse, come back. The refs survive the undo, because they back the card's diff viewer (`GET /api/v1/command-checkpoint/diff`). `prune_expired_checkpoints` reclaims pairs older than `CHECKPOINT_RETENTION_SECS` (30 days), at checkpoint-creation time.
-
-Remaining limit: a gitignored path never enters the snapshot, so its content stays unrecoverable. Such a command therefore shows no Undo, rather than one that does nothing. User-facing concept: *command checkpoint* in `system-knowhow/glossary.md`.
+A git-ignored path never enters the snapshot, so its content stays unrecoverable. There is no event, card or route. User-facing concept: *command checkpoint* in `system-knowhow/glossary.md`.
 
 ### Command classifier
 The static, deterministic fast path of the *command guard* is `static_classify(tool_name, &input, site)` in `engine/command_guard.rs`.
@@ -1985,7 +1989,7 @@ Each command lands in a *RiskLane*. The static *command classifier* settles the 
 | `Catastrophic` | Refused without running. The reason goes back to the LLM. |
 | `IrreversibleDanger`, chat | Pauses and asks the user through the *command permission* lane, as the coding agent does. |
 | `IrreversibleDanger`, trigger | Runs only with a grantable category and a *program grant* covering the command (ADR 0728). Otherwise `GuardDecision::FailTrigger` fails the run and a notification says why. |
-| `ReversibleDanger` | In-workspace destruction. A *command checkpoint* pair brackets it (Phase 4), leaving an Undo and a view of the change, unless nothing git-visible changed. An MCP server setup takes the `IrreversibleDanger` row instead, since the server reruns its command on every start. |
+| `ReversibleDanger` | In-workspace destruction. Runs after a *command checkpoint*, and the tool result tells the agent where that copy is. An MCP server setup takes the `IrreversibleDanger` row instead, since the server reruns its command on every start. |
 | `Safe` | Runs. |
 
 Triggers reach the judge to settle the command's risk lane and category. Rationale and full design: ADR 0002 (`docs/adr/0002-lucidos-agent-command-safety.md`). Why it defaults on: ADR 0644.
@@ -2022,7 +2026,7 @@ The fifth and last gate in `agent_permission::prompt_coding_agent_permission` (`
 
 Scope depends on *coding-agent auto-answer*, which never reads `command_guard`. Off: a Codex `command_execution` sandbox escape skips its card on `Settled(Safe)`. A Claude Code `Bash` card never enters the gate, because the tool is missing from a `--allowedTools` list the user curates. On: both tools skip the card on `Safe` or `ReversibleDanger`. `file_change` and the file tools are outside the gate either way.
 
-The `ReversibleDanger` allow has no *command checkpoint*, unlike the chat lane, so a wrong verdict runs with no undo. Auto-answer defaults off, so the user accepts that by turning it on.
+The `ReversibleDanger` allow has no *command checkpoint*, unlike the chat lane, so a wrong verdict runs with no safety copy. Auto-answer defaults off, so the user accepts that by turning it on.
 
 Three narrowings hold whatever the flag says. A `fast_path_refused` shape never reaches the *judge*, which is handed the command text alone and cannot see the refusal. `command_guard::command_escalates_privilege` cards a command run as another user: the head walk treats `sudo` as a benign prefix, settling `sudo cat` on the strength of `cat`. A destruction from a request `cwd` outside the workspace cards. `IrreversibleDanger` (a secret read among it) and `Catastrophic` always card.
 
@@ -2094,7 +2098,9 @@ The engine's per-route answer to whether an *app frame* may call it, in `crates/
 
 The record at `<workspace>/.lucidos/approved-handshake-scripts` deciding which `script_handshake` scripts the engine will run, keyed on workspace-relative path plus SHA-256 of the content (ADR 0144). `api::proxy_script_runner` consults it before every spawn, and runs the bytes it hashed. They go to `python3` on stdin, so no second read of the file can slip different content past the check.
 
-**Authorship, never assertion.** Two writers record: the engine's in-process file tools when they write under `data/scripts/`, and `lucidos handshake approve` through a route that refuses a browser-shaped caller. The Lucidos Agent has no approve tool, so an app cannot launder a script through it. Editing a script any other way leaves it unapproved: the Files panel, an editor, a plugin install. The next proxy call then answers 502 naming the fix, and the file preview warns before that.
+**Only the owner approves** (ADR 0698). `lucidos handshake approve` records, through a route that refuses an agent and a browser-shaped caller. A new or changed script is unapproved, whoever wrote it. The next proxy call then answers 502 naming the fix, and the file preview warns before that.
+
+**A file tool revokes, and never forgets.** An edit or a delete cancels the hash and keeps the two bindings below. On disk a revoked hash is 64 zeros, which match no file. A record holding a line the engine cannot read is never rewritten: each writer fails and names the line.
 
 The location is load-bearing for the reason a *permission grant* gives: the file tools resolve nothing under `.lucidos/` except `tmp/`, so no API caller can write the record. A workspace with no record at all is seeded once from what `apis.json` already names. That is trust on first sight, and it keeps a pre-ADR-0144 install working. The file's existence is the marker, so a later start never blesses a script that appeared in between.
 
@@ -2209,7 +2215,9 @@ It behaves unlike an engine-raised request in four ways:
 - Its answer wakes the agent's call.
 
 ### Prepared question card
-A question card stored on the asking thread by `lucidos prepare-question` ([ADR 0902](adr/0902-prepared-question-cards.md)). `QuestionCardPrepared` records its words and options without opening a card. The native question tool asks with the returned id as its only question text. Its call owns the wait. `prepared_card` on the queued or posted card binds the id to that call so another call cannot reuse it. Unlike a *prepared permission request*, this card grants no permission.
+A question card stored on the asking thread by `lucidos prepare-question` ([ADR 0902](adr/0902-prepared-question-cards.md)). `QuestionCardPrepared` records its words and options without opening a card. The native question tool asks with the returned id as its only question text. Its call owns the wait. Unlike a *prepared permission request*, this card grants no permission.
+
+`prepared_card` on the queued or posted card binds the id to one call. A retry on the same thread reads the owner's answer without posting or emitting again. A new id never inherits an answer ([ADR 0945](adr/0945-prepared-card-replays-its-answer.md)).
 
 ### Grant head
 The command head a permission card's narrow and session buttons name, and the head the click stores as `<tool>(<head>:*)`. The chat lane stamps it on its card's event as `grant_head`. The coding-agent lane stamps the whole *grant offer* instead.
@@ -2735,6 +2743,9 @@ Landing on the containing turn is the honest answer for such an event. The alter
 **The link's budget is ELASTIC, and the report at the end of it is a VERDICT.** A target's absence says nothing while the thread's events are still arriving, so the resolve deadline re-arms while `threadEventsStillArriving` says more are coming. `EVENT_RESOLVE_MAX_WAIT_MS` bounds the total, so a stalled thread still gets an answer. The dead-link rescue in `useScrollMemory` defers on the same budget, reading the held claim rather than `shouldRestore`. A flat wall-clock deadline ran shorter than the load it was racing, and reported a change the reader could see on screen. ThreadView's own stuck-load fuse waits 8s, against the 4s the link used to spend.
 See also: `system-knowhow/notifications/4-the-in-app-surface-page-local.md` § "Where a `navigate` tap LANDS".
 
+### Read request generation
+The number that names a thread's current *read request* (`thread_summaries.read_request_generation`, ADR 0933). Only `ThreadReadRequested` moves it, one step per request set. A sighting names its request by it, so a write that moves `summary_version` cannot refuse the sighting, while a newer request still does. Not a count of anything shown.
+
 ### Seen target
 The place a notification points at, once the reader has actually looked at it. Looking at it is what clears the row (`store/actions/seen-target.ts`). A *read request* rides the same watch: its target is the bottom edge of the thread's newest turn, and seeing it reports `ThreadReplySeen` (ADR 0409). A tap naming an event is seen when that event's own card is in the transcript's visible band. The measure is `isEventInViewport`, the same one the *PresenceCheck* pong uses.
 
@@ -2782,7 +2793,7 @@ One module serves every such menu: `components/shared/keyboardHandoff.ts` (`keyb
 ### Ghost focus
 A keyboard field that holds focus while the iOS keyboard is down. The iOS photo picker leaves the composer that way, and so does a `focus()` made outside a gesture. Everything that reads focus as typing then holds: the mobile header and title row stay away, and pane swipes are refused. iOS keeps focus through a tap on anything unfocusable, so the user has no way out on their own.
 
-The mobile shell clears it in `MobileSwipeContainer.tsx`. A touch anywhere but the field blurs it once the keyboard has had time to rise (`isGhostFocus`). A key pressed with the viewport unshrunk means a hardware keyboard, so that focus is never ghost.
+The mobile shell clears it in `MobileSwipeContainer.tsx`. A touch anywhere but the field blurs it once the keyboard has had time to rise (`isGhostFocus`). While the shell is shrunk, a touch on a control keeps the focus, so the control does not move under the finger. A key pressed with the viewport unshrunk means a hardware keyboard, or one iOS fails to report, so that focus is never ghost.
 
 ### Navigation cover
 The opaque theme surface that hides a pane's view swap, so a view switch is a fade rather than a hard cut. It is `NavigationCover` (`components/shared/NavigationCover.tsx`) with `.nav-cover` in `styles/global/host-components.css`. Two panes host it, each on its own view key and with its own *motion* (`NAV_COVER_MOTIONS`):
@@ -3142,7 +3153,7 @@ The client folds a run into one card (`foldKeepAliveStatus`, ADRs 0540, 0563 and
 ### Cache-warm line
 The card that closes the feed of a waiting thread while its prompt cache is warm and nothing pings it (`CacheWarmLine`, `components/chat/CacheKeepAlive.tsx`). It is an event card (`eventRowBody`, kind `cache`) with equal space above and below. The engine answers `{ warmth, remaining_secs, keep_alive }` (`GET /api/v1/threads/:thread_id/cache-warmth`). `warmth` is `warm`, `cold` or `unknown`, by the rule that prices a switch (`cache_remaining` in `engine/switch_estimate.rs`). Both read one definition of the last cache refresh, copy beats included.
 
-`remaining_secs` is set only when warm. An Unknown *cache TTL* is never called warm or cold.
+`remaining_secs` is set only when warm. An Unknown *cache TTL* is never called warm or cold. A session that reads the cache and reports no write has one, as turns through the ChatGPT plan do. A session with neither is cold.
 
 `keep_alive` is the *cache keep-alive status* the tick would record, or the reason it records none. It carries its own prices, and is null only when cold.
 
@@ -3489,14 +3500,20 @@ A foldable member carries its `data-role` and its `extraClass` on BOTH rendering
 Implementation: `crates/lucidos-app/src/hooks/usePromptActionCollapse.ts`. Plans: `docs/plans/2026-09-19-the-composer-row-is-one-row.md`, `docs/plans/2026-10-21-coding-agent-menu-folds-before-the-model-picker.md`, `docs/plans/2026-10-25-composer-row-fixed-width-controls.md`.
 
 ### Composer face set
-Which faces the composer row draws for the rung pill and the action slot. The *compact faces* are the intelligence badge alone and a round action button. The *desktop faces* add the model name, effort and labels. The row is compact when the phone layout is on or the row is narrower than `COMPOSER_COMPACT_MAX_REM` (36rem). In code it is `useComposerCompact`, published as `data-composer-compact` on the row (`hooks/useComposerCompact.ts`; ADR 0576).
+Which faces the composer row draws for the rung pill and the action slot. In code it is `ComposerCompact`, from `useComposerCompact`, published on the row as `data-composer-compact` (`hooks/useComposerCompact.ts`; ADR 0924). The row gives way in one order:
+
+- **Desktop faces** (attribute absent): the model name, effort and steps, and a labelled button.
+- **Compact picker** (`picker`): the intelligence badge alone, and a labelled button. It starts below `PICKER_COMPACT_MAX_REM`, and the phone layout never draws more.
+- **Compact faces** (`all`): the badge and a round action button. They start below `ACTION_COMPACT_MAX_REM`, on every layout.
+
+Both cutoffs read the row's width and the UI scale only, so no thread state or icon can flip a face.
 
 ### Action slot
 The one control at the composer row's right edge, where Send stands: Send or Stop, the answer control while a card waits, or the banner's control. Send hides exactly while a banner shows, so the two never compete. It never folds, and nothing stands between it and the rung pill.
 
 Every banner action merges into the slot's one control (`ActionSlot`, `SlotOccupant` in `components/chat/ActionSlot.tsx`). Its face is the first of Apply, Archive, Set aside, Bring back and Discard, and the rest go in its menu. A busy state is a lone face: the plain verb beside a spinner, disabled.
 
-It keeps one box per *composer face set* (`.action-slot` in `host-components.css`). On the desktop face it is a fixed-width button with the `.action-btn` corner (`--action-slot-width`): the icon pinned at the left, the word centred, and a split's caret inside the same width. On the compact face it is the round icon button, and a control with a menu opens it, face included, on every tap (`SplitButton`'s `faceOpensMenu`). Every face's word must fit the button, so long wording moves to the tooltip and the accessible name. ADR 0573.
+It keeps one box per *composer face set* (`.action-slot` in `host-components.css`). While labelled it is a fixed-width button with the `.action-btn` corner (`--action-slot-width`): the icon pinned at the left, the word centred, and a split's caret inside the same width. On the compact faces it is the round icon button, and a control with a menu opens it, face included, on every tap (`SplitButton`'s `faceOpensMenu`). Every face's word must fit the button, so long wording moves to the tooltip and the accessible name. ADR 0573.
 
 ### Native cursor mirroring (retired)
 A mechanism that shipped in v0.30.2 and was reverted the same day. It forwarded the hovered element's computed CSS `cursor` to `Window::set_cursor_icon` over IPC. The aim was to end a supposed race between tao and WebKit over the packaged app's cursor.
@@ -3707,13 +3724,33 @@ An engine test that reads the source tree at run time: it scans the codebase, th
 ### Other-model review
 Retired by [ADR 0844](adr/0844-review-sub-threads.md) in favour of **review sub-threads** (`system-knowhow/glossary/advanced-coding-agents-4.md`). Previously, `/harden` launched a single opposite-family review via `scripts/harden-other-model-review.sh` (ADR 0558). Proof of read (`status: "reviewed"` and exact `changed_files`, ADR 0681) now runs inside the engine on every review sub-thread.
 
+### Project sweep
+One `/harden-project` run over a bounded part of the tree. `scripts/harden-project-chunks.sh` builds its chunks from `git ls-files`, so no list of crates or folders exists. Agents report, a fresh context verifies, and only confirmed critical and high findings are fixed.
+
+`ProjectSweepCompleted` records each file by path and blob id, as `clean` or `open`. A file is *unread* when its current content has no outcome. The whole-tree checks are a separate `cross-cutting` run, recorded as `ProjectCrossChecksCompleted`. Distinct from `/harden`, which reviews a branch diff. See [ADR 0947](adr/0947-harden-project-derives-its-scope.md).
+
 ### Merge-only diff
-A branch whose every commit since its last `/harden`, apart from commits already reviewed, is a merge. Reviewed means on `main`, or under a head another run certified. One of the branch's *integrated sub-threads* hardened it, or a lane member's full marker sits at exactly the snapshot the lane merged (ADR 0829). `/harden` Phase 0.4 detects it with `scripts/harden-scope.sh`, fed by `lucidos hardened sha` and `lucidos hardened reviewed-heads`. The review then covers only the resolution (`git show --remerge-diff` per merge) and the *overlap*: files both sides of a merge changed.
+A diff where every unreviewed commit since the *review head* is a merge of reviewed work.
+`scripts/harden-scope.sh --coverage` checks the review head and the certified heads from `lucidos hardened reviewed-heads`.
+For `MERGE_ONLY`, an independent reviewer checks the range through HEAD.
+Read-only reviewers compare the merge with each parent using `git diff`. They check the *overlap*: files both sides changed.
 
 Every suite the branch selects still runs. Anything the script cannot establish answers `FULL`, so a doubt takes the full procedure. See [ADR 0295](adr/0295-merge-only-hardening.md) and [ADR 0465](adr/0465-integrated-sub-threads.md).
 
+### Review coverage
+The engine's proof that independent review covers an exact commit. It starts with upstream history.
+A `reviewed` verdict extends coverage from a covered merge base to the verdict's frozen head.
+Only the certifying cycle counts, on the branch's owning thread or its predecessors.
+
+An empty single-parent commit keeps coverage. So does a clean two-parent merge into covered work from upstream or a certified head.
+A fast-tier review starts at the integrated sub-thread's recorded fork. The parent must prove coverage of the fork separately.
+See [ADR 0944](adr/0944-exact-review-coverage.md).
+
 ### Review head
-The commit up to which one `/harden` run's review has covered every line, kept in `.lucidos/harden-review-head`. Phase 4 writes it at the end of each iteration, and Phase 0 clears it at the start of a run. A later iteration, the one a suite failure starts, reviews only the commits after it, found by `scripts/harden-scope.sh`. A fix of 60 lines or fewer is reviewed inline without spawning *review sub-threads*. A missing head answers `FULL`, so the iteration runs as a first one. See [ADR 0476](adr/0476-harden-runs-one-review-pass.md).
+The newest commit with *review coverage* on HEAD's first-parent chain.
+`lucidos hardened coverage` returns it as `covered_head`. A delta starts there, even after a handoff.
+Initial discovery uses the upstream merge base so a catch-up does not add landed changes to the review.
+Review the full branch if the review head or its triage history is missing.
 
 ### Review tier
 The engine's intelligence floor and default panel size for a review round:
@@ -3804,11 +3841,13 @@ The full hardening marker the *landing lane* carries to a clean catch-up head.
 Only machine-made workspaces carry this coverage synchronously. With disjoint incoming paths, `HardenCertificateCarried` records which head inherited the marker (ADR 0758). Source-lane catch-up re-hardens the new head.
 
 ### Incremental diff
-A branch with commits of its own since its last `/harden`, apart from commits already on `main`. The typical case is a fix made during a merge session. `scripts/harden-scope.sh` answers `INCREMENTAL` and lists each such commit, plus any merge and its overlap. The review then covers only those commits' patches and the merges' resolutions.
+A diff that includes the branch's own unreviewed commits since the *review head*.
+`scripts/harden-scope.sh --coverage` answers `INCREMENTAL` and lists those commits, merges and overlap paths.
+The *other-model review* uses the frozen `other-model-base` even across merges.
+A merge that brings in unreviewed work requires `FULL` instead.
 
-The *other-model review* runs against the hardened SHA only when no merge is in range. Every suite the branch selects still runs. A merge that brings in commits no hardening reviewed answers `FULL`.
-
-Commits under an integrated sub-thread's hardened head count as reviewed, so a merge of that child adds only its resolution. A branch with such heads and no marker of its own counts its own work from where it forked. The script says so with a `fork-point` line. See [ADR 0315](adr/0315-incremental-hardening.md) and [ADR 0465](adr/0465-integrated-sub-threads.md).
+A certified range from an integrated sub-thread excludes only commits in that range, not earlier parent work.
+See [ADR 0315](adr/0315-incremental-hardening.md) and [ADR 0944](adr/0944-exact-review-coverage.md).
 
 ### Merge driver
 A git merge driver this repository registers for files a line merge gets wrong: `lucidos merge-driver`, a hidden CLI subcommand. `.gitattributes` picks the paths, and `scripts/merge-drivers.sh` registers the drivers in the shared git config (`/harden` Phase 0.3 runs it). Two kinds:
@@ -3933,7 +3972,11 @@ Self-heal's "a fresh binary is already on disk" skip uses the same method, so th
 
 The *cause* of a wrong binary on disk was one uplift path shared by every cargo variant. A *launch binary* per build variant fixes that separately (ADR 0022). This guard remains the authority on direction.
 
-Because that binary-diff signal is silent when the background rebuild **fails or never runs** (the on-disk binary stays == running, so `update_available` never flips), `version_status` ALSO reports **`source_behind_head`**: the engine SOURCE is behind HEAD by a restart-requiring change (the SAME `engine_source_matches_head` git classifier the frontend-only-Apply INV-A veto uses), so a new engine version is discoverable even before a fresh binary exists. A dev-only **self-heal** driver (`self_heal_engine_version_if_needed`, on the ~10s periodic loop) then (re)triggers a coordinated background rebuild, bounded per HEAD, and serialized across co-located workspaces by a checkout-shared advisory build lock (`<repo_root>/.launch/.lucidos-engine-build.lock`, deliberately outside `target/`: `flock` binds to an inode, so a `cargo clean` deleting the file mid-build would let the next builder take an uncontended lock on a fresh one) so they never run concurrent cargo builds on the shared `target/`. So a *Switch* can't become a dead-end when a rebuild fails. See `docs/plans/2026-07-03-engine-version-switch-selfheal.md`. `source_behind_head` carries the same direction guard as `update_available`: its underlying two-dot `git diff` is symmetric, so an engine running a commit HEAD is an *ancestor* of is explicitly not "behind", since otherwise a workspace already ahead of its checkout would show a permanent pending-version toast and rebuild every 10s. And self-heal gives up for a HEAD the moment a rebuild it triggered **succeeds without advancing the binary**: that is a wedged build configuration, not a transient miss, so it logs once instead of retrying forever (a compile *failure* still keeps the retry budget).
+That binary-diff signal is silent when the background rebuild **fails or never runs**: the binary on disk stays the running one. So `version_status` also reports **`source_behind_head`**: a restart-requiring change separates the engine's source from HEAD. It uses the `engine_source_matches_head` classifier that also guards a frontend-only Apply. A new engine version is then discoverable before a fresh binary exists.
+
+A dev-only **self-heal** driver, `self_heal_engine_version_if_needed`, runs on the 10 s periodic loop and starts the rebuild again. It is bounded per HEAD. An advisory lock shared by every workspace on the checkout serializes it, so no two cargo builds share one `target/`. The lock is `.launch/.lucidos-engine-build.lock` in the *build tree*. It sits outside `target/` on purpose: `flock` binds to an inode, and a `cargo clean` would delete the file mid-build. See `docs/plans/2026-07-03-engine-version-switch-selfheal.md`.
+
+`source_behind_head` carries the same direction guard as `update_available`. An engine that runs a descendant of HEAD is not "behind", or it would rebuild every 10 s. Self-heal gives up for a HEAD once a rebuild it triggered **succeeds without advancing the binary**. That is a wedged build configuration, so it logs once. A compile *failure* still keeps the retry budget.
 
 While a rebuild is in flight, `version_status` also reports what the build's row in the *activity group* shows. **`build_elapsed_ms`** is how long THIS engine's own build has been running, and **`pending_commits`** (`{ total, groups }`) is what a switch would bring. Both are dev-only and absent otherwise. They encode three rules.
 
@@ -3951,7 +3994,9 @@ A frontend-only Apply has its own twin, **`frontend_refresh_elapsed_ms`**: how l
 The running engine's per-build values: its `ENGINE_BUILD_ID`, the `RELEASE` it reports, whether the commit is past the last `RELEASE` bump, and its CalVer. The executable (`crates/lucidos-engine-bin`) stamps them and calls `BuildIdentity::install` once at startup. The library reads them through `lucidos_engine::build_identity()` and compiles in no per-commit value, so a commit rebuilds only the small executable (ADR 0392). Unit tests get a fixture carrying the repository `RELEASE`.
 
 ### Shared build-watch
-The one `dev-build-watch.mjs` process per CHECKOUT that republishes `crates/lucidos-app/dist/` on every frontend source change (ADR 0014). A checkout-level singleton, not a per-workspace one: every workspace launched from the same checkout serves that same directory, so the first `--built` launch owns the watch and later ones reuse it (`start_frontend_built`). Its locks, pid and log live in `crates/lucidos-app/.build-watch/`. Only `scripts/build-watch-start.sh` starts it and only `scripts/build-watch-stop.sh` stops it, for the launcher and the engine alike. The watcher holds `watch.lock` as its *owner lock* for its whole life. Every engine serving the checkout holds `consumers.lock` as a *consumer lock* (ADR 0438).
+The one `dev-build-watch.mjs` process per CHECKOUT that publishes the frontend (ADR 0014). For the owner's stack it runs in the frontend tree of the *source store* and builds when the *build target* moves. It does not watch the checkout's files, so a hand edit there changes nothing until a launch (ADR 0969). Each build becomes `dists/<commit>/`, and `crates/lucidos-app/dist` in that tree links to the newest one.
+
+It is a checkout-level singleton, not a per-workspace one: every workspace launched from the same checkout serves that same directory, so the first `--built` launch owns the watch and later ones reuse it (`start_frontend_built`). Its locks, pid and log live in `crates/lucidos-app/.build-watch/`. Only `scripts/build-watch-start.sh` starts it and only `scripts/build-watch-stop.sh` stops it, for the launcher and the engine alike. The watcher holds `watch.lock` as its *owner lock* for its whole life. Every engine serving the checkout holds `consumers.lock` as a *consumer lock* (ADR 0438).
 
 It has three states, and the distinction is load-bearing. Only one of them licenses telling the user their change will arrive on its own. **Running**: a watcher holds `watch.lock`. **Stopped**: the directory exists and nothing that publishes holds the lock, so nothing will republish until a *build-watch restart* or a relaunch. **Unknown**: there is no `.build-watch/` at all, so this checkout never ran one, which in practice means packaged serving.
 
@@ -4142,6 +4187,36 @@ What the *agent sandbox* (`system-knowhow/glossary.md`) denies, as `lucidos_agen
 
 The `lucidos-agent-sandbox` crate turns it into a seatbelt profile or a Landlock ruleset. See [ADR 0645](adr/0645-agent-subprocesses-run-in-an-os-sandbox.md) and [ADR 0874](adr/0874-workspace-storage-outside-private-gateway-data.md).
 
+### Start-up machinery
+Anything that runs a program without a further act of the owner beyond a login, a new shell or a restart. Examples are shell startup files, user services, the session bus and a tmux server. `lucidos_agent_sandbox::start_up` lists its paths and sockets, and every *sandbox policy* keeps an agent out of them. Docker is not covered. ADR 0968.
+
+### Sandbox supervisor
+The Linux process beside each sandboxed command (`lucidos_agent_sandbox::helper`). It makes each `connect()` for the command after checking the address, and it places *spare folders*. It ends with the last process it serves. macOS has none. ADR 0968.
+
+### Spare folder
+An empty folder with its own Landlock grant, kept in the *private subtree*. When an agent creates a folder in `~/.config`, `~/.local` or `~/.local/share`, the *sandbox supervisor* moves a spare there. Each start gets 8. ADR 0968.
+
+### Pinned path
+A path whose links were followed once, when it was checked: `core::pinned_path::PinnedPath`. Every use opens the resolved path one folder at a time and refuses any link on the way. So a link that an agent's process swaps in after the check is an error, never a new target. `pin_contained` and `pin_data_contained` in `core::contained_path` hand one out. `FileAccessCheck::check_pinned_read` and its write and remove siblings judge it against the *sandbox policy*.
+
+Commits read through one too (`core::commit_staging`). So do these engine steps outside the file tools:
+
+- the API settings upgrade at engine start (`proxy_migration`),
+- the `.lucidos-workspace` marker and the app manifest in a worktree (`engine::worktree_files`),
+- the entries added to a repository's `info/exclude` (`git_ops::exclude`),
+- the git hooks, the CLI skill, the CLI link and `node_modules` that the engine puts in a worktree (`core::worktree_pin`).
+
+ADR 0950.
+
+### Git sandbox
+The *agent sandbox* around a git command that the engine starts (`core::git::sandbox`). A repository names programs that git runs, such as hooks, filters and an fsmonitor, and they inherit it. It is an agent's *sandbox policy* plus at most one folder the call names (`Opening`). Each process installs one with `install_git_sandbox` before its first git command, and refuses git without it. The gateway has none and uses `offline_git`. ADR 0963.
+
+### Repository maintenance pass
+The engine's hourly packing of the workspace repository and every registered repository (`engine::repo_maintenance`). It runs `git maintenance run --auto` once per task, for `loose-objects`, `incremental-repack` and `pack-refs` only, and never prunes a worktree or deletes an object. It replaces git's automatic maintenance, which every confined process has turned off. The user's own `maintenance.auto` and `maintenance.<task>.enabled` win. ADR 0970.
+
+### Guarded folder
+A folder that is open to an agent but holds a path the *sandbox policy* protects, such as a workspace folder with its `.lucidos/`. Landlock grants by folder, so on Linux no confined process adds, replaces or removes an entry directly in one. `landlock::guarded_folders` lists them, and `git_ops::guarded` lands a change there: git stages the files, and the engine puts them in place through a *pinned path*. macOS has none, and still refuses a change to a protected path before `main` moves. ADR 0963.
+
 ### Sandboxed command
 `runtime::agent_sandbox::SandboxedCommand`, a `tokio::process::Command` that only `agent_sandbox::command` mints. That function reads the *sandbox status* (`Enforced`, `Unavailable { reason }` or `OwnerOptedOut`) and refuses while the sandbox is unavailable and `agents_unsandboxed` is off. A covered spawn site takes the type, so it cannot skip the gate. ADR 0645.
 
@@ -4151,7 +4226,7 @@ A test that applies the real *agent sandbox* or Chrome's renderer sandbox to pro
 Each carries `#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]`, so the ordinary suites leave it out. A guard test requires that reason on every real sandbox or Chrome launch in a test. `/harden` runs them as the `confinement` suite and never refuses to start because a seatbelt cannot nest. ADR 0690.
 
 ### Confinement run
-The engine running the *confinement tests* outside a coding-agent session's sandbox, because a macOS seatbelt never nests. `POST /api/v1/threads/:thread_id/confinement-tests`, called by `lucidos confinement-tests run`, starts `./scripts/confinement-tests.sh --here` as a polled background task in the thread's worktree.
+The engine running the *confinement tests* outside a coding-agent session's sandbox. They need a seatbelt or a Linux supervisor of their own, and neither nests. `POST /api/v1/threads/:thread_id/confinement-tests`, called by `lucidos confinement-tests run`, starts `./scripts/confinement-tests.sh --here` as a polled background task in the thread's worktree.
 
 It needs a live `run-confinement-tests` permission, or evidence. The engine records each run as `ConfinementRunStarted`, with the worktree's `HEAD` when clean. A no-card call answers `passed` when the thread's latest run exited 0 at the clean tree's current `HEAD`. So one *Allow once* certifies the hardening round. `Sandbox::outside_for_confinement(&PermissionRow)` is the only production way to build an unsandboxed `Sandbox`, and this route its only caller. ADR 0690.
 
@@ -4172,13 +4247,17 @@ The desktop window a developer runs from source: `scripts/tauri-dev.sh` builds t
 It keeps its window records in the checkout's `.launch/dev-window/`, never in the packaged app's dir. Every start restores the recorded windows, with `main` on its page and frame. See ADR 0659.
 
 ### Launch binary
-The copy of `lucidos-engine`, `lucidos-gateway` and the `lucidos` CLI that a workspace actually **launches**. `build_or_find_engine` (`scripts/lib/workspace.sh`) publishes it into `.launch/<profile>/<variant>/`. `<profile>` is `debug` or `release`. `<variant>` is `plain` for a default build, or a slug of `ENGINE_BUILD_FEATURES` (`e2e-test-hooks`). `ENGINE_BIN`, `GATEWAY_BIN`, `LUCIDOS_ENGINE_BIN` and the engine's own `current_exe()` all resolve here.
+The copy of `lucidos-engine`, `lucidos-gateway` and the `lucidos` CLI that a workspace actually **launches**. `build_or_find_engine` (`scripts/lib/workspace.sh`) publishes it into `.launch/<profile>/<variant>/`. For the owner's stack that folder is in the *build tree* of the *source store*. A build in place keeps it in the checkout (ADR 0969).
+
+`<profile>` is `debug` or `release`. `<variant>` is `plain` for a default build, or a slug of `ENGINE_BUILD_FEATURES` (`e2e-test-hooks`). `ENGINE_BIN`, `GATEWAY_BIN`, `LUCIDOS_ENGINE_BIN` and the engine's own `current_exe()` all resolve here.
 
 Distinct from **cargo's uplift path** (`target/<profile>/lucidos-engine`), which nothing launches from any more. Every cargo variant in the checkout writes that one path: a workspace-scope `cargo test`, an e2e feature build, a build that an Apply overtook. Launching from it ran a binary from another commit or feature set, and compared `ENGINE_BUILD_ID` against it. That caused a downgrade and toast loop.
 
-Only a completed build of the same profile AND variant writes a launch dir. It publishes by temp file and atomic rename, so a failed publish keeps the previous binary. A primary checkout builds once from a pinned snapshot in its *launch tree*. The published binary is signed with the stable dev identity.
+Only a completed build of the same profile AND variant writes a launch dir. It publishes by temp file and atomic rename, so a failed publish keeps the previous binary. It builds once from one fixed commit, in the *build tree* or in a *launch tree*. The published binary is signed with the stable dev identity.
 
-Staying inside the CHECKOUT is load-bearing, staying inside `target/` is not (ADR 0063). *Repo root* resolution walks `current_exe()`'s ancestors for `scripts/web-dev.sh`, so any checkout dir works. ADR 0021's worktree refusal is a substring test for `/.lucidos/worktrees/` on `LUCIDOS_ENGINE_BIN`. The dir sits outside `target/` so a `cargo clean` cannot delete the `lucidos` CLI on every spawned session's PATH. Reclaim the disk with `rm -rf .launch`. See ADR 0022, ADR 0063, and `docs/plans/2026-07-27-launch-binary-published-per-variant.md`.
+Staying inside a source tree is load-bearing, staying inside `target/` is not (ADR 0063). *Repo root* resolution walks `current_exe()`'s ancestors for `scripts/web-dev.sh`. In a store it then reads which checkout the store belongs to. ADR 0021's worktree refusal is a substring test for `/.lucidos/worktrees/` on `LUCIDOS_ENGINE_BIN`.
+
+The dir sits outside `target/` so a `cargo clean` cannot delete the `lucidos` CLI on every spawned session's PATH. Reclaim the disk with `rm -rf .launch`. See ADR 0022, ADR 0063, and `docs/plans/2026-07-27-launch-binary-published-per-variant.md`.
 
 The `<profile>` there is the *launch profile*: `debug`, `release` or `e2e`. It names what a build is for, not how cargo compiles it (see *local-release profile*).
 
@@ -4188,7 +4267,29 @@ The *dev window*'s binary (`lucidos-app`) is a launch binary too, on a checkout 
 The cargo profile of every optimised engine built from a checkout: `web-dev.sh -r`, `run.sh`, local e2e, and Apply and follow-main builds. It inherits `release`, but our crates compile incrementally across many codegen units, so a one-line change no longer recompiles the whole engine. Shipped builds (the DMG, the headless tarball) keep `release`. It publishes into the *launch binary* dir `.launch/release/`: the launch profile names what a build is for, the cargo profile how it compiles. `launch_profile_for_cargo_profile` and `cargo_profile_for_launch_profile` (`scripts/lib/workspace.sh`) convert one to one. See ADR 0669.
 
 ### Launch tree
-A detached git worktree at `target/launch-tree/`, with its own target dir, where a primary checkout compiles its *launch binary* set (`scripts/lib/launch_tree.sh`, ADR 0668). Just before cargo starts, the build snapshots the working tree into it, uncommitted and untracked files included. So an Apply that lands mid-compile never changes the source under cargo, and the shell never compiles twice. One lock per launch tree covers the snapshot through the publish. A linked worktree has none and builds live. Distinct from a coding-agent worktree under `.lucidos/worktrees/`: nobody edits a launch tree, and only the build moves its HEAD.
+A detached git worktree at `target/launch-tree/`, with its own target dir, where a build **in place** compiles its *launch binary* set (`scripts/lib/launch_tree.sh`, ADR 0668). Only the e2e harness and the upgrade build of a primary checkout still use one. The owner's stack compiles in the *build tree* (ADR 0969).
+
+Just before cargo starts, the build snapshots the working tree into it, uncommitted and untracked files included. So an Apply that lands mid-compile never changes the source under cargo, and the shell never compiles twice. One lock per launch tree covers the snapshot through the publish. A linked worktree has none and builds live. Distinct from a coding-agent worktree under `.lucidos/worktrees/`: nobody edits a launch tree, and only the build moves its HEAD.
+
+### Source store
+The folder where a source install builds and runs the owner's stack: `~/.lucidos/private/source-builds/<id>/`, one per checkout. Agents can neither read nor write it. It holds a git repository of its own, the *build tree*, the frontend tree with its `dists/<commit>/` folders, the Rust toolchain and the build caches. `trusted.json` records *trusted main*, and `review.log` explains what waits for the owner.
+
+The checkout stays the repository that threads branch from and that Apply updates. Crate `lucidos-source-store`, and `scripts/lib/source_store.sh` for the launch scripts. See ADR 0969.
+
+### Build tree
+The worktree `tree/` in a *source store*, where the engine, the gateway and the CLI are compiled and started. `paths::build_tree()` returns it, and `paths::repo_root()` returns the checkout. The two are the same folder for a build in place. A build holds the tree's lock from its first read to its publish, so a binary comes from exactly one commit. The frontend has a tree of its own, `frontend/`, that advances apart from this one. Distinct from a *launch tree*, which sits in the checkout.
+
+### Trusted main
+The commit of `main` that a *source store* may build. A commit gets there when the store reproduces its landing, when `main` follows the confirmed origin, or when the owner confirms it. The *build target* is trusted `main`, or the uncommitted work that an owner launch confirmed. Any other commit of `main` waits: the app shows it with **Trust and build**, and a launch asks in the terminal. Never call a commit trusted because it is on `main`. See ADR 0969.
+
+### Origin bridge
+The loopback port that one fetch of a private HTTPS origin goes through (`origin/bridge.rs` in `lucidos-source-store`). Git speaks plain http to it, and the bridge adds the credential on the way to the confirmed address, so Git never holds it. It demands a random header, forwards only Git's reads, and closes with the fetch. See ADR 0983.
+
+### Access finding
+What a confirmed origin said when it did not let a workspace read it: no credential, a refused one, or one that shows no such repository (`AccessFinding`). It comes from the HTTP status, never from Git's error text. An outage gives none. It belongs to one workspace and one address, so the shared `review.log` never names it. See ADR 0983.
+
+### Origin guide
+The **Set up access** instructions that accompany an *access finding* for the current `main` (`OriginGuide`). A matching `git-hosts.json` row supplies a link to create a read-only token. Other hosts get general instructions. See ADR 0983.
 
 ### Pinned CLI
 The `lucidos` CLI copy at `<workspace>/.lucidos/cli/lucidos`, made by the engine at startup from the CLI published with it. Once it exists, `lucidos_cli_dir()` returns it. Every spawned subprocess then runs the CLI that matches its engine, even after a later build publishes a newer one into the *launch binary* directory. The engine makes it only when its own launch path kept its inode across the pin. Packaged builds do not pin, because `LUCIDOS_CLI_BIN` names a CLI inside the bundle. See ADR 0512.
@@ -4307,7 +4408,15 @@ One of the two e2e workspaces local runs share out, each with its own database, 
 The record of what built an e2e engine: every file cargo read, with its git blob id, plus the toolchain, profile, features and target (`scripts/lib/engine_manifest.sh`). A built engine is reused only when its manifest matches the tree under test. GitHub's plan job checks uploaded engines against it, and this host files builds under `~/.lucidos/e2e-engines/<manifest id>/`. A GitHub build that misses uses it to reset the mtime of every unchanged file, so cargo recompiles only what changed (ADR 0536).
 
 ### Retry round
-A `/harden` suite run that covers only what the previous round failed, as `.lucidos/harden-retry` records it: engine-lib tests and browser specs by name, any other suite whole (`hs_retry_plan`, `scripts/lib/harden_suites.sh`). Its pass reads RERUN and clears the record, so the full set runs once more. A retry round never passes the harden (ADR 0536).
+A `/harden` suite run limited to the obligations in `.lucidos/harden-retry` that
+still apply. The record names failed engine-lib tests and browser specs. It
+records other failures and unfinished, missing or invalid suites as whole-suite
+obligations.
+
+A passing retry completes hardening if only standalone test or spec files
+changed in commits since the last full round started. No commits also qualify.
+Non-test changes or an unverifiable baseline require RERUN and the full set
+([ADR 0689](adr/0689-harden-test-only-retry-pass.md)).
 
 ### Carried verdict
 A *touched spec*'s pass that the next `/harden` round reuses instead of running the spec again. `.lucidos/harden-carried` records each one as suite, spec and commit, with the untracked fingerprint the run started on (`hs_record_carry`, `scripts/lib/harden_suites.sh`). A source change since that commit voids it, tracked or untracked. A suite whose specs all carry prints `PASS carried from <commit>`. A *retry round* carries nothing (ADR 0616).
@@ -4566,6 +4675,15 @@ It is not a sort key. It drives the thread-row tooltip's "Agent ·" line (fronte
 ### last_user_action
 `thread_summaries` column (`TIMESTAMPTZ NOT NULL`) holding when the USER last drove a thread forward: a human `MessageReceived`, `CodingAgentUserMessageSent`, a human `PromptInjected`, `UserQuestionAnswered`, a `*PermissionResolved`, or a `ChangeApplied`/`ChangeDiscarded`. The drawer's recency sort key — `get_saved_threads`/`get_recent_threads`/`get_older_threads` and the `/threads/older` cursor ORDER BY it, so background agent churn (streaming, idle) no longer reshuffles the list. Frontend `meta.lastUserAction` (the `recencyKey` / `byRecent` comparator + the pagination cursor). Distinct from `last_activity` (max-of-both, still used for facets, the family-extension cap, and the LLM/script list surface) and *last_agent_action*. Attention bubbling (REVIEW sectioning) is unchanged — it never keyed off recency.
 
+### Browser origin
+The scheme, host and port of the page a *paired device* has open, as the gateway facing it validated it. The engine builds the *web redirect URI* on it (ADR 0941). It crosses every hop as a signed value and never as the raw `Origin` header:
+
+- between gateways, `x-lucidos-relay-browser-origin` with an HMAC under the pairing credential;
+- to the engine, `x-lucidos-browser-origin` with a gateway stamp for the workspace, device and origin.
+
+The engine keeps the last one per device in memory (`core::oauth_callback::BrowserContext`). When it has none it records the cause: not seen yet, not confirmed on the path, or no shared key.
+See also: *Local browser*.
+
 ### Local browser
 A browser whose TCP connection to the gateway facing it started on that machine: a loopback peer, or a peer whose address is the local address it reached. So it runs on a computer running Lucidos. The gateway reads the peer address of the socket it accepted, never a header, and stamps `x-lucidos-local-browser: 1` on the request to the engine. Over the relay it travels as `x-lucidos-relay-local-browser`, an HMAC keyed by the pairing credential, and B strips any copy it cannot verify. The engine sends a local browser the loopback *OAuth redirect URI*, and any other browser a *web redirect URI* (ADR 0622). An SSH port-forward makes a remote browser look local, and is unsupported.
 
@@ -4651,6 +4769,8 @@ See also: *engine socket*, *cluster socket directory*, ADR 0445, ADR 0452.
 The packaged Postgres cluster's only door: `~/.lucidos/private/run/pg-<digest>`, an owner-only subdirectory of the *run directory* (`lucidos_engine_socket::owner_only_subdir`). The digest is 16 hex digits of SHA-256 over the canonical data dir. So the directory is a pure function of the data dir. The cluster runs with no TCP listener, port 5432 and a 0700 socket in it.
 
 **Two gates.** The directory keeps every other uid out. A password is the second: role `lucidos` signs in with `scram-sha-256` and the `superuser-password` file in this directory. Clients get `superuser.pgpass` beside it, as a path, so no environment ever holds the password. Peer auth would admit an agent's subprocess, which runs as this OS user (ADR 0645). The gateway sets the password and rewrites `pg_hba.conf` before every start, and an adopted cluster converges in place with a reload.
+
+A start with no engine running mints a new password first, so a leaked one expires (ADR 0956).
 
 Gateway adoption keeps password-only authentication and reloads running clusters, even when the files already match.
 Older passwordless engines need the owner's **Switch to new version** action before reconnecting.
@@ -4806,7 +4926,7 @@ It reads source and compiles none, so it depends on no workspace crate.
 Its library serves enum inspection in `lucidos-engine-boot`, and its binary runs the `wire` *codegen step* without compiling the engine.
 
 ### MCP tool surface
-What the running *MCP servers* contribute to ONE thread's tool array right now, plus the generation stamp saying when that was true. `McpToolSurface` in `crates/lucidos-guard/src/mcp/mod.rs`, read by `McpManager::tool_surface`, which takes the thread's *enabled MCP servers* (`thread_summaries.enabled_mcp_servers`). Every tool of every running server the thread enabled, under its *wire tool name*. A stopped server contributes nothing, nor does a running one the thread did not enable. A *disabled tool* is absent by definition (ADR 0430).
+What the running *MCP servers* contribute to ONE thread's tool array right now, plus the generation stamp saying when that was true. `McpToolSurface` in `crates/lucidos-core/src/ports/guard.rs`, read by `McpManager::tool_surface`, which takes the thread's *enabled MCP servers* (`thread_summaries.enabled_mcp_servers`). Every tool of every running server the thread enabled, under its *wire tool name*. A stopped server contributes nothing, nor does a running one the thread did not enable. A *disabled tool* is absent by definition (ADR 0430).
 
 It is fitted under the *MCP tool ceiling*, and it carries what the ceiling left out (`dropped`). The turn tells the model that in one line, so the model can tell the user.
 
@@ -4817,12 +4937,14 @@ The counter is bumped under the registry's write lock and read under its read lo
 `TurnTools` (`engine/agentic_loop/helpers.rs`) is the consumer. It holds the turn's whole array and the thread's enabled set. When the generation moves it re-reads the set, recomputes its own slice, and swaps the slice only when it differs. So a server enabled in one thread never changes another thread's bytes. Everything else is a function of workspace capability rather than of the turn (ADR 0088), fixed for the turn's whole life. See ADR 0195 for why the prompt-cache write that a mid-turn swap costs is the right price.
 
 ### MCP tool ceiling
-The char limit for all enabled *MCP servers* in one request: a quarter of the model window's char budget. `mcp_tool_char_ceiling` in `crates/lucidos-guard/src/mcp/mod.rs`. A `tools/list` is third-party input, and an uncapped one once took the whole budget. The conversation was trimmed to nothing, and then every turn failed.
+The char limit for all enabled *MCP servers* in one request: a quarter of the model window's char budget. `mcp_tool_char_ceiling` in `crates/lucidos-core/src/ports/guard.rs`. A `tools/list` is third-party input, and an uncapped one once took the whole budget. The conversation was trimmed to nothing, and then every turn failed.
 
 The fit is deterministic. Servers go in id order, and each gets a max-min fair share: a server asking for less than an even split keeps all of it, and the rest share what it leaves. Within its share a server keeps its tools in its own listed order and skips any that no longer fit. The request and the cost report run the same fit. The report is `McpBudget`, served as `budget` by `GET /api/v1/mcp/servers`: the request's char budget, the ceiling, what a request sends (`sent_*`), what is dropped, and a warning from 80% of the ceiling.
 
 ### Launch line
-The shell command line an *MCP server* spawns: its command, its args and its env, rendered by `LaunchSpec::command_line` in `core/mcp_servers.rs`. Two modes. `Real` carries the plain env values and feeds only the fingerprint, a hex HMAC-SHA256 under the secret store key. `Masked` replaces every env value and is the only form anything shows or classifies. A plain env value is sealed, so a stored row's real line is never rendered anywhere visible.
+The shell command line an *MCP server* spawns: its command, its args and its env, rendered by `LaunchSpec::command_line` in `core/mcp_servers.rs`. Two modes. `Real` carries the plain env values and feeds only the fingerprint, a hex HMAC-SHA256 under the secret store key. `Masked` replaces every env value and is the form the guard, its cards and the static verdict read. A plain env value is sealed, so a stored row's real line is never rendered anywhere visible.
+
+The server list shows less. `McpLaunchLine` pairs the `Masked` line with a shown one, where each secret argument reads `[REDACTED]`. Only the shown one can be serialized or logged. See ADR 0002's MCP addenda.
 
 ### Launch approval
 A user's yes to one *launch line* of one *MCP server*: a row in `mcp_launch_approvals (server_id, fingerprint, approved_at)`. With the *command guard* on, `McpManager` refuses to start a server whose current fingerprint has no row. The first approval of a pair emits `McpLaunchApproved`.
@@ -5319,7 +5441,15 @@ A parent entry in the *temporary-measures registry* representing the *reason* on
 Anything in the codebase that is *meant to end* and carries a *concrete condition for when* — the umbrella concept that generalizes the old model-tolerance crutch. Four typed kinds: temporary measures & workarounds (diagnostics, scaffolding, "workaround until upstream fixes X"); *model-tolerance measures*; feature flags & sunset deprecations (flags/kill-switches awaiting cleanup + back-compat shims with a concrete removal trigger); and *open investigations* (parents — the reason a measure exists). The inclusion test: *is this meant to go away, and is there a concrete condition for when?* Yes → it's a temporary measure, tracked in the *temporary-measures registry* with a removal condition, in the same change it lands. Distinct from permanent back-compat, site-local suppressions (`#[allow]` / `@ts-expect-error` / `eslint-disable`), accepted design decisions (→ `docs/adr/`, `docs/code-review-priors.md`), and open-ended tech debt (→ `docs/plans/`), which are explicitly OUT. See `.claude/rules/temporary-measures.md`.
 
 ### temporary-measures registry
-The single file [`docs/temporary-measures.md`](temporary-measures.md) that tracks every *temporary measure* and *open investigation*, one row each, under a shared per-entry schema (what · where it lives · why impermanent · removal/resolution condition + how to verify · status-with-history · parent-investigation id for measures). Generalizes the retired `model-tolerance-measures.md`. `/harden` requires a new impermanent thing in a diff (a "remove after X" / "diagnostic-only" / "temporary" comment, a feature flag/kill-switch, a sunset shim, or a `TODO`/`FIXME`/`HACK`/`XXX` marker) to have a row here; `/harden-project` flags rows whose removal condition looks already met and impermanent-looking code missing a row. Removing a measure flips its status to `removed` (kept as history), never deletes the row.
+The single file [`docs/temporary-measures.md`](temporary-measures.md) that tracks every *temporary measure* and *open investigation*, one row each. It generalizes the retired `model-tolerance-measures.md`. All rows share a schema:
+
+- what it is, where it lives and why it is impermanent
+- the removal or resolution condition, and how to verify it
+- the status with its history, and the parent-investigation id for a measure
+
+`/harden` requires a row here for each new impermanent thing in a diff. That covers a "remove after X", "diagnostic-only" or "temporary" comment, and a `TODO`, `FIXME`, `HACK` or `XXX` marker. It also covers a feature flag, a kill switch and a sunset shim.
+
+`/harden-project cross-cutting` checks the whole tree. It cleans up rows whose removal condition is proven met. It reports unclear rows, and impermanent-looking code without a row. Removing a measure flips its status to `removed`, kept as history, and never deletes the row.
 
 ### Route
 One way a *model* in the *model registry* can be served: a *provider*, the id sent to that provider, and optionally that backend's own context window. A `models` row carries an ordered list of them in its `routes` JSONB column, so one row is one model however many backends serve it.
@@ -5506,7 +5636,7 @@ Carrying `Request changes` as a *third* option beside a fork is the banned shape
 The floor reads the same on every surface: `prompts.rs`'s two ask rules and `IMPLEMENTATION_PLAN_RULE`, `cc_plan_gate`'s deny text, the offered checkpoint's card (`card_shape`), the `implementation-plan` skill, and `system-knowhow/lucidos-cli.md`. The shared ask rules state the option shape only, since they also reach external-repo prompts that have no marker. So only the CLI texts, the skill and the knowhow name the fresh-session option, and the plan rule points at the skill's approval checkpoint.
 
 ### Clean turn end
-A coding-agent turn that finished with nothing pending: a `CodingAgentIdled` with no `reason`, after a `ResponseGenerated`, with no open question, no live event wait and no unread message. A *handoff estimate* sample runs from a `HandoffCheckpointReached` to the first one. A sample runs across *successor session* boundaries in the same thread (ADR 0505, amended by ADR 0560).
+A coding-agent turn that finished with nothing pending: a `CodingAgentIdled` with no `reason`, after a `ResponseGenerated`, with no open question, no live event wait, no awaited sub-thread and no unread message. A *handoff estimate* sample runs from a `HandoffCheckpointReached` to the first one. A sample runs across *successor session* boundaries in the same thread (ADR 0505, amended by ADRs 0560 and 0951).
 
 It is the engine's one SQL definition, `clean_turn_end_sql` in `engine/handoff_history.rs`. The composer's clean idle (`successorOffer` in `store.ts`) asks the same of live thread state.
 
@@ -5517,7 +5647,7 @@ At plan approval, always offer it when handoff is available and the *intelligenc
 The approval checkpoint, `lucidos successor offer --at plan-approval --ask --progress 0/<phases>`, prints the choices.
 Include every readable backend, merging the alternative into R when R names it.
 The *handoff estimate* and backend policy guide the recommendation, never option eligibility.
-Keep `(Recommended)` only when the estimate pays or the session exceeds its context ceiling.
+Keep `(Recommended)` only when the estimate pays, which a ceiling ahead can cause (ADR 0951), or the session exceeds its context ceiling.
 
 Choose the rung by intelligence fit for the remaining work, including this thread's own rung.
 A higher pick takes one or two rungs above this thread, never the top.
@@ -5644,6 +5774,11 @@ The commit on `main`'s line that a Mode 1 release is built from: the *release co
 
 Pass `--prep-preflight`'s `head_commit` as `--cut`, so the changelog draft and the build name one commit. Not `--base`, which is Mode 2 and skips the *release landing*. See ADR 0639.
 
+### Local QA build
+A Developer ID-signed macOS app built with `build-dmg.sh --local-qa` for
+packaged testing. Unlike an *rc build*, it makes no updater artifacts or DMG
+and never notarizes, stages or publishes a release. See ADR 0943.
+
 ### rc build
 A local test build versioned `X.Y.Z-rc.N`, with an automatically allocated
 numeric N that is never reused, even after a failed or abandoned build.
@@ -5755,7 +5890,10 @@ It starts the site chain, and the site builds `install.sh` from main, so an earl
 
 `dmg_pending` is written **only when true**. An absent flag reads as false. The workspace's `bump-dmg-link-publish-on-release` trigger keys off it. Pending ⇒ leave the Download-for-Mac link on the last notarized build and add the "newer version available" notice. Otherwise ⇒ bump the link and remove the notice.
 
-The optional `commits` array names first-parent merges in the source cut since the previous release. An absent array means the range was unavailable.
+The optional `commits` array lists all merges the source cut reaches that the nearest earlier ancestor release tag does not. The event omits the array when the range is unavailable or the list is too large. An oversized list produces a warning without blocking the announcement.
+
+### LucidosReleaseCommitsReconciled
+A domain event from `scripts/release-commits-reconcile.sh`: `{version, tag, commits, summary}`. It lists merges a published source cut shipped but prior release evidence omitted. Software Factory uses it as *Released* evidence. It does not start the site publisher or update the Release Cockpit.
 
 ### ReleaseDmgNotarized
 The domain event `release.sh --attach-notarized` emits after the stapled DMG has replaced the pending asset on a published release — `{version, tag, dmg, submission_id}`. It is what re-points lucidos.dev's Download-for-Mac link and clears the pending notice, and it is emitted **only after the upload succeeds**, so the link can never point at an asset that is not yet in place. Consumed by the same `bump-dmg-link-publish-on-release` trigger as *LucidosReleased*, through one reconciler that branches on `dmg_pending` rather than on which event fired.
@@ -5765,10 +5903,13 @@ The `request_event_id` field that links a request event (e.g. `MessageReceived`)
 
 A live turn's own id is held in memory on its `ThreadHandle` and is **authoritative** for anything emitting on its behalf from outside the loop: the restart teardown, the 60 s stuck-turn eviction, and the shutdown sweep all resolve it through `engine::in_flight_request_event_id`. The `agent_session::latest_originating_event_id` query behind that is only the fallback for a thread with no live handle (boot-time recovery, `chat/rerun.rs`'s legacy Continue path). The query answers "newest originating-type event", which is a different question and a wrong answer whenever a follow-up was queued mid-turn or the running turn was started by an event its list does not name (`ContinuationStarted`, `ContinuationRequested`). An abort carrying the wrong id terminates the wrong exchange AND defeats the idempotency gate in `emit_response_canceled`, so the loop's cancel lands as a second boundary.
 
+### Late run failure
+A coding-agent run's failure that is stored after a newer run was asked for. It lands as `SupersededRunFailed`, which ends nothing. `EventBus::emit_run_failure` (`event_bus/late_failure.rs`) decides under the append lock, and every writer of a run's own failure goes through it. See ADR 0955.
+
 ### RiskLane
 The *command guard*'s classification of a bash or Python command (`RiskLane` in `engine/command_guard.rs`).
 ADR 0002 defines four lanes.
-`Safe` runs, `Catastrophic` refuses, and `ReversibleDanger` runs with a *command checkpoint* for Undo.
+`Safe` runs, `Catastrophic` refuses, and `ReversibleDanger` runs after a *command checkpoint*.
 `IrreversibleDanger` asks the user or checks for a trigger grant where the category permits it.
 The static *command classifier* settles `Safe`, `Catastrophic` and specific `IrreversibleDanger` categories.
 The *judge* classifies the ambiguous middle and tags each `IrreversibleDanger` result with a *SideEffectCategory*.
@@ -5891,7 +6032,7 @@ A workspace-wide permission grant: what the two **"Always allow"** buttons on a 
 
 **Two consumers, and that is what makes the click bind now.** Claude Code gets the standing grants as `--allowedTools` at spawn, after `ENGINE_ALLOWED_TOOLS`: the commands the engine's own prompt runs on every turn, such as `lucidos request-read`. Each gets no card even in a workspace that has granted nothing. The flag is frozen for that subprocess's life. `agent_permission::persisted_allow_covers` checks the grants fresh on every prompt, before CC's own gate. Until ADR 0125 only the first consumer existed, so a click took effect one session late and the user was re-asked seconds after granting.
 
-The engine honours a stored pattern **only where `derive_allow_pattern` would have produced it for that same request**, at `Broad` or `Narrow`. `None` at both scopes means no stored line covers the request: a bare `Edit` / `Write` / `NotebookEdit` / `ExitPlanMode` line, a Codex backend tool, or a risky command. That last is a `Bash` command that may write under `.claude/` or `.git/` (ADR 0634). A command additionally takes the per-segment rule of `command_guard::grant_covers_command`. The gate sits below the unattended fast path, so a grant never answers for a trigger-rooted session.
+The engine honours a stored pattern **only where `derive_allow_pattern` would have produced it for that same request**, at `Broad` or `Narrow`. `None` at both scopes means no stored line covers the request: a bare `Edit` / `MultiEdit` / `Write` / `NotebookEdit` / `ExitPlanMode` line, a Codex backend tool, or a risky command. That last is a `Bash` command that may write under `.claude/` or `.git/` (ADR 0634). A command additionally takes the per-segment rule of `command_guard::grant_covers_command`. The gate sits below the unattended fast path, so a grant never answers for a trigger-rooted session.
 See also: *session allow*, `docs/adr/0125-engine-gate-enforces-the-workspace-allowlist.md`.
 
 ### Session allow
@@ -5899,7 +6040,7 @@ A per-thread permission grant: what the **"Allow for this thread"** button on a 
 
 Distinct from the *persisted allow* the `Narrow` / `Broad` scopes record. A session allow reaches further. It covers every tool and every path, CC's protected `.claude/` and `.git/` included. A persisted pattern is honoured only where Claude Code would honour it too.
 
-The pattern is produced by `derive_allow_pattern(.., AllowScope::Session)`, and matched exact-string against the same derivation on later prompts. Per-file for `Edit`/`Write`/`NotebookEdit` (`Edit(<path>)`), first-token for commands (`Bash(git:*)`), plugin-scoped for `Skill`, bare tool name otherwise. Codex's `file_change` gets *none*: its input carries no stable identifier, so one click would blanket-approve every future out-of-sandbox write.
+The pattern is produced by `derive_allow_pattern(.., AllowScope::Session)`, and matched exact-string against the same derivation on later prompts. A tool that writes one file is granted per absolute path (`Edit(<path>)`), and a relative path gets no grant. The rest is first-token for commands (`Bash(git:*)`), plugin-scoped for `Skill`, bare tool name otherwise. Codex's `file_change` gets *none*: its input carries no stable identifier, so one click would blanket-approve every future out-of-sandbox write.
 **Durable in every lane.** The grant is a row the thread holds, so an engine restart keeps it (ADR 0677). Its pattern is the card's stamped `grant_offer.session`. Allows clicked before the upgrade imported once from their resolution events. Deleting the thread deletes its rows.
 
 ### Tool result outcome
@@ -5954,14 +6095,14 @@ Pressing `.step-main` prefetches whatever the snapshot stripped into the *step d
 See also: `docs/plans/2026-08-06-fold-thinking-into-the-step-row.md`.
 
 ### Transcript marker
-A rendered row of an exchange that records **that a thing happened**, as opposed to **how a turn did its work**. The complement of *step mechanics*, and the two together partition every `ResponseEvent` kind: `isStepMechanics` (`store/event-rendering.ts`) answers `true` for exactly the `'step'` variant, and every other kind is a marker. Markers today: the section break, a generated image, a *command checkpoint* card with its Undo, an *event row*, the spoken-reply row, the empty-response note. Named *transcript* marker rather than bare "marker". The codebase already uses that word three other ways: the *navigation focus marker*, the unnamed `Thinking` row a *step row* is born as, and the `data-prose` attribute in `.claude/rules/frontend-css.md`.
+A rendered row of an exchange that records **that a thing happened**, as opposed to **how a turn did its work**. The complement of *step mechanics*, and the two together partition every `ResponseEvent` kind: `isStepMechanics` (`store/event-rendering.ts`) answers `true` for exactly the `'step'` variant, and every other kind is a marker. Markers today: the section break, a generated image, an *event row*, the spoken-reply row, the empty-response note. Named *transcript* marker rather than bare "marker". The codebase already uses that word three other ways: the *navigation focus marker*, the unnamed `Thinking` row a *step row* is born as, and the `data-prose` attribute in `.claude/rules/frontend-css.md`.
 
 **One marker per direction of a call, not two.** What Lucidos said out loud is a marker, for the sharpest reason on the list: no audio is kept, so the row IS the reply. What the caller said is not one. Every caller utterance opens an exchange boundary and draws the ordinary user bubble, whether the *talker* fielded it or delegated it. So nothing about it is a response row.
 See `docs/plans/2026-08-31-a-call-reads-as-one-conversation.md`.
 
 The distinction exists because the transcript has **two** mechanisms that hide rows, and both must hide the same set: the steps control (`stepsExpanded`, on until turned off) and the full-response control's collapse (`getCollapsedVisibleEvents`, which drops everything before the last prose block). Both are *turn controls*. Hiding mechanics loses detail the user can re-open; hiding a marker loses the fact, and no marker is reachable anywhere else once it is gone. A marker therefore renders ungated and survives the collapse.
 
-The rule was written after the *event wait* row was classed as a step and so hit both mechanisms at once: the event was in the stream and its CSS class was in the bundle, and a parked thread still showed no evidence anywhere in the transcript that it had parked, because the clock indicator holds only the live half and drops a wait the moment it resolves. The checkpoint card had the same disappearing act in the collapse alone.
+The rule was written after the *event wait* row was classed as a step, which hit both mechanisms at once. The event was in the stream and its CSS class was in the bundle, yet the transcript showed no sign that the thread had parked. The clock indicator could not help: it holds only the live half and drops a wait the moment it resolves.
 See also: `docs/plans/2026-08-07-the-event-wait-shows-in-the-transcript.md`.
 
 ### Transcript seam
@@ -6068,6 +6209,9 @@ Occupancy is read at each admission (ADR 0443). It counts every `running` user t
 
 ### gate reservation (Thread Queue)
 One admission by `ThreadQueue::acquire_user_slot`, held in the manager's `user_reservations` until its `UserSlotGuard` drops (RAII, even on panic). It counts toward the pool until it is *seen*: its thread is `running`, or has a turn-start event with a sequence above the one recorded at admission. From then on the thread's own status counts instead. A seen reservation still keeps an agent-started thread in the occupancy read, so a user follow-up there counts while it runs.
+
+### withheld entry (Thread Queue)
+A waiting Thread Queue entry whose `ThreadQueued` record a thread delete is about to remove. `ThreadQueue::withhold` keeps it from starting until the delete settles. When the hold drops, `settle_withheld` discards the entry if its `thread_queue` row is gone. Otherwise the entry may start again, for example after a rollback (ADR 0192).
 
 ### Single-flight admission
 The rule that a thread runs **at most one turn at a time**. Enforced at one point: `engine::try_register_thread` asks whether a turn is live and installs this turn's `ThreadHandle` under one `active_threads` lock. Nothing else may put a handle in that map. A refusal is ordinary: the Lucidos Agent lane injects into the live turn instead, and `admit_with_stuck_turn_eviction` waits for callers that cannot coalesce. Distinct from *Thread Queue* admission, which is system-wide capacity across threads; this is per-thread and covers user chat too. `evict_and_register` is the only replacement path, generation-checked so two waiters timing out together cannot remove each other's turn.
@@ -6224,7 +6368,7 @@ Retired with ADR 0688. The ADR 0387 single-use card and its spend are now a *per
 
 What stays is history. `OwnerApprovalRequested`, `OwnerApprovalSpent` and the `owner_approval` field of `UserQuestionAsked` still deserialize, and nothing emits them. `nothing_emits_a_retired_allow_once_event` (`thread_events_tests/question.rs`) fails on a new emit site. `permission::engine_card_sql` still reads the legacy key, so a card pending at the switch stays owner-only.
 
-The agent's path is `lucidos ask-permission`, over `POST /api/v1/permission-requests`. It records `PermissionRequestPrepared`, and `permission::prepare::prepared_ask` swaps the engine's card into the agent's question tool. Its retired spelling `ask-owner-approval` is a hidden alias for one release (`docs/temporary-measures.md`).
+The agent's path is `lucidos ask-permission`, over `POST /api/v1/permission-requests`. It records `PermissionRequestPrepared`, and `permission::prepare::prepared_ask` swaps the engine's card into the agent's question tool.
 
 ### Workspace owner
 The person a *thread*'s authority traces back to. Named because *thread reach* answers only which threads a caller may aim at, never on whose behalf it acts. ADR 0168 splits the two: a thread acts inside its own subtree on its own authority, and anything wider is the owner's. A wider verb therefore needs evidence of the person rather than a place in the tree.
@@ -6459,7 +6603,7 @@ The original session retires, but the handoff does not count as work still in pr
 One rule the *turn-end gate* enforces. Three kinds today, plus the session re-entries of the *ceiling re-entry* and the *approved-plan re-entry*. The two decisions run together, then the re-entry. The exception is `wake_settles_first`: a forced read on a turn the user did not open waits for the wake decision (ADR 0446).
 
 1. **Read decision**, every chat, trigger and coding-agent turn: a forced decision on `JudgmentSite::ReadDecision` (ADR 0433), with its chat model (`ContextPurpose::ReadDecision`, `model_read_decision`) behind it. It reads the turn's opening message, the latest question the user answered inside the turn (`AnsweredQuestion`), and the final reply. Its model leads with Gemini 4 Hydrogen, then GPT-6 Luna (ADRs 0426 and 0903). A reply that decided beside its text ends the turn in that round. A coding-agent turn whose change already lists the thread decides no without the call (ADR 0421). Closing notes name what the turn still waits on (`InFlight`, ADR 0424) and the notifications it delivered (`PushedNotification`, ADR 0472).
-   A turn the user did not open notes when its report wakes the parent agent, which then acts on it (`TurnRead::report_wakes_parent`). `OwedReport::wakes_parent` decides that over `Delivery::for_report`, with the child's *wake mode* (ADR 0446, ADR 0451).
+   A turn the user did not open notes how its report reaches the parent agent (`TurnRead::report_delivery`). `OwedReport::delivery` decides that over `Delivery::for_report`, with the child's *wake mode* (ADR 0446, ADR 0451). A waking report's note says the parent acts on it now. A filed report's note says the brief names the reader, and carries the brief and the parent's latest message (`ParentWords`, ADR 0942).
 2. **Wake decision**, every chat and coding-agent turn of a thread that owes its parent a report and has no *wake mode* (ADR 0451): a forced decision on `JudgmentSite::WakeDecision` (`model_wake_decision`, or a System One row via `judgment_wake_decision`). Unset, it runs on OpenAI Decisions while the chat provider serves OpenAI (`WAKE_DECISION_DEFAULT`, ADRs 0435, 0472). It reads the message that opened the child's turn, the parent's latest reply, the child's reply and its running siblings. Any doubt wakes; a confident no files the report (ADR 0434). `lucidos-eval wake-decision` scores it through the gate's own state and question (ADR 0439). Its chat call is forced, and unpinned it asks only a model that eval cleared (`asks_no_model`, ADR 0448).
 3. **Re-entry for a *proposal hold***, *Lucidos-source* coding-agent sessions whose turn completed: the hold's reason, a missing *plan marker* or a missing harden, sends the agent back with the hold's own nudge. Each reason re-enters once per branch HEAD, on separate keys, so a settled plan still lets the harden ask through. The hold owns the rule and the text; the gate owns that it re-enters and how often.
 
@@ -6755,6 +6899,12 @@ A retained packaged macOS app window the user closed with Cmd-W or its red
 close button (ADR 0816). It stays hidden and leaves the *window session*'s open
 arrangement. The session keeps its workspace geometry. Showing the window
 again clears its dismissal.
+
+### Page probe
+A desktop watchdog check that evaluates a constant in one webview after its
+current document has sent a heartbeat. Any callback counts as an answer. A
+probe that gets no answer within ten seconds logs to the *client log*. It
+requests a reload unless the window is in its probe cooldown. See ADR 0967.
 
 ### Typed log line
 A diagnostic log line stored as its code template plus classified values,
@@ -7382,6 +7532,27 @@ One client socket attached to a *thread terminal*. Attachments come and go, seve
 
 ### Terminal type route
 The engine route that writes a *terminal suggestion* into a thread terminal. It refuses a newline, control characters and a shell with another program in the foreground, and it never sends Enter (ADR 0820).
+
+### iOS shell
+The iPhone app in `ios/`: a small Swift app that shows one server's web build in
+a `WKWebView` (ADR 0938). `ios/ShellCore` holds its rules and `ios/App` its UIKit
+code. Not a second client, and not the *installed app*, which is the web app on
+the home screen.
+
+### Shell bridge
+The messages between the *iOS shell* and the page's main frame. The page calls
+the `lucidosShell` message handler, and the shell answers with
+`lucidos-shell` window events. Each side ignores messages and fields it does not
+know. `ios/bridge-fixtures/` holds one example of each, decoded by both test
+suites.
+
+### Native strip
+The bar the *iOS shell* draws under the page. It names the server and offers
+**Change server**. It goes once the page draws that control itself.
+
+### Connection attempt
+One try of the *iOS shell* to reach a server the user scanned, typed or accepted.
+It owns the pairing secret from that scan, and changing server discards both.
 
 ## When to add a term
 

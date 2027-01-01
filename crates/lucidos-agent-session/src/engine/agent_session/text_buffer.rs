@@ -1,3 +1,6 @@
+use lucidos_turn_markers::{
+    extract_trailing_markers, streaming_holdback_index, strip_trailing_markers, TurnMarkers,
+};
 use uuid::Uuid;
 
 const PARAGRAPH_BREAK: &str = "\n\n";
@@ -25,25 +28,56 @@ impl CodingAgentTextBuffer {
         self.text.push_str(missing);
     }
 
-    fn unflushed(&self) -> Option<&str> {
-        let tail = &self.text[self.text.floor_char_boundary(self.persisted_len)..];
-        (!tail.trim().is_empty()).then_some(tail)
-    }
-
-    fn mark_flushed(&mut self) {
-        self.persisted_len = self.text.len();
+    fn take_through(&mut self, end: usize) -> Option<String> {
+        let tail = self.text.get(self.persisted_len..end)?;
+        if tail.trim().is_empty() {
+            return None;
+        }
+        self.persisted_len = end;
+        Some(tail.to_owned())
     }
 
     fn take_tail(&mut self) -> Option<String> {
-        let tail = self.unflushed()?.to_string();
-        self.mark_flushed();
-        Some(tail)
+        self.take_through(streaming_holdback_index(&self.text))
+    }
+
+    pub(crate) fn should_flush(&self) -> bool {
+        crate::engine::ports::agent_loop::should_flush(&self.text)
+    }
+
+    pub(crate) fn stream_markers(&self, visible_result: &str) -> TurnMarkers<'_> {
+        // A longer Result can turn the held suffix into literal prose.
+        if visible_result.trim_start().starts_with(self.text.trim()) {
+            return TurnMarkers::default();
+        }
+        extract_trailing_markers(&self.text).1
+    }
+
+    pub(crate) async fn flush_terminal(
+        &mut self,
+        event_bus: &crate::engine::event_bus::EventBus,
+        thread_id: Uuid,
+        coding_agent: crate::runtime::CodingAgent,
+        meta: &crate::engine::thread_events::EventMeta,
+    ) {
+        if let Some(tail) = self.take_through(self.as_str().len()) {
+            emit(
+                event_bus,
+                thread_id,
+                coding_agent,
+                meta,
+                "[AgentSession] CodingAgentTextStreamed (terminal)",
+                tail,
+                false,
+            )
+            .await;
+        }
     }
 
     fn close_with_progress_note(&mut self, note: &str) -> (Option<String>, Option<String>) {
         let prose = self.take_tail();
         self.break_paragraph();
-        self.push(note);
+        self.push(strip_trailing_markers(note));
         let note = self.take_tail();
         self.break_paragraph();
         (prose, note)
@@ -89,11 +123,7 @@ impl CodingAgentTextBuffer {
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        &self.text
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        strip_trailing_markers(&self.text)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -101,7 +131,8 @@ impl CodingAgentTextBuffer {
         self.persisted_len = 0;
     }
 
-    pub(crate) fn into_text(self) -> String {
+    pub(crate) fn into_text(mut self) -> String {
+        self.text.truncate(self.as_str().len());
         self.text
     }
 }
@@ -135,6 +166,30 @@ async fn emit(
 #[cfg(test)]
 mod tests {
     use super::CodingAgentTextBuffer;
+
+    #[test]
+    fn trailers_never_reach_stream_or_terminal_even_one_character_at_a_time() {
+        let mut buf = CodingAgentTextBuffer::default();
+        let mut streamed = String::new();
+        for ch in "Æble 🍏\n<!-- commit: fix: grønt -->\n<!-- read:no -->\n".chars() {
+            buf.push(&ch.to_string());
+            streamed.push_str(&buf.take_tail().unwrap_or_default());
+            assert!("Æble 🍏".starts_with(&streamed));
+        }
+        assert_eq!(streamed, "Æble 🍏");
+        assert_eq!(buf.as_str(), streamed);
+        assert_eq!(buf.into_text(), streamed);
+    }
+
+    #[test]
+    fn held_bytes_become_literal_with_more_prose_and_fences_are_verbatim() {
+        use Step::*;
+        let prose = "See `<!-- read:no -->`\n<!-- read:yes -->\n";
+        let example = "Literally:\n```html\n<!-- commit: demo -->\n```";
+        let (chunks, buf) = run(&[Block(prose), Delta(example), Delta("\n<!-- read:no -->")]);
+        assert_eq!(chunks.concat(), format!("{prose}{example}"));
+        assert_eq!(buf.as_str(), chunks.concat());
+    }
 
     enum Step {
         Block(&'static str),
@@ -293,12 +348,12 @@ mod tests {
     fn clear_starts_the_next_turn_empty() {
         let mut buf = CodingAgentTextBuffer::default();
         buf.push("A");
-        buf.mark_flushed();
+        assert_eq!(buf.take_tail().as_deref(), Some("A"));
         buf.clear();
         buf.break_paragraph();
-        assert!(buf.is_empty());
+        assert!(buf.as_str().is_empty());
         buf.push("B");
-        assert_eq!(buf.unflushed(), Some("B"));
+        assert_eq!(buf.take_tail().as_deref(), Some("B"));
     }
 
     #[test]

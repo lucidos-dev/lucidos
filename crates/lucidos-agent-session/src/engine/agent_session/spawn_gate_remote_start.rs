@@ -41,7 +41,8 @@ async fn start_lane(pool: &sqlx::PgPool, thread_id: Uuid) -> Result<EventChannel
 }
 
 const START_BEGAN_EVENT_TYPES_SQL: &str = "'ContinuationRequested','ContinuationStarted',\
-    'ContextCaptured','ResponseGenerated','ResponseFailed','ResponseCanceled',\
+    'ContextCaptured','ResponseGenerated','ResponseFailed','SupersededRunFailed',\
+    'ResponseCanceled',\
     'CodingAgentInputRead','CodingAgentTextStreamed','CodingAgentToolCalled'";
 
 async fn answered_unbegun_starts(

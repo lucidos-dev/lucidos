@@ -10,10 +10,13 @@ use crate::engine::thread_events::MessageOrigin;
 use crate::llm::claude_gateway::account::{
     ClaudeGatewayAccount, ClaudeGatewayAccountInfo, ClaudeGatewayAccountStore,
 };
+use crate::llm::claude_gateway::discovery::{
+    DiscoveryAttempts, DiscoveryTransport, GatewayEndpoints,
+};
 use crate::llm::claude_gateway::revocation::{self, EndedSignIn};
 use crate::llm::claude_gateway::telemetry::switch;
 use crate::llm::claude_gateway::{
-    device_flow, discovery, machine_managed_settings, GatewayOrigin, GrantedTokens,
+    device_flow, machine_managed_settings, GatewayOrigin, GrantedTokens,
 };
 
 pub use super::provider_host::{ClaudeGatewaySignInState as SignInState, ClaudeGatewayStatus};
@@ -66,8 +69,26 @@ impl ClaudeGatewaySignIn {
         origin: GatewayOrigin,
         actor: Option<MessageOrigin>,
     ) -> Result<SignInState, BoxError> {
+        self.start_with_discovery(
+            pool,
+            event_bus,
+            origin,
+            actor,
+            &DiscoveryTransport::default(),
+        )
+        .await
+    }
+
+    async fn start_with_discovery(
+        self: &Arc<Self>,
+        pool: &PgPool,
+        event_bus: &EventBus,
+        origin: GatewayOrigin,
+        actor: Option<MessageOrigin>,
+        discovery: &DiscoveryTransport,
+    ) -> Result<SignInState, BoxError> {
         let begun = self.lock().generation;
-        let endpoints = discovery::discover(&origin).await?;
+        let endpoints = discovery.discover(&origin, DiscoveryAttempts::Once).await?;
         let authorization = device_flow::start(&endpoints).await?;
         let pending = SignInState::Pending {
             issuer: origin.to_string(),
@@ -132,7 +153,7 @@ impl ClaudeGatewaySignIn {
         pool: &PgPool,
         event_bus: &EventBus,
         origin: &GatewayOrigin,
-        endpoints: discovery::GatewayEndpoints,
+        endpoints: GatewayEndpoints,
         authorization: device_flow::DeviceAuthorization,
         actor: Option<MessageOrigin>,
     ) {

@@ -140,9 +140,7 @@
         "name": "apps"
       },
       {
-        "aliases": [
-          "ask-owner-approval"
-        ],
+        "aliases": [],
         "commands": [],
         "flags": [
           "folder",
@@ -157,13 +155,6 @@
         ],
         "hidden": false,
         "name": "ask-permission"
-      },
-      {
-        "aliases": [],
-        "commands": [],
-        "flags": [],
-        "hidden": true,
-        "name": "ask-user-question"
       },
       {
         "aliases": [],
@@ -2011,6 +2002,16 @@
             "aliases": [],
             "commands": [],
             "flags": [
+              "help",
+              "review-cycle"
+            ],
+            "hidden": false,
+            "name": "coverage"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
               "help"
             ],
             "hidden": false,
@@ -2025,6 +2026,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "base"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "coverage"
               },
               {
                 "aliases": [],
@@ -2085,6 +2093,7 @@
             "commands": [],
             "flags": [
               "help",
+              "review-cycle",
               "tier"
             ],
             "hidden": false,
@@ -2193,13 +2202,6 @@
             "flags": [],
             "hidden": false,
             "name": "ask-permission"
-          },
-          {
-            "aliases": [],
-            "commands": [],
-            "flags": [],
-            "hidden": true,
-            "name": "ask-user-question"
           },
           {
             "aliases": [],
@@ -2922,6 +2924,13 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "coverage"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "expected-tier"
               },
               {
@@ -3596,6 +3605,13 @@
           },
           {
             "aliases": [],
+            "commands": [],
+            "flags": [],
+            "hidden": false,
+            "name": "react"
+          },
+          {
+            "aliases": [],
             "commands": [
               {
                 "aliases": [],
@@ -3629,6 +3645,13 @@
             "flags": [],
             "hidden": false,
             "name": "recall"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [],
+            "hidden": false,
+            "name": "repair-oauth-history"
           },
           {
             "aliases": [],
@@ -6010,6 +6033,7 @@
           "include",
           "oauth-provider",
           "request",
+          "single-attempt",
           "url"
         ],
         "hidden": false,
@@ -6021,6 +6045,16 @@
         "flags": [],
         "hidden": false,
         "name": "ps"
+      },
+      {
+        "aliases": [],
+        "commands": [],
+        "flags": [
+          "help",
+          "remove"
+        ],
+        "hidden": false,
+        "name": "react"
       },
       {
         "aliases": [],
@@ -6120,6 +6154,20 @@
         ],
         "hidden": false,
         "name": "recall"
+      },
+      {
+        "aliases": [],
+        "commands": [],
+        "flags": [
+          "apply",
+          "first-sequence",
+          "help",
+          "last-sequence",
+          "thread",
+          "workspace"
+        ],
+        "hidden": false,
+        "name": "repair-oauth-history"
       },
       {
         "aliases": [],
@@ -7004,9 +7052,7 @@
             "name": "help"
           },
           {
-            "aliases": [
-              "pause-automation"
-            ],
+            "aliases": [],
             "commands": [],
             "flags": [
               "help",
@@ -8208,6 +8254,9 @@
       "WidgetRestored"
     ],
     "system": [
+      "LaneBatchBaseVerified",
+      "LaneMissingMergesRetried",
+      "LaneIntegrationPaused",
       "ReviewVerdictRecorded",
       "DiagnosticBundleDeleted",
       "NotificationCreated",
@@ -8232,6 +8281,7 @@
       "CopilotInstallFailed",
       "CopilotRemoved",
       "MemoryRebuildProgress",
+      "MemoryRebuildEnded",
       "EmbeddingModelStatusChanged",
       "TreeBackfillProgressed",
       "TreeBackfillCompleted",
@@ -8404,6 +8454,7 @@
       "MainPushFailed",
       "MainFollowRefused",
       "MainFollowed",
+      "MainTrusted",
       "RemoteChangesLanded",
       "MainCheckStarted",
       "MainCheckRunLinked",
@@ -8449,6 +8500,11 @@
     "thread": [
       "MessageReceived",
       "HookStartParked",
+      "ReactionAdded",
+      "ReactionJoined",
+      "ReactionRemoved",
+      "ReactionWakeFolded",
+      "ReactionContextAttached",
       "QueuedMessageRemoved",
       "MessageHeld",
       "HeldMessageReleased",
@@ -8469,6 +8525,7 @@
       "ResponseCanceled",
       "ResponseAborted",
       "ResponseFailed",
+      "SupersededRunFailed",
       "ContinuationStarted",
       "SessionStarted",
       "SessionEnded",
@@ -8558,6 +8615,7 @@
       "ChatTurnSettingsResolved",
       "CodingAgentCompacted",
       "CodingAgentModelSubstituted",
+      "CodingAgentAutoCommitFailed",
       "SuccessorThreadSpawned",
       "SessionHandedOff",
       "HandoffCheckpointReached",
@@ -8594,8 +8652,6 @@
       "CommandPermissionResolved",
       "McpPermissionRequested",
       "McpPermissionResolved",
-      "CommandCheckpointed",
-      "CommandCheckpointReverted",
       "WorktreeCleaned",
       "ChildThreadCompleted",
       "ChildReportFiled",
@@ -8782,6 +8838,7 @@
       "plugins",
       "preferences",
       "proxy_request",
+      "react",
       "read_email",
       "read_emails",
       "read_file",

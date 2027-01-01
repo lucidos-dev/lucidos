@@ -34,8 +34,8 @@ impl PythonBackend for PythonRuntime {
         PythonRuntime::python_bin(self)
     }
 
-    async fn ensure_venv(&self) -> Result<(), String> {
-        PythonRuntime::ensure_venv(self).await
+    async fn ensure_venv(&self, sandbox: &Sandbox) -> Result<(), String> {
+        PythonRuntime::ensure_venv(self, sandbox).await
     }
 
     async fn ensure_packages(&self, sandbox: &Sandbox, packages: &[&str]) -> Result<(), String> {

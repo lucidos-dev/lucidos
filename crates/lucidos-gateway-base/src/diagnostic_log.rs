@@ -83,6 +83,11 @@ pub fn typed(line: Line) {
     shared::record("Gateway", line);
 }
 
+pub fn client(line: Line) {
+    output::host(&line.render(Destination::Owner));
+    shared::record("Client", line);
+}
+
 pub fn legacy(message: String) {
     output::host(&message);
     shared::record_legacy("Gateway", message);

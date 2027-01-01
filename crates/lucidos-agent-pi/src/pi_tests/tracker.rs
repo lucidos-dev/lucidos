@@ -572,6 +572,89 @@ fn read_only_review_prefers_submitted_verdict_tool_over_assistant_prose() {
     assert_eq!(failed_text, "");
 }
 
+/// A read-only review whose verdict tool call returned, then whose next model
+/// call failed.
+fn review_refused_after_verdict(verdict: &Value) -> PiTracker {
+    use lucidos_pi_tools::SUBMIT_REVIEW_VERDICT_TOOL;
+
+    let mut t = tracker_with_review(None, true);
+    running(&mut t, &input("review"));
+    record(
+        &mut t,
+        json!({
+            "type": "tool_execution_start",
+            "toolCallId": "call-verdict",
+            "toolName": SUBMIT_REVIEW_VERDICT_TOOL,
+            "args": verdict,
+        }),
+    );
+    record(
+        &mut t,
+        json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call-verdict",
+            "isError": false,
+            "result": {
+                "content": [{ "type": "text", "text": "Review verdict recorded." }],
+                "details": { "verdict": verdict },
+            },
+        }),
+    );
+    record(
+        &mut t,
+        json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "{\"status\":\"rev" }],
+                "stopReason": "error",
+                "errorMessage": "Invalid prompt: flagged",
+            },
+        }),
+    );
+    t
+}
+
+#[test]
+fn a_submitted_verdict_survives_a_later_model_failure() {
+    let verdict = json!({
+        "status": "reviewed",
+        "summary": "Clean diff.",
+        "changed_files": ["src/lib.rs"],
+        "findings": [],
+    });
+    let mut t = review_refused_after_verdict(&verdict);
+    let events = emitted(record(&mut t, json!({ "type": "agent_settled" })));
+    let Some(AgentEvent::Result {
+        text,
+        error,
+        turn_end: Some(facts),
+        ..
+    }) = events
+        .iter()
+        .find(|event| matches!(event, AgentEvent::Result { .. }))
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), verdict);
+    assert_eq!(*error, None);
+    assert_eq!(facts.status, TurnEndStatus::Completed);
+}
+
+#[test]
+fn an_abort_after_a_submitted_verdict_still_interrupts() {
+    let mut t = review_refused_after_verdict(&json!({ "status": "reviewed" }));
+    let events = emitted(record(
+        &mut t,
+        json!({ "type": "agent_settled", "aborted": true }),
+    ));
+    let status = events.iter().find_map(|event| match event {
+        AgentEvent::Result { turn_end, .. } => turn_end.as_ref().map(|facts| facts.status),
+        _ => None,
+    });
+    assert_eq!(status, Some(TurnEndStatus::Interrupted));
+}
+
 #[test]
 fn an_edit_the_model_wrote_as_one_pair_shows_like_the_one_its_gate_judged() {
     let mut t = tracker(None);

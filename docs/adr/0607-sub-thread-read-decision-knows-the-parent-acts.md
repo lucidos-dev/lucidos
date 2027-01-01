@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-10-31
 - **Amends**: [0446](0446-read-decision-knows-the-parent-acts.md)
+- **Amended by**: [0942](0942-wake-mode-is-not-readership.md), which gives a `no-wake` child a rule too
 
 ## Context
 

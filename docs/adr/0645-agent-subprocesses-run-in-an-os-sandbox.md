@@ -13,6 +13,12 @@
 
 - **Storage amendment**: [ADR 0874](0874-workspace-storage-outside-private-gateway-data.md) puts managed workspaces outside private gateway data. Only the active, verified legacy workspace can reopen inside a hidden gateway directory; `.lucidos/` keeps its write protections.
 
+- **Amended by**: [0963: Engine git and worktree setup programs run inside the agent sandbox](0963-engine-git-runs-in-the-agent-sandbox.md).
+
+- **Amended by**: [0968: Agents stay out of the owner's start-up machinery](0968-agents-stay-out-of-start-up-machinery.md). Start-up files are read-only, sockets that start programs are refused, and Linux agents get new folders placed for them.
+
+- **Amended by**: [0969: Source installs build and run from a store that agents cannot write](0969-source-builds-run-from-a-protected-store.md).
+
 ## Context
 
 Every subprocess Lucidos starts for an agent runs as the owner's OS user. That

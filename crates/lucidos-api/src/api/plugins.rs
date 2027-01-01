@@ -112,6 +112,8 @@ pub(super) struct AddMarketplaceResponse {
     pub marketplaces: Vec<PluginMarketplace>,
     pub created: bool,
     pub commit: String,
+    #[serde(flatten)]
+    pub previous_version: serde_json::Map<String, JsonValue>,
 }
 
 #[derive(Debug, Serialize)]
@@ -119,6 +121,8 @@ pub(super) struct RemoveMarketplaceResponse {
     pub marketplaces: Vec<PluginMarketplace>,
     pub removed: bool,
     pub commit: String,
+    #[serde(flatten)]
+    pub previous_version: serde_json::Map<String, JsonValue>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,6 +144,8 @@ pub(super) struct ProposeUpstreamRequest {
 pub(super) struct ProposeUpstreamResponse {
     pub patch_path: String,
     pub thread_id: Uuid,
+    #[serde(flatten)]
+    pub previous_version: serde_json::Map<String, JsonValue>,
 }
 
 pub(super) async fn list_marketplaces(
@@ -175,7 +181,8 @@ pub(super) async fn add_marketplace_handler(
         marketplace: registration.marketplace,
         marketplaces: registration.marketplaces,
         created: registration.created,
-        commit: registration.commit,
+        previous_version: registration.saved.not_kept.reply_fields(),
+        commit: registration.saved.commit,
     }))
 }
 
@@ -195,7 +202,8 @@ pub(super) async fn remove_marketplace_handler(
     Ok(Json(RemoveMarketplaceResponse {
         marketplaces: removal.marketplaces,
         removed: true,
-        commit: removal.commit,
+        previous_version: removal.saved.not_kept.reply_fields(),
+        commit: removal.saved.commit,
     }))
 }
 
@@ -698,6 +706,7 @@ pub(super) async fn propose_upstream(
         Ok(outcome) => Ok(Json(ProposeUpstreamResponse {
             patch_path: outcome.patch_path,
             thread_id: outcome.thread_id,
+            previous_version: outcome.not_kept.reply_fields(),
         })),
         Err(e) => Err(err(StatusCode::BAD_REQUEST, &e)),
     }

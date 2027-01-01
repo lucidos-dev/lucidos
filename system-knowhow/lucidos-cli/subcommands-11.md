@@ -80,6 +80,10 @@ its option shape. Summarize the plan on a question card. Ask with `AskUserQuesti
 and a real fork if any. A typed reply requests changes; never allocate a
 `Request changes` option.
 
+When the repository supplies an option-bound approval recipe, prepare every
+approval card with it. A re-ask is a new proposal, so it needs a newly prepared
+card. `mark --plan`, the checkpoint, the hold nudges and the edit gate all say so.
+
 Use the normal user question tool with a short set of relevant choices.
 Follow-up questions may choose the backend first, then its rung. The examples
 need not list every available rung. Choices sharing one question use slot
@@ -150,17 +154,19 @@ Transport, timeout, refusal, decode, missing-verdict and ladder-fetch errors exi
 An **automatic** checkpoint prints one of these:
 
 - **Hand off at the context ceiling**: the session is past its *context ceiling*, so it hands off here whatever the estimate says. The engine reports `past_ceiling` once the session tops the ceiling in force. That holds mid-turn too, since a checkpoint is a better boundary than the turn end. Hand off as below, on a floor rung if the engine names one.
+- **Hand off before the context ceiling**: the work left would take the session past its ceiling, and a fresh session would finish it below. The estimate then pays, and the output names the ceiling and no dollar figures. Hand off as below.
 - **Hand off**: the estimate pays. Commit and write the *handoff narrative* to `.lucidos/handoff.md` in the current worktree. Run `lucidos successor start --narrative .lucidos/handoff.md` with the same `--at` and `--progress` and no implementer flags. The narrative quotes the flow's remaining checkpoint instructions. End the turn.
 - **Hand off on the floor rung**: the engine named a floor rung. Hand off as above even when the estimate does not pay, adding the `--coding-agent-model` and `--reasoning-effort` the output names.
 - **The risk rung**: when the engine names one, the output adds two tests, and the agent hands off on it instead when the change passes either. Say why in one line. With no other handoff due, carry on unless the change passes a test.
   - **Security work**: a security or authority boundary, secrets, credentials, pairing, sandboxing, or what an agent may do.
   - **A costly one-way door**: a migration or new stored format, a published contract, a release or install format, or destroyed work.
-- **Carry on**: the estimate does not pay, or the engine returned no paying reading.
+- **Carry on**: the estimate does not pay, or the engine returned no paying reading. The output names the reason the engine gave: a small context, a fresh session that costs more than it saves, an open change, or a handoff already made.
 
 An **offered** checkpoint prints the card's slot rules and eligible shapes.
-It repeats the verdict at the end. Read the whole output without `head` or `tail`:
+It repeats the verdict at the end, with the reason when staying is right. Read the whole output without `head` or `tail`.
+The reading is from that moment. After more work, such as a plan review, run the checkpoint again just before asking:
 
-- The estimate paying or the context ceiling being exceeded recommends a fresh session.
+- The estimate paying or the context ceiling being exceeded recommends a fresh session. When the work left would reach the ceiling, the output says so: give that reason on the card.
 - At plan approval, always offer R. Unless paying or past ceiling, mark `Approve here (Recommended)` instead and display it first.
 - Elsewhere recommend a lower rung that fits, or one or two rungs above for hard work when available. Never raise to the top.
 - Follow the flow's backend policy in the repository's instructions. Without a policy, keep the current backend. A user request or flow policy may permit comparison or prefer another backend. Intelligence fit takes priority over backend preference. At plan approval, a readable other backend always gets X, merged into R when R names it. Elsewhere alternatives remain optional.

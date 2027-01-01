@@ -179,7 +179,7 @@ describe('app-frame control defaults', () => {
     expect(props('.disclosure-trigger')?.get('border')).toBe('none');
     expect(props('.disclosure-trigger:focus-visible')?.get('box-shadow')).toBe('var(--focus-ring)');
     const frameTokens = iframe.find(rule => rule.selector === ':root')?.props;
-    const hostTokens = new Map(sheet('global/base.css').filter(rule => rule.selector === ':root')
+    const hostTokens = new Map(sheet('global/base.css').filter(rule => rule.selector === ':root' && !rule.atRules)
       .flatMap(rule => [...rule.props]));
     for (const [token, value] of Object.entries({
       '--icon-tap-target': '2.25rem', '--disclosure-fade': '1.5rem',

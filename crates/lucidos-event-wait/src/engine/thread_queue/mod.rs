@@ -2,7 +2,7 @@ pub mod executor;
 
 pub use crate::engine::ports::event_wait::{
     resolve_message_images, SubmitOutcome, ThreadQueueEntryView, ThreadQueueSnapshot,
-    UserQueueEntry, UserSlotGuard,
+    UserQueueEntry, UserSlotGuard, WithheldEntries,
 };
 pub use crate::engine::thread_events::queue::{
     truncate_summary, AdmissionCounts, AdmissionDecision, CapacityPolicy, OverflowPolicy,
@@ -288,6 +288,9 @@ pub struct ThreadQueue {
     /// trigger fire is held even before the engine is attached.
     shutting_down: Arc<AtomicBool>,
     boot_recovery: AtomicBool,
+    /// Entries a caller is about to remove. Outside `state`, so a caller inside a
+    /// transaction never waits on a queue step that waits on that transaction.
+    withheld: std::sync::Mutex<Vec<Uuid>>,
     state: tokio::sync::Mutex<QueueState>,
 }
 
@@ -311,6 +314,7 @@ impl ThreadQueue {
             engine: OnceLock::new(),
             shutting_down,
             boot_recovery: AtomicBool::new(false),
+            withheld: std::sync::Mutex::new(Vec::new()),
             state: tokio::sync::Mutex::new(QueueState {
                 policy,
                 queued: VecDeque::new(),
@@ -725,6 +729,7 @@ impl ThreadQueue {
             while i < state.queued.len() {
                 let id = state.queued[i].id;
                 if state.accepted_user_inputs.contains(&id)
+                    && !self.is_withheld(id)
                     && !self.bus.accepted_input_has_predecessor(id)
                     && self.executor.get().is_some()
                 {
@@ -887,7 +892,9 @@ impl ThreadQueue {
                 i += 1;
                 continue;
             }
-            if self.bus.accepted_input_has_predecessor(state.queued[i].id) {
+            if self.is_withheld(state.queued[i].id)
+                || self.bus.accepted_input_has_predecessor(state.queued[i].id)
+            {
                 if let Some(tid) = &trigger_id {
                     skipped.insert(tid.clone());
                 }
@@ -999,6 +1006,9 @@ impl ThreadQueue {
                 .iter()
                 .position(|e| e.id == entry_id)
                 .ok_or_else(|| "entry is not queued (already running or gone)".to_string())?;
+            if self.is_withheld(entry_id) {
+                return Err("this entry is being removed".into());
+            }
             if state.accepted_user_inputs.contains(&entry_id) {
                 return Err(
                     "User inputs run through the user priority gate when capacity is available."
@@ -1040,6 +1050,79 @@ impl ThreadQueue {
         .await;
         self.spawn_execution(entry);
         Ok(())
+    }
+
+    /// Keep these entries from starting until the returned value is dropped. Then
+    /// each one whose `thread_queue` row is gone is discarded, and the rest may
+    /// start. One that already started carries on.
+    pub fn withhold(self: &Arc<Self>, entry_ids: &[Uuid]) -> WithheldEntries {
+        if entry_ids.is_empty() {
+            return WithheldEntries::none();
+        }
+        let held = entry_ids.to_vec();
+        self.withheld_ids().extend(&held);
+        let queue = self.clone();
+        WithheldEntries::new(move || {
+            tokio::spawn(async move { queue.settle_withheld(held).await });
+        })
+    }
+
+    async fn settle_withheld(self: &Arc<Self>, held: Vec<Uuid>) {
+        const RETRY: Duration = Duration::from_secs(1);
+        let kept: HashSet<Uuid> = loop {
+            match sqlx::query_scalar("SELECT id FROM thread_queue WHERE id = ANY($1)")
+                .bind(&held)
+                .fetch_all(&self.pool)
+                .await
+            {
+                Ok(kept) => break kept.into_iter().collect(),
+                Err(_) if self.pool.is_closed() => return,
+                Err(error) => {
+                    log_legacy!("[ThreadQueue] Could not settle withheld entries: {error}");
+                    tokio::time::sleep(RETRY).await;
+                }
+            }
+        };
+        let discarded: Vec<QueueEntry> = {
+            let mut state = self.state.lock().await;
+            let mut discarded = Vec::new();
+            for id in held.iter().filter(|id| !kept.contains(id)) {
+                if let Some(at) = state.queued.iter().position(|entry| entry.id == *id) {
+                    state.accepted_user_inputs.remove(id);
+                    discarded.extend(state.queued.remove(at));
+                }
+            }
+            discarded
+        };
+        {
+            let mut withheld = self.withheld_ids();
+            for id in held {
+                if let Some(at) = withheld.iter().position(|other| *other == id) {
+                    withheld.swap_remove(at);
+                }
+            }
+        }
+        for mut entry in discarded {
+            if let Some(tx) = entry.completion_tx.take() {
+                let _ = tx.send(());
+            }
+            self.at_chain_depth(
+                entry.request.depth(),
+                self.emit_dropped(entry.id, "the thread it came from was deleted", None),
+            )
+            .await;
+        }
+        self.drain().await;
+    }
+
+    fn withheld_ids(&self) -> std::sync::MutexGuard<'_, Vec<Uuid>> {
+        self.withheld
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_withheld(&self, entry_id: Uuid) -> bool {
+        self.withheld_ids().contains(&entry_id)
     }
 
     pub async fn drop_entry(

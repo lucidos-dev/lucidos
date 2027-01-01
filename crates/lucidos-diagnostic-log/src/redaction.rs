@@ -140,12 +140,81 @@ pub fn redact_secret_bytes(bytes: &[u8], secrets: &[String]) -> Option<Vec<u8>> 
         .map(|s| s.as_bytes())
         .filter(|s| s.len() >= MIN_REDACTABLE_SECRET_LEN)
         .collect();
-    ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    ordered.dedup();
     let mut out: Option<Vec<u8>> = None;
     for secret in ordered {
         let current = out.as_deref().unwrap_or(bytes);
         if let Some(replaced) = replace_all_bytes(current, secret, REDACTED_MARKER.as_bytes()) {
             out = Some(replaced);
+        }
+    }
+    out
+}
+
+/// Every form in which a reply may echo a header the engine sent: the whole
+/// value, the credentials after its scheme, and a Basic pair with its password.
+/// The scheme and the user name are no secret, so neither is a form by itself.
+pub fn header_echo_forms(value: &str) -> Vec<String> {
+    let mut forms = echo_forms(value);
+    if let Some((scheme, credentials)) = auth_scheme_credentials(value) {
+        forms.extend(echo_forms(credentials));
+        if scheme.eq_ignore_ascii_case("basic") {
+            forms.extend(basic_pair_forms(credentials));
+        }
+    }
+    forms
+}
+
+/// `value` as sent, percent encoded, form encoded and JSON escaped.
+pub fn echo_forms(value: &str) -> Vec<String> {
+    let encoded = urlencoding::encode(value).into_owned();
+    let lower_hex = lowercase_percent_escapes(&encoded);
+    let mut forms = vec![value.to_string()];
+    if value.contains('/') {
+        forms.push(value.replace('/', "\\/"));
+    }
+    if value.contains(' ') {
+        forms.push(encoded.replace("%20", "+"));
+        forms.push(lower_hex.replace("%20", "+"));
+    }
+    forms.push(encoded);
+    forms.push(lower_hex);
+    forms
+}
+
+fn basic_pair_forms(credentials: &str) -> Vec<String> {
+    use base64::Engine;
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(credentials) else {
+        return Vec::new();
+    };
+    let Ok(pair) = String::from_utf8(decoded) else {
+        return Vec::new();
+    };
+    let mut forms = echo_forms(&pair);
+    if let Some((_, password)) = pair.split_once(':') {
+        forms.extend(echo_forms(password));
+    }
+    forms
+}
+
+fn auth_scheme_credentials(value: &str) -> Option<(&str, &str)> {
+    let (scheme, credentials) = value.split_once(' ')?;
+    let credentials = credentials.trim_start_matches(' ');
+    let is_token_char = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+    let scheme_ok = !scheme.is_empty() && scheme.chars().all(is_token_char);
+    let credentials_ok =
+        !credentials.is_empty() && !credentials.contains(|c: char| c.is_whitespace() || c == ',');
+    (scheme_ok && credentials_ok).then_some((scheme, credentials))
+}
+
+fn lowercase_percent_escapes(encoded: &str) -> String {
+    let mut out = String::with_capacity(encoded.len());
+    let mut chars = encoded.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '%' {
+            out.extend(chars.by_ref().take(2).map(|h| h.to_ascii_lowercase()));
         }
     }
     out

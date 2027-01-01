@@ -4,9 +4,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::core::keep_before_change::{
+    keep_before_change_blocking, CommittedChange, KeptBefore, NotKept, UpcomingChange,
+};
+use crate::core::pinned_path::PinnedPath;
 use crate::core::repository_lock::WorkspaceRepoLock;
 use crate::core::system_widgets::{built_in_widget_prefix, has_built_in_prefix};
-use crate::engine::event_bus::{BusEvent, EventEmitter, SystemEvent};
+use crate::engine::event_bus::{BusEvent, EventBusEmitter, EventEmitter, SystemEvent};
 use crate::engine::thread_events::MessageOrigin;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,7 +92,15 @@ pub fn parse_widget_sizes(names: &[String]) -> Result<Vec<WidgetSize>, String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaKind {
+    Video,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppParam {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaKind>,
     #[serde(default)]
     pub description: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -258,6 +270,40 @@ impl App {
     }
 }
 
+/// The app whose manifest `data_path`, relative to `data/`, is.
+pub fn manifest_app_id(data_path: &str) -> Option<&str> {
+    let (id, file) = data_path.strip_prefix("apps/")?.split_once('/')?;
+    (!id.is_empty() && file == "manifest.json").then_some(id)
+}
+
+pub fn app_name_on_disk(workspace_path: &Path, app_id: &str) -> Option<String> {
+    let manifest = format!("apps/{app_id}/manifest.json");
+    let raw = crate::core::data_access::pin_data_read(workspace_path, &manifest)
+        .and_then(|path| path.read_to_string())
+        .ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    Some(manifest.get("name")?.as_str()?.to_string())
+}
+
+/// INVARIANT: An engine write that makes an app's manifest appear calls this once
+/// the file is on disk, whatever its git commit then does. The app is live from
+/// that moment, and the event ends a token grant an earlier app left behind.
+pub async fn announce_app_created(
+    event_bus: &(impl EventBusEmitter + ?Sized),
+    workspace_path: &Path,
+    app_id: &str,
+    actor: Option<MessageOrigin>,
+) {
+    let event = SystemEvent::AppCreated {
+        app_id: app_id.to_string(),
+        name: app_name_on_disk(workspace_path, app_id),
+        actor,
+    };
+    if let Err(e) = event_bus.emit(BusEvent::System(event)).await {
+        log_legacy!("[Apps] AppCreated for '{app_id}' failed: {e}");
+    }
+}
+
 /// INVARIANT: Defence-in-depth: API handlers validate app ids at the boundary
 /// (`is_valid_id` in `api/apps.rs`), but `AppManager` is also reached from LLM
 /// tool handlers (`engine/tools/apps.rs` passes the model-provided `id`
@@ -275,6 +321,7 @@ fn reject_path_traversal(p: &str) -> Result<(), std::io::Error> {
 }
 
 pub struct AppManager {
+    workspace_path: PathBuf,
     apps_path: PathBuf,
     system_widgets_path: Option<PathBuf>,
     repo: Mutex<Repository>,
@@ -306,6 +353,7 @@ impl AppManager {
         };
 
         Ok(Self {
+            workspace_path: workspace_path.to_path_buf(),
             apps_path,
             system_widgets_path: None,
             repo: Mutex::new(repo),
@@ -342,9 +390,9 @@ impl AppManager {
         Ok(())
     }
 
-    pub fn built_in_data_path(&self, data_path: &str) -> Option<PathBuf> {
+    pub fn built_in_data_path(&self, data_path: &str) -> Option<std::io::Result<PinnedPath>> {
         let (app_id, rest) = data_path.strip_prefix("apps/")?.split_once('/')?;
-        Some(self.built_in_dir(app_id)?.join(rest))
+        Some(PinnedPath::resolve(self.built_in_dir(app_id)?.join(rest)))
     }
 
     /// INVARIANT: Why a write to this data path must be refused, if it must: it is inside
@@ -367,13 +415,30 @@ impl AppManager {
     }
 
     pub fn contained_app_dir(&self, app_id: &str) -> Option<PathBuf> {
+        self.pin_app_dir(app_id)
+            .map(|dir| dir.named().to_path_buf())
+    }
+
+    pub fn pin_app_dir(&self, app_id: &str) -> Option<PinnedPath> {
         match self.built_in_dir(app_id) {
-            Some(dir) => Some(dir),
-            None => crate::core::contained_path::join_data_contained(
+            Some(dir) => PinnedPath::resolve(dir).ok(),
+            None => crate::core::contained_path::pin_data_contained(
                 self.apps_path.parent()?,
-                &format!("apps/{app_id}"),
+                format!("apps/{app_id}"),
             ),
         }
+    }
+
+    fn app_write_path(&self, app_id: &str, name: &str) -> Result<PinnedPath, String> {
+        let refused =
+            |why: &dyn std::fmt::Display| format!("Cannot write 'apps/{app_id}/{name}': {why}");
+        let path = self
+            .pin_app_dir(app_id)
+            .and_then(|dir| crate::core::contained_path::pin_under(&dir, name))
+            .ok_or_else(|| refused(&"it leaves the app through a symlink."))?;
+        crate::core::data_access::check_data_write(&self.workspace_path, &path)
+            .map_err(|e| refused(&e))?;
+        Ok(path)
     }
 
     /// INVARIANT: Runs one write with the workspace repo lock held across its existence
@@ -383,6 +448,31 @@ impl AppManager {
     async fn under_repo_lock<T>(&self, write: impl FnOnce(&WorkspaceRepoLock) -> T) -> T {
         let held = crate::core::repository_lock::lock_workspace_repo().await;
         write(&held)
+    }
+
+    fn keep_before<'held>(
+        &self,
+        held: &'held WorkspaceRepoLock,
+        targets: &[PinnedPath],
+        change: UpcomingChange,
+    ) -> Result<KeptBefore<'held>, Box<dyn std::error::Error + Send + Sync>> {
+        keep_before_change_blocking(&self.workspace_path, held, targets, change)
+    }
+
+    fn write_manifest(
+        &self,
+        held: &WorkspaceRepoLock,
+        app_id: &str,
+        manifest_path: &PinnedPath,
+        manifest: &AppManifest,
+        message: &str,
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
+        let text = serde_json::to_string_pretty(manifest)?;
+        let targets = std::slice::from_ref(manifest_path);
+        let kept = self.keep_before(held, targets, UpcomingChange::Replace)?;
+        manifest_path.write(text)?;
+        let commit = self.commit(held, &format!("{app_id}/manifest.json"), message)?;
+        Ok(kept.finish(commit))
     }
 
     /// INVARIANT: Stage a single app file and commit.
@@ -435,15 +525,20 @@ impl AppManager {
             .unwrap_or("unknown")
             .to_string();
 
-        let manifest_path = app_dir.join("manifest.json");
-        if !manifest_path.exists() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("No manifest.json in app: {}", id),
-            ));
-        }
-
-        let content = std::fs::read_to_string(&manifest_path)?;
+        let manifest_path = if built_in {
+            PinnedPath::resolve(app_dir.join("manifest.json"))?
+        } else {
+            crate::core::data_access::pin_data_read(
+                &self.workspace_path,
+                &format!("apps/{id}/manifest.json"),
+            )?
+        };
+        let content = manifest_path.read_to_string().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                std::io::Error::new(e.kind(), format!("No manifest.json in app: {id}"))
+            }
+            _ => e,
+        })?;
         let manifest: AppManifest = serde_json::from_str(&content).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -640,7 +735,7 @@ impl AppManager {
         description: &str,
         files: impl Into<AppFiles<'a>>,
         kind: NewAppKind,
-    ) -> Result<(PathBuf, String), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(PathBuf, CommittedChange), Box<dyn std::error::Error + Send + Sync>> {
         let files = files.into();
         reject_path_traversal(app_id)?;
         if has_built_in_prefix(app_id) {
@@ -649,24 +744,16 @@ impl AppManager {
         if let Some(svg) = files.icon_svg {
             check_icon_svg(svg)?;
         }
-        let created = self
+        let (app_dir, commit) = self
             .under_repo_lock(|held| {
                 self.create_app_files(held, app_id, name, description, files, kind)
             })
             .await?;
-        event_bus
-            .emit_or_log(
-                BusEvent::System(SystemEvent::AppCreated {
-                    app_id: app_id.to_string(),
-                    name: Some(name.to_string()),
-                    actor: None,
-                }),
-                "[Apps] AppCreated",
-            )
-            .await;
-        Ok(created)
+        announce_app_created(event_bus, &self.workspace_path, app_id, None).await;
+        Ok((app_dir, commit?))
     }
 
+    /// The outer error means no app was written, the inner one that its commit failed.
     fn create_app_files(
         &self,
         held: &WorkspaceRepoLock,
@@ -675,7 +762,10 @@ impl AppManager {
         description: &str,
         files: AppFiles<'_>,
         kind: NewAppKind,
-    ) -> Result<(PathBuf, String), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<
+        (PathBuf, Result<CommittedChange, git2::Error>),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         if self.app_exists(app_id) {
             return Err(format!(
                 "App '{}' already exists. Creating it again would rewrite index.html and \
@@ -685,9 +775,16 @@ impl AppManager {
             )
             .into());
         }
+        let index_path = self.app_write_path(app_id, "index.html")?;
+        let manifest_path = self.app_write_path(app_id, "manifest.json")?;
+        let icon = files
+            .icon_svg
+            .map(|svg| {
+                self.app_write_path(app_id, APP_ICON_DEFAULT_PATH)
+                    .map(|path| (path, svg))
+            })
+            .transpose()?;
         let app_dir = self.apps_path.join(app_id);
-        std::fs::create_dir_all(&app_dir)?;
-
         let (kind, origin_thread_id, sizes) = match kind {
             NewAppKind::App => (AppKind::App, None, None),
             NewAppKind::Widget {
@@ -717,20 +814,17 @@ impl AppManager {
         // reads and what the guard above refuses on. A create that dies partway
         // leaves a directory that is not an app yet. The next attempt then
         // finishes it, instead of hitting "already exists".
-        std::fs::write(app_dir.join("index.html"), files.html)?;
+        let manifest_text = serde_json::to_string_pretty(&manifest)?;
+        let mut targets = vec![index_path.clone(), manifest_path.clone()];
+        targets.extend(icon.iter().map(|(path, _)| path.clone()));
+        let kept = self.keep_before(held, &targets, UpcomingChange::Replace)?;
+        index_path.write(files.html)?;
         let mut written = vec![format!("{}/index.html", app_id)];
-        if let Some(svg) = files.icon_svg {
-            let icon_path = app_dir.join(APP_ICON_DEFAULT_PATH);
-            if let Some(parent) = icon_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(icon_path, svg)?;
+        if let Some((icon_path, svg)) = icon {
+            icon_path.write(svg)?;
             written.push(format!("{}/{}", app_id, APP_ICON_DEFAULT_PATH));
         }
-        std::fs::write(
-            app_dir.join("manifest.json"),
-            serde_json::to_string_pretty(&manifest)?,
-        )?;
+        manifest_path.write(manifest_text)?;
         written.push(format!("{}/manifest.json", app_id));
 
         let commit = self.commit_batch(
@@ -744,8 +838,8 @@ impl AppManager {
                 },
                 name
             ),
-        )?;
-        Ok((app_dir, commit))
+        );
+        Ok((app_dir, commit.map(|commit| kept.finish(commit))))
     }
 
     pub async fn delete_app(
@@ -753,10 +847,10 @@ impl AppManager {
         event_bus: &dyn EventEmitter,
         app_id: &str,
         actor: Option<MessageOrigin>,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
         reject_path_traversal(app_id)?;
         self.refuse_built_in(app_id)?;
-        let (kind, commit) = self
+        let (kind, deleted) = self
             .under_repo_lock(|held| self.remove_app_dir(held, app_id))
             .await?;
         event_bus
@@ -769,23 +863,35 @@ impl AppManager {
                 "[Apps] AppDeleted",
             )
             .await;
-        Ok(commit)
+        Ok(deleted)
     }
 
     fn remove_app_dir(
         &self,
         held: &WorkspaceRepoLock,
         app_id: &str,
-    ) -> Result<(Option<AppKind>, String), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(Option<AppKind>, CommittedChange), Box<dyn std::error::Error + Send + Sync>> {
         let app_dir = self.apps_path.join(app_id);
-        if !app_dir.exists() {
+        let is_app_entry = std::fs::symlink_metadata(&app_dir)
+            .is_ok_and(|meta| meta.is_dir() || meta.file_type().is_symlink());
+        if !is_app_entry || !app_dir.exists() {
             return Err(format!("App not found: {}", app_id).into());
         }
         let kind = self.load_app(&app_dir, false).ok().map(|app| app.kind);
-        std::fs::remove_dir_all(&app_dir)?;
+        let folder = self.pin_app_removal(app_id)?;
+        let targets = std::slice::from_ref(&folder);
+        let kept = self.keep_before(held, targets, UpcomingChange::Delete)?;
+        folder.remove_all()?;
         let paths = [format!("data/apps/{}", app_id)];
         let commit = self.commit_removals(held, &paths, &format!("Delete app: {}", app_id))?;
-        Ok((kind, commit))
+        Ok((kind, kept.finish(commit)))
+    }
+
+    fn pin_app_removal(&self, app_path: &str) -> std::io::Result<PinnedPath> {
+        crate::core::data_access::pin_data_removal(
+            &self.workspace_path,
+            &format!("apps/{app_path}"),
+        )
     }
 
     fn commit_removals(
@@ -799,7 +905,11 @@ impl AppManager {
             let mut index = repo.index()?;
             let base = super::reset_index_to_head(&repo, &mut index)?;
             for dir in repo_dirs {
-                let _ = index.remove_dir(Path::new(dir), 0);
+                let dir = Path::new(dir);
+                if index.get_path(dir, 0).is_some() {
+                    index.remove_path(dir)?;
+                }
+                index.remove_dir(dir, 0)?;
             }
             index.write()?;
             super::commit_index_unless_unchanged(&repo, message, base)
@@ -813,29 +923,25 @@ impl AppManager {
         name: &str,
         description: &str,
         actor: Option<MessageOrigin>,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
         reject_path_traversal(app_id)?;
         self.refuse_built_in(app_id)?;
-        let commit = self
+        let saved = self
             .under_repo_lock(
-                |held| -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-                    let manifest_path = self.manifest_path(app_id);
-                    if !manifest_path.exists() {
+                |held| -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
+                    let manifest_path = self.app_write_path(app_id, "manifest.json")?;
+                    if !manifest_path.real().exists() {
                         return Err(format!("App not found: {}", app_id).into());
                     }
                     let existing: AppManifest =
-                        serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)?;
+                        serde_json::from_str(&manifest_path.read_to_string()?)?;
                     let manifest = AppManifest {
                         name: name.to_string(),
                         description: description.to_string(),
                         ..existing
                     };
-                    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
-                    Ok(self.commit(
-                        held,
-                        &format!("{}/manifest.json", app_id),
-                        &format!("Update app metadata: {}", name),
-                    )?)
+                    let message = format!("Update app metadata: {}", name);
+                    self.write_manifest(held, app_id, &manifest_path, &manifest, &message)
                 },
             )
             .await?;
@@ -849,7 +955,7 @@ impl AppManager {
                 "[Apps] AppUpdated",
             )
             .await;
-        Ok(commit)
+        Ok(saved)
     }
 
     pub async fn set_widget_reusable(
@@ -858,9 +964,9 @@ impl AppManager {
         app_id: &str,
         reusable: bool,
         actor: Option<MessageOrigin>,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
         self.refuse_built_in(app_id)?;
-        let (name, commit) = self
+        let (name, saved) = self
             .under_repo_lock(|held| self.write_widget_reusable(held, app_id, reusable))
             .await?;
         event_bus
@@ -873,7 +979,7 @@ impl AppManager {
                 "[Apps] AppUpdated",
             )
             .await;
-        Ok(commit)
+        Ok(saved)
     }
 
     fn write_widget_reusable(
@@ -881,14 +987,13 @@ impl AppManager {
         held: &WorkspaceRepoLock,
         app_id: &str,
         reusable: bool,
-    ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(String, CommittedChange), Box<dyn std::error::Error + Send + Sync>> {
         let app = self.get_app(app_id)?;
         if !app.is_widget() {
             return Err(format!("'{}' is an app, not a widget", app_id).into());
         }
-        let manifest_path = self.manifest_path(app_id);
-        let existing: AppManifest =
-            serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)?;
+        let manifest_path = self.app_write_path(app_id, "manifest.json")?;
+        let existing: AppManifest = serde_json::from_str(&manifest_path.read_to_string()?)?;
         if existing.reusable == reusable {
             return Err(format!(
                 "Widget '{}' is already {}",
@@ -901,17 +1006,13 @@ impl AppManager {
             reusable,
             ..existing
         };
-        std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
-        let commit = self.commit(
-            held,
-            &format!("{}/manifest.json", app_id),
-            &format!(
-                "{} widget: {}",
-                if reusable { "Reuse" } else { "Stop reusing" },
-                app.name
-            ),
-        )?;
-        Ok((app.name, commit))
+        let message = format!(
+            "{} widget: {}",
+            if reusable { "Reuse" } else { "Stop reusing" },
+            app.name
+        );
+        let saved = self.write_manifest(held, app_id, &manifest_path, &manifest, &message)?;
+        Ok((app.name, saved))
     }
 
     /// INVARIANT: Remove the widgets Delete (a thread) takes with it, in one commit, and
@@ -924,8 +1025,8 @@ impl AppManager {
         event_bus: &dyn EventEmitter,
         app_ids: &[String],
         actor: Option<MessageOrigin>,
-    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-        let (removed, failure) = self
+    ) -> Result<(Vec<String>, NotKept), Box<dyn std::error::Error + Send + Sync>> {
+        let (removed, not_kept, failure) = self
             .under_repo_lock(|held| self.remove_widget_dirs(held, app_ids))
             .await?;
         for app_id in &removed {
@@ -948,7 +1049,7 @@ impl AppManager {
                 e
             )
             .into()),
-            None => Ok(removed),
+            None => Ok((removed, not_kept)),
         }
     }
 
@@ -956,8 +1057,7 @@ impl AppManager {
         &self,
         held: &WorkspaceRepoLock,
         app_ids: &[String],
-    ) -> Result<(Vec<String>, Option<std::io::Error>), Box<dyn std::error::Error + Send + Sync>>
-    {
+    ) -> Result<RemovedWidgets, Box<dyn std::error::Error + Send + Sync>> {
         let mut targets: Vec<&String> = Vec::new();
         for app_id in app_ids {
             self.refuse_built_in(app_id)?;
@@ -971,14 +1071,23 @@ impl AppManager {
         }
         let mut removed: Vec<String> = Vec::new();
         let mut failure: Option<std::io::Error> = None;
-        for app_id in targets {
-            match std::fs::remove_dir_all(self.apps_path.join(app_id)) {
-                Ok(()) => removed.push(app_id.clone()),
+        let mut folders: Vec<PinnedPath> = Vec::new();
+        for app_id in &targets {
+            match self.pin_app_removal(app_id) {
+                Ok(folder) => folders.push(folder),
                 Err(e) => {
                     failure = Some(e);
                     break;
                 }
             }
+        }
+        let kept = self.keep_before(held, &folders, UpcomingChange::Delete)?;
+        for (app_id, folder) in targets.into_iter().zip(&folders) {
+            if let Err(e) = folder.remove_all() {
+                failure = Some(e);
+                break;
+            }
+            removed.push(app_id.clone());
         }
         if !removed.is_empty() {
             let dirs: Vec<String> = removed.iter().map(|id| format!("data/apps/{id}")).collect();
@@ -986,7 +1095,7 @@ impl AppManager {
             let commit = self.commit_removals(held, &dirs, &message)?;
             log_legacy!("[Apps] Removed widgets {:?} in {}", removed, commit);
         }
-        Ok((removed, failure))
+        Ok((removed, kept.into_not_kept(), failure))
     }
 
     pub async fn read_app_source_async(
@@ -1002,14 +1111,12 @@ impl AppManager {
         app_id: &str,
     ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error + Send + Sync>> {
         reject_path_traversal(app_id)?;
-        let app_dir = self
-            .contained_app_dir(app_id)
-            .ok_or_else(|| format!("App '{app_id}' resolves outside apps/ through a symlink"))?;
-        if !app_dir.exists() {
+        let escapes = || format!("App '{app_id}' resolves outside apps/ through a symlink");
+        let app_dir = self.pin_app_dir(app_id).ok_or_else(escapes)?;
+        if !app_dir.real().exists() {
             return Err(format!("App not found: {}", app_id).into());
         }
 
-        // INVARIANT: The listing skips symlinks, so each name read below is a plain file.
         let file_names = self.list_app_files(app_id);
         let mut result = Vec::new();
         for name in file_names {
@@ -1026,8 +1133,12 @@ impl AppManager {
             ) {
                 continue;
             }
-            let file_path = app_dir.join(&name);
-            let content = std::fs::read_to_string(&file_path)?;
+            let file =
+                crate::core::contained_path::pin_under(&app_dir, &name).ok_or_else(escapes)?;
+            if !self.is_built_in(app_id) {
+                crate::core::data_access::check_data_read(&self.workspace_path, &file)?;
+            }
+            let content = file.read_to_string()?;
             result.push((name, content));
         }
         result.sort_by(|a, b| {
@@ -1048,32 +1159,43 @@ impl AppManager {
         app_id: &str,
         files: &[(String, String)],
         actor: Option<MessageOrigin>,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
         reject_path_traversal(app_id)?;
         self.refuse_built_in(app_id)?;
-        let commit = self
+        let mut created = false;
+        let saved = self
             .under_repo_lock(
-                |held| -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+                |held| -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
                     let app_dir = self.apps_path.join(app_id);
                     if !app_dir.exists() {
                         return Err(format!("App not found: {}", app_id).into());
                     }
-                    let mut git_paths = Vec::new();
+                    let mut writes = Vec::new();
                     for (name, content) in files {
                         if crate::core::is_path_traversal(name) {
                             return Err(format!("Invalid filename: {}", name).into());
                         }
-                        let file_path = app_dir.join(name);
-                        if let Some(parent) = file_path.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        std::fs::write(&file_path, content)?;
+                        writes.push((name, self.app_write_path(app_id, name)?, content));
+                    }
+                    let targets: Vec<PinnedPath> =
+                        writes.iter().map(|(_, path, _)| path.clone()).collect();
+                    let kept = self.keep_before(held, &targets, UpcomingChange::Replace)?;
+                    let mut git_paths = Vec::new();
+                    let had_manifest = self.app_exists(app_id);
+                    for (name, file_path, content) in writes {
+                        file_path.write(content)?;
+                        created |= !had_manifest && self.app_exists(app_id);
                         git_paths.push(format!("{}/{}", app_id, name));
                     }
-                    Ok(self.commit_batch(held, &git_paths, &format!("Edit app: {}", app_id))?)
+                    let message = format!("Edit app: {}", app_id);
+                    Ok(kept.finish(self.commit_batch(held, &git_paths, &message)?))
                 },
             )
-            .await?;
+            .await;
+        if created {
+            announce_app_created(event_bus, &self.workspace_path, app_id, actor.clone()).await;
+        }
+        let saved = saved?;
         event_bus
             .emit_or_log(
                 BusEvent::System(SystemEvent::AppUpdated {
@@ -1084,7 +1206,7 @@ impl AppManager {
                 "[Apps] AppUpdated",
             )
             .await;
-        Ok(commit)
+        Ok(saved)
     }
 
     pub fn manifest_path(&self, app_id: &str) -> PathBuf {
@@ -1137,23 +1259,25 @@ impl AppManager {
     /// killed the app, by checking whether it took `manifest.json` with it.
     pub fn delete_file_and_commit(
         &self,
-        _held: &WorkspaceRepoLock,
+        held: &WorkspaceRepoLock,
         app_path: &str,
         message: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
         reject_path_traversal(app_path)?;
         if let Some(reason) = self.app_path_write_refusal(&format!("apps/{app_path}")) {
             return Err(reason.into());
         }
-        let full_path = self.apps_path.join(app_path);
-        std::fs::remove_file(&full_path)?;
+        let file = self.pin_app_removal(app_path)?;
+        let targets = std::slice::from_ref(&file);
+        let kept = self.keep_before(held, targets, UpcomingChange::Delete)?;
+        file.remove_file()?;
 
         // INVARIANT: The file removal above stays outside the retry closure, so a retried
         // attempt only re-stages an already-absent path onto the winner's head.
         // Staging is tolerant and the commit goes through
         // `commit_index_unless_unchanged`, because the writer that won the race
         // may have committed this deletion already.
-        Ok(super::retry_while_repo_contended(|| {
+        let commit = super::retry_while_repo_contended(|| {
             let repo = self.repo.lock().unwrap();
             let mut index = repo.index()?;
             let base = super::reset_index_to_head(&repo, &mut index)?;
@@ -1161,9 +1285,13 @@ impl AppManager {
             let _ = index.remove_path(Path::new(&repo_path));
             index.write()?;
             super::commit_index_unless_unchanged(&repo, message, base)
-        })?)
+        })?;
+        Ok(kept.finish(commit))
     }
 }
+
+/// The ids that went, what was not kept, and what stopped the rest.
+type RemovedWidgets = (Vec<String>, NotKept, Option<std::io::Error>);
 
 impl crate::core::store::AppLookup for AppManager {
     fn app_exists(&self, id: &str) -> bool {
@@ -1182,6 +1310,10 @@ pub fn is_valid_app_id(id: &str) -> bool {
         && !id.contains('\\')
         && !id.starts_with('.')
 }
+
+#[cfg(test)]
+#[path = "apps_keep_tests.rs"]
+mod keep_tests;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
@@ -1235,6 +1367,7 @@ pub mod tests {
             params: BTreeMap::from([(
                 "clip".to_string(),
                 AppParam {
+                    media: Some(MediaKind::Video),
                     description: "The clip to play".to_string(),
                     required: true,
                 },
@@ -1262,13 +1395,15 @@ pub mod tests {
             tmp.path(),
             "player",
             r#"{"name": "Player", "kind": "widget",
-                "params": {"clip": {"description": "What to play", "required": true},
+                "params": {"clip": {"description": "What to play", "required": true, "media": "video"},
                            "loop": {"description": "Play again at the end"}}}"#,
         );
         write_manifest(tmp.path(), "plain", r#"{"name": "Plain"}"#);
 
         let player = manager.get_app("player").unwrap();
         assert!(player.params["clip"].required);
+        assert_eq!(player.params["clip"].media, Some(MediaKind::Video));
+        assert!(serde_json::from_str::<AppParam>(r#"{"media":"other"}"#).is_err());
         assert!(!player.params["loop"].required);
         assert_eq!(player.params["loop"].description, "Play again at the end");
 
@@ -1328,16 +1463,16 @@ pub mod tests {
 
     #[test]
     fn a_size_error_names_every_size() {
-        assert_eq!(WidgetSize::choices(), "small, medium, tall, large or xl");
+        assert_eq!(WidgetSize::choices(), "small, medium, large, tall or xl");
     }
 
     #[test]
-    fn tall_fits_after_medium_and_before_large() {
+    fn tall_fits_after_large_and_before_xl() {
         use WidgetSize::*;
-        assert_eq!(Tall.fit(&[Large, Medium, Small]), Medium);
+        assert_eq!(Tall.fit(&[Large, Medium, Small]), Large);
         assert_eq!(Tall.fit(&[Xl, Large]), Large);
         assert_eq!(Tall.fit(&[Xl, Tall, Small]), Tall);
-        assert_eq!(Large.fit(&[Medium, Tall, Xl]), Tall);
+        assert_eq!(Large.fit(&[Medium, Tall, Xl]), Medium);
     }
 
     #[test]
@@ -1638,6 +1773,38 @@ pub mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn no_manifest_or_source_is_read_from_outside_the_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("manifest.json"),
+            r#"{"name": "Secret"}"#,
+        )
+        .unwrap();
+        let manager = AppManager::new(tmp.path()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("data/apps/linked")).unwrap();
+        assert!(manager.get_app("linked").is_err());
+        assert!(manager.list_all().unwrap().is_empty());
+
+        for (id, file) in [("one", "manifest.json"), ("two", "index.html")] {
+            write_manifest(tmp.path(), id, r#"{"name": "Mine"}"#);
+            std::fs::write(
+                tmp.path().join("data/apps").join(id).join("index.html"),
+                "<p>",
+            )
+            .unwrap();
+            let app = SwappedApp::arm(tmp.path(), id, &format!("{id}/{file}"), 0);
+            let refused = match file {
+                "manifest.json" => manager.get_app(id).is_err(),
+                _ => manager.read_app_source(id).is_err(),
+            };
+            assert!(refused, "{file} was read through the link");
+            app.assert_untouched(file);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_linked_apps_folder_holds_no_contained_app() {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -1647,6 +1814,324 @@ pub mod tests {
         let manager = AppManager::new(tmp.path()).unwrap();
 
         assert_eq!(manager.contained_app_dir("todo"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_app_never_writes_through_a_planted_link() {
+        use std::os::unix::fs::symlink;
+        for (link, target) in [
+            ("index.html", "victim.txt"),
+            ("assets/icon.svg", "victim.txt"),
+            ("assets", ""),
+            ("manifest.json", "missing.json"),
+        ] {
+            let bus = crate::test_support::MockEventEmitter::new();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("victim.txt"), "keep me").unwrap();
+            std::fs::write(outside.path().join("icon.svg"), "keep me").unwrap();
+            let manager = AppManager::new(tmp.path()).unwrap();
+            let app_dir = tmp.path().join("data/apps/planted");
+            let link_path = app_dir.join(link);
+            std::fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+            symlink(outside.path().join(target), &link_path).unwrap();
+
+            let files = AppFiles {
+                html: "<h1>planted",
+                icon_svg: Some("<svg viewBox=\"0 0 1 1\"/>"),
+            };
+            let result = manager
+                .create_app(&bus, "planted", "Planted", "", files, NewAppKind::App)
+                .await;
+
+            for file in ["victim.txt", "icon.svg"] {
+                assert_eq!(
+                    std::fs::read_to_string(outside.path().join(file)).unwrap(),
+                    "keep me",
+                    "{link}: wrote through the link"
+                );
+            }
+            assert!(
+                !outside.path().join("missing.json").exists(),
+                "{link}: created the link's target"
+            );
+            assert!(result.is_err(), "{link}: the create must be refused");
+            assert!(app_created_ids(&bus).is_empty(), "{link}: announced an app");
+            if link != "index.html" {
+                assert!(
+                    !app_dir.join("index.html").exists(),
+                    "{link}: a refused create wrote part of the app"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_app_refuses_a_linked_app_folder() {
+        let bus = crate::test_support::MockEventEmitter::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let manager = AppManager::new(tmp.path()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("data/apps/planted")).unwrap();
+
+        let result = manager
+            .create_app(
+                &bus,
+                "planted",
+                "Planted",
+                "",
+                "<h1>planted",
+                NewAppKind::App,
+            )
+            .await;
+
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "the app landed outside data/apps"
+        );
+        assert!(result.is_err(), "the create must be refused");
+        assert!(app_created_ids(&bus).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_app_source_edit_never_writes_through_a_planted_link() {
+        use std::os::unix::fs::symlink;
+        for linked in ["linked.txt", "notes/victim.txt"] {
+            let bus = crate::test_support::MockEventEmitter::new();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let victim = outside.path().join("victim.txt");
+            std::fs::write(&victim, "keep me").unwrap();
+            let manager = AppManager::new(tmp.path()).unwrap();
+            write_manifest(tmp.path(), "todo", r#"{"name": "Todo"}"#);
+            let app_dir = tmp.path().join("data/apps/todo");
+            std::fs::write(app_dir.join("index.html"), "before").unwrap();
+            symlink(&victim, app_dir.join("linked.txt")).unwrap();
+            symlink(outside.path(), app_dir.join("notes")).unwrap();
+
+            let files = vec![
+                ("index.html".to_string(), "after".to_string()),
+                (linked.to_string(), "planted".to_string()),
+            ];
+            let result = manager.write_app_source(&bus, "todo", &files, None).await;
+
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "keep me",
+                "{linked}: wrote through the link"
+            );
+            assert!(result.is_err(), "{linked}: the edit must be refused");
+            assert_eq!(
+                std::fs::read_to_string(app_dir.join("index.html")).unwrap(),
+                "before",
+                "{linked}: a refused edit wrote part of its files"
+            );
+            assert!(bus.emitted().is_empty(), "{linked}: announced an edit");
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn clock_with_a_linked_manifest(ws: &Path, target: &Path) -> String {
+        let manifest = format!(
+            r#"{{"name": "Clock", "kind": "widget", "origin_thread_id": "{}"}}"#,
+            uuid::Uuid::nil()
+        );
+        std::fs::write(target, &manifest).unwrap();
+        let app_dir = ws.join("data/apps/clock");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::os::unix::fs::symlink(target, app_dir.join("manifest.json")).unwrap();
+        manifest
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_metadata_update_never_writes_through_a_linked_manifest() {
+        let bus = crate::test_support::MockEventEmitter::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("manifest.json");
+        let manager = AppManager::new(tmp.path()).unwrap();
+        let before = clock_with_a_linked_manifest(tmp.path(), &target);
+
+        let result = manager
+            .update_app_metadata(&bus, "clock", "Renamed", "", None)
+            .await;
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+        assert!(result.is_err(), "the rename must be refused");
+        assert!(bus.emitted().is_empty(), "announced a refused rename");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reuse_switch_never_writes_through_a_linked_manifest() {
+        let bus = crate::test_support::MockEventEmitter::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("manifest.json");
+        let manager = AppManager::new(tmp.path()).unwrap();
+        let before = clock_with_a_linked_manifest(tmp.path(), &target);
+
+        let result = manager.set_widget_reusable(&bus, "clock", true, None).await;
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+        assert!(result.is_err(), "the switch must be refused");
+        assert!(bus.emitted().is_empty(), "announced a refused switch");
+    }
+
+    /// The app folder `id`, swapped for a link to a copy of it once checked.
+    #[cfg(test)]
+    struct SwappedApp {
+        folder: PathBuf,
+        outside: tempfile::TempDir,
+    }
+
+    #[cfg(test)]
+    impl SwappedApp {
+        fn arm(ws: &Path, id: &str, used: &str, nth: usize) -> Self {
+            let folder = ws.join("data/apps").join(id);
+            let outside = tempfile::tempdir().unwrap();
+            for name in ["index.html", "manifest.json"] {
+                if let Ok(bytes) = std::fs::read(folder.join(name)) {
+                    std::fs::write(outside.path().join(name), bytes).unwrap();
+                }
+            }
+            let (link, target) = (folder.clone(), outside.path().to_path_buf());
+            let used = ws.join("data/apps").join(used);
+            crate::core::pinned_path::swap_hook::before_use(&used, nth, move || {
+                std::fs::rename(&link, link.with_extension("aside")).unwrap();
+                std::os::unix::fs::symlink(target, link).unwrap();
+            });
+            Self { folder, outside }
+        }
+
+        fn assert_untouched(&self, what: &str) {
+            let aside = self.folder.with_extension("aside");
+            assert!(aside.is_dir(), "{what}: the swap never ran");
+            for name in ["index.html", "manifest.json"] {
+                assert_eq!(
+                    std::fs::read(self.outside.path().join(name)).ok(),
+                    std::fs::read(aside.join(name)).ok(),
+                    "{what} changed {name} through the link"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_app_write_or_file_delete_follows_a_swapped_app_folder() {
+        for what in ["create", "edit", "rename", "reuse", "delete file"] {
+            let bus = crate::test_support::MockEventEmitter::new();
+            let tmp = tempfile::tempdir().unwrap();
+            let manager = AppManager::new(tmp.path()).unwrap();
+            app_and_widget(&manager, &bus).await;
+            std::fs::create_dir_all(tmp.path().join("data/apps/fresh")).unwrap();
+            let announced = bus.emitted().len();
+            let arm = |id: &str, file: &str| {
+                let after_the_listing = usize::from(what == "reuse");
+                SwappedApp::arm(tmp.path(), id, &format!("{id}/{file}"), after_the_listing)
+            };
+
+            let (app, refused) = match what {
+                "create" => {
+                    let app = arm("fresh", "index.html");
+                    let made = manager
+                        .create_app(&bus, "fresh", "Fresh", "", "<h1>new", NewAppKind::App)
+                        .await;
+                    (app, made.is_err())
+                }
+                "edit" => {
+                    let app = arm("fare-grid", "index.html");
+                    let files = [("index.html".to_string(), "planted".to_string())];
+                    let saved = manager
+                        .write_app_source(&bus, "fare-grid", &files, None)
+                        .await;
+                    (app, saved.is_err())
+                }
+                "rename" => {
+                    let app = arm("fare-grid", "manifest.json");
+                    let renamed = manager
+                        .update_app_metadata(&bus, "fare-grid", "New", "", None)
+                        .await;
+                    (app, renamed.is_err())
+                }
+                "reuse" => {
+                    let app = arm("fare-grid", "manifest.json");
+                    let switched = manager
+                        .set_widget_reusable(&bus, "fare-grid", true, None)
+                        .await;
+                    (app, switched.is_err())
+                }
+                _ => {
+                    let app = arm("habit-tracker", "index.html");
+                    let held = crate::core::repository_lock::lock_workspace_repo().await;
+                    let gone =
+                        manager.delete_file_and_commit(&held, "habit-tracker/index.html", "delete");
+                    (app, gone.is_err())
+                }
+            };
+
+            assert!(refused, "{what} must be refused");
+            app.assert_untouched(what);
+            assert_eq!(bus.emitted().len(), announced, "{what} was announced");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleting_an_app_or_widget_never_follows_a_swapped_folder() {
+        for widget in [false, true] {
+            let bus = crate::test_support::MockEventEmitter::new();
+            let tmp = tempfile::tempdir().unwrap();
+            let manager = AppManager::new(tmp.path()).unwrap();
+            app_and_widget(&manager, &bus).await;
+            let id = if widget { "fare-grid" } else { "habit-tracker" };
+
+            let app = SwappedApp::arm(tmp.path(), id, id, 0);
+            let deleted = if widget {
+                let ids = [id.to_string()];
+                manager.delete_widgets(&bus, &ids, None).await.map(drop)
+            } else {
+                manager.delete_app(&bus, id, None).await.map(drop)
+            };
+
+            deleted.expect("the link itself is what goes");
+            app.assert_untouched(id);
+            assert!(!app.folder.is_symlink(), "{id}: the link must be gone");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleting_an_app_never_follows_a_swapped_apps_folder() {
+        let bus = crate::test_support::MockEventEmitter::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = AppManager::new(tmp.path()).unwrap();
+        app_and_widget(&manager, &bus).await;
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("habit-tracker");
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::write(kept.join("keep.txt"), "keep me").unwrap();
+        let (apps, target) = (tmp.path().join("data/apps"), outside.path().to_path_buf());
+        let link = apps.clone();
+        crate::core::pinned_path::swap_hook::before_next_use(
+            &apps.join("habit-tracker"),
+            move || {
+                std::fs::rename(&link, link.with_extension("aside")).unwrap();
+                std::os::unix::fs::symlink(target, link).unwrap();
+            },
+        );
+
+        let deleted = manager.delete_app(&bus, "habit-tracker", None).await;
+
+        assert!(apps.is_symlink(), "the swap never ran");
+        assert!(deleted.is_err(), "the delete must be refused");
+        assert!(kept.join("keep.txt").exists(), "deleted through the link");
     }
 
     #[tokio::test]
@@ -1804,6 +2289,53 @@ pub mod tests {
             }
         }
         ids
+    }
+
+    #[cfg(test)]
+    fn block_commits(workspace: &Path) {
+        std::fs::write(workspace.join(".git/index.lock"), "").unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_app_whose_commit_fails_is_still_announced() {
+        let bus = crate::test_support::MockEventEmitter::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = AppManager::new(tmp.path()).unwrap();
+        std::fs::create_dir_all(tmp.path().join("data/apps/bare")).unwrap();
+        block_commits(tmp.path());
+
+        manager
+            .create_app(&bus, "clock", "Clock", "Time", "<h1>", NewAppKind::App)
+            .await
+            .expect_err("the commit is blocked");
+        assert!(manager.app_exists("clock"));
+        assert_eq!(app_created_ids(&bus), ["clock"]);
+
+        let manifest = r#"{"name":"Bare","description":""}"#.to_string();
+        manager
+            .write_app_source(&bus, "bare", &[("manifest.json".into(), manifest)], None)
+            .await
+            .expect_err("the commit is blocked");
+        assert_eq!(app_created_ids(&bus), ["clock", "bare"]);
+    }
+
+    #[test]
+    fn a_manifest_linked_out_of_the_workspace_gives_no_name() {
+        let (tmp, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let app = tmp.path().join("data/apps/clock");
+        std::fs::create_dir_all(&app).unwrap();
+        let manifest = app.join("manifest.json");
+        std::fs::write(&manifest, r#"{"name":"Clock"}"#).unwrap();
+        assert_eq!(
+            app_name_on_disk(tmp.path(), "clock").as_deref(),
+            Some("Clock")
+        );
+
+        let private = outside.path().join("private.json");
+        std::fs::write(&private, r#"{"name":"Private"}"#).unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(&private, &manifest).unwrap();
+        assert_eq!(app_name_on_disk(tmp.path(), "clock"), None);
     }
 
     #[tokio::test]
@@ -2120,13 +2652,14 @@ pub mod tests {
             .delete_widgets(&bus, &["fare-grid".to_string()], None)
             .await
             .unwrap();
-        assert_eq!(removed, vec!["fare-grid".to_string()]);
+        assert_eq!(removed.0, vec!["fare-grid".to_string()]);
         assert!(!manager.app_exists("fare-grid"));
         assert!(manager.app_exists("habit-tracker"));
         assert!(manager
             .delete_widgets(&bus, &[], None)
             .await
             .unwrap()
+            .0
             .is_empty());
 
         manager
@@ -2151,7 +2684,7 @@ pub mod tests {
             .delete_widgets(&bus, &["shared".to_string()], None)
             .await
             .unwrap();
-        assert!(removed.is_empty());
+        assert!(removed.0.is_empty());
         assert!(manager.app_exists("shared"));
     }
 
@@ -2268,14 +2801,12 @@ pub mod tests {
             source,
             vec![("index.html".to_string(), "<h1>shipped".to_string())]
         );
+        let built_in = |path| manager.built_in_data_path(path).map(Result::unwrap);
         assert_eq!(
-            manager.built_in_data_path("apps/lucidos-player/index.html"),
-            Some(_shipped.path().join("lucidos-player/index.html"))
+            built_in("apps/lucidos-player/index.html").unwrap().named(),
+            _shipped.path().join("lucidos-player/index.html")
         );
-        assert_eq!(
-            manager.built_in_data_path("apps/lucidos-mine/index.html"),
-            None
-        );
+        assert_eq!(built_in("apps/lucidos-mine/index.html"), None);
     }
 
     /// INVARIANT: Polls `write` once while this test holds the workspace repo lock, and

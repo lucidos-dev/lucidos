@@ -15,9 +15,9 @@ One *chat thread* per workspace, titled "Home", that never ends: **Home's chat**
 
 **Left alone, it starts nothing.** Home works only when you write in it, call it, or something it started for you comes back: a thread it started, or an event it waits for. It starts no work by itself, and asks for nothing.
 
-**It starts a thread for work.** Home answers a question or a quick lookup itself, and gives anything more its own *sub-thread*. So the work runs in parallel, and Home stays free for your next message. A conversation that needs your answers, such as the *setup interview*, stays in Home. A sub-thread's findings reach you in its own thread, so a thread Home starts has the *wake mode* `no-wake` unless Home asks for more.
+**It starts a thread for work.** Home answers a question or a quick lookup itself, and gives anything more its own *sub-thread*. So the work runs in parallel, and Home stays free for your next message. A conversation that needs your answers, such as the *setup interview*, stays in Home. A thread Home starts has the *wake mode* `no-wake` unless Home asks for more.
 
-Its report is a *filed report*, which Home reads on its next turn, and *Review* lists the thread when it is worth reading. A failure is filed too: the sub-thread shows it in Blocked.
+Its report is a *filed report*, which Home reads on its next turn. Home names in the thread's prompt who reads the result. When that is you, *Review* lists the thread. When that is Home, a routine result stays out of Review, and Home reports to you. A failure is filed too: the sub-thread shows it in Blocked.
 
 **You open it from Home, not from the thread list.** The Home icon leads the thread pane's header, with New thread beside it, and opens it. On a phone it sits beside the Lucidos mark, and the menu that the thread drawer's mark opens carries Home as its first row. The *thread drawer* draws no row for it, but its *sub-threads* show in the drawer's sections as threads of their own.
 
@@ -71,7 +71,7 @@ A child stops being one when it is *moved to top level*.
 ### Command guard
 A safety gate over the *Lucidos Agent*'s shell/Python tools, under **Settings → Permissions → Command safety**. It is on unless the workspace turned it off. A fast static check settles the obvious cases, and a cheap LLM **judge** decides the ambiguous middle, erring toward asking. Most commands run untouched, including reads anywhere and writes inside the workspace.
 
-Three lanes. A clearly catastrophic command (`rm -rf /`, a fork bomb, formatting a disk) is refused. An irreversible real-world side-effect, or destruction outside the workspace, pauses on a *command permission card*. An in-workspace deletion or overwrite runs after a *command checkpoint*, leaving a one-click Undo.
+Three lanes. A clearly catastrophic command (`rm -rf /`, a fork bomb, formatting a disk) is refused. An irreversible real-world side-effect, or destruction outside the workspace, pauses on a *command permission card*. An in-workspace deletion or overwrite runs after a *command checkpoint*, so the agent can bring the files back.
 
 Turning off the **LLM judge** leaves the static classifier and destruction scan to decide. If they cannot classify a command, Lucidos asks. If an enabled judge fails, the permission card explains why. Set its model under **Settings → Models → Background tasks → Command judge**. The default is the first model a provider serves: `gemini-4-hydrogen`, `gpt-6-luna`, then `claude-haiku-5-5`. If no judge model is available, a guarded turn with the judge on refuses to start rather than using the chat model.
 
@@ -82,7 +82,9 @@ Turning off the **LLM judge** leaves the static classifier and destruction scan 
 A *trigger* fires unattended, so it cannot be asked. It runs irreversible commands only within its *program grants*, and an ungranted one is blocked and fails the run. See `system-knowhow/running-python/pick-the-right-tool.md` § The command guard.
 
 ### Command checkpoint
-A pair of snapshots of the workspace's tracked content, taken by the *command guard* around an in-workspace delete or overwrite (the "reversible" lane). Instead of asking, the guard snapshots, runs the command, snapshots again, and shows a card with **Undo** and **Diff**. The two snapshots show exactly what the command did. Undo restores what it deleted or overwrote **and** removes files it created, leaving alone any you edited since. If the command changed nothing visible (a git-ignored target the snapshot never captured), no card appears. Snapshots are kept 30 days, then reclaimed.
+A safety copy of the workspace, taken by the *command guard* before an in-workspace delete or overwrite (the "reversible" lane). Instead of asking, the guard takes the copy and runs the command. To get a file back, ask the agent, in the same thread or another one: "bring back the files you deleted". It asks before it replaces a file that exists again.
+
+A copy is kept for 30 days. It holds no git-ignored file. If a copy could not be saved, the command still runs and the agent is told, so it can tell you.
 
 Out-of-workspace destruction can't be checkpointed, so it takes the *command permission card* lane. Only taken while the *command guard* is on.
 

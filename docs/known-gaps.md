@@ -296,9 +296,8 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 
 ### The API e2e apply tests race the suite's other tree writers
 - **Where:** `crates/lucidos-e2e/tests/api_support/changes_test.rs` (`sequential_apply_two_changes_succeeds`), `app_coding_agent_test.rs` (`app_coding_agent_concurrent_apply`), against the `workspace_tree_lock()` contract in `api_support/mod.rs`.
-- **Gap:** Both apply tests merge a branch into the e2e workspace's repo, and a merge refuses a dirty tree. Several other tests in the same parallel run legitimately create and delete non-ignored files there (the trigger tests' script files, the CLI data-write test, the app-seeding helper), so an apply that lands inside one of those windows fails with `Cannot merge: the repository has uncommitted changes`. Observed 2026-08-10: both failed together on one run and both passed on an immediate re-run of the identical tree.
-- **Why:** `workspace_tree_lock()` exists for exactly this hazard but is currently written for one reader, the whole-tree snapshot test, which takes `write()` while the writers take `read()`. The apply tests need the same exclusion for the same reason (they too depend on the tree being still) and do not take it, so nothing serialises them against the writers.
-- **Status:** Open. The fix is to have the two apply tests take a guard the writers already respect, which means promoting them to `write()` holders of the same lock. Until then, treat a `Cannot merge: ... uncommitted changes` failure in either test as this race and re-run before chasing it; a real regression reproduces.
+- **Cause:** Parallel tests write and delete workspace fixtures under `data/`. Apply refused those changes just as it refused script output before the script finished.
+- **Status:** Resolved in the product, not by serializing tests. Apply commits workspace data under both locks and preserves unrelated writes during the merge. See [ADR 0928](adr/0928-workspace-apply-commits-data.md).
 
 ## Mobile vs desktop
 
@@ -454,9 +453,9 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Why:** The keep-alive pings a Claude Code session or a Lucidos Agent thread. Codex, Pi and Copilot do not get these pings.
 - **Status:** Open, deferred.
 
-### Pi has no sub-agents
-- **Where:** `crates/lucidos-core/src/core/pi_tools.rs` (`PiTool`), `crates/lucidos-agent-session/src/engine/agent_session/prompts.rs` (`PI_TOOLS_RULE`)
-- **Gap:** A Pi session cannot hand work to a sub-agent, so a Pi thread never shows a *sub-agent step*. It has no web search tool either.
+### Pi has no native sub-agent tool
+- **Where:** `crates/lucidos-pi-tools/src/lib.rs` (`PiTool`), `crates/lucidos-agent-pi/src/prompt.rs` (`PI_TOOLS_RULE`)
+- **Gap:** A Pi session has no native sub-agent tool, so a Pi thread never shows a *sub-agent step*. It has no web search tool either. Lucidos threads and engine-managed review sub-threads (ADR 0844) are separate engine features and work normally from Pi.
 - **Why:** The gate allows `bash`, `edit`, `write`, `read` and the question tool. It refuses any other tool name.
 - **Status:** Open, deferred. A new tool needs a `PiTool` row first.
 
@@ -495,10 +494,10 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 ## Agent safety & capability surface
 
 ### A dead MCP server keeps reading as Running until someone stops it
-- **Where:** `crates/lucidos-guard/src/mcp/mod.rs` (the `running` registry), `crates/lucidos-guard/src/mcp/client.rs` (`request`)
+- **Where:** `crates/lucidos-mcp/src/mcp/mod.rs` (the `running` registry), `crates/lucidos-mcp/src/mcp/client.rs` (`request`)
 - **Gap:** Nothing removes a server from the registry when its process dies. Settings keeps showing it as "Running, this session", with its tools priced into every request. `get_tool_definitions` keeps offering them until the user presses Stop or the engine restarts. Every call meanwhile fails with a clear error naming the server.
 - **Why:** Death is only observed at call time, and not every call failure is death: a 30s timeout is not, nor is a tool-level error. Distinguishing them means a liveness concept the client does not have today. The frame cap added one case the engine causes deliberately, killing a server that breaks JSON-RPC framing. A server crashing on its own has always behaved this way.
-- **Status:** Open. Closing it means marking the client dead on the failures that ARE terminal: a killed child, a closed stdout, a broken stdin pipe. `call_tool` would then evict such an entry, which also buys self-healing, since the next call restarts the server on demand.
+- **Status:** closed (2026-09-17), by `fix(mcp): a server whose process died stops being called running`. `evict_exited_servers` drops an entry whose process has exited, before every list, start and call. The next call then starts the server again. Since 2026-12-30 a connection that broke with its process still alive is dropped too.
 
 ### The chat command guard's middle-lane LLM judge is fallible
 - **Where:** `docs/adr/0002-lucidos-agent-command-safety.md` § Consequences ("The LLM-judge is the weakest link and is fallible")

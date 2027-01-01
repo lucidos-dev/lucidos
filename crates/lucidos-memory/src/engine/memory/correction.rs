@@ -113,15 +113,18 @@ impl ReplayWindow {
     }
 }
 
-/// INVARIANT: Rebuild Phase 3: re-apply every correction, oldest first.
+/// INVARIANT: Rebuild Phase 3: re-apply every correction, oldest first. False when a
+/// lookup or a write failed, so a corrected fact may be back. An unreadable
+/// payload does not count: no later rebuild could read it either.
 pub async fn replay_corrections(
     index: &PgVectorIndex,
     embedder: &dyn EmbeddingProvider,
     corrections: &[EventRow],
-) {
+) -> bool {
     if corrections.is_empty() {
-        return;
+        return true;
     }
+    let mut failed = false;
     log_legacy!(@Memory, "Phase 3: Replaying {} memory corrections", corrections.len());
     for event in corrections {
         let Some(recorded) = RecordedCorrection::from_row(event) else {
@@ -133,20 +136,22 @@ pub async fn replay_corrections(
             recorded_at: recorded.recorded_at.unwrap_or(event.created),
         };
         let matches = if recorded.removed.is_empty() {
-            legacy_matches(index, embedder, &recorded.deleted_summaries).await
+            legacy_matches(index, embedder, &recorded.deleted_summaries, &mut failed).await
         } else {
-            re_extracted_matches(index, embedder, &recorded.removed, window).await
+            re_extracted_matches(index, embedder, &recorded.removed, window, &mut failed).await
         };
-        delete_returned(index, matches, window).await;
+        delete_returned(index, matches, window, &mut failed).await;
 
         if let Some(correction_text) = recorded.correction.as_deref().filter(|c| !c.is_empty()) {
             if let Err(e) =
                 index_correction(index, embedder, event.id, correction_text, event.created).await
             {
                 log_legacy!(@Memory, "Failed to re-add correction: {}", e);
+                failed = true;
             }
         }
     }
+    !failed
 }
 
 async fn re_extracted_matches(
@@ -154,6 +159,7 @@ async fn re_extracted_matches(
     embedder: &dyn EmbeddingProvider,
     removed: &[CorrectedMemory],
     window: ReplayWindow,
+    failed: &mut bool,
 ) -> Vec<MemoryEntry> {
     let mut matches = Vec::new();
     for item in removed {
@@ -161,11 +167,14 @@ async fn re_extracted_matches(
             Ok(e) => e,
             Err(e) => {
                 log_legacy!(@Memory, "Correction replay: embedding failed: {}", e);
+                *failed = true;
                 continue;
             }
         };
-        matches.extend(same_source_match(index, embedder, item, &removed_embedding, window).await);
-        matches.extend(folded_matches(index, embedder, item, &removed_embedding).await);
+        matches.extend(
+            same_source_match(index, embedder, item, &removed_embedding, window, failed).await,
+        );
+        matches.extend(folded_matches(index, embedder, item, &removed_embedding, failed).await);
     }
     matches
 }
@@ -181,6 +190,7 @@ async fn folded_matches(
     embedder: &dyn EmbeddingProvider,
     item: &CorrectedMemory,
     removed_embedding: &[f32],
+    failed: &mut bool,
 ) -> Vec<MemoryEntry> {
     let similar = match index
         .find_similar(
@@ -194,6 +204,7 @@ async fn folded_matches(
         Ok(similar) => similar,
         Err(e) => {
             log_legacy!(@Memory, "Correction replay: similarity lookup failed: {}", e);
+            *failed = true;
             return Vec::new();
         }
     };
@@ -201,7 +212,7 @@ async fn folded_matches(
         hit.similarity >= MEMORY_DEDUP_THRESHOLD
             || hit.entities.iter().any(|e| item.entities.contains(e))
     });
-    entries_by_id(index, folded.map(|hit| hit.id))
+    entries_by_id(index, folded.map(|hit| hit.id), failed)
         .await
         .into_iter()
         .filter(|entry| entry.source != item.source && entry.topic != CORRECTION_TOPIC)
@@ -214,6 +225,7 @@ async fn same_source_match(
     item: &CorrectedMemory,
     removed_embedding: &[f32],
     window: ReplayWindow,
+    failed: &mut bool,
 ) -> Option<MemoryEntry> {
     let candidates = match serde_json::to_value(&item.source) {
         Ok(source) => index.entries_for_source(&source).await,
@@ -223,6 +235,7 @@ async fn same_source_match(
         Ok(c) => c.into_iter().filter(|entry| window.admits(entry)).collect(),
         Err(e) => {
             log_legacy!(@Memory, "Correction replay: source lookup failed: {}", e);
+            *failed = true;
             return None;
         }
     };
@@ -234,6 +247,7 @@ async fn same_source_match(
         Ok(e) => e,
         Err(e) => {
             log_legacy!(@Memory, "Correction replay: embedding failed: {}", e);
+            *failed = true;
             return None;
         }
     };
@@ -246,13 +260,20 @@ async fn same_source_match(
         .map(|(entry, _)| entry)
 }
 
-async fn entries_by_id(index: &PgVectorIndex, ids: impl Iterator<Item = Uuid>) -> Vec<MemoryEntry> {
+async fn entries_by_id(
+    index: &PgVectorIndex,
+    ids: impl Iterator<Item = Uuid>,
+    failed: &mut bool,
+) -> Vec<MemoryEntry> {
     let mut entries = Vec::new();
     for id in ids {
         match index.get_by_id(id).await {
             Ok(Some(entry)) => entries.push(entry),
             Ok(None) => {}
-            Err(e) => log_legacy!(@Memory, "Correction replay: get_by_id failed: {}", e),
+            Err(e) => {
+                log_legacy!(@Memory, "Correction replay: get_by_id failed: {}", e);
+                *failed = true;
+            }
         }
     }
     entries
@@ -262,6 +283,7 @@ async fn legacy_matches(
     index: &PgVectorIndex,
     embedder: &dyn EmbeddingProvider,
     deleted_summaries: &[String],
+    failed: &mut bool,
 ) -> Vec<MemoryEntry> {
     let mut matches = Vec::new();
     for summary in deleted_summaries {
@@ -274,18 +296,23 @@ async fn legacy_matches(
             Err(e) => Err(e),
         };
         match similar {
-            Ok(similar) => {
-                matches.extend(entries_by_id(index, similar.into_iter().map(|hit| hit.id)).await)
-            }
+            Ok(similar) => matches
+                .extend(entries_by_id(index, similar.into_iter().map(|hit| hit.id), failed).await),
             Err(e) => {
                 log_legacy!(@Memory, "Correction replay (legacy): lookup failed for '{}': {}", &summary[..summary.floor_char_boundary(50)], e);
+                *failed = true;
             }
         }
     }
     matches
 }
 
-async fn delete_returned(index: &PgVectorIndex, matches: Vec<MemoryEntry>, window: ReplayWindow) {
+async fn delete_returned(
+    index: &PgVectorIndex,
+    matches: Vec<MemoryEntry>,
+    window: ReplayWindow,
+    failed: &mut bool,
+) {
     let mut ids: Vec<Uuid> = matches
         .into_iter()
         .filter(|entry| window.admits(entry))
@@ -298,7 +325,10 @@ async fn delete_returned(index: &PgVectorIndex, matches: Vec<MemoryEntry>, windo
     }
     match index.delete_many(&ids).await {
         Ok(n) => log_legacy!(@Memory, "Correction replay: deleted {} re-extracted entries", n),
-        Err(e) => log_legacy!(@Memory, "Correction replay: delete_many failed: {}", e),
+        Err(e) => {
+            log_legacy!(@Memory, "Correction replay: delete_many failed: {}", e);
+            *failed = true;
+        }
     }
 }
 

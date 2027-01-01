@@ -46,7 +46,7 @@ function render(state: Loadable<NetworkEditor>, saving = false, busy = false) {
 }
 
 function activeMode(text: string): string | null {
-  return text.match(/<button class="ws-picker-net-mode active">([^<]*)<\/button>/)?.[1] ?? null;
+  return text.match(/<button class="segmented-btn ws-picker-net-mode active">([^<]*)<\/button>/)?.[1] ?? null;
 }
 
 describe('networkAccessBody: it opens on the saved bind', () => {

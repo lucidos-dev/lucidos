@@ -1129,3 +1129,55 @@ fn proposed_with_files(
         diff: String::new(),
     }
 }
+
+#[tokio::test]
+async fn searchable_changes_have_no_row_limit_and_skip_dropped_ones() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _cb_rx) = EventBus::new(pool.clone());
+    let mut expected = Vec::new();
+    for n in 0..22 {
+        let (thread, id) = (Uuid::new_v4(), Uuid::new_v4());
+        start_cc_thread(&bus, thread).await;
+        emit(
+            &bus,
+            thread,
+            aggregate_proposed(id, &format!("b-{n}"), "/r"),
+        )
+        .await;
+        let change_id = id.to_string();
+        let (event, status) = match n {
+            0 => (
+                ThreadEvent::ChangeSetAside {
+                    change_id,
+                    hold_id: None,
+                },
+                ChangeStatus::SetAside,
+            ),
+            _ => (applied_event(id, &[], false), ChangeStatus::Applied),
+        };
+        emit(&bus, thread, event).await;
+        expected.push((id, status));
+    }
+    let dropped = Uuid::new_v4();
+    let thread = Uuid::new_v4();
+    start_cc_thread(&bus, thread).await;
+    emit(&bus, thread, aggregate_proposed(dropped, "b-dropped", "/r")).await;
+    sqlx::query("UPDATE changes SET status = $1 WHERE id = $2")
+        .bind(ChangeStatus::Discarded)
+        .bind(dropped)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut found: Vec<_> = ChangesProjection::new(pool)
+        .list_searchable()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.id, c.status))
+        .collect();
+    found.reverse();
+    assert_eq!(found, expected);
+
+    teardown_test_db(&db).await;
+}

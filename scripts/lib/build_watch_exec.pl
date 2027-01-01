@@ -79,7 +79,8 @@ if ($restart_id ne '') {
 
 my $exit_record = "$bw_dir/exit.json";
 unlink($exit_record) or $! == ENOENT or die "build-watch: remove $exit_record: $!\n";
-remove_tree("$app/dist.staging");
+# INVARIANT: In a source store the holder of frontend.lock owns this folder.
+remove_tree("$app/dist.staging") unless -e "$app/../../../trusted.json";
 
 publish("$pidfile.start", "$token\n");
 publish($pidfile, $$);

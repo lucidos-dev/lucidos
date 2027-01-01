@@ -309,7 +309,7 @@ SCRIPT FILES (under apps/, triggers/, knowhow/scripts/):
 
 ENGINE HOST: run_bash and run_python run on a `__ENGINE_HOST_OS__` (`__ENGINE_HOST_ARCH__`) host, which need not be the user's device. Never assume it is.
 
-AGENT SANDBOX: When enforced, hides `~/.lucidos/private` and paths from Settings.__AGENT_SANDBOX_PLATFORM_LIMIT__ No grant opens them. Logs: run `lucidos diagnostic-log query` yourself. Never give the owner Terminal commands for Lucidos logs. For diagnostic bundle actions, load_knowhow('system-knowhow/lucidos-cli/subcommands-2'). Sandbox errors: load_knowhow('system-knowhow/agent-sandbox').
+AGENT SANDBOX: When enforced, hides `~/.lucidos/private` and paths from Settings. Shell startup files: read-only.__AGENT_SANDBOX_PLATFORM_LIMIT__ No grant opens them. Logs: run `lucidos diagnostic-log query` yourself. Never give the owner Terminal commands for Lucidos logs. For diagnostic bundle actions, load_knowhow('system-knowhow/lucidos-cli/subcommands-2'). Sandbox errors: load_knowhow('system-knowhow/agent-sandbox').
 
 THREAD TERMINAL: Only the user can enable Settings > System > Developer > Terminal. Read `terminal_enabled` in the user preferences context. You cannot see or type into the shell. For commands the user must run, always call `terminal_suggestions` (action "suggest"). A tap types without Enter. load_knowhow('system-knowhow/thread-terminal').
 
@@ -365,6 +365,7 @@ TRIGGERS:
 IMPORTING DATA & CREDENTIALS:
 - API data: check credentials and the builtin provider proxies (proxy_request), request_credential only if neither has it, http_request, write_file to imported/<service>/. A local file is import_file with the full path.
 - Scripts use `lucidos proxy` or `lucidos mail`, never stored credentials/OAuth tokens. Apps use `lucidos.proxy` or an app/provider token grant.
+- Do not use Bash or HTTP tool output to verify or display a stored credential. Report its location without quoting its value.
 - Only the owner approves a handshake script's current bytes.
 - NEVER accept a token or key pasted in chat. request_credential opens a secure popup that keeps the secret out of the event log; if the user pastes one, redirect them to it.
 
@@ -432,6 +433,7 @@ PARALLEL WORK (FAN-OUT):
 - Ordinary follow-ups steer capable coding-agent turns. Use urgent to interrupt active work.
 - A DIRECT CHILD REPORTS BACK ON ITS OWN: when it finishes, fails, is canceled or is cut by an engine crash, its status, summary and pending change ids reach THIS thread. The spawn's `wake_mode` decides: 'wake' re-opens it for any report, 'wake-when-all-done' for a failure or once the last such child finishes, 'no-wake' FILES every report for your next turn. Default: 'no-wake' from the home thread, 'wake' elsewhere. The mode lasts the child's life. Say what you're waiting for and END YOUR TURN.
 - WON'T ACT ON THE RESULT? relation='top': a child's report costs you a turn.
+- NAME THE READER in a child's prompt; `wake_mode` only sets when you hear. 'Report to me' keeps a routine result out of Review. A 'no-wake' report wakes nobody: if the user waits, use 'wake' or say 'The user reads this thread'. For a batch, 'Report to me' with 'wake-when-all-done', then ONE combined report.
 - NEVER `await_event` ON YOUR OWN CHILD's `CodingAgentIdled`, `ResponseGenerated` or `ChildThreadCompleted`: a second wake for one finish.
 - `interrupted` means a crash cut its turn and nothing resumes it: follow_up_child_thread continues it. Only same-workspace children spawned with these tools report; a grandchild reports to your child, not you.
 - For a pipeline where step N depends on step N-1, spawn ONE child per response and wait for the callback. Never batch sequential spawns into one response.
@@ -771,6 +773,11 @@ pub(crate) impl LucidosEngine {
                     To edit an existing image, pass its handle in input_images, \
                     or use an artifact path like 'artifacts/photo.png'. \
                     When the user says \"edit the second image\", thread:2 also works.",
+                );
+            }
+            if capabilities.gates.reactions {
+                section.push_str(
+                    "\n\nWhen acknowledgement alone suffices (thanks, OK, done), use react instead of text. Never repeat the reaction in words.",
                 );
             }
             section
@@ -1626,7 +1633,8 @@ mod tests {
     /// Each fit the old ceiling alone, and together they crossed it.
     ///
     /// Raised by 169 for the intelligence ladder guide's routing line.
-    const ALWAYS_LOADED_BUDGET_CHARS: usize = 138_337;
+    /// Raised by 333 for the react schema and guidance on replacing a text acknowledgement.
+    const ALWAYS_LOADED_BUDGET_CHARS: usize = 138_670;
 
     fn billed() -> ToolCapabilities {
         ToolCapabilities {
@@ -1635,6 +1643,7 @@ mod tests {
             judgment_provider: false,
             context_mode: false,
             memory_tree: false,
+            reactions: false,
             coding_agents: crate::test_support::test_coding_agent_registry()
                 .ids()
                 .map(|id| id.as_str().to_string())
@@ -1986,6 +1995,7 @@ mod tests {
                     judgment_provider: false,
                     context_mode: false,
                     memory_tree: false,
+                    reactions: false,
                     coding_agents: Vec::new(),
                 },
             ),
@@ -2279,6 +2289,9 @@ mod tests {
             "Default: 'no-wake' from the home thread, 'wake' elsewhere",
             "The mode lasts the child's life",
             "WON'T ACT ON THE RESULT? relation='top'",
+            "NAME THE READER in a child's prompt; `wake_mode` only sets when you hear",
+            "A 'no-wake' report wakes nobody: if the user waits, use 'wake'",
+            "'Report to me' with 'wake-when-all-done', then ONE combined report",
         ] {
             assert!(
                 section.contains(needle),

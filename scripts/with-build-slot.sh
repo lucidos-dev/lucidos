@@ -109,8 +109,34 @@ _broker_knows_the_verb() {
     "$1" build-slot --help >/dev/null 2>&1
 }
 
+# The store tree that holds the CLI for a build of <dir>, after `own` when <dir>
+# is in that store and `other` when it is the checkout. Prints nothing without a
+# store, or when this process may not read stores.
+_store_tree_for() { # <dir>
+    [ -r "$SCRIPT_DIR/lib/source_store.sh" ] || return 0
+    (
+        # shellcheck source=scripts/lib/source_store.sh
+        source "$SCRIPT_DIR/lib/source_store.sh"
+        store="$(source_store_above "$1")"
+        if [ -n "$store" ]; then
+            echo "own $store/tree"
+        elif store="$(source_store_dir "$1")" && source_store_is_ready "$store"; then
+            echo "other $store/tree"
+        fi
+    ) 2>/dev/null
+}
+
 _resolve_broker() {
-    local candidate main
+    local candidate main tree
+    tree="$(_store_tree_for "$PROJECT_DIR")" || tree=""
+    # A build in the store runs only the CLI that the store published, since an
+    # agent could have written any other.
+    if [ "$tree" != "${tree#own }" ]; then
+        candidate="$(_newest_launch_cli "${tree#own }")" || return 1
+        _broker_knows_the_verb "$candidate" || return 1
+        printf '%s' "$candidate"
+        return 0
+    fi
     candidate="$(command -v lucidos 2>/dev/null)" || candidate=""
     if [ -n "$candidate" ] && _broker_knows_the_verb "$candidate"; then
         printf '%s' "$candidate"
@@ -121,14 +147,16 @@ _resolve_broker() {
         printf '%s' "$candidate"
         return 0
     fi
-    main="$(_main_checkout)" || main=""
-    if [ -n "$main" ]; then
-        candidate="$(_newest_launch_cli "$main")" || candidate=""
-        if [ -n "$candidate" ] && _broker_knows_the_verb "$candidate"; then
+    main="$(_main_checkout)" || return 1
+    tree="$(_store_tree_for "$main")" || tree=""
+    for tree in "${tree#other }" "$main"; do
+        [ -n "$tree" ] || continue
+        candidate="$(_newest_launch_cli "$tree")" || continue
+        if _broker_knows_the_verb "$candidate"; then
             printf '%s' "$candidate"
             return 0
         fi
-    fi
+    done
     return 1
 }
 

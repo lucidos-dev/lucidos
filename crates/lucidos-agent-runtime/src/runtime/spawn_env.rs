@@ -10,11 +10,11 @@ use tokio::io::AsyncReadExt;
 
 use super::agent_run_marker::AGENT_RUN_ENV;
 use super::agent_runtime::SpawnArgs;
-use super::agent_sandbox::SandboxedCommand;
+use super::agent_sandbox::{CommandSetup, SandboxedCommand};
 use super::lucidos_cli::path_with_prefixes;
 
 pub fn apply_lucidos_env(
-    cmd: &mut tokio::process::Command,
+    cmd: &mut impl CommandSetup,
     args: &SpawnArgs<'_>,
     cli_dir: Option<&Path>,
     sandbox: AgentSandbox,
@@ -22,7 +22,7 @@ pub fn apply_lucidos_env(
 ) {
     // INVARIANT: User-managed env vars FIRST so every engine-owned var below overrides on
     // collision (e.g. a user `LUCIDOS_REPO` is replaced by the spawn's repo
-    // context). The pairs are already reserved-name-filtered by `env_pairs`.
+    // context). The pairs are already reserved-name-filtered by `spawn_pairs`.
     crate::core::apply_to_subprocess_env(
         cmd,
         args.user_env_vars,
@@ -63,8 +63,13 @@ pub fn apply_lucidos_env(
     }
     cmd.env(AGENT_RUN_ENV, args.agent_run.marker().value());
     if args.read_only_review {
-        cmd.envs(REVIEW_GIT_ENV.iter().copied())
-            .env_remove("RIPGREP_CONFIG_PATH")
+        for (name, value) in REVIEW_GIT_ENV {
+            cmd.env(name, value);
+        }
+        for (name, value) in review_git_config() {
+            cmd.env(name, value);
+        }
+        cmd.env_remove("RIPGREP_CONFIG_PATH")
             .env_remove("GIT_CONFIG_PARAMETERS");
     }
     // INVARIANT: sccache speeds up the heavy lucidos-engine rebuilds an agent session
@@ -79,7 +84,9 @@ pub fn apply_lucidos_env(
     // `build.rustc-wrapper = "sccache"`, which cargo falls back to when
     // RUSTC_WRAPPER is unset — only an explicit empty value overrides it to
     // a plain (uncached) build. See `sccache_on_path` and `agent_compile_env`.
-    for (key, value) in agent_compile_env(sandbox, args.worktree_path) {
+    let seed_in = (!args.read_only_review).then_some(&args.sandbox);
+    for (key, value) in agent_compile_env(sandbox, args.workspace_path, args.worktree_path, seed_in)
+    {
         cmd.env(key, value);
     }
     let prefixes = agent_path_prefixes(
@@ -106,18 +113,25 @@ pub const REVIEW_GIT_ENV: &[(&str, &str)] = &[
     ("GIT_OPTIONAL_LOCKS", "0"),
     ("GIT_NO_LAZY_FETCH", "1"),
     ("GIT_PAGER", "cat"),
-    ("GIT_CONFIG_COUNT", "5"),
-    ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
-    ("GIT_CONFIG_VALUE_0", "false"),
-    ("GIT_CONFIG_KEY_1", "diff.submodule"),
-    ("GIT_CONFIG_VALUE_1", "short"),
-    ("GIT_CONFIG_KEY_2", "log.showSignature"),
-    ("GIT_CONFIG_VALUE_2", "false"),
-    ("GIT_CONFIG_KEY_3", "format.pretty"),
-    ("GIT_CONFIG_VALUE_3", "medium"),
-    ("GIT_CONFIG_KEY_4", "log.diffMerges"),
-    ("GIT_CONFIG_VALUE_4", "separate"),
 ];
+
+/// The git config a review pins. It replaces any inherited pair, so a user's
+/// own config cannot change what a review reads.
+pub const REVIEW_GIT_CONFIG: [(&str, &str); 5] = [
+    ("core.fsmonitor", "false"),
+    ("diff.submodule", "short"),
+    ("log.showSignature", "false"),
+    ("format.pretty", "medium"),
+    ("log.diffMerges", "separate"),
+];
+
+fn review_git_config() -> Vec<(String, String)> {
+    lucidos_store::core::git::git_config_vars(
+        lucidos_store::core::git::AUTO_MAINTENANCE_OFF
+            .into_iter()
+            .chain(REVIEW_GIT_CONFIG),
+    )
+}
 
 fn engine_credential_env(thread_id: uuid::Uuid) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = crate::core::lucidos_database_url_env()
@@ -184,7 +198,7 @@ pub fn agent_path_prefixes(
 /// canonicalized review root for callers that also set backend-specific temp
 /// variables (such as Claude Code's `CLAUDE_CODE_TMPDIR`).
 pub fn apply_review_temp_env(
-    cmd: &mut tokio::process::Command,
+    cmd: &mut impl CommandSetup,
     review_root: &Path,
 ) -> std::io::Result<std::path::PathBuf> {
     let review_root = review_root.canonicalize()?;
@@ -239,14 +253,6 @@ pub fn resolve_binary_override(
 }
 
 #[cfg(unix)]
-pub fn isolate_in_process_group(cmd: &mut tokio::process::Command) {
-    cmd.process_group(0);
-}
-
-#[cfg(not(unix))]
-pub fn isolate_in_process_group(_cmd: &mut tokio::process::Command) {}
-
-#[cfg(unix)]
 const BELOW_ENGINE_NICE: i32 = 5;
 
 #[cfg(unix)]
@@ -262,40 +268,6 @@ pub fn spawn_below_engine(cmd: &mut SandboxedCommand) -> std::io::Result<tokio::
         }
     }
     Ok(child)
-}
-
-/// Collect an isolated child's output, killing its group on cancellation.
-///
-/// INVARIANT: Drain both pipes before reaping the leader. A descendant can
-/// hold a pipe open after the leader exits, so cleanup must still be armed.
-pub async fn wait_with_group_output(
-    mut child: tokio::process::Child,
-    input: Option<&[u8]>,
-) -> std::io::Result<std::process::Output> {
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-
-    async fn drain(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            pipe.read_to_end(&mut bytes).await?;
-        }
-        Ok(bytes)
-    }
-
-    let mut group = ProcessGroupGuard::new(child.id());
-    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
-        // INVARIANT: An early interpreter exit can close stdin. Keep its exit status.
-        let _ = stdin.write_all(input).await;
-    }
-    let (stdout, stderr) =
-        tokio::try_join!(drain(child.stdout.take()), drain(child.stderr.take()))?;
-    let status = child.wait().await;
-    group.disarm();
-    Ok(std::process::Output {
-        status: status?,
-        stdout,
-        stderr,
-    })
 }
 
 #[cfg(unix)]
@@ -353,7 +325,7 @@ pub(super) fn signal_child_process_group(_pid: u32, _signal: i32) {}
 /// SIGTERM-grace, `WNOWAIT` early-exit, and unreaped-child invariants).
 pub use lucidos_store::runtime::process_group::{
     graceful_kill_child_process_group, graceful_kill_child_process_group_or_sooner,
-    ProcessGroupGuard,
+    isolate_in_process_group, wait_with_group_output, ProcessGroupGuard,
 };
 
 /// INVARIANT: SIGKILL a child's whole process group, synchronously.
@@ -704,7 +676,14 @@ pub(crate) fn agent_compile_env_from(
     env
 }
 
-pub fn agent_compile_env(sandbox: AgentSandbox, worktree: &Path) -> Vec<(&'static str, String)> {
+/// `seed_in` is the sandbox a missing prebuilt OpenSSL is built in, or `None`
+/// to build none.
+pub fn agent_compile_env(
+    sandbox: AgentSandbox,
+    workspace: &Path,
+    worktree: &Path,
+    seed_in: Option<&super::agent_sandbox::Sandbox>,
+) -> Vec<(&'static str, String)> {
     let cache_root = crate::paths::user_cache_root();
     let mut env = agent_compile_env_from(
         sandbox,
@@ -712,8 +691,10 @@ pub fn agent_compile_env(sandbox: AgentSandbox, worktree: &Path) -> Vec<(&'stati
         cache_root.as_deref(),
     );
     env.extend(super::compile_mode::env_for_worktree(
+        workspace,
         worktree,
         cache_root.as_deref(),
+        seed_in,
     ));
     env
 }
@@ -1150,6 +1131,28 @@ mod tests {
                 envs.get(*key).and_then(|v| v.as_deref()),
                 Some(*value),
                 "review spawn must set {key}={value}"
+            );
+        }
+        let pinned = lucidos_store::core::git::AUTO_MAINTENANCE_OFF
+            .into_iter()
+            .chain(REVIEW_GIT_CONFIG);
+        for (key, value) in pinned {
+            let mut git = std::process::Command::new("git");
+            for (name, value) in cmd.as_std().get_envs() {
+                match value {
+                    Some(value) => git.env(name, value),
+                    None => git.env_remove(name),
+                };
+            }
+            let out = git
+                .args(["config", "--get", key])
+                .current_dir(workspace.path())
+                .output()
+                .expect("git config");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                value,
+                "review git must read {key}={value}"
             );
         }
         assert_eq!(envs.get("GIT_CONFIG_PARAMETERS"), Some(&None));

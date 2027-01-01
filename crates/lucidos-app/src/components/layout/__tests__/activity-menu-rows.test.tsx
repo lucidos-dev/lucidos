@@ -4,7 +4,7 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { activityMenuGroup, ActivityMenuGroup, type ActivityGroupProps } from '../ActivityMenuRows';
 import type { ActivityRow, ApplyThread } from '../../../store/actions/activityRows';
-import { LANE_GATHERING_LABEL, LANE_WAITING_FOR_ORIGIN_LABEL, type LaneView } from '../../../store/actions/landingLaneRow';
+import { LANE_GATHERING_LABEL, LANE_WAITING_FOR_MODEL_LABEL, LANE_WAITING_FOR_ORIGIN_LABEL, type LaneView } from '../../../store/actions/landingLaneRow';
 import { backgroundActivities } from '../../../store/backgroundActivity';
 import {
   applyAllCanceling,
@@ -327,6 +327,16 @@ describe('activityMenuGroup', () => {
     }));
     const line = el.querySelector('[data-role="lane-waiting-for-origin"]');
     expect(line?.textContent).toBe(`${LANE_WAITING_FOR_ORIGIN_LABEL}: could not fetch from origin: timed out`);
+  });
+
+  it('says why the open batch waits for the model, beside its members', () => {
+    const el = draw(props({
+      rows: [laneRow],
+      lane: { ...LANE, waitingForModel: 'API Error: Connection error.' },
+      open: new Set(['landing-lane']),
+    }));
+    const line = el.querySelector('[data-role="lane-waiting-for-model"]');
+    expect(line?.textContent).toBe(`${LANE_WAITING_FOR_MODEL_LABEL}: API Error: Connection error.`);
   });
 
   it('shows how to designate a single lander when the lane observes another one', () => {

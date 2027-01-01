@@ -1,6 +1,6 @@
 use super::super::change_ops::ProposeOutcome;
 use super::super::git_ops::{
-    add_paths_to_worktree_exclude, branch_changed_files_checked, branch_head_sha,
+    add_paths_to_repo_exclude, branch_changed_files_checked, branch_head_sha,
     commit_worktree_or_err, default_local_branch, describe_branch_changes, files_require_restart,
     find_worktree_for_branch, git_cmd, git_ran_ok, main_worktree, proposal_files_for_branch,
     worktrees_dir, HardenCertificate, HardenTier, WorktreeLookup,
@@ -12,13 +12,16 @@ use super::*;
 use crate::engine::branch_recovery_queries::{
     branch_classification_sql, restored_recovery_branches,
 };
-use crate::engine::continuation_queries::thread_has_unactuated_start_approval;
+use crate::engine::continuation_queries::{
+    thread_has_unactuated_continuation, thread_has_unactuated_start_approval,
+};
 use crate::engine::question_park_sql::thread_has_unanswered_question;
 use crate::engine::session_queries::change_description_fallback;
 use crate::engine::switch_recovery_sql::{
     switch_abort_candidates_cte_sql, switch_abort_unsuperseded_sql, SWITCH_TEARDOWN_ABORT_SQL,
 };
-use crate::engine::worktree_artifacts::{WORKTREE_EXCLUDE_PATHS, WORKTREE_WORKSPACE_MARKER};
+use crate::engine::worktree_artifacts::WORKTREE_EXCLUDE_PATHS;
+use crate::engine::worktree_files::{read_marker, write_marker};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -561,8 +564,7 @@ pub(crate) impl LucidosEngine {
                         ) || crate::engine::git_ops::is_lane_branch(br))
                             && wt.starts_with(&ws_worktrees_prefix)
                         {
-                            let marker_path = PathBuf::from(wt).join(WORKTREE_WORKSPACE_MARKER);
-                            match tokio::fs::read_to_string(&marker_path).await {
+                            match read_marker(self.workspace_path(), Path::new(wt)).await {
                                 Ok(content) => {
                                     let mut lines = content.trim().lines();
                                     let owner = lines.next().unwrap_or("");
@@ -578,10 +580,11 @@ pub(crate) impl LucidosEngine {
                                         log_legacy!("[Recovery] Skipping worktree {} — owned by workspace {}", wt, owner);
                                     }
                                 }
-                                Err(_) => {
+                                Err(e) => {
                                     log_legacy!(
-                                        "[Recovery] Skipping worktree {} — no workspace marker",
-                                        wt
+                                        "[Recovery] Skipping worktree {}: no usable workspace marker: {}",
+                                        wt,
+                                        e
                                     );
                                 }
                             }
@@ -733,7 +736,9 @@ pub(crate) impl LucidosEngine {
                     );
                     return;
                 }
-                if thread_has_unactuated_start_approval(engine.pool(), thread_id).await {
+                if thread_has_unactuated_start_approval(engine.pool(), thread_id).await
+                    || settled_continuation_over_stop(engine.pool(), &bus, thread_id).await
+                {
                     return;
                 }
                 let Ok(coding_agent) =
@@ -863,20 +868,27 @@ pub(crate) impl LucidosEngine {
                     };
 
                     if prepared {
-                        let marker = wt_path.join(WORKTREE_WORKSPACE_MARKER);
-                        let marker_content = if let Some(ref rid) = repo_id {
-                            format!("{}\n{}", ws_id, rid)
-                        } else {
-                            ws_id.clone()
+                        let ignored = add_paths_to_repo_exclude(
+                            self.workspace_path(),
+                            &repo_root,
+                            WORKTREE_EXCLUDE_PATHS,
+                        )
+                        .await;
+                        let tagged = match ignored {
+                            Ok(()) => {
+                                write_marker(self.workspace_path(), &wt_path, repo_id.as_deref())
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            }
+                            Err(e) => Err(e),
                         };
-                        if let Err(e) = tokio::fs::write(&marker, &marker_content).await {
+                        if let Err(e) = tagged {
                             log_legacy!(
-                                "[Recovery] Failed to write workspace marker for {}: {}",
+                                "[Recovery] No workspace marker written for {}: {}",
                                 branch,
                                 e
                             );
                         }
-                        add_paths_to_worktree_exclude(&wt_path, WORKTREE_EXCLUDE_PATHS).await;
                         to_recover.push((wt_path, branch.clone(), repo_id, repo_root));
                     } else if let Some(&thread_id) = branch_to_thread.get(branch) {
                         log_legacy!(
@@ -1010,7 +1022,9 @@ pub(crate) impl LucidosEngine {
                 );
                 continue;
             }
-            if thread_has_unactuated_start_approval(self.pool(), thread_id).await {
+            if thread_has_unactuated_start_approval(self.pool(), thread_id).await
+                || settled_continuation_over_stop(self.pool(), &self.event_bus, thread_id).await
+            {
                 continue;
             }
 
@@ -1447,6 +1461,25 @@ pub async fn settle_orphaned_live_threads(
     }
 }
 
+/// INVARIANT: A requested resume that never started over the owner's Stop ends "stopped",
+/// never "interrupted by an engine restart". Any other unstarted request keeps its restart
+/// abort, so nothing auto-runs after a crash and the owner keeps Continue.
+async fn settled_continuation_over_stop(
+    pool: &sqlx::PgPool,
+    bus: &crate::engine::event_bus::EventBus,
+    thread_id: Uuid,
+) -> bool {
+    if !thread_has_unactuated_continuation(pool, thread_id).await {
+        return false;
+    }
+    crate::engine::ports::agent_session::settle_continuation_over_stop(pool, bus, thread_id)
+        .await
+        .unwrap_or_else(|e| {
+            log_legacy!("[Recovery] Settling {thread_id}'s resume over a Stop failed: {e}");
+            false
+        })
+}
+
 async fn settle_one_orphaned_live_thread(
     pool: &sqlx::PgPool,
     bus: &crate::engine::event_bus::EventBus,
@@ -1457,7 +1490,9 @@ async fn settle_one_orphaned_live_thread(
     if super::super::successor::between_successor_sessions(pool, tid).await? {
         return Ok(());
     }
-    if thread_has_unactuated_start_approval(pool, tid).await {
+    if thread_has_unactuated_start_approval(pool, tid).await
+        || settled_continuation_over_stop(pool, bus, tid).await
+    {
         return Ok(());
     }
 
@@ -1571,7 +1606,8 @@ mod open_request_tests {
             card(serde_json::json!({ "action": "create-workspace", "prepared": "req-1" })),
             Some(OpenRequest {
                 awaited: true,
-                words_answer: false
+                words_answer: false,
+                batch: false
             })
         );
         assert_eq!(
@@ -1581,14 +1617,16 @@ mod open_request_tests {
             })),
             Some(OpenRequest {
                 awaited: false,
-                words_answer: true
+                words_answer: true,
+                batch: false
             })
         );
         assert_eq!(
             card(serde_json::json!({ "action": "run-batch" })),
             Some(OpenRequest {
                 awaited: false,
-                words_answer: false
+                words_answer: false,
+                batch: false
             })
         );
         assert_eq!(
@@ -1598,7 +1636,8 @@ mod open_request_tests {
             })),
             Some(OpenRequest {
                 awaited: false,
-                words_answer: false
+                words_answer: false,
+                batch: false
             })
         );
         assert_eq!(card(serde_json::Value::Null), None);

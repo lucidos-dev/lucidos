@@ -5,7 +5,7 @@
 # other runs covered: integrated sub-threads' (ADR 0465) and lane members'.
 #
 #   HARDEN_REVIEWED_HEADS="$(./scripts/harden-scope.sh --reviewed-heads)" \
-#       ./scripts/harden-scope.sh "$(lucidos hardened sha 2>/dev/null)" [<base>]
+#       ./scripts/harden-scope.sh --coverage [<base>]
 #
 # HARDEN_REVIEWED_HEADS lists what other `/harden` runs certified, separated
 # by spaces or newlines. A bare <head> covers all commits reachable from it.
@@ -14,7 +14,8 @@
 #
 # The first line is the answer, and the lines after it name what to review:
 #
-#   MERGE_ONLY       every unreviewed commit after the hardened SHA is a merge
+#   COVERED <sha>    the engine already covers this exact HEAD
+#   MERGE_ONLY       every unreviewed commit after the covered SHA is a merge
 #                    whose other parents bring only reviewed commits
 #   INCREMENTAL      the branch has commits of its own since then as well
 #
@@ -22,7 +23,7 @@
 #   merge <sha>      a merge since the hardening, oldest first
 #   overlap <path>   a file both sides of a merge changed
 #   other-model-base <sha>
-#                    INCREMENTAL with no merge: the other-model review base
+#                    freeze this base even across merges in --coverage mode
 #   fork-point <sha> the branch has no marker of its own: its reviewed heads
 #                    stand in, and its own work counts from where it forked
 #
@@ -114,6 +115,16 @@ full() {
     exit 0
 }
 
+if [ "$sha" = --coverage ]; then
+    sha=$(python3 "$(dirname "${BASH_SOURCE[0]}")/lib/factory_evidence.py" review-base 2>/dev/null) ||
+        full "review coverage unavailable"
+    head=$(git rev-parse --verify HEAD) || full "HEAD not found"
+    if [ "$sha" = "$head" ]; then
+        echo "COVERED $head"
+        exit 0
+    fi
+fi
+
 # Filter exact commits only after the walk. Pruning a ranged head would also
 # drop parent commits that the child never reviewed.
 rev_list_unreviewed() {
@@ -180,6 +191,11 @@ for m in $merges; do
     done
 done
 
+# Discovery after a main catch-up should not review already landed commits.
+if [ "${1:-}" = --coverage ] && [ "$base" = main ] && git merge-base --is-ancestor "$sha" "$base"; then
+    sha=$(git merge-base "$base" HEAD) || full "no upstream merge base"
+fi
+
 if [ -n "$own" ]; then echo INCREMENTAL; else echo MERGE_ONLY; fi
 for c in $own; do
     echo "commit $c"
@@ -188,7 +204,9 @@ for m in $merges; do
     echo "merge $m"
 done
 printf '%s' "$overlap" | sort -u | sed -n 's/^\(..*\)$/overlap \1/p'
-# With a merge in range, <sha>...HEAD can include already reviewed commits.
-[ -n "$own" ] && [ -z "$merges" ] && echo "other-model-base $sha"
+# Merge context focuses the reviewer without narrowing the proof of read.
+if [ "${1:-}" = --coverage ] || { [ -n "$own" ] && [ -z "$merges" ]; }; then
+    echo "other-model-base $sha"
+fi
 [ -n "$fork" ] && echo "fork-point $fork"
 exit 0

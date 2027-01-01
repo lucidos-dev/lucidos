@@ -10,13 +10,23 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-pub use lucidos_agent_sandbox::ExactWriteScopeUnavailable;
-use lucidos_agent_sandbox::{ps_shim, push_unique, temp_dirs, Availability, Policy};
+use lucidos_agent_sandbox::{
+    ps_shim, push_unique, start_up, temp_dirs, Availability, Placement, Policy, PolicyEntries,
+};
+pub use lucidos_agent_sandbox::{ExactWriteScopeUnavailable, MountNamespaceCause};
 use sqlx::PgPool;
 
+use crate::core::git::{append_git_config, AUTO_MAINTENANCE_OFF};
+use crate::core::pinned_path::PinnedPath;
 use crate::core::prefs;
 use crate::engine::event_bus::{BusEvent, EventEmitter, SystemEvent};
 use crate::engine::thread_events::permission::{Action, PermissionRow};
+
+pub use crate::core::sandboxed_command::{CommandSetup, SandboxedCommand};
+
+mod apparmor;
+
+pub use apparmor::AppArmorAdvice;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -112,10 +122,69 @@ pub async fn truncation_unguarded() -> bool {
 /// Whether a trigger's write scope leaves metadata outside it open:
 /// permissions, owners, times and xattrs. Linux under Landlock alone, where
 /// the kernel refuses an unprivileged user namespace. A machine fact.
-pub async fn metadata_unguarded() -> bool {
+pub async fn metadata_report() -> MetadataReport {
+    if !matches!(machine().await, Machine::Available) {
+        return MetadataReport::default();
+    }
+    match metadata_report_on_available_host().await {
+        Ok(report) => report,
+        Err(e) => {
+            crate::log_legacy!("[AgentSandbox] Metadata probe did not finish: {e}");
+            MetadataReport {
+                unguarded: true,
+                apparmor: None,
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct MetadataReport {
+    pub unguarded: bool,
+    pub apparmor: Option<AppArmorAdvice>,
+}
+
+async fn metadata_report_on_available_host() -> Result<MetadataReport, BoxError> {
+    if !lucidos_agent_sandbox::guards_truncation() {
+        return Ok(MetadataReport::default());
+    }
+    tokio::task::spawn_blocking(|| match lucidos_agent_sandbox::metadata_protection() {
+        Ok(()) => Ok(MetadataReport::default()),
+        Err(cause @ MountNamespaceCause::ProbeIncomplete) => {
+            Err(ExactWriteScopeUnavailable::MountNamespaceUnavailable(cause).into())
+        }
+        Err(cause) => Ok(MetadataReport {
+            unguarded: true,
+            apparmor: AppArmorAdvice::for_executable(
+                cause,
+                crate::paths::published_engine_exe().as_deref(),
+            ),
+        }),
+    })
+    .await?
+}
+
+pub fn exact_write_scope_guidance(reason: &ExactWriteScopeUnavailable) -> String {
+    let ExactWriteScopeUnavailable::MountNamespaceUnavailable(
+        MountNamespaceCause::AppArmorMissingProfile | MountNamespaceCause::AppArmorProfile { .. },
+    ) = reason
+    else {
+        return reason.to_string();
+    };
+    let executable = crate::paths::published_engine_exe()
+        .as_deref()
+        .map_or_else(|| "lucidos-engine".into(), apparmor::display_executable);
+    format!(
+        "{reason} Engine: {executable}. See {}.",
+        apparmor::SETTINGS_PAGE
+    )
+}
+
+/// Whether an agent under the sandbox can still use Docker here, whose
+/// containers run outside it. Read fresh, since Docker comes and goes.
+pub async fn docker_reachable() -> bool {
     matches!(machine().await, Machine::Available)
-        && lucidos_agent_sandbox::guards_truncation()
-        && !tokio::task::spawn_blocking(lucidos_agent_sandbox::guards_metadata)
+        && tokio::task::spawn_blocking(lucidos_agent_sandbox::docker::reachable)
             .await
             .unwrap_or(false)
 }
@@ -147,6 +216,9 @@ enum Mode {
     Enforced {
         policy: Arc<Policy>,
         writes: WriteBoundary,
+        /// The folders its children may create in a *guarded folder*. A narrower
+        /// policy never carries it over.
+        placement: Option<Arc<Placement>>,
     },
     /// Children run bare, inside the outer sandbox this engine inherited.
     Inherited,
@@ -222,6 +294,7 @@ impl Sandbox {
         Sandbox(Mode::Enforced {
             policy: Arc::new(policy),
             writes: WriteBoundary::Standard,
+            placement: None,
         })
     }
 
@@ -234,25 +307,49 @@ impl Sandbox {
     /// `program` under this sandbox. Add arguments, environment and stdio to
     /// it as to any other command.
     pub fn command(&self, program: impl AsRef<OsStr>) -> std::io::Result<SandboxedCommand> {
+        let program = program.as_ref();
         let mut cmd = match &self.0 {
-            Mode::Enforced { policy, .. } => {
-                #[cfg(target_os = "macos")]
-                if policy.write_scope.is_some() {
-                    lucidos_agent_sandbox::seatbelt_log::ensure(
-                        LONGEST_CONFINED_COMMAND,
-                        seatbelt_stream_problem,
-                    );
-                }
-                tokio::process::Command::from(lucidos_agent_sandbox::command(program, policy)?)
+            Mode::Enforced {
+                policy, placement, ..
+            } => {
+                watch_refused_writes(policy);
+                let cmd = match placement {
+                    Some(placement) => {
+                        lucidos_agent_sandbox::command_placing(program, policy, placement)?
+                    }
+                    None => lucidos_agent_sandbox::command(program, policy)?,
+                };
+                SandboxedCommand::confined(cmd.into(), program)
             }
             Mode::Inherited | Mode::OwnerOptedOut | Mode::PermittedOutside => {
-                tokio::process::Command::new(program)
+                SandboxedCommand::bare(tokio::process::Command::new(program))
             }
         };
         if self.is_active() {
             cmd.env(SANDBOXED_ENV, "1");
         }
-        Ok(SandboxedCommand(cmd))
+        append_git_config(&mut cmd, &AUTO_MAINTENANCE_OFF);
+        Ok(cmd)
+    }
+
+    /// This sandbox, whose children may also create folders in `~/.config` and
+    /// the like on Linux. Landlock alone refuses that beside a protected path.
+    ///
+    /// INVARIANT: Only a start under the policy that every agent shares asks for it.
+    pub fn placing_folders(&self) -> Sandbox {
+        let mut placing = self.clone();
+        if let Mode::Enforced { placement, .. } = &mut placing.0 {
+            *placement = folder_placement().map(Arc::new);
+        }
+        placing
+    }
+
+    fn without_new_folders(&self) -> Sandbox {
+        let mut plain = self.clone();
+        if let Mode::Enforced { placement, .. } = &mut plain.0 {
+            *placement = None;
+        }
+        plain
     }
 
     /// This sandbox with writes allowed only under `roots`, the OS temp dirs
@@ -262,9 +359,26 @@ impl Sandbox {
             Mode::Enforced { policy, .. } => Sandbox(Mode::Enforced {
                 policy: Arc::new(policy.confine_writes(roots)),
                 writes: WriteBoundary::Confined,
+                placement: None,
             }),
             other => Sandbox(other.clone()),
         }
+    }
+
+    /// Like `writes_only_under`, but `roots` replace the caller's own write scope
+    /// instead of narrowing it. For engine setup the caller could not do itself.
+    pub fn for_setup_under(&self, roots: &[PathBuf]) -> Sandbox {
+        let Mode::Enforced { policy, writes, .. } = &self.0 else {
+            return self.clone();
+        };
+        let mut policy = (**policy).clone();
+        policy.write_scope = None;
+        Sandbox(Mode::Enforced {
+            policy: Arc::new(policy),
+            writes: *writes,
+            placement: None,
+        })
+        .writes_only_under(roots)
     }
 
     /// Every review sub-thread runs under this exact write scope, or refuses to
@@ -332,6 +446,7 @@ impl Sandbox {
         Ok(Sandbox(Mode::Enforced {
             policy: Arc::new(policy),
             writes: WriteBoundary::StrictReview,
+            placement: None,
         }))
     }
 
@@ -349,9 +464,14 @@ impl Sandbox {
     /// A pi process sees its own profile through it.
     pub fn opening_read_only(&self, dir: &Path) -> Sandbox {
         match &self.0 {
-            Mode::Enforced { policy, writes } => Sandbox(Mode::Enforced {
+            Mode::Enforced {
+                policy,
+                writes,
+                placement,
+            } => Sandbox(Mode::Enforced {
                 policy: Arc::new(policy.open_read_only(dir)),
                 writes: *writes,
+                placement: placement.clone(),
             }),
             other => Sandbox(other.clone()),
         }
@@ -362,26 +482,44 @@ impl Sandbox {
     /// Used by the frontend preview for its dedicated Unix socket directory.
     pub fn opening_writable(&self, dir: &Path) -> Sandbox {
         match &self.0 {
-            Mode::Enforced { policy, writes } => Sandbox(Mode::Enforced {
+            Mode::Enforced {
+                policy,
+                writes,
+                placement,
+            } => Sandbox(Mode::Enforced {
                 policy: Arc::new(policy.open_writable(dir)),
                 writes: *writes,
+                placement: placement.clone(),
             }),
             other => Sandbox(other.clone()),
         }
     }
 
-    pub async fn for_hook_choices(&self) -> Option<Sandbox> {
-        let Mode::Enforced { policy, .. } = &self.0 else {
-            return None;
+    pub async fn for_hook_choices(&self) -> std::io::Result<Sandbox> {
+        let exact_write_scope = if self.is_enforced() {
+            require_exact_write_scope().await
+        } else {
+            Ok(())
         };
-        if require_exact_write_scope().await.is_err() {
-            return None;
-        }
+        self.for_hook_choices_with_probe(exact_write_scope)
+    }
+
+    fn for_hook_choices_with_probe(
+        &self,
+        exact_write_scope: std::io::Result<()>,
+    ) -> std::io::Result<Sandbox> {
+        let Mode::Enforced { policy, .. } = &self.0 else {
+            return Err(std::io::Error::other(
+                "Hook choices need a sandbox that confines file contents and metadata.",
+            ));
+        };
+        exact_write_scope?;
         let mut policy = (**policy).clone();
         policy.write_scope = Some(vec![PathBuf::from("/dev")]);
-        Some(Sandbox(Mode::Enforced {
+        Ok(Sandbox(Mode::Enforced {
             policy: Arc::new(policy),
             writes: WriteBoundary::Confined,
+            placement: None,
         }))
     }
 
@@ -399,11 +537,11 @@ impl Sandbox {
         folders: &[PathBuf],
         supported: bool,
     ) -> Sandbox {
-        let Mode::Enforced { policy, writes } = &self.0 else {
+        let Mode::Enforced { policy, writes, .. } = &self.0 else {
             return self.clone();
         };
         if !supported {
-            return self.clone();
+            return self.without_new_folders();
         }
         let mut policy = (**policy).clone();
         policy.write_scope = Some(
@@ -426,6 +564,7 @@ impl Sandbox {
             } else {
                 *writes
             },
+            placement: None,
         })
     }
 
@@ -479,6 +618,32 @@ impl Sandbox {
         }
     }
 
+    /// What this sandbox lets its children write in the tree at `root`, a path
+    /// with no link in it. `None` when it confines nothing itself.
+    pub fn guarded_tree(&self, root: &Path) -> Option<GuardedTree> {
+        // INVARIANT: Landlock grants by folder. Seatbelt judges each path.
+        self.guarded_tree_where(root, cfg!(target_os = "linux"))
+    }
+
+    /// [`Self::guarded_tree`] for a system that grants by folder, or for one
+    /// that judges each path.
+    pub fn guarded_tree_where(&self, root: &Path, by_folder: bool) -> Option<GuardedTree> {
+        let Mode::Enforced { policy, .. } = &self.0 else {
+            return None;
+        };
+        let policy = policy.resolved();
+        let folders = match by_folder {
+            true => lucidos_agent_sandbox::landlock::guarded_folders(&policy, root),
+            false => Vec::new(),
+        };
+        Some(GuardedTree {
+            root: root.to_path_buf(),
+            entries: PolicyEntries::below(&policy, root),
+            policy,
+            folders,
+        })
+    }
+
     /// Whether this sandbox's own policy confines its children.
     pub fn is_enforced(&self) -> bool {
         matches!(self.0, Mode::Enforced { .. })
@@ -524,12 +689,52 @@ async fn resolve_under(
     workspace: &Path,
 ) -> Result<Sandbox, BoxError> {
     let opted_out = prefs::AGENTS_UNSANDBOXED.read(pool).await;
-    match status_from(machine, opted_out) {
+    let status = status_from(machine, opted_out);
+    if let Some(bus) = bus {
+        let inside_sandbox = std::env::var_os(SANDBOXED_ENV).is_some();
+        if let SandboxStatus::Unavailable { reason } = &status {
+            notify_refusal(pool, bus, reason).await;
+        } else {
+            static CHECKED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+            if let Err(e) =
+                apparmor::notify(&CHECKED, pool, bus, &status, inside_sandbox, || async {
+                    Ok(metadata_report_on_available_host().await?.apparmor)
+                })
+                .await
+            {
+                crate::log_legacy!("[AgentSandbox] AppArmor notice failed: {e}");
+            }
+        }
+    }
+    from_status(status, workspace, async {
+        let Some((_, url)) = crate::core::lucidos_database_url_env() else {
+            return Ok(None);
+        };
+        let Some(socket) = database_socket(&url)? else {
+            return Ok(None);
+        };
+        verify_database_socket(
+            pool,
+            socket,
+            &crate::core::database_url(),
+            crate::core::database_is_gateway_managed(),
+        )
+        .await
+        .map(Some)
+    })
+    .await
+}
+
+/// The sandbox `status` allows. `admit` is the database admission check
+/// (ADR 0720). It runs for each status that starts a sandboxed child.
+async fn from_status(
+    status: SandboxStatus,
+    workspace: &Path,
+    admit: impl std::future::Future<Output = Result<Option<VerifiedDatabaseSocket>, BoxError>>,
+) -> Result<Sandbox, BoxError> {
+    match status {
         SandboxStatus::OwnerOptedOut => Ok(Sandbox(Mode::OwnerOptedOut)),
         SandboxStatus::Unavailable { reason } => {
-            if let Some(bus) = bus {
-                notify_refusal(pool, bus, &reason).await;
-            }
             let error = LinuxSandboxUnavailable(reason);
             if cfg!(target_os = "linux") {
                 Err(Box::new(error))
@@ -537,26 +742,12 @@ async fn resolve_under(
                 Err(error.to_string().into())
             }
         }
-        status @ (SandboxStatus::Enforced | SandboxStatus::Inherited) => {
-            let socket = crate::core::lucidos_database_url_env()
-                .map(|(_, url)| database_socket(&url))
-                .transpose()?
-                .flatten();
-            let socket = match socket {
-                Some(socket) => Some(
-                    verify_database_socket(
-                        pool,
-                        socket,
-                        &crate::core::database_url(),
-                        crate::core::database_is_gateway_managed(),
-                    )
-                    .await?,
-                ),
-                None => None,
-            };
-            if matches!(status, SandboxStatus::Inherited) {
-                return Ok(Sandbox(Mode::Inherited));
-            }
+        SandboxStatus::Inherited => {
+            admit.await?;
+            Ok(Sandbox(Mode::Inherited))
+        }
+        SandboxStatus::Enforced => {
+            let socket = admit.await?;
             let workspace = workspace.to_path_buf();
             let policy = tokio::task::spawn_blocking(move || {
                 prepare_home();
@@ -567,8 +758,65 @@ async fn resolve_under(
             Ok(Sandbox(Mode::Enforced {
                 policy: Arc::new(policy),
                 writes: WriteBoundary::Standard,
+                placement: None,
             }))
         }
+    }
+}
+
+/// How long one passed admission check covers later git calls.
+const ADMISSION_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What engine git runs under: an agent's policy, with no database handle.
+pub struct GitSandbox {
+    pool: PgPool,
+    workspace: PathBuf,
+    admin_url: String,
+    managed: bool,
+    admitted_at: tokio::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl GitSandbox {
+    /// `admin_url` is the engine's own database URL, and `managed` says the
+    /// gateway provisioned that database.
+    pub fn new(pool: PgPool, workspace: PathBuf, admin_url: String, managed: bool) -> Self {
+        Self {
+            pool,
+            workspace,
+            admin_url,
+            managed,
+            admitted_at: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub async fn resolve(&self) -> Result<Sandbox, BoxError> {
+        self.resolve_on(&machine().await).await
+    }
+
+    async fn resolve_on(&self, machine: &Machine) -> Result<Sandbox, BoxError> {
+        let read = prefs::AGENTS_UNSANDBOXED.read(&self.pool);
+        let opted_out = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .unwrap_or(false);
+        from_status(status_from(machine, opted_out), &self.workspace, async {
+            self.admit().await.map(|()| None)
+        })
+        .await
+    }
+
+    /// INVARIANT: Only a pass is reused. Each call after a failure checks again.
+    async fn admit(&self) -> Result<(), BoxError> {
+        let Some(socket) = database_socket(&self.admin_url)? else {
+            return Ok(());
+        };
+        let mut admitted_at = self.admitted_at.lock().await;
+        if admitted_at.is_some_and(|at| at.elapsed() < ADMISSION_REUSE) {
+            return Ok(());
+        }
+        *admitted_at = None;
+        verify_database_socket(&self.pool, socket, &self.admin_url, self.managed).await?;
+        *admitted_at = Some(std::time::Instant::now());
+        Ok(())
     }
 }
 
@@ -685,21 +933,15 @@ fn probe_failure_cause(error: &sqlx::Error) -> String {
     }
 }
 
-/// A command that may run agent-steered code. Only [`Sandbox::command`] mints
-/// one, so a spawn site that takes it cannot skip the sandbox.
-#[derive(Debug)]
-pub struct SandboxedCommand(tokio::process::Command);
-
-impl std::ops::Deref for SandboxedCommand {
-    type Target = tokio::process::Command;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for SandboxedCommand {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+/// macOS names a refused write only in the system log, so a confined command
+/// needs the reader running first.
+fn watch_refused_writes(_policy: &Policy) {
+    #[cfg(target_os = "macos")]
+    if _policy.write_scope.is_some() {
+        lucidos_agent_sandbox::seatbelt_log::ensure(
+            LONGEST_CONFINED_COMMAND,
+            seatbelt_stream_problem,
+        );
     }
 }
 
@@ -764,7 +1006,29 @@ async fn notify_refusal(pool: &PgPool, bus: &dyn EventEmitter, reason: &str) {
 /// `$HOME` (decision 11 of
 /// `docs/plans/2026-11-10-os-sandbox-for-agent-subprocesses.md`).
 #[cfg(target_os = "linux")]
-const HOME_FOLDERS: [&str; 3] = [".cache", ".config", ".local"];
+const HOME_FOLDERS: [&str; 7] = [
+    ".cache",
+    ".config",
+    ".local",
+    ".local/bin",
+    ".local/lib",
+    ".local/share",
+    ".local/state",
+];
+
+/// Where a start keeps its spare folders, in a folder that every release hides.
+fn spare_folders_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home::private::path_in(lucidos_home).join("spare-folders")
+}
+
+/// `None` where the sandbox needs no help with new folders.
+fn folder_placement() -> Option<Placement> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let pool = spare_folders_in(&lucidos_home::path()?);
+    Some(start_up::Roots::for_machine()?.placement(pool))
+}
 
 /// Prepare writable home directories before Landlock walks the filesystem.
 fn prepare_home() {
@@ -775,7 +1039,7 @@ fn prepare_home() {
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_home_in(home: &Path) {
+pub fn prepare_home_in(home: &Path) {
     use std::os::unix::fs::DirBuilderExt;
 
     for name in HOME_FOLDERS {
@@ -784,17 +1048,42 @@ fn prepare_home_in(home: &Path) {
         }
     }
 
-    // Landlock only grants list access to the e2e root's parent.
-    let e2e_root = lucidos_home::path_in(home).join(lucidos_home::E2E_ROOT_DIR_NAME);
-    if let Err(e) = std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(lucidos_home::STORAGE_ROOT_MODE)
-        .create(&e2e_root)
-    {
-        crate::log_legacy!(
-            "[AgentSandbox] Could not create {}: {e}",
-            e2e_root.display()
-        );
+    let lucidos_home = lucidos_home::path_in(home);
+    for own in [
+        // Landlock only grants list access to the e2e root's parent.
+        lucidos_home.join(lucidos_home::E2E_ROOT_DIR_NAME),
+        spare_folders_in(&lucidos_home),
+    ] {
+        if let Err(e) = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(lucidos_home::STORAGE_ROOT_MODE)
+            .create(&own)
+        {
+            crate::log_legacy!("[AgentSandbox] Could not create {}: {e}", own.display());
+        }
+    }
+    prepare_known_hosts(&home.join(".ssh"));
+}
+
+/// `ssh` adds each new host to this file, and no agent can create it beside the
+/// protected files in `~/.ssh`.
+#[cfg(target_os = "linux")]
+fn prepare_known_hosts(ssh: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if !ssh.is_dir() {
+        return;
+    }
+    let made = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(ssh.join("known_hosts"));
+    match made {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            crate::log_legacy!("[AgentSandbox] Could not create ~/.ssh/known_hosts: {e}")
+        }
+        _ => {}
     }
 }
 
@@ -810,26 +1099,84 @@ fn prepare_workspace(workspace: &Path) {
 
 /// What the sandbox protects on this machine, for an agent of `workspace`.
 pub fn policy_for(workspace: &Path) -> Policy {
-    let mut policy = topology_policy(&crate::paths::gateway_data_dirs(), workspace);
+    let policy = topology_policy(&crate::paths::gateway_data_dirs(), workspace);
+    with_owner_paths(policy, lucidos_home::private::effective_paths(workspace))
+}
+
+/// The policy of the gateway's login shell read, tied to no workspace.
+///
+/// It runs before any workspace or database exists, so all it guards comes from
+/// files. An owner's opt-out never reaches it.
+fn policy_for_login_shell() -> Policy {
+    let data_dirs = crate::paths::gateway_data_dirs();
+    let workspaces = crate::paths::registered_workspace_dirs(&data_dirs);
+    let policy = Policy::for_topology(&data_dirs, &workspaces, &[]);
+    with_owner_paths(policy, lucidos_home::private::machine_paths())
+}
+
+/// The command that reads the owner's login shell environment (ADR 0326).
+///
+/// A machine that cannot apply the sandbox runs `shell` bare. Agents run there
+/// only after the owner opts out, so nothing was planted from inside one.
+pub fn login_shell_command(shell: &Path) -> std::io::Result<std::process::Command> {
+    login_shell_command_on(&lucidos_agent_sandbox::probe(), shell)
+}
+
+fn login_shell_command_on(
+    machine: &Availability,
+    shell: &Path,
+) -> std::io::Result<std::process::Command> {
+    let mut cmd = match machine {
+        Availability::Available => {
+            if let Some(roots) = start_up::Roots::for_machine() {
+                roots.prepare_runtime();
+            }
+            lucidos_agent_sandbox::command(shell, &policy_for_login_shell())?
+        }
+        Availability::Unavailable(_) => std::process::Command::new(shell),
+    };
+    append_git_config(&mut cmd, &AUTO_MAINTENANCE_OFF);
+    Ok(cmd)
+}
+
+/// Adds what every sandboxed process is kept from: the managed agents, the
+/// installed programs, the private paths and the owner's start-up machinery.
+fn with_owner_paths(
+    mut policy: Policy,
+    private: std::io::Result<lucidos_home::private::EffectivePaths>,
+) -> Policy {
     if let Some(home) = lucidos_home::path() {
         guard_managed_agents(&mut policy, &home);
     }
-    match lucidos_home::private::effective_paths(workspace) {
+    match crate::paths::installed_program_dirs() {
+        Ok(dirs) => guard_installed_programs(&mut policy, dirs),
+        Err(error) => {
+            crate::log_legacy!("[AgentSandbox] Cannot load the install records: {error}");
+            policy.private.push(PathBuf::from("/"));
+        }
+    }
+    match private {
         Ok(paths) => {
             policy.hidden.splice(..0, paths.built_in);
-            policy.private = paths.configured;
+            policy.private.extend(paths.configured);
         }
         Err(error) => {
             crate::log_legacy!("[AgentSandbox] Cannot load private paths: {error}");
             policy.private.push(PathBuf::from("/"));
         }
     }
+    start_up::guard(&mut policy, start_up::Roots::for_machine());
     policy
 }
 
 fn topology_policy(data_dirs: &[PathBuf], workspace: &Path) -> Policy {
     let (workspaces, legacy) = crate::paths::workspace_roots(data_dirs, Some(workspace));
-    let mut policy = Policy::for_topology(data_dirs, &workspaces, &AGENT_WRITABLE_SUBPATHS);
+    let mut policy = Policy::for_topology_with_active(
+        data_dirs,
+        workspace,
+        &workspaces,
+        &AGENT_WRITABLE_SUBPATHS,
+    );
     policy.open_within_hidden = legacy;
     policy
 }
@@ -852,6 +1199,13 @@ fn guard_managed_agents(policy: &mut Policy, lucidos_home: &Path) {
     ]);
 }
 
+/// INVARIANT: Agents cannot write a program that an installed gateway or engine runs.
+fn guard_installed_programs(policy: &mut Policy, program_dirs: Vec<PathBuf>) {
+    for dir in program_dirs {
+        push_unique(&mut policy.read_only, dir);
+    }
+}
+
 /// Resolved sandbox policy for in-process file reads and writes.
 pub struct FileAccessCheck {
     policy: Policy,
@@ -865,33 +1219,56 @@ impl FileAccessCheck {
     }
 
     pub fn check_read(&self, path: &Path) -> Result<(), String> {
-        if self.policy.hides_resolved(path) {
-            Err("Access to a private path is blocked.".into())
-        } else {
-            Ok(())
-        }
+        refuse_hidden(self.policy.hides_resolved(path))
     }
 
     pub fn check_write(&self, path: &Path) -> Result<(), String> {
         self.check_read(path)?;
-        if self.policy.forbids_write_resolved(path) {
-            Err("Writing to a protected path is blocked.".into())
-        } else {
-            Ok(())
-        }
+        refuse_protected(self.policy.forbids_write_resolved(path))
     }
+
+    /// INVARIANT: The path that will be opened is judged as written. A link
+    /// swapped during the check changes only what resolving again would see.
+    pub fn check_pinned_read(&self, path: &PinnedPath) -> Result<(), String> {
+        self.check_read(path.named())?;
+        refuse_hidden(self.policy.path_is_hidden(path.real()))
+    }
+
+    pub fn check_pinned_write(&self, path: &PinnedPath) -> Result<(), String> {
+        self.check_write(path.named())?;
+        self.check_exact_write(path.real())
+    }
+
+    /// Judge the name a delete removes, never the target of a final link.
+    pub fn check_pinned_remove(&self, path: &PinnedPath) -> Result<(), String> {
+        path.entry()
+            .map_or(Ok(()), |entry| self.check_exact_write(entry))
+    }
+
+    fn check_exact_write(&self, path: &Path) -> Result<(), String> {
+        refuse_hidden(self.policy.path_is_hidden(path))?;
+        refuse_protected(self.policy.path_is_read_only(path))
+    }
+}
+
+fn refuse_hidden(hidden: bool) -> Result<(), String> {
+    if hidden {
+        return Err("Access to a private path is blocked.".into());
+    }
+    Ok(())
+}
+
+fn refuse_protected(protected: bool) -> Result<(), String> {
+    if protected {
+        return Err("Writing to a protected path is blocked.".into());
+    }
+    Ok(())
 }
 
 /// The engine's file tools use the workspace policy, not a process-specific exception.
 pub fn private_file_check(workspace: &Path) -> impl Fn(&Path) -> Result<(), String> + use<> {
     let access = FileAccessCheck::for_workspace(workspace);
     move |path| access.check_read(path)
-}
-
-/// In-process file writes also enforce the workspace policy's read-only rules.
-pub fn private_file_write_check(workspace: &Path) -> impl Fn(&Path) -> Result<(), String> + use<> {
-    let access = FileAccessCheck::for_workspace(workspace);
-    move |path| access.check_write(path)
 }
 
 /// Writable folders inside a workspace's `.lucidos/`: worktrees, pi and Copilot
@@ -949,6 +1326,46 @@ pub async fn ps_shim_dir_for_workspace(
         SandboxStatus::Enforced | SandboxStatus::Inherited
     );
     ps_shim_dir_if(active, workspace, cli_dir)
+}
+
+/// A tree a confined process works in, with its protected paths and its *guarded
+/// folders*. Only the engine can place an entry in one of those.
+#[derive(Debug)]
+pub struct GuardedTree {
+    root: PathBuf,
+    policy: Policy,
+    entries: PolicyEntries,
+    folders: Vec<PathBuf>,
+}
+
+impl GuardedTree {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Whether some entry here is out of reach for git, though an agent may
+    /// write it.
+    pub fn needs_placement(&self) -> bool {
+        !self.folders.is_empty()
+    }
+
+    pub fn is_guarded(&self, path: &Path) -> bool {
+        self.folders.iter().any(|folder| folder == path)
+    }
+
+    /// The deepest guarded folder above `path`.
+    pub fn folder_above<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        path.ancestors()
+            .skip(1)
+            .find(|folder| self.is_guarded(folder))
+    }
+
+    /// Whether an agent may not write the name `path` itself, however it is
+    /// spelled.
+    pub fn protects(&self, path: &Path) -> bool {
+        let path = &self.entries.spell(path);
+        self.policy.path_is_hidden(path) || self.policy.path_is_read_only(path)
+    }
 }
 
 /// The machine facts a policy is built from.

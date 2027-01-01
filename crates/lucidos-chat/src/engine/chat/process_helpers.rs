@@ -262,8 +262,12 @@ where
     }
 }
 
-pub(super) fn build_trigger_knowhow_section(triggers_dir: &std::path::Path, slug: &str) -> String {
-    let summaries = crate::core::KnowhowStore::load_trigger_summaries(triggers_dir, slug);
+pub(super) fn build_trigger_knowhow_section(
+    access: &crate::core::agent_sandbox::FileAccessCheck,
+    triggers_dir: &std::path::Path,
+    slug: &str,
+) -> String {
+    let summaries = crate::core::KnowhowStore::load_trigger_summaries(access, triggers_dir, slug);
     if summaries.is_empty() {
         return String::new();
     }

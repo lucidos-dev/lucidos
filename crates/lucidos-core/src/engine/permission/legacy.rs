@@ -3,10 +3,7 @@ use uuid::Uuid;
 pub use super::tool_grants::AnsweredBy;
 use super::PermissionRequest;
 use crate::engine::question_park_sql::{self, OpenCard, OpenCardKind};
-use crate::engine::thread_events::{
-    AllowScope, GrantOffer, OfferWithheld, QuestionOption, ThreadEvent,
-    UNPROVEN_WORKSPACE_DESTRUCTION_NOTE,
-};
+use crate::engine::thread_events::{AllowScope, GrantOffer, QuestionOption, ThreadEvent};
 
 pub use crate::engine::thread_events::permission::legacy::{LegacyLane, LegacyPick};
 
@@ -27,7 +24,7 @@ pub fn mcp_offer(server_id: &str, tool_name: &str) -> GrantOffer {
         broad: pattern(AllowScope::Broad),
         narrow: pattern(AllowScope::Narrow),
         session: pattern(AllowScope::Session),
-        withheld: None,
+        ..GrantOffer::default()
     }
 }
 
@@ -117,23 +114,9 @@ impl LegacyCard {
                     .unwrap_or_default(),
             ),
         };
-        let question = if offer
-            .withheld
-            .is_some_and(OfferWithheld::standing_deny_unavailable)
-        {
-            let note =
-                "Couldn’t check Always deny rules. Review this command before allowing it once.";
-            let secret_note =
-                if offer.withheld == Some(OfferWithheld::StandingDenyUnavailableSecretRead) {
-                    " This reads Lucidos’s private files."
-                } else {
-                    ""
-                };
-            format!("{note}{secret_note}\n{question}")
-        } else if offer.withheld == Some(OfferWithheld::UnprovenWorkspaceDestruction) {
-            format!("{UNPROVEN_WORKSPACE_DESTRUCTION_NOTE}\n{question}")
-        } else {
-            question
+        let question = match offer.withheld_note() {
+            Some(note) => format!("{note}\n{question}"),
+            None => question,
         };
         Some(Self {
             lane,

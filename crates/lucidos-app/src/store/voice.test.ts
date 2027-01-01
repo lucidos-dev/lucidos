@@ -32,7 +32,7 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 
 function device(): AudioDevice {
   return {
-    note: null,
+    notes: [],
     play: () => undefined,
     stopPlayback: () => undefined,
     isPlaying: () => false,

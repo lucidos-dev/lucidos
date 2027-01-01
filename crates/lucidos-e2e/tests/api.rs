@@ -122,6 +122,8 @@ mod event_wait_test;
 mod expected_wake_test;
 #[path = "api_support/failed_turn_follow_up_test.rs"]
 mod failed_turn_follow_up_test;
+#[path = "api_support/reactions_test.rs"]
+mod reactions_test;
 #[path = "api_support/read_decision_test.rs"]
 mod read_decision_test;
 #[path = "api_support/read_request_test.rs"]
@@ -292,6 +294,9 @@ mod chatgpt_plan_test;
 
 #[path = "api_support/backup_key_test.rs"]
 mod backup_key_test;
+
+#[path = "api_support/restore_archive_test.rs"]
+mod restore_archive_test;
 
 #[path = "api_support/backup_schedule_test.rs"]
 mod backup_schedule_test;

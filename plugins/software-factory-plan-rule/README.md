@@ -18,6 +18,14 @@ Once Stage 1 is running, bundle with `git archive` from
 keeping the engine's plan and hardening gates on. Observing decisions do not
 block changes or write carry events. Do not use this version for cutover.
 
+Version 0.3.0 adds a `trace` to every proposal, Apply and lane answer. It names
+the proposal, approval and certificate events the verdict used. On a read
+failure it names only the category: `database`, `git` or `evidence`. libpq and
+Git details still never leave the script. Run an engine that parses `trace`
+before you arm 0.3.0: an older engine reads the answer as invalid. Re-ask
+refusals now name `factory_evidence.py plan-card`, which binds the new tap to
+its own proposal.
+
 ## Evidence contract for repository writers
 
 All four domain events use object payloads with a human-readable `summary`,

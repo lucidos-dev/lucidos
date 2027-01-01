@@ -10,9 +10,14 @@ shown in the content pane beside the thread (ADR 0820). A coding-agent thread's
 shell starts in its worktree. A chat thread's shell starts in the workspace
 `data` folder.
 
-The terminal reconnects to the same shell after a brief disconnect. If the
-shell ends, the open pane keeps its output visible but stops accepting input.
-Select **New shell** to start a fresh shell and clear the old output.
+The terminal reconnects to the same shell after a brief disconnect. When the
+shell ends, the pane clears its output and says why the shell ended. Select
+**New shell** to start a fresh one.
+
+Input waits its turn while a program runs, up to 1 MiB, which is also the
+largest paste. Input beyond that is refused with a message, and nothing of it
+is typed. **Ctrl-C** drops all waiting input and stops the running program.
+That includes a paste still on its way from another device. A full-screen program that reads Ctrl-C as a key still gets the key.
 
 ## What you can and cannot do
 
@@ -31,7 +36,9 @@ Select **New shell** to start a fresh shell and clear the old output.
 The shell is not sandboxed. It runs as the user who runs Lucidos, with their
 login profile, plus `lucidos` on `PATH`, `LUCIDOS_WORKSPACE` and
 `LUCIDOS_THREAD_ID`. A coding-agent thread's shell also exports the profile
-folders its agent reads, so a login there reaches the agent's next turn.
+folders its agent reads, so a login there reaches the agent's next turn. It gets
+the environment variables the user saved in Settings, and not the ones an agent
+saved.
 
 ## Posting a suggestion
 
@@ -49,8 +56,8 @@ lucidos terminal suggest --command "git log --oneline -5" --label "Recent commit
 - `label` is optional, a few words on what the command does.
 - The suggestion lands on your own thread, and posts with the switch off. The
   row then tells the user to turn Terminal on, and offers Copy.
-- When a program is already running in the terminal, the tap types nothing and
-  the row offers Copy instead.
+- When a program is already running in the terminal, or typed input still
+  waits, the tap types nothing and the row offers Copy instead.
 
 Offer a suggestion when only a person at a shell can do the step: answer an
 interactive prompt, sign in to a CLI, or run a command you may not run. Never

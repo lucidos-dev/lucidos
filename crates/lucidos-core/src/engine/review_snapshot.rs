@@ -8,9 +8,7 @@
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::engine::git_ops::{
-    prune_worktrees, worktree_add_detached, worktree_remove_force_and_prune,
-};
+use crate::engine::git_ops::{prune_worktrees, remove_snapshot_and_prune, worktree_add_detached};
 
 const REVIEW_SNAPSHOTS_DIR: &str = "review-snapshots";
 
@@ -44,6 +42,8 @@ pub async fn create_review_snapshot(
         remove_review_snapshot(repo_path, &snapshot_path).await;
     }
 
+    tokio::fs::create_dir(&snapshot_path).await?;
+
     let output = worktree_add_detached(repo_path, &snapshot_path, head_sha)
         .await
         .map_err(|e| format!("git worktree add --detach failed: {e}"))?;
@@ -62,7 +62,7 @@ pub async fn create_review_snapshot(
 
 /// Best-effort removal of a detached review snapshot and its git worktree entry.
 pub async fn remove_review_snapshot(repo_path: &Path, snapshot_path: &Path) {
-    worktree_remove_force_and_prune(repo_path, snapshot_path).await;
+    remove_snapshot_and_prune(repo_path, snapshot_path).await;
 }
 
 /// Boot-recovery sweep: deletes any leftover snapshot directories under

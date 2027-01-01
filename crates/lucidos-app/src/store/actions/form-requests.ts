@@ -89,7 +89,7 @@ export async function syncPendingFormRequests(): Promise<void> {
   } catch (error) {
     if (rerunWhenPageShows(error, () => { void syncPendingFormRequests(); })) return;
     showToast(`Could not reconcile interactive forms: ${errorDetail(error)}`, 'error', {
-      key: FORM_RECONCILIATION_TOAST_KEY, action: { label: 'Retry', onClick: () => { void syncPendingFormRequests(); } },
+      key: FORM_RECONCILIATION_TOAST_KEY, action: { label: 'Retry', pending: 'Checking forms…', onClick: syncPendingFormRequests },
     });
   }
 }

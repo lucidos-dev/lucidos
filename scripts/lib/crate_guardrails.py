@@ -26,6 +26,8 @@ KERNEL_HEADROOM_PERCENT = 1
 KERNEL_BURST_PERCENT = 5
 DEPTH_CAP = 6
 NEW_CRATE_RADIUS_CAP = 150_000
+TURN_MARKERS_CRATE = "lucidos-turn-markers"
+TURN_MARKERS_RADIUS_CAP = 160_000
 FOUNDATION_SPLIT_SOURCE = "lucidos-core"
 FOUNDATION_SPLIT_MAX_TIER = 2
 CHURN_DAYS = 30
@@ -35,6 +37,7 @@ GRAPH_BASELINE = Path("crates/crate-graph-baseline.tsv")
 ROOT_CRATE = "lucidos-engine-bin"
 FRONT_DOOR = {"lucidos-gateway", "lucidos-cli"}
 WIRE_LEAF_CRATES = {"lucidos-wire"}
+TURN_MARKERS_DEPENDENTS = {"lucidos-agent-session", "lucidos-cli", ROOT_CRATE}
 # Narrow guard (ADR 0845): engine-tier production code outside coding_agent.rs
 # and agent_registry.rs may hold CodingAgent values, but must not branch on
 # concrete CodingAgent variants for behaviour.
@@ -478,13 +481,21 @@ def graph_errors(snapshot, packages, root):
             yield f"{name}: missing dependents baseline"
         elif recorded != dependents:
             yield f"{name}: dependents differ from the baseline, record them with --baseline"
+        declared = dependents | (recorded or set())
+        tier_entry = tiers.get(name)
+        radius_cap = NEW_CRATE_RADIUS_CAP
+        if name == TURN_MARKERS_CRATE:
+            if tier_entry != (-3, "") or packages[name]["dependencies"] or not declared <= TURN_MARKERS_DEPENDENTS:
+                yield (f"{name}: expected a dependency-free tier -3 crate with dependents among "
+                       f"{', '.join(sorted(TURN_MARKERS_DEPENDENTS))}")
+            else:
+                radius_cap = TURN_MARKERS_RADIUS_CAP
         if name in previous:
-            gained = sorted(((dependents | (recorded or set())) - previous[name]) & existing)
+            gained = sorted((declared - previous[name]) & existing)
             if gained:
                 yield f"{name}: gained dependents {', '.join(gained)}"
-        elif name not in existing and crate["blast_radius"] > NEW_CRATE_RADIUS_CAP:
-            tier_entry = tiers.get(name)
-            existing_dependents = (dependents | (recorded or set())) & existing
+        elif name not in existing and crate["blast_radius"] > radius_cap:
+            existing_dependents = declared & existing
             is_foundation_split = (
                 tier_entry is not None
                 and tier_entry[1] == "engine"
@@ -504,7 +515,7 @@ def graph_errors(snapshot, packages, root):
                 )
             )
             if not is_foundation_split and not is_wire_leaf:
-                yield (f"{name}: new crate exceeds {NEW_CRATE_RADIUS_CAP} dependent lines "
+                yield (f"{name}: new crate exceeds {radius_cap} dependent lines "
                        f"({crate['blast_radius']})")
 
 

@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use reqwest::{blocking::RequestBuilder, Method};
 use serde_json::{Map, Value};
 
 use crate::http::{
@@ -6,10 +9,23 @@ use crate::http::{
 };
 use crate::workspace::{BoxError, Workspace};
 
+// Event history reads can exceed the blocking client's 30 seconds under load.
+const EVENT_HISTORY_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn history_request(method: Method, url: &str) -> Result<RequestBuilder, BoxError> {
+    Ok(http_client()?
+        .request(method, url)
+        .timeout(EVENT_HISTORY_TIMEOUT))
+}
+
 pub(crate) fn cmd_projection_checkpoint(ws: &Workspace) -> Result<(), BoxError> {
     let body: Value = serde_json::from_reader(std::io::stdin().lock())?;
     let url = format!("{}/api/v1/events/projection-checkpoint", ws.base_url());
-    send_and_print("POST", &url, http_client()?.post(&url).json(&body))
+    send_and_print(
+        "POST",
+        &url,
+        history_request(Method::POST, &url)?.json(&body),
+    )
 }
 
 pub(crate) fn cmd_emit(
@@ -87,7 +103,7 @@ pub(crate) fn cmd_query(ws: &Workspace, filters: QueryFilters<'_>) -> Result<(),
     print_liveness_header(ws, filters.thread_id);
     let url = format!("{}/api/v1/events/query", ws.base_url());
     let params = build_query_params(&filters);
-    let mut req = http_client()?.get(&url);
+    let mut req = history_request(Method::GET, &url)?;
     if !params.is_empty() {
         req = req.query(&params);
     }
@@ -146,7 +162,7 @@ pub(crate) fn cmd_count(ws: &Workspace, filters: CountFilters<'_>) -> Result<(),
     print_liveness_header(ws, filters.thread_id);
     let url = format!("{}/api/v1/events/count", ws.base_url());
     let params = build_count_params(&filters);
-    let mut req = http_client()?.get(&url);
+    let mut req = history_request(Method::GET, &url)?;
     if !params.is_empty() {
         req = req.query(&params);
     }
@@ -158,17 +174,24 @@ fn print_liveness_header(ws: &Workspace, thread_id: Option<&str>) {
         return;
     };
     let url = format!("{}/api/v1/threads/{}/liveness", ws.base_url(), thread_id);
-    let liveness = http_client_with_timeout(std::time::Duration::from_secs(5))
+    let liveness = http_client_with_timeout(Duration::from_secs(5))
         .ok()
         .and_then(|client| client.get(&url).send().ok())
         .filter(|response| response.status().is_success())
         .and_then(|response| response.json::<Value>().ok());
-    if let Some(line) = liveness.as_ref().and_then(liveness_header_line) {
-        eprintln!("{line}");
+    if let Some(output) = liveness.as_ref().and_then(liveness_stderr) {
+        eprintln!("{output}");
     }
 }
 
-pub(crate) fn liveness_header_line(liveness: &Value) -> Option<String> {
+pub(crate) fn liveness_stderr(liveness: &Value) -> Option<String> {
+    let line = liveness_header_line(liveness)?;
+    Some(format!(
+        "{line}\n# hint: For thread verdicts, report the liveness state read this turn; event rows are history."
+    ))
+}
+
+fn liveness_header_line(liveness: &Value) -> Option<String> {
     let mut parts = vec![
         liveness.get("state")?.as_str()?.to_string(),
         liveness.get("status")?.as_str()?.to_string(),
@@ -295,6 +318,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_requests_allow_more_than_the_blocking_client_default() {
+        let request = history_request(Method::GET, "http://localhost/api/v1/events/query")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.timeout(), Some(&EVENT_HISTORY_TIMEOUT));
+        assert!(EVENT_HISTORY_TIMEOUT > Duration::from_secs(30));
+    }
+
+    #[test]
     fn the_header_line_reads_like_the_wire_object() {
         let liveness = serde_json::json!({
             "state": "working",
@@ -317,6 +350,22 @@ mod tests {
         );
         assert_eq!(
             liveness_header_line(&serde_json::json!({"error": "x"})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_liveness_header_adds_a_verdict_hint_after_the_state_line() {
+        let liveness = serde_json::json!({"state": "held", "status": "idle"});
+        let output = liveness_stderr(&liveness).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "# thread: held · idle");
+        assert!(lines[1].starts_with("# hint:"));
+        assert!(lines[1].contains("this turn"));
+        assert!(lines[1].contains("history"));
+        assert_eq!(
+            liveness_stderr(&serde_json::json!({"error": "unknown thread"})),
             None
         );
     }

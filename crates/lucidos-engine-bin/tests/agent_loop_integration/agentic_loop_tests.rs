@@ -517,7 +517,7 @@ async fn a_pre_loop_failure_is_settled_with_an_anchored_terminator() {
     let origin_id = Uuid::new_v4();
     anchor_request(&bus, thread_id, origin_id, "do work").await;
 
-    ensure_failure_terminator_emitted(&bus, &pool, thread_id, origin_id, None, "setup blew up")
+    ensure_failure_terminator_emitted(&bus, thread_id, origin_id, None, "setup blew up")
         .await;
 
     assert_eq!(
@@ -568,7 +568,6 @@ async fn an_in_loop_failure_is_not_terminated_twice() {
 
     ensure_failure_terminator_emitted(
         &bus,
-        &pool,
         thread_id,
         origin_id,
         None,
@@ -611,7 +610,6 @@ async fn an_earlier_failure_does_not_settle_the_current_exchange() {
     anchor_request(&bus, thread_id, current_origin, "second turn").await;
     ensure_failure_terminator_emitted(
         &bus,
-        &pool,
         thread_id,
         current_origin,
         None,
@@ -1082,36 +1080,41 @@ async fn the_cancel_cause_names_a_redirect_once_and_a_stop_otherwise() {
 }
 
 #[tokio::test]
-async fn a_tool_result_row_names_the_call_it_answers() {
-    use super::helpers::HelpersExt;
+async fn tool_result_masks_a_retired_oauth_value_in_history_and_replay() {
+    use crate::engine::ports::agent_loop::ToolResultSplit;
+    use lucidos_agent_loop::test_support::emit_tool_result_for_test;
 
     let (pool, db) = setup_test_db().await;
     let workspace = tempfile::tempdir().unwrap();
     let engine = mock_engine(&db, workspace.path()).await;
     let thread_id = Uuid::new_v4();
     let called = Uuid::new_v4();
-    let mut split = super::split_tool_result("plain result");
+    let retired = "fixture-retired-opaque-access";
+    let mut split = ToolResultSplit::literal(format!("reply {retired}"), format!("event {retired}"));
 
-    engine
-        .emit_tool_result(
-            thread_id,
-            &EventMeta::NONE,
-            "read_file",
-            &mut split,
-            true,
-            Some(called),
-        )
-        .await;
+    let summary = emit_tool_result_for_test(
+        &engine,
+        thread_id,
+        "read_file",
+        &mut split,
+        Some(format!("summary {retired}")),
+        Some(called),
+        &[retired.into()],
+    )
+    .await;
 
-    let stamped: Option<String> = sqlx::query_scalar(
-        "SELECT payload->>'tool_called_event_id' FROM events \
-         WHERE aggregate_id = $1 AND event_type = 'ToolResult'",
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE aggregate_id = $1 AND event_type = 'ToolResult'",
     )
     .bind(thread_id.to_string())
     .fetch_one(&pool)
     .await
     .expect("the ToolResult row persists");
-    assert_eq!(stamped, Some(called.to_string()));
+    assert_eq!(payload["tool_called_event_id"], serde_json::json!(called));
+    assert_eq!(payload["result"], "event [REDACTED]");
+    assert_eq!(payload["summary"], "summary [REDACTED]");
+    assert_eq!(summary.as_deref(), Some("summary [REDACTED]"));
+    assert_eq!(split.llm_text, "reply [REDACTED]");
 
     drop(engine);
     pool.close().await;

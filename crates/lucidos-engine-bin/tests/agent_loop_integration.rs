@@ -4,6 +4,9 @@
 //! `lucidos-agent-loop` and its peer crates.
 
 #[allow(dead_code)]
+#[path = "../src/wiring/agent_drivers.rs"]
+mod agent_drivers_wiring;
+#[allow(dead_code)]
 #[path = "../src/wiring/agent_host.rs"]
 mod agent_host_wiring;
 #[allow(dead_code)]
@@ -96,58 +99,17 @@ pub mod engine {
         }
     }
 
+    mod terminal_profile_tests {
+        include!("agent_loop_integration/terminal_profile.rs");
+    }
+
     pub mod agentic_loop {
         pub use lucidos_agent_loop::engine::agentic_loop::*;
         pub use lucidos_agent_loop::test_support::*;
         pub use lucidos_engine::engine::ports::agent_loop::{
             cancel_cause_for_turn, emit_prompt_injected_event, ensure_terminator_emitted,
-            filter_removed_queued_prompts, meta_with_cancel_actor, split_tool_result,
-            ToolResultSplit,
+            filter_removed_queued_prompts, meta_with_cancel_actor,
         };
-
-        pub mod helpers {
-            use uuid::Uuid;
-
-            use super::ToolResultSplit;
-            use crate::engine::thread_events::EventMeta;
-            use crate::engine::LucidosEngine;
-
-            #[allow(async_fn_in_trait)]
-            pub trait HelpersExt {
-                async fn emit_tool_result(
-                    &self,
-                    thread_id: Uuid,
-                    meta: &EventMeta,
-                    name: &str,
-                    split: &mut ToolResultSplit,
-                    success: bool,
-                    tool_called_event_id: Option<Uuid>,
-                );
-            }
-
-            impl HelpersExt for LucidosEngine {
-                async fn emit_tool_result(
-                    &self,
-                    thread_id: Uuid,
-                    meta: &EventMeta,
-                    name: &str,
-                    split: &mut ToolResultSplit,
-                    success: bool,
-                    tool_called_event_id: Option<Uuid>,
-                ) {
-                    lucidos_agent_loop::test_support::emit_tool_result_for_test(
-                        self,
-                        thread_id,
-                        meta,
-                        name,
-                        split,
-                        success,
-                        tool_called_event_id,
-                    )
-                    .await;
-                }
-            }
-        }
 
         mod tests {
             include!("agent_loop_integration/agentic_loop_tests.rs");

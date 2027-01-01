@@ -1,7 +1,8 @@
 import { useEffect } from 'preact/hooks';
 import { mobileView, preferences } from '../store/store';
 import { composeViewActive } from '../store/activeExchanges';
-import { opensSoftwareKeyboard, getRemPx } from '../utils/dom';
+import { getRemPx, onNativeKeyboard, opensSoftwareKeyboard } from '../utils/dom';
+import { ignoresViewportKeyboard, keyboardIsUp } from '../utils/nativeKeyboard';
 import { isOverlayField } from '../utils/softwareKeyboard';
 import { afterPressSettles } from '../utils/pointerPress';
 import {
@@ -586,12 +587,17 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
     attachListener();
     window.addEventListener('message', onAppMessage);
 
+    function sendsHeaderAway(target: EventTarget | null): boolean {
+      return keepsHeaderAway(target as Element | null) && !isOverlayField(target as Element);
+    }
+
     function onFocusIn(e: FocusEvent) {
-      if (!opensSoftwareKeyboard(e.target)) return;
-      const target = e.target as HTMLElement;
-      if (headerRef.current?.contains(target)) return;
-      if (target.closest('.mobile-thread-title-row')) return;
-      if (isOverlayField(target)) return;
+      if (!sendsHeaderAway(e.target)) return;
+      if (ignoresViewportKeyboard() && !keyboardIsUp()) return;
+      tuckHeader();
+    }
+
+    function tuckHeader() {
       if (disabled) return;
       if (keyboardOpen) return;
       keyboardOpen = true;
@@ -613,12 +619,25 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
       afterPressSettles(() => {
         closePending = false;
         if (disposed || !keyboardOpen || keepsHeaderAway(document.activeElement)) return;
-        keyboardOpen = false;
-        updateHeaderVar();
-        if (currentContainer) {
-          holdAcrossRelayout(currentContainer as HTMLElement, currentContainer.scrollTop + cachedHeight - cachedControlsTop);
-        }
-        syncToScroll(currentContainer);
+        untuckHeader();
+      });
+    }
+    function untuckHeader() {
+      keyboardOpen = false;
+      updateHeaderVar();
+      if (currentContainer) {
+        holdAcrossRelayout(currentContainer as HTMLElement, currentContainer.scrollTop + cachedHeight - cachedControlsTop);
+      }
+      syncToScroll(currentContainer);
+    }
+    function followNativeKeyboard() {
+      if (keyboardIsUp()) {
+        if (sendsHeaderAway(document.activeElement)) tuckHeader();
+        return;
+      }
+      if (!keyboardOpen) return;
+      afterPressSettles(() => {
+        if (!disposed && keyboardOpen && !keyboardIsUp()) untuckHeader();
       });
     }
     function keepsHeaderAway(el: Element | null): boolean {
@@ -626,6 +645,7 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
         && !el.closest('.mobile-thread-title-row');
     }
     document.addEventListener('focusout', onFocusOut);
+    const stopNative = onNativeKeyboard(followNativeKeyboard);
 
     const observer = new MutationObserver(() => {
       if (mutationRafId !== null) return;
@@ -650,6 +670,7 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
     if (headerRef.current) headerResizeObserver.observe(headerRef.current, { box: 'border-box' });
 
     function onVisualViewportResize() {
+      if (ignoresViewportKeyboard()) return;
       refreshHeight();
       recoverKeyboardState();
     }
@@ -746,6 +767,7 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
       stopContainerScroll = null;
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('focusout', onFocusOut);
+      stopNative();
       document.removeEventListener('reveal-mobile-bars', onRevealBars);
       window.removeEventListener('message', onAppMessage);
       window.removeEventListener('resize', refreshHeight);

@@ -31,35 +31,30 @@ pub mod test_support {
     pub async fn emit_tool_result_for_test(
         engine: &crate::engine::LucidosEngine,
         thread_id: uuid::Uuid,
-        meta: &crate::engine::thread_events::EventMeta,
         name: &str,
         split: &mut crate::engine::ports::agent_loop::ToolResultSplit,
-        success: bool,
+        summary: Option<String>,
         tool_called_event_id: Option<uuid::Uuid>,
-    ) {
+        round_masks: &[String],
+    ) -> Option<String> {
         use crate::engine::agentic_loop::helpers::HelpersExt;
-        use crate::engine::thread_events::{
-            tool_failure_summary, ToolFailureKind, ToolResultOutcome,
-        };
-        let resolution = if success {
-            (ToolResultOutcome::Success, None, None)
-        } else {
-            (
-                ToolResultOutcome::Error,
-                Some(ToolFailureKind::Actionable),
-                tool_failure_summary(split.event_text()),
-            )
-        };
+        use crate::engine::thread_events::{EventMeta, ToolFailureKind, ToolResultOutcome};
+        let resolution = (
+            ToolResultOutcome::Error,
+            Some(ToolFailureKind::Actionable),
+            summary,
+        );
         engine
             .emit_tool_result(
                 thread_id,
-                meta,
+                &EventMeta::NONE,
                 name,
                 split,
                 resolution,
                 tool_called_event_id.into(),
+                round_masks,
             )
-            .await;
+            .await
     }
     #[cfg(feature = "test-support")]
     pub use crate::engine::coding_agent::control::turn_open as coding_agent_turn_open;

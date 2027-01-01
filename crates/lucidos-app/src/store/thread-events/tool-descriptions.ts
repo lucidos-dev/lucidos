@@ -210,7 +210,8 @@ export function fullCommandForEngineTool(name: string, args: unknown): string | 
     case 'send_email': return s('subject');
     case 'generate_image':
     case 'run_thread': return s('prompt');
-    default: return undefined;
+    default:
+      return parseMcpToolName(name) && Object.keys(a).length > 0 ? JSON.stringify(a, null, 2) : undefined;
   }
 }
 

@@ -26,8 +26,8 @@ pub use crate::engine::thread_events::permission::{
 
 pub use crate::engine::thread_events::permission::request::parsed_options;
 pub use crate::engine::thread_events::permission::request::{
-    inline_code, raise_request, raise_turn_holding_request, PermissionCardText, RequestCard,
-    RequestOption, REASON_HEADING,
+    code_block, inline_code, quoted_reason, raise_request, raise_turn_holding_request,
+    PermissionCardText, RequestCard, RequestOption, REASON_HEADING,
 };
 pub use crate::engine::thread_events::permission::{PreparedCard, PreparedOption};
 
@@ -181,6 +181,19 @@ pub async fn resolve_answer(
             use crate::core::raw_credential_grants::{
                 GrantSubject, GrantTarget, RawCredentialGrantStore,
             };
+            let asked_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(&format!(
+                "SELECT {} FROM events q WHERE q.aggregate_id = $1 \
+                 AND q.payload->>'tool_use_id' = $2 AND q.event_type IN ({}) LIMIT 1",
+                crate::engine::question_park_sql::card_first_asked_sql("q"),
+                crate::engine::question_park_sql::CARD_EVENT_TYPES_SQL,
+            ))
+            .bind(thread_id.to_string())
+            .bind(tool_use_id)
+            .fetch_optional(bus.pool())
+            .await?;
+            if asked_at.is_none() {
+                return Ok(Resolution::Ignored);
+            }
             RawCredentialGrantStore::grant(
                 bus.pool(),
                 bus,
@@ -190,10 +203,17 @@ pub async fn resolve_answer(
                 &GrantSubject::App {
                     app_id: app_id.clone(),
                 },
+                asked_at,
                 actor.cloned(),
             )
             .await?;
-            Ok(Resolution::RawCredentialGranted)
+            let allowed =
+                RawCredentialGrantStore::app_allowed(bus.pool(), provider, app_id).await?;
+            Ok(if allowed {
+                Resolution::RawCredentialGranted
+            } else {
+                Resolution::Ignored
+            })
         }
         Some(
             PermissionChoice::Revoke
@@ -338,8 +358,16 @@ pub fn one_line(title: &str) -> String {
         Some((end, _)) => format!("{}\u{2026}", &flat[..end]),
         None => flat,
     };
-    capped
-        .chars()
+    escaped(&capped)
+}
+
+/// A whole text on one line, with its markdown escaped as in [`one_line`].
+pub fn escaped_line(text: &str) -> String {
+    escaped(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn escaped(line: &str) -> String {
+    line.chars()
         .flat_map(|c| {
             let escape = "\\`*_{}[]<>()#+-.!|~".contains(c);
             escape.then_some('\\').into_iter().chain(std::iter::once(c))

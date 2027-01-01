@@ -68,34 +68,28 @@ pub(crate) const BUILD_WATCH_IDENTITY: &str = "../../scripts/lib/build_watch_ide
 
 const BUILD_WATCH_STATE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A watcher that predates start tokens (`legacy`) runs until it stops. A dead
-/// leader whose child still holds the lock (`orphaned`) publishes nothing, so
-/// it reads as stopped, as does a holder outside the record.
+/// A dead leader whose child still holds the lock (`orphaned`) publishes
+/// nothing, so it reads as stopped, as does a holder outside the record.
 fn build_watch_state_of(leader_state: &str) -> BuildWatchState {
     match leader_state.trim() {
-        "alive" | "legacy" => BuildWatchState::Running,
+        "alive" => BuildWatchState::Running,
         "orphaned" | "held_outside" | "gone" => BuildWatchState::Stopped,
         _ => BuildWatchState::Unknown,
     }
 }
 
-/// The build-watch's state for the checkout that owns `served_dir`, from the
+/// The build-watch's state for `app`, from the
 /// identity helper's `state` command. A helper that could not run, or did not
 /// answer in time, reads as unknown, never as stopped.
-async fn read_build_watch_state(served_dir: &Path) -> BuildWatchState {
-    let Some(app) = served_dir.parent() else {
-        return BuildWatchState::Unknown;
-    };
+async fn read_build_watch_state(app: &WatchedApp) -> BuildWatchState {
     let dir = build_watch::dir(app);
     if !dir.is_dir() {
         return BuildWatchState::Unknown;
     }
-    let mut helper = tokio::process::Command::new("bash");
+    let mut helper = app.script(BUILD_WATCH_IDENTITY);
     helper
-        .arg(app.join(BUILD_WATCH_IDENTITY))
         .arg("state")
         .arg(&dir)
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     match tokio::time::timeout(BUILD_WATCH_STATE_TIMEOUT, helper.output()).await {
@@ -175,7 +169,7 @@ pub fn register_as_build_watch_consumer(source: &Path) {
     });
 }
 
-fn source_rebuilt(current_id: Option<&str>, source_id: Option<&str>) -> bool {
+pub(crate) fn source_rebuilt(current_id: Option<&str>, source_id: Option<&str>) -> bool {
     match (current_id, source_id) {
         (Some(cur), Some(src)) => cur != src,
         (None, Some(_)) => true,
@@ -202,29 +196,17 @@ fn frontend_advance_is_safe(build_state: &BuildState, disk_is_upgrade: bool) -> 
     *build_state == BuildState::Idle && !disk_is_upgrade
 }
 
-/// INVARIANT: Pure INV-A decision for a PEER engine advancing its served snapshot to a
-/// client built from HEAD. The disk/build_state gate ([`frontend_advance_is_safe`])
-/// is NOT enough cross-workspace: during ANOTHER workspace's mixed-change engine
-/// rebuild the on-disk binary is still old (disk == running) for tens of seconds
-/// while the build-watch has already republished `dist/` with a new-engine client,
-/// so the disk gate would wrongly permit the advance. The load-bearing signal is
-/// whether engine-relevant source changed between the running engine's commit and
-/// HEAD (see [`LucidosEngine::engine_source_matches_head`]): `Some(true)` = no
-/// engine change (frontend-only → safe), `Some(false)` = engine change in flight
-/// (mixed → the Switch must advance client+engine together), `None` = git
-/// unavailable → don't drag a peer forward on a guess (fail-safe; the manual
-/// restart still works). So a peer advances ONLY on `Some(true)`.
-fn peer_git_gate(engine_source_matches_head: Option<bool>) -> bool {
-    engine_source_matches_head == Some(true)
-}
-
 fn applying_git_gate(engine_source_matches_head: Option<bool>) -> bool {
     engine_source_matches_head != Some(false)
 }
 
 use super::background_build::BuildHost;
-use super::engine_version::EngineVersionExt;
+use super::build_watch_tracking::WatchedApp;
+use super::engine_version::{EngineVersionExt, VersionTracking};
 use super::service::boot_service;
+use super::store_frontend::{own_commit, CommitFrontend, StoreFrontend};
+use crate::paths::published_engine_exe;
+use crate::paths::published_launch_dir;
 
 pub(crate) trait FrontendRefreshExt {
     fn init_served_frontend(&self, handle: Arc<RwLock<PathBuf>>, source: PathBuf);
@@ -244,7 +226,6 @@ pub(crate) trait FrontendRefreshExt {
     async fn engine_binary_is_current(&self) -> bool;
     async fn engine_source_matches_head(&self) -> Option<bool>;
     async fn applying_advance_is_safe(&self) -> bool;
-    async fn peer_advance_is_safe(&self) -> bool;
     fn refresh_served_frontend_after_rebuild(self: &Arc<Self>);
     async fn run_served_frontend_refresh(
         self: Arc<Self>,
@@ -254,10 +235,27 @@ pub(crate) trait FrontendRefreshExt {
         generation: u64,
         applied_at: DateTime<Utc>,
     );
+    async fn run_store_frontend_refresh(
+        &self,
+        frontend: StoreFrontend,
+        handle: Arc<RwLock<PathBuf>>,
+        workspace: PathBuf,
+        generation: u64,
+    );
+    /// `fits_engine` is the engine commit that `source` is known to fit.
     async fn advance_served_snapshot(
         &self,
         handle: &Arc<RwLock<PathBuf>>,
         source: &Path,
+        workspace: &Path,
+        generation: u64,
+        fits_engine: Option<&str>,
+    );
+    async fn serve_store_folder(
+        &self,
+        frontend: &StoreFrontend,
+        handle: &Arc<RwLock<PathBuf>>,
+        folder: &Path,
         workspace: &Path,
         generation: u64,
     );
@@ -409,11 +407,6 @@ impl FrontendRefreshExt for LucidosEngine {
             && applying_git_gate(self.engine_source_matches_head().await)
     }
 
-    async fn peer_advance_is_safe(&self) -> bool {
-        self.engine_binary_is_current().await
-            && peer_git_gate(self.engine_source_matches_head().await)
-    }
-
     fn refresh_served_frontend_after_rebuild(self: &Arc<Self>) {
         if crate::runtime::is_packaged() {
             return;
@@ -457,6 +450,17 @@ impl FrontendRefreshExt for LucidosEngine {
         generation: u64,
         applied_at: DateTime<Utc>,
     ) {
+        if let Some(frontend) = StoreFrontend::current() {
+            return self
+                .run_store_frontend_refresh(frontend, handle, workspace, generation)
+                .await;
+        }
+        // INVARIANT: Agents can write a checkout's dist/. Only the harness's
+        // pinned engine serves what appears there after boot.
+        if boot_service(&self).version_tracking != VersionTracking::PinnedToBuild {
+            self.emit_frontend_update_deferred().await;
+            return;
+        }
         if !self.applying_advance_is_safe().await {
             crate::log_legacy!(
                 "[Frontend] frontend-only Apply: an engine version change is pending — not advancing the served client (the Switch will)"
@@ -480,8 +484,13 @@ impl FrontendRefreshExt for LucidosEngine {
             if Instant::now() >= deadline {
                 let in_worktree = crate::paths::path_is_in_cc_worktree(&source);
                 let build_error = read_build_failure(&source);
-                let watch_stopped =
-                    read_build_watch_state(&source).await == BuildWatchState::Stopped;
+                let watch_stopped = match source
+                    .parent()
+                    .and_then(|app| WatchedApp::at(app, boot_service(&self).version_tracking))
+                {
+                    Some(app) => read_build_watch_state(&app).await == BuildWatchState::Stopped,
+                    None => false,
+                };
                 // INVARIANT: Decided at the deadline rather than on the first green build,
                 // so a build queued behind it has had time to move the id.
                 if !in_worktree && !watch_stopped && read_build_succeeded_since(&source, applied_at)
@@ -550,8 +559,95 @@ impl FrontendRefreshExt for LucidosEngine {
             return;
         }
 
-        self.advance_served_snapshot(&handle, &source, &workspace, generation)
+        self.advance_served_snapshot(&handle, &source, &workspace, generation, None)
             .await;
+    }
+
+    /// Serve the frontend of the build target once it is built, if it fits the
+    /// running engine. An Apply can leave the target where it was, when its
+    /// result waits for the owner.
+    async fn run_store_frontend_refresh(
+        &self,
+        frontend: StoreFrontend,
+        handle: Arc<RwLock<PathBuf>>,
+        workspace: PathBuf,
+        generation: u64,
+    ) {
+        self.settle_source_main().await;
+        let current_id = frontend_snapshot::read_build_id(&handle.read().unwrap().clone());
+        let deadline = Instant::now() + REBUILD_WAIT_TIMEOUT;
+        let mut fitting: Option<String> = None;
+        loop {
+            if self.frontend_refresh_superseded(generation) {
+                return;
+            }
+            let Some(target) = frontend.target() else {
+                self.emit_frontend_update_deferred().await;
+                return;
+            };
+            if fitting.as_ref() != Some(&target) {
+                if !fits_this_engine(&frontend, &target).await
+                    || frontend.main_waits_for_the_owner().await
+                {
+                    self.emit_frontend_update_deferred().await;
+                    return;
+                }
+                fitting = Some(target.clone());
+            }
+            match frontend.of(&target) {
+                CommitFrontend::Published(folder) => {
+                    let new_id = frontend_snapshot::read_build_id(&folder);
+                    if source_rebuilt(current_id.as_deref(), new_id.as_deref()) {
+                        self.serve_store_folder(
+                            &frontend, &handle, &folder, &workspace, generation,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                CommitFrontend::Failed(reason) => {
+                    let log = frontend.log_path();
+                    self.emit_frontend_update_stranded(&log, false, Some(reason), false)
+                        .await;
+                    return;
+                }
+                CommitFrontend::WaitsForEngine => {
+                    self.emit_frontend_update_deferred().await;
+                    return;
+                }
+                CommitFrontend::Missing => frontend.build_if_nothing_else_does(),
+            }
+            if Instant::now() >= deadline {
+                crate::log_legacy!(
+                    "[Frontend] frontend-only Apply: the frontend of {target} is not built after \
+                     {}s. The periodic sync serves it when it is.",
+                    REBUILD_WAIT_TIMEOUT.as_secs()
+                );
+                self.emit_frontend_update_stranded(&frontend.log_path(), false, None, false)
+                    .await;
+                return;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    async fn serve_store_folder(
+        &self,
+        frontend: &StoreFrontend,
+        handle: &Arc<RwLock<PathBuf>>,
+        folder: &Path,
+        workspace: &Path,
+        generation: u64,
+    ) {
+        match frontend.hold_folders().await {
+            Ok(_held) => {
+                self.advance_served_snapshot(handle, folder, workspace, generation, own_commit())
+                    .await
+            }
+            Err(e) => {
+                crate::log_legacy!("[Frontend] could not lock the published frontends: {e}")
+            }
+        }
     }
 
     async fn advance_served_snapshot(
@@ -560,9 +656,13 @@ impl FrontendRefreshExt for LucidosEngine {
         source: &Path,
         workspace: &Path,
         generation: u64,
+        fits_engine: Option<&str>,
     ) {
         match frontend_snapshot::pin_generation(source, workspace, generation) {
             Ok(new_dir) => {
+                if let Some(engine) = fits_engine {
+                    frontend_snapshot::mark_fitting(&new_dir, engine);
+                }
                 if self.frontend_refresh_superseded(generation) {
                     frontend_snapshot::remove_snapshot_dir(&new_dir);
                     return;
@@ -647,7 +747,7 @@ impl FrontendRefreshExt for LucidosEngine {
             .served_frontend
             .get()
             .expect("register the served frontend first");
-        self.advance_served_snapshot(handle, source, self.workspace_path(), generation)
+        self.advance_served_snapshot(handle, source, self.workspace_path(), generation, None)
             .await;
     }
 
@@ -667,13 +767,6 @@ impl FrontendRefreshExt for LucidosEngine {
             .await;
     }
 
-    /// INVARIANT: One periodic peer-sync check (dev only): if the checkout-shared `dist/` has
-    /// advanced past what this engine serves AND advancing is INV-A-safe
-    /// ([`Self::peer_advance_is_safe`]), re-snapshot in-process and broadcast
-    /// `ServedFrontendAdvanced`. This is what lets a PEER workspace pick up ANOTHER
-    /// workspace's frontend-only Apply without a manual restart — the applying
-    /// engine advances only its own snapshot. No advance / no emit when a mixed
-    /// change is pending (the Switch flow handles that peer instead).
     /// Warn ONCE per process when the `dist/` this engine serves lives inside a
     /// coding-agent worktree — a configuration that can never track `main`, so
     /// every future frontend-only Apply will strand.
@@ -711,6 +804,11 @@ impl FrontendRefreshExt for LucidosEngine {
         );
     }
 
+    /// One periodic check of the source store. It builds a target that nothing
+    /// else builds, and publishes a staged engine whose frontend is there. It
+    /// serves the target's frontend once that fits this engine. So a workspace
+    /// gets a frontend change that another one applied. It also corrects a
+    /// frontend that boot served without knowing whether it fits.
     async fn sync_served_frontend_if_safe(self: &Arc<Self>) {
         if !self.newer_version_visible() {
             return;
@@ -723,15 +821,23 @@ impl FrontendRefreshExt for LucidosEngine {
             return;
         };
         self.warn_once_if_frontend_worktree_pinned(&source);
+        let Some(frontend) = StoreFrontend::current() else {
+            return;
+        };
+        frontend.build_if_nothing_else_does();
+        if let Some(launch_dir) = published_engine_exe()
+            .as_deref()
+            .and_then(published_launch_dir)
+        {
+            frontend.release_if_ready(&launch_dir).await;
+        }
+        let Some(engine) = own_commit() else {
+            return;
+        };
         let served_dir = handle.read().unwrap().clone();
-        let served_id = frontend_snapshot::read_build_id(&served_dir);
-        let source_id = frontend_snapshot::read_build_id(&source);
-        if !source_rebuilt(served_id.as_deref(), source_id.as_deref()) {
+        let Some(folder) = frontend.better_folder(engine, &served_dir).await else {
             return;
-        }
-        if !self.peer_advance_is_safe().await {
-            return;
-        }
+        };
         // INVARIANT: Advance under a fresh generation so a concurrent applying refresh
         // coalesces (only the latest generation swaps).
         let superseded_applying_refresh = self.frontend_refresh_elapsed().is_some();
@@ -748,8 +854,15 @@ impl FrontendRefreshExt for LucidosEngine {
             self.emit_frontend_refresh_state_changed().await;
         }
         let workspace = self.workspace_path().to_path_buf();
-        self.advance_served_snapshot(&handle, &source, &workspace, generation)
+        self.serve_store_folder(&frontend, &handle, &folder, &workspace, generation)
             .await;
+    }
+}
+
+async fn fits_this_engine(frontend: &StoreFrontend, commit: &str) -> bool {
+    match own_commit() {
+        Some(own) => frontend.fits(own, commit).await == Some(true),
+        None => false,
     }
 }
 
@@ -757,9 +870,9 @@ impl FrontendRefreshExt for LucidosEngine {
 mod tests {
     use super::{
         applying_git_gate, build_failure_reason, build_succeeded_since, build_watch_consumer_lock,
-        build_watch_state_of, frontend_advance_is_safe, live_refresh_elapsed, peer_git_gate,
-        read_build_failure, read_build_succeeded_since, read_build_watch_state, source_rebuilt,
-        BuildState, BuildWatchState, BUILD_WATCH_IDENTITY,
+        build_watch_state_of, frontend_advance_is_safe, live_refresh_elapsed, read_build_failure,
+        read_build_succeeded_since, read_build_watch_state, source_rebuilt, BuildState,
+        BuildWatchState, VersionTracking, WatchedApp, BUILD_WATCH_IDENTITY,
     };
     use lucidos_owner_lock::{build_watch, OwnerLock};
     use std::path::Path;
@@ -796,13 +909,6 @@ mod tests {
         assert!(elapsed >= Duration::from_secs(5));
         assert_eq!(live_refresh_elapsed(Some((3, started)), 4), None);
         assert_eq!(live_refresh_elapsed(None, 3), None);
-    }
-
-    #[test]
-    fn peer_git_gate_advances_only_on_confirmed_source_parity() {
-        assert!(peer_git_gate(Some(true)));
-        assert!(!peer_git_gate(Some(false)));
-        assert!(!peer_git_gate(None));
     }
 
     #[test]
@@ -1000,7 +1106,6 @@ mod tests {
     fn each_leader_state_maps_to_one_tracker_state() {
         for (leader, expected) in [
             ("alive\n", BuildWatchState::Running),
-            ("legacy", BuildWatchState::Running),
             ("orphaned", BuildWatchState::Stopped),
             ("held_outside", BuildWatchState::Stopped),
             ("gone", BuildWatchState::Stopped),
@@ -1026,6 +1131,10 @@ mod tests {
         (project, app)
     }
 
+    fn watched(app: &Path) -> WatchedApp {
+        WatchedApp::at(app, VersionTracking::PinnedToBuild).unwrap()
+    }
+
     fn own_start_token(app: &Path) -> String {
         let out = std::process::Command::new("bash")
             .arg(app.join(BUILD_WATCH_IDENTITY))
@@ -1039,24 +1148,23 @@ mod tests {
     #[tokio::test]
     async fn the_watch_state_follows_the_recorded_leader_beside_the_served_dist() {
         let (_project, app) = checkout_with_identity_helper();
-        let dist = app.join("dist");
         let state_dir = build_watch::dir(&app);
         assert_eq!(
-            read_build_watch_state(&dist).await,
+            read_build_watch_state(&watched(&app)).await,
             BuildWatchState::Stopped
         );
 
         std::fs::write(build_watch::pid_path(&app), std::process::id().to_string()).unwrap();
         let _holder = OwnerLock::acquire(&build_watch::watch_lock_path(&app)).unwrap();
         assert_eq!(
-            read_build_watch_state(&dist).await,
+            read_build_watch_state(&watched(&app)).await,
             BuildWatchState::Stopped,
             "a held lock whose pid file names no watcher is a holder outside the record"
         );
 
         std::fs::write(state_dir.join("pid.start"), own_start_token(&app)).unwrap();
         assert_eq!(
-            read_build_watch_state(&dist).await,
+            read_build_watch_state(&watched(&app)).await,
             BuildWatchState::Running
         );
 
@@ -1066,7 +1174,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            read_build_watch_state(&dist).await,
+            read_build_watch_state(&watched(&app)).await,
             BuildWatchState::Stopped
         );
     }
@@ -1076,12 +1184,12 @@ mod tests {
         let (project, app) = checkout_with_identity_helper();
         std::fs::remove_file(project.path().join("scripts/lib/build_watch_identity.sh")).unwrap();
         assert_eq!(
-            read_build_watch_state(&app.join("dist")).await,
+            read_build_watch_state(&watched(&app)).await,
             BuildWatchState::Unknown
         );
         let bare = tempfile::tempdir().unwrap();
         assert_eq!(
-            read_build_watch_state(&bare.path().join("dist")).await,
+            read_build_watch_state(&watched(bare.path())).await,
             BuildWatchState::Unknown
         );
     }

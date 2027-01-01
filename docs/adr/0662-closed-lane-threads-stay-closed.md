@@ -18,7 +18,8 @@ hardening. The engine verified its merge structure and landed it anyway.
 
 A lane thread retains its batch identity for its lifetime. After the batch
 closes, admission refuses every later run with an actionable explanation.
-Pending source changes can be applied again through the lane.
+*Amended by [ADR 0954](0954-lane-failure-pauses-the-batch.md): an agent failure keeps the batch open.
+After closure, the refusal distinguishes a landed batch from a failed one and names where to reapply failed changes.*
 
 Stale cleanup and the startup held-back sweep cannot propose historical ordinary work from a closed lane thread.
 Cleanup rescues uncommitted edits and records the historical branch as withheld.

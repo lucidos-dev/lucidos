@@ -198,11 +198,11 @@ mod suite_tests {
         }
 
         #[path = "."]
-        mod notification_plain_text {
-            pub use crate::engine::notification_plain_text::*;
+        mod plain_text {
+            pub use crate::core::plain_text::*;
 
-            #[path = "kernel_inline/notification_plain_text_tests.rs"]
-            mod notification_plain_text_tests;
+            #[path = "kernel_inline/plain_text_tests.rs"]
+            mod plain_text_tests;
         }
 
         #[path = "."]

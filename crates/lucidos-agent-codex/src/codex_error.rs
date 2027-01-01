@@ -9,6 +9,16 @@ pub(crate) fn from_codex_error(error: &serde_json::Value) -> Option<ProviderErro
         serde_json::Value::Object(o) if o.len() == 1 => o.keys().next()?.as_str(),
         _ => return None,
     };
+    let status = info
+        .as_object()
+        .and_then(|o| o.values().next())
+        .and_then(|fields| {
+            fields
+                .get("httpStatusCode")
+                .or_else(|| fields.get("http_status_code"))
+        })
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok());
     let code = to_snake_case(raw.trim());
     if code.is_empty() {
         return None;
@@ -16,6 +26,7 @@ pub(crate) fn from_codex_error(error: &serde_json::Value) -> Option<ProviderErro
     Some(ProviderError {
         code,
         detail: codex_detail(error),
+        status,
     })
 }
 
@@ -81,7 +92,54 @@ mod tests {
             json!({ "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": 502 } } });
         let provider_error = from_codex_error(&error).unwrap();
         assert_eq!(provider_error.code, "http_connection_failed");
+        assert_eq!(provider_error.status, Some(502));
         assert!(!provider_error.is_policy_block());
+    }
+
+    #[test]
+    fn a_connection_code_with_no_answer_has_no_status() {
+        let error = json!({
+            "codexErrorInfo": { "responseStreamDisconnected": { "httpStatusCode": null } }
+        });
+        let provider_error = from_codex_error(&error).unwrap();
+        assert_eq!(provider_error.code, "response_stream_disconnected");
+        assert_eq!(provider_error.status, None);
+    }
+
+    #[test]
+    fn recorded_codex_frames_reach_the_shared_classifier() {
+        use crate::engine::model_reachability::model_is_unreachable;
+        let class = |error: serde_json::Value| {
+            let typed = from_codex_error(&error);
+            model_is_unreachable(error["message"].as_str().unwrap(), typed.as_ref())
+        };
+        let connection = |status: u16, message: &str| {
+            json!({
+                "message": message,
+                "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": status } },
+            })
+        };
+        assert!(!class(connection(
+            401,
+            "unexpected status 401 Unauthorized: msg"
+        )));
+        assert!(!class(connection(
+            429,
+            "unexpected status 429 Too Many Requests"
+        )));
+        assert!(class(connection(
+            502,
+            "unexpected status 502 Bad Gateway: msg"
+        )));
+        assert!(!class(json!({
+            "message": "exceeded retry limit, last status: 429 Too Many Requests",
+            "codexErrorInfo": { "responseTooManyFailedAttempts": { "httpStatusCode": 429 } },
+        })));
+        assert!(class(json!({
+            "message": "stream disconnected before completion: Transport error: network error: \
+                        error decoding response body",
+            "codexErrorInfo": "other",
+        })));
     }
 
     #[test]

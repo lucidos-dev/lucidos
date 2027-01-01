@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-use crate::ask_user_question_hook::{native_description, native_header, read_question_response};
+use crate::ask_user_question_hook::read_question_response;
 use crate::http::{client_with_timeout, EngineClient};
 use crate::mcp_permission_server::parse_options;
 use crate::workspace::{resolve_from_env, BoxError};
@@ -11,6 +11,17 @@ use crate::workspace::{resolve_from_env, BoxError};
 #[derive(Deserialize)]
 struct PreparedCard {
     card_id: String,
+}
+
+fn native_header(header: &Value) -> &str {
+    header
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Question")
+}
+
+fn native_description<'a>(option: &'a Value, label: &'a str) -> &'a str {
+    option["description"].as_str().unwrap_or(label)
 }
 
 fn question_body(input: &Value) -> Result<Value, String> {

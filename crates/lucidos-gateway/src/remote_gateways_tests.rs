@@ -470,7 +470,7 @@ async fn a_re_pair_never_moves_a_name_to_another_gateway() {
 }
 
 #[tokio::test]
-async fn re_pair_closes_local_splices_when_the_peer_cannot_leave() {
+async fn re_pair_ends_local_connections_when_the_peer_cannot_leave() {
     use axum::http::{Method, StatusCode};
     use std::time::Duration;
 
@@ -489,13 +489,7 @@ async fn re_pair_closes_local_splices_when_the_peer_cannot_leave() {
     let a = GatewayState::for_tests_with_static_dir(Some(a_dir.path().to_path_buf()));
     paired_as_cloud(&b, a.remote_gateways(), Default::default()).await;
     let old = a.remote_gateways().list().remove(0);
-    let splice = tokio::spawn(std::future::pending::<()>());
-    let _registration = a.device_splices().register(
-        "device-1",
-        Some((&old.name, &old.pairing_id)),
-        splice.abort_handle(),
-        |_| true,
-    );
+    let mut registration = a.live_connections().register(vec![old.access()], || true);
 
     let Json(renewed) = repair_handler(
         State(a.clone()),
@@ -516,11 +510,9 @@ async fn re_pair_closes_local_splices_when_the_peer_cannot_leave() {
         .list()
         .iter()
         .any(|peer| peer.id == old.pairing_id));
-    let ended = tokio::time::timeout(Duration::from_secs(1), splice).await;
-    assert!(ended
-        .expect("the local splice ends")
-        .unwrap_err()
-        .is_cancelled());
+    tokio::time::timeout(Duration::from_secs(1), registration.ended())
+        .await
+        .expect("the local connection ends");
 }
 
 fn return_test_origin(state: GatewayState) -> String {

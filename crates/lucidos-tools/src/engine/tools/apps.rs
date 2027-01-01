@@ -47,12 +47,12 @@ pub(crate) impl LucidosEngine {
                     html: html_content,
                     icon_svg: args["icon_svg"].as_str(),
                 };
-                let (path, commit) = self
+                let (path, saved) = self
                     .app_manager
                     .create_app(&self.event_bus, id, name, description, files, kind.clone())
                     .await
                     .map_err(|e| format!("creating app: {}", e))?;
-                let commit = &commit[..commit.floor_char_boundary(8)];
+                let commit = &saved.commit[..saved.commit.floor_char_boundary(8)];
                 let path = crate::core::home_path::abbreviate(&path);
                 let data_dir = self.workspace_path().join(crate::core::DATA_DIR);
                 let lint = super::app_lint::app_lint_note(
@@ -62,19 +62,19 @@ pub(crate) impl LucidosEngine {
                 )
                 .unwrap_or_default();
                 if kind == crate::core::NewAppKind::App {
-                    return Ok(format!(
+                    return Ok(saved.not_kept.note_after(format!(
                         "Created app '{}' at {} (commit: {}){}",
                         name, path, commit, lint
-                    ));
+                    )));
                 }
                 let manifest = format!("apps/{id}/manifest.json");
                 let fit = self
                     .widget_fit_notes([manifest.as_str()], thread_id, device_id)
                     .await;
-                Ok(format!(
+                Ok(saved.not_kept.note_after(format!(
                     "Created widget '{name}' at {path} (commit: {commit}). Embed it in your \
                      reply to show it: ![{name}](app:{id}){lint}{fit}"
-                ))
+                )))
             }
             "list_apps" => list_apps_text(&self.app_manager).await,
             "load_knowhow" => load_knowhow_impl(
@@ -139,7 +139,7 @@ fn load_intent_body(
     if id.starts_with(crate::core::knowhow::SYSTEM_KNOWHOW_PREFIX) {
         return None;
     }
-    let intent = crate::core::IntentStore::load(data_dir, id)?;
+    let intent = crate::core::IntentStore::load(&kh_dirs.access, data_dir, id)?;
     let mut body = format!(
         "[INTENT: {}]\n{}\n[END INTENT]",
         intent.name, intent.content
@@ -151,7 +151,10 @@ fn load_intent_body(
     ));
     if let Some((app_id, _)) = id.split_once('/') {
         let app_knowhow_dir = data_dir.join("apps").join(app_id).join("knowhow");
-        body.push_str(&crate::core::knowhow::load_app_knowhow(&app_knowhow_dir));
+        body.push_str(&crate::core::knowhow::load_app_knowhow(
+            &kh_dirs.access,
+            &app_knowhow_dir,
+        ));
     }
     Some(body)
 }
@@ -183,6 +186,7 @@ fn required_knowhow_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::agent_sandbox::FileAccessCheck;
     use crate::core::knowhow::{write_knowhow_file, KnowhowDirs};
     use crate::engine::loaded_knowhow::LoadedKnowhow;
     use serde_json::json;
@@ -246,6 +250,7 @@ mod tests {
 
     fn dirs(local: &std::path::Path) -> KnowhowDirs {
         KnowhowDirs {
+            access: FileAccessCheck::for_workspace(local),
             shared: None,
             local: local.to_path_buf(),
             apps: None,
@@ -279,6 +284,7 @@ mod tests {
 
         fn load(&self, id: &str) -> String {
             let dirs = KnowhowDirs {
+                access: FileAccessCheck::for_workspace(self._tmp.path()),
                 shared: None,
                 local: self.data.join("knowhow"),
                 apps: Some(self.data.join("apps")),

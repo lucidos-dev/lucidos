@@ -1,5 +1,8 @@
 use super::*;
 
+use crate::core::email::destination::{
+    destination_changes, hold_mail_servers, unseen_servers_refusal, MailDestination,
+};
 use crate::core::environment_variables::{validate_agent_name, validate_name, NameRejection};
 use crate::core::grants::{self, GrantFile, GrantSource};
 use crate::core::{
@@ -7,6 +10,7 @@ use crate::core::{
     ModelFields, ModelStore, OAuthStore, PinnedAppStore, PreferenceStore,
 };
 use crate::engine::permission::tool_grants::{self, ChangedBy, StandingChange};
+use crate::engine::thread_events::MessageOrigin;
 use crate::llm::{supported_efforts, ProviderKind};
 use std::ops::ControlFlow;
 
@@ -183,7 +187,11 @@ pub(super) async fn create_credential(
             return ApiResult::err(rejection.message(name));
         }
     }
-    let Some(declared) = request.scope.declared() else {
+    let shown_smtp_host = request
+        .mail_destination
+        .as_ref()
+        .map(|shown| shown.smtp_host.as_str());
+    let Some(declared) = credential_scope(auth_type, shown_smtp_host, &request.scope) else {
         return ApiResult::err(
             "base_urls is required. Pass the API's base URL, or [] for a \
              credential that is signed with rather than sent"
@@ -218,6 +226,32 @@ pub(super) async fn create_credential(
     let actor = match crate::api::actor::require_user_actor(&headers, &state.pool, None).await {
         Ok(a) => Some(a),
         Err(e) => return ApiResult::err(e.message),
+    };
+    let _mail_servers = if auth_type == AuthType::EmailPassword {
+        let held = hold_mail_servers().await;
+        let account_name = crate::core::EmailStore::account_name_for_credential(&service_name);
+        let shown = request
+            .mail_destination
+            .as_ref()
+            .map(|shown| MailDestination {
+                imap_host: &shown.imap_host,
+                imap_port: shown.imap_port,
+                smtp_host: &shown.smtp_host,
+                smtp_port: shown.smtp_port,
+                username: &shown.username,
+                use_tls: shown.use_tls,
+            });
+        match unseen_servers_refusal(&state.pool, account_name, shown).await {
+            Ok(None) => Some(held),
+            Ok(Some(refusal)) => return ApiResult::err(refusal),
+            Err(e) => {
+                return ApiResult::err(format!(
+                    "Could not read the email account, so the password was not saved: {e}"
+                ))
+            }
+        }
+    } else {
+        None
     };
     match CredentialStore::upsert(
         &state.pool,
@@ -260,13 +294,13 @@ fn replacement_secret(auth_value: Option<&str>) -> Option<&str> {
     auth_value.filter(|s| !s.is_empty())
 }
 
-fn updated_scope(
+fn credential_scope(
     auth_type: AuthType,
-    email: Option<&EmailAccountSettings>,
+    smtp_host: Option<&str>,
     scope: &RequestedScope,
 ) -> Option<Vec<String>> {
-    match (auth_type, email) {
-        (AuthType::EmailPassword, Some(email)) => Some(vec![format!("smtp://{}", email.smtp_host)]),
+    match (auth_type, smtp_host) {
+        (AuthType::EmailPassword, Some(host)) => Some(vec![format!("smtp://{host}")]),
         _ => scope.declared(),
     }
 }
@@ -289,7 +323,8 @@ pub(super) async fn update_credential(
 
     let new_secret = replacement_secret(request.auth_value.as_deref());
 
-    let declared = updated_scope(auth_type, request.email.as_ref(), &request.scope);
+    let smtp_host = request.email.as_ref().map(|email| email.smtp_host.as_str());
+    let declared = credential_scope(auth_type, smtp_host, &request.scope);
     let base_urls = match declared.map(crate::core::normalized_base_urls).transpose() {
         Ok(urls) => urls,
         Err(reason) => return ApiResult::err(reason),
@@ -306,6 +341,11 @@ pub(super) async fn update_credential(
         }
     }
 
+    let _mail_servers = if auth_type == AuthType::EmailPassword {
+        Some(hold_mail_servers().await)
+    } else {
+        None
+    };
     let stored = match CredentialStore::get_by_id(&state.pool, id).await {
         Ok(stored) => stored,
         Err(e) => return ApiResult::err(format!("Failed to update credential: {}", e)),
@@ -339,24 +379,38 @@ pub(super) async fn update_credential(
                 return ApiResult::err("Could not read email account; settings were not changed")
             }
         };
+        let another_password =
+            match CredentialStore::another_email_password_exists(&state.pool, account_name, id)
+                .await
+            {
+                Ok(exists) => exists,
+                Err(_) => {
+                    return ApiResult::err(
+                        "Could not read saved mail passwords; settings were not changed",
+                    )
+                }
+            };
         let keeps_auth = new_secret.is_none()
+            || another_password
             || account
                 .as_ref()
                 .is_some_and(|account| account.oauth_account_id.is_some());
-        let redirects = account.as_ref().is_none_or(|account| {
-            !crate::core::email::destination::destination_changes(
-                account,
-                crate::core::email::destination::MailDestination {
-                    imap_host: &email.imap_host,
-                    imap_port: email.imap_port,
-                    smtp_host: &email.smtp_host,
-                    smtp_port: email.smtp_port,
-                    username: &email.username,
-                    use_tls: email.use_tls,
-                },
-            )
-            .is_empty()
-        });
+        let destination = MailDestination {
+            imap_host: &email.imap_host,
+            imap_port: email.imap_port,
+            smtp_host: &email.smtp_host,
+            smtp_port: email.smtp_port,
+            username: &email.username,
+            use_tls: email.use_tls,
+        };
+        let redirects = account
+            .as_ref()
+            .is_none_or(|account| !destination_changes(account, &destination).is_empty());
+        if redirects {
+            if let Some(reason) = destination.malformed() {
+                return ApiResult::err(reason);
+            }
+        }
         if keeps_auth && redirects {
             if let Err(refusal) = crate::api::actor::require_attested_owner(
                 &headers,
@@ -546,6 +600,13 @@ pub(super) async fn delete_credential(
     headers: HeaderMap,
 ) -> Json<ApiResult> {
     let actor = crate::api::actor::user_actor(&headers, None);
+    match CredentialStore::get_by_id(&state.pool, query.id).await {
+        Ok(Some(stored)) if stored.auth_type == AuthType::OnepasswordServiceAccount => {
+            return ApiResult::err(SERVICE_ACCOUNT_IS_SETTINGS_ONLY.to_string());
+        }
+        Ok(_) => {}
+        Err(e) => return ApiResult::err(format!("Failed to delete credential: {}", e)),
+    }
     match CredentialStore::delete(&state.pool, &state.engine.event_bus, query.id, actor).await {
         Ok(true) => ApiResult::ok(),
         Ok(false) => ApiResult::err("Credential not found".to_string()),
@@ -569,18 +630,48 @@ pub(super) struct UpdateEnvVarRequest {
     value: String,
 }
 
-fn validate_env_name_for(headers: &HeaderMap, name: &str) -> Result<(), NameRejection> {
-    match crate::core::subprocess_origin::subprocess_origin(headers) {
-        crate::core::subprocess_origin::SubprocessOrigin::Subprocess { .. } => {
-            validate_agent_name(name)
+pub(super) fn validate_env_name_for(headers: &HeaderMap, name: &str) -> Result<(), NameRejection> {
+    if caller_is_proven_owner(headers) {
+        validate_name(name)
+    } else {
+        validate_agent_name(name)
+    }
+}
+
+/// INVARIANT: An app document's fetch carries the owner's stamp, so the stamp
+/// alone would let an app an agent wrote act as the owner.
+fn caller_is_proven_owner(headers: &HeaderMap) -> bool {
+    use crate::api::actor::{owner_attestation, OwnerAttestation};
+    use crate::api::secret_reveal::{reveal_request_allowed, RefererRule};
+    owner_attestation(headers) == OwnerAttestation::Owner
+        && reveal_request_allowed(headers, RefererRule::WhenPresent)
+}
+
+/// INVARIANT: The recorded author decides where the value loads, so an app
+/// document never records the owner whose stamp its fetch carries.
+fn env_var_author(headers: &HeaderMap) -> Option<MessageOrigin> {
+    let actor = crate::api::actor::user_actor(headers, None);
+    match actor {
+        Some(claimed) if claimed.is_proven_owner() && !caller_is_proven_owner(headers) => {
+            Some(MessageOrigin::UnattestedCaller {
+                mode: claimed.mode(),
+                user_agent: None,
+                claimed_device_id: match claimed {
+                    MessageOrigin::Device { device_id } => Some(device_id),
+                    _ => None,
+                },
+                claimed_local_token: false,
+                claimed_workspace: None,
+                claimed_thread_id: None,
+            })
         }
-        crate::core::subprocess_origin::SubprocessOrigin::NotSubprocess => validate_name(name),
+        actor => actor,
     }
 }
 
 fn env_name_refusal(rejection: &NameRejection, name: &str) -> (StatusCode, String) {
     let status = match rejection {
-        NameRejection::CodeInjecting => StatusCode::FORBIDDEN,
+        NameRejection::UserOnly => StatusCode::FORBIDDEN,
         NameRejection::Invalid | NameRejection::Reserved => StatusCode::BAD_REQUEST,
     };
     (status, rejection.message(name))
@@ -607,9 +698,8 @@ pub(super) async fn create_env_var(
 ) -> Result<Json<ApiResult>, (StatusCode, String)> {
     validate_env_name_for(&headers, &request.name)
         .map_err(|rejection| env_name_refusal(&rejection, &request.name))?;
-    let actor = crate::api::actor::user_actor(&headers, None);
+    let actor = env_var_author(&headers);
     if let Err(e) = EnvironmentVariableStore::upsert(
-        &state.pool,
         &state.engine.event_bus,
         &request.name,
         &request.value,
@@ -633,9 +723,8 @@ pub(super) async fn update_env_var(
 ) -> Result<Json<ApiResult>, (StatusCode, String)> {
     validate_env_name_for(&headers, &query.name)
         .map_err(|rejection| env_name_refusal(&rejection, &query.name))?;
-    let actor = crate::api::actor::user_actor(&headers, None);
+    let actor = env_var_author(&headers);
     match EnvironmentVariableStore::update(
-        &state.pool,
         &state.engine.event_bus,
         &query.name,
         &request.value,
@@ -659,15 +748,19 @@ pub(super) async fn delete_env_var(
     State(state): State<AppState>,
     Query(query): Query<NameQuery>,
     headers: HeaderMap,
-) -> Json<ApiResult> {
-    let actor = crate::api::actor::user_actor(&headers, None);
-    match EnvironmentVariableStore::delete(&state.pool, &state.engine.event_bus, &query.name, actor)
-        .await
-    {
+) -> Result<Json<ApiResult>, (StatusCode, String)> {
+    if !caller_is_proven_owner(&headers) {
+        validate_agent_name(&query.name)
+            .map_err(|rejection| env_name_refusal(&rejection, &query.name))?;
+    }
+    let actor = env_var_author(&headers);
+    let deleted =
+        EnvironmentVariableStore::delete(&state.engine.event_bus, &query.name, actor).await;
+    Ok(match deleted {
         Ok(true) => ApiResult::ok(),
         Ok(false) => ApiResult::err(format!("Environment variable '{}' not found", query.name)),
         Err(e) => ApiResult::err(format!("Failed to delete environment variable: {}", e)),
-    }
+    })
 }
 
 fn preferred_provider_error(preferred: Option<&str>, routes: &[Route]) -> Option<String> {
@@ -1171,6 +1264,7 @@ pub(super) async fn list_known_oauth_providers(
 
 pub(super) async fn reauthorize_oauth(
     State(state): State<AppState>,
+    browser: Option<axum::Extension<crate::core::oauth_callback::BrowserContext>>,
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Json<ApiResult> {
@@ -1251,9 +1345,7 @@ pub(super) async fn reauthorize_oauth(
     };
 
     let initiator = crate::api::actor::user_actor(&headers, None);
-    let route = crate::core::oauth::CallbackRoute::for_browser(
-        crate::core::oauth_callback::BrowserContext::from_headers(&headers),
-    );
+    let route = crate::core::oauth::CallbackRoute::for_browser(browser.map(|b| b.0));
     match crate::core::oauth::prepare_oauth_flow(
         &state.pool,
         &state.engine.event_bus,
@@ -2143,13 +2235,10 @@ async fn update_private_paths(
             .system_knowhow_dir()
             .map(std::path::Path::to_path_buf),
     );
-    published.extend(
-        crate::core::repositories::RepositoryStore::list(&state.pool)
-            .await
-            .map_err(error::ApiError::db)?
-            .into_iter()
-            .map(|repo| PathBuf::from(repo.path)),
-    );
+    let repositories = crate::core::repositories::RepositoryStore::list(&state.pool)
+        .await
+        .map_err(error::ApiError::db)?;
+    published.extend(repositories.iter().map(|repo| PathBuf::from(&repo.path)));
     if paths
         .iter()
         .filter(|path| !previous.contains(path))
@@ -2158,6 +2247,28 @@ async fn update_private_paths(
         return Err(error::ApiError::bad_request(
             "Private paths must be outside workspaces and registered repositories.",
         ));
+    }
+    let added: Vec<PathBuf> = paths
+        .iter()
+        .filter(|path| !previous.contains(path))
+        .cloned()
+        .collect();
+    for repo in &repositories {
+        let root = std::path::Path::new(&repo.path);
+        // A repository that Lucidos cannot read gives an agent nothing either.
+        let reaches = private::repository::reaches(root, &added).unwrap_or_else(|e| {
+            log_legacy!(
+                "[Settings] Cannot check {} for private paths: {e}",
+                repo.name
+            );
+            false
+        });
+        if reaches {
+            return Err(error::ApiError::bad_request(format!(
+                "The repository \"{}\" keeps its files in this folder. Remove that repository first.",
+                repo.name
+            )));
+        }
     }
     if cfg!(target_os = "linux")
         && paths
@@ -2708,24 +2819,145 @@ mod env_name_tests {
     }
 
     #[test]
-    fn an_agent_caller_cannot_store_a_code_injecting_name() {
+    fn an_agent_caller_cannot_store_a_name_only_the_user_may_set() {
         let agent = agent_headers();
-        for name in ["BASH_ENV", "LD_PRELOAD", "NODE_OPTIONS", "GIT_SSH_COMMAND"] {
+        for name in [
+            "BASH_ENV",
+            "LD_PRELOAD",
+            "NODE_OPTIONS",
+            "GIT_SSH_COMMAND",
+            "LUCIDOS_ADDED_NEXT_YEAR",
+            "GIT_ASKPASS",
+        ] {
             let rejection = validate_env_name_for(&agent, name).unwrap_err();
-            assert_eq!(rejection, NameRejection::CodeInjecting, "{name}");
+            assert_eq!(rejection, NameRejection::UserOnly, "{name}");
             assert_eq!(env_name_refusal(&rejection, name).0, StatusCode::FORBIDDEN);
         }
         assert!(validate_env_name_for(&agent, "MY_FLAG").is_ok());
     }
 
+    fn owner_headers() -> HeaderMap {
+        crate::api::gateway_stamp::test_support::stamped_device_headers("owner-phone")
+    }
+
+    fn app_document_headers() -> HeaderMap {
+        let mut headers = owner_headers();
+        headers.insert(
+            "referer",
+            "https://localhost/app/habit-tracker/".parse().unwrap(),
+        );
+        headers
+    }
+
     #[test]
     fn the_user_can_still_store_a_code_injecting_name() {
-        let user = HeaderMap::new();
+        let user = owner_headers();
         assert!(validate_env_name_for(&user, "GIT_SSH_COMMAND").is_ok());
         assert_eq!(
             validate_env_name_for(&user, "PATH").unwrap_err(),
             NameRejection::Reserved
         );
+    }
+
+    #[test]
+    fn a_caller_not_proven_to_be_the_owner_follows_the_agent_rules() {
+        let mut claimed_device = HeaderMap::new();
+        claimed_device.insert(
+            crate::core::subprocess_origin::HEADER_DEVICE_ID,
+            "owner-phone".parse().unwrap(),
+        );
+        for (who, headers) in [
+            ("no credential", HeaderMap::new()),
+            ("an unproven device id", claimed_device),
+            ("an app document", app_document_headers()),
+        ] {
+            assert_eq!(
+                validate_env_name_for(&headers, "GIT_SSH_COMMAND"),
+                Err(NameRejection::UserOnly),
+                "{who}"
+            );
+            assert!(validate_env_name_for(&headers, "MY_FLAG").is_ok(), "{who}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_save_by_the_owner_reaches_the_engine_and_the_terminal() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let state = crate::api::permission_requests::test_fixtures::permission_test_state(
+            engine,
+            workspace.path().to_path_buf(),
+        )
+        .await;
+        let name = "PYTHONHOME";
+        for (who, headers, loads) in [
+            ("an agent", agent_headers(), false),
+            ("an app document", app_document_headers(), false),
+            ("the owner", owner_headers(), true),
+        ] {
+            let request = CreateEnvVarRequest {
+                name: name.to_string(),
+                value: "/opt/python".to_string(),
+            };
+            let created = create_env_var(State(state.clone()), headers.clone(), Json(request))
+                .await
+                .unwrap();
+            assert!(created.success, "{who}");
+            let request = UpdateEnvVarRequest {
+                value: "/opt/python".to_string(),
+            };
+            let query = Query(NameQuery {
+                name: name.to_string(),
+            });
+            let updated = update_env_var(State(state.clone()), query, headers, Json(request))
+                .await
+                .unwrap();
+            assert!(updated.success, "{who}");
+            let engine_pairs = EnvironmentVariableStore::engine_pairs(&pool).await.unwrap();
+            assert_eq!(!engine_pairs.is_empty(), loads, "{who}");
+            let agent_pairs = EnvironmentVariableStore::agent_pairs(&pool).await.unwrap();
+            assert_eq!(agent_pairs.len(), 1, "{who}");
+        }
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_deletes_a_name_that_is_theirs() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let state = crate::api::permission_requests::test_fixtures::permission_test_state(
+            engine,
+            workspace.path().to_path_buf(),
+        )
+        .await;
+        let bus = &state.engine.event_bus;
+        for name in [
+            "GIT_SSH_COMMAND",
+            "LUCIDOS_STATIC_DIR",
+            "LUCIDOS_ADDED_NEXT_YEAR",
+            "GIT_ASKPASS",
+        ] {
+            EnvironmentVariableStore::upsert(bus, name, "1", None)
+                .await
+                .unwrap();
+            let delete = |headers| {
+                let name = name.to_string();
+                delete_env_var(State(state.clone()), Query(NameQuery { name }), headers)
+            };
+            for headers in [agent_headers(), HeaderMap::new()] {
+                assert!(delete(headers).await.is_err(), "{name}");
+                assert!(EnvironmentVariableStore::get(&pool, name)
+                    .await
+                    .unwrap()
+                    .is_some());
+            }
+            assert!(delete(owner_headers()).await.is_ok(), "{name}");
+            assert!(EnvironmentVariableStore::get(&pool, name)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        crate::test_support::teardown_test_db(&db).await;
     }
 }
 
@@ -2767,6 +2999,74 @@ mod private_path_tests {
 }
 
 #[cfg(test)]
+mod private_repository_tests {
+    use super::*;
+    use crate::core::repositories::RepositoryStore;
+
+    #[tokio::test]
+    async fn a_folder_that_a_registered_repository_reaches_cannot_become_private() {
+        use crate::core::git::test_support::PrivateRepos;
+        if !crate::test_support::in_engine_child(
+            "api::settings::private_repository_tests::a_folder_that_a_registered_repository_reaches_cannot_become_private",
+        )
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let repos = PrivateRepos::unmarked().await;
+        let state = crate::api::permission_requests::tests::permission_test_state(
+            engine.clone(),
+            workspace.path().to_path_buf(),
+        )
+        .await;
+        // Boot registers the source checkout, and a checkout that holds
+        // `target/` also holds the fixture, so its overlap refusal would come first.
+        for booted in RepositoryStore::list(&state.pool).await.unwrap() {
+            RepositoryStore::unregister(&state.pool, &engine.event_bus, booted.id, None)
+                .await
+                .unwrap();
+        }
+        for (shape, repo) in &repos.reaching {
+            let path = repo.display().to_string();
+            let repo = RepositoryStore::register(
+                &state.pool,
+                &engine.event_bus,
+                shape,
+                &path,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let told = update_private_paths(
+                State(state.clone()),
+                crate::api::gateway_stamp::test_support::stamped_device_headers("owner-phone"),
+                Json(PrivatePathUpdate {
+                    scope: PrivatePathScope::Workspace,
+                    previous: vec![],
+                    paths: vec![repos.private.display().to_string()],
+                }),
+            )
+            .await;
+            let refused = told.err().expect(shape);
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{shape}");
+            assert!(
+                refused.message.contains(shape),
+                "{shape}: {}",
+                refused.message
+            );
+            RepositoryStore::unregister(&state.pool, &engine.event_bus, repo.id, None)
+                .await
+                .unwrap();
+        }
+        crate::test_support::teardown_test_db(&db).await;
+    }
+}
+
+#[cfg(test)]
 mod credential_and_grant_rule_tests {
     use super::*;
 
@@ -2798,28 +3098,15 @@ mod credential_and_grant_rule_tests {
     }
 
     #[test]
-    fn an_email_edit_scopes_the_credential_to_its_smtp_host() {
-        let email: EmailAccountSettings = serde_json::from_value(serde_json::json!({
-            "email_address": "me@example.com",
-            "imap_host": "imap.example.com",
-            "imap_port": 993,
-            "smtp_host": "smtp.example.com",
-            "smtp_port": 587,
-            "username": "me",
-            "use_tls": true,
-            "require_send_confirmation": true,
-        }))
-        .unwrap();
+    fn a_mail_password_is_scoped_to_its_smtp_host() {
+        let host = Some("smtp.example.com");
         let none = RequestedScope::default();
         assert_eq!(
-            updated_scope(AuthType::EmailPassword, Some(&email), &none),
+            credential_scope(AuthType::EmailPassword, host, &none),
             Some(vec!["smtp://smtp.example.com".to_string()])
         );
-        assert_eq!(updated_scope(AuthType::EmailPassword, None, &none), None);
-        assert_eq!(
-            updated_scope(AuthType::OauthClient, Some(&email), &none),
-            None
-        );
+        assert_eq!(credential_scope(AuthType::EmailPassword, None, &none), None);
+        assert_eq!(credential_scope(AuthType::OauthClient, host, &none), None);
     }
 
     #[test]

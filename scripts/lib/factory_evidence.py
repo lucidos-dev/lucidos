@@ -55,6 +55,25 @@ COMMIT;
 """
 
 
+# The legacy proposal is the `PlanProposed` written with the marker: its
+# `created` is the marker's `planned_at` (`plan_lifecycle::propose`).
+LEGACY_PROPOSAL_SQL = """
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '3s';
+SELECT COALESCE((
+    SELECT jsonb_build_object('kind', e.payload->>'kind', 'plan_sha', e.payload->>'plan_sha',
+                              'plan_path', e.payload->>'plan_path',
+                              'branch_name', e.payload->>'branch_name')
+    FROM public.planned_branches p JOIN public.events e
+      ON e.event_type = 'PlanProposed' AND e.created = p.planned_at
+     AND e.payload->>'plan_path' = p.plan_path AND e.payload->>'branch_name' = p.branch_name
+    WHERE p.repo_root = :'repo' AND p.branch_name = :'branch' AND p.state = 'proposed'
+    ORDER BY e.sequence DESC LIMIT 1
+), 'null'::jsonb);
+COMMIT;
+"""
+
+
 def query(sql, **variables):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PG') and k != 'LUCIDOS_DATABASE_URL'}
     env.update(policy.parse_pg_env(os.environ['LUCIDOS_DATABASE_URL']))
@@ -102,6 +121,15 @@ def binding(path, sha):
     return dict(plan_path=path, plan_version=version)
 
 
+def require_legacy_proposal(ctx, path, kind):
+    """Refuse a default binding other than the revision the legacy marker proposed."""
+    repo, branch, sha = ctx
+    legacy = query(LEGACY_PROPOSAL_SQL, repo=repo, branch=branch)
+    expected = dict(kind=kind, plan_sha=policy.plan_blob('.', sha, path), plan_path=path, branch_name=branch)
+    if not isinstance(legacy, dict) or not policy.is_oid(expected['plan_sha']) or legacy != expected:
+        raise ValueError('Default binding is not the legacy proposal')
+
+
 def plan_card(ctx, path, kind, card):
     cli('prepare-question', '--help')
     if cli('planned', 'state') != 'PROPOSED':
@@ -112,6 +140,7 @@ def plan_card(ctx, path, kind, card):
     if not isinstance(question, str) or not question.strip() or not isinstance(options, list) or not 2 <= len(options) <= 4:
         raise ValueError('Invalid card shape')
     default = binding(path, ctx[2])
+    require_legacy_proposal(ctx, path, kind)
     choices, variants, labels = [], [], set()
     for raw in options:
         opt = {'label': raw} if isinstance(raw, str) else raw.copy()
@@ -194,12 +223,29 @@ def reviewed_heads(ctx):
     return sorted(heads)
 
 
-def hardening_pass(ctx, branch, sha, tier, reviewed, suites):
+def review_coverage(sha):
+    command = os.environ.get('HS_COVERAGE_CMD')
+    if command:
+        raw = subprocess.check_output([command], text=True, stderr=subprocess.DEVNULL, timeout=10)
+    else:
+        raw = cli('hardened', 'coverage')
+    answer = json.loads(raw)
+    base = answer['covered_head']
+    expected = 'covered' if base == sha else 'uncovered'
+    if answer['head_sha'] != sha or answer['state'] != expected or not policy.is_oid(base):
+        raise ValueError('No verified review base')
+    if not isinstance(answer['links'], list):
+        raise ValueError('Invalid review links')
+    ids = [str(uuid.UUID(link['event_id'])) for link in answer['links'] if link['rule'] == 'verdict']
+    return base, ids
+
+
+def hardening_pass(ctx, branch, sha, tier, reviewed, suites, review_event_ids=()):
     if branch != ctx[1] or sha != ctx[2] or reviewed != sha or tier not in ('fast', 'full'):
         raise ValueError('Evidence is not for the current reviewed commit')
     emit(policy.HARDENING_PASSED, dict(subject(ctx, f'Passed {tier} hardening'),
                                      commit_sha=sha, tier=tier, reviewed_head=reviewed,
-                                     suites=dict.fromkeys(suites, 'pass')))
+                                     review_event_ids=list(review_event_ids), suites=dict.fromkeys(suites, 'pass')))
 
 
 def main():
@@ -210,14 +256,19 @@ def main():
     card.add_argument('--kind', choices=('design', 'implementation'), default='implementation')
     commands.add_parser('acknowledgment', help='report the legacy acknowledgment at the current snapshot')
     commands.add_parser('reviewed-heads', help='list scoped and unconsumed certified heads')
+    commands.add_parser('review-base', help='print the newest covered first parent or HEAD')
     hardening = commands.add_parser('hardening-pass', help='internal: report the suite runner’s verified pass')
     hardening.add_argument('branch')
     hardening.add_argument('sha')
     hardening.add_argument('tier', choices=('fast', 'full'))
-    hardening.add_argument('reviewed')
     hardening.add_argument('suites', nargs='*')
     args = parser.parse_args()
     try:
+        if args.command == 'hardening-pass':
+            reviewed, ids = review_coverage(args.sha)
+            # Re-read the branch and HEAD after the engine query, just before emit.
+            hardening_pass(context(), args.branch, args.sha, args.tier, reviewed, args.suites, ids)
+            return 0
         ctx = context()
         if args.command == 'plan-card':
             print(json.dumps(plan_card(ctx, args.path, args.kind, json.load(sys.stdin))))
@@ -226,11 +277,23 @@ def main():
         elif args.command == 'reviewed-heads':
             for head in reviewed_heads(ctx):
                 print(head)
-        elif args.command == 'hardening-pass':
-            hardening_pass(ctx, args.branch, args.sha, args.tier, args.reviewed, args.suites)
-    except (KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.SubprocessError):
+        elif args.command == 'review-base':
+            base, ids = review_coverage(ctx[2])
+            if ids:
+                rounds = Path('.lucidos/harden-rounds')
+                checker = Path(__file__).resolve().parents[1] / 'review-rounds.sh'
+                subprocess.run([checker, 'check-triage', '--spawns', rounds / 'spawns',
+                                '--since-file', rounds / 'since', '--completed', '.lucidos/harden-triage',
+                                '--head', ctx[2], '--event-ids', *ids],
+                               check=True, timeout=30)
+            print(base)
+    except (policy.SourceFailure, KeyError, TypeError, ValueError, AttributeError, OSError,
+            subprocess.SubprocessError):
         # Never print subprocess exceptions: they can contain inputs or URLs.
-        print(f'Software Factory {args.command}: evidence unavailable; legacy gates remain active.', file=sys.stderr)
+        if args.command == 'hardening-pass':
+            print('No domain certificate: check exact review coverage, current commit and event recording.', file=sys.stderr)
+        else:
+            print(f'Software Factory {args.command}: evidence unavailable; legacy gates remain active.', file=sys.stderr)
         return 1
     return 0
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Tests for scripts/confinement-tests.sh.
 #
-# Hermetic. `uname`, `sandbox-exec`, `cargo` and `lucidos` are stubs on PATH
+# Hermetic. `uname`, `ps`, `sandbox-exec`, `cargo` and `lucidos` are stubs on PATH
 # that log their calls, so nothing builds and no engine is asked. The script
 # runs from a copy beside a stub build slot, which logs and runs its command.
 # The last test scans the tree for confinement tests missing their #[ignore].
@@ -31,6 +31,23 @@ stub() { # <name> <body>
 }
 stub cargo "exit 0"
 stub lucidos "exit 0"
+
+# Answers for the processes above the script, nearest first, by their names.
+stub_line_above() { # <names...>
+    local names="$*"
+    cat > "$STUBS/ps" << EOF
+#!/bin/bash
+pid="\${!#}"
+names=($names)
+at=0
+[ ! -f "$SANDBOX/ps-at" ] || at="\$(cat "$SANDBOX/ps-at")"
+echo \$((at + 1)) > "$SANDBOX/ps-at"
+[ "\$at" -lt "\${#names[@]}" ] || { echo "0 init"; exit 0; }
+echo " \$((pid + 1)) \${names[\$at]}"
+EOF
+    chmod +x "$STUBS/ps"
+}
+stub_line_above bash zsh lucidos-engine
 
 COPY="$SANDBOX/root"
 mkdir -p "$COPY/scripts"
@@ -67,6 +84,7 @@ route() { # <os> <trial> <thread-id or ""> [script args...]
     local thread="${3:-}"
     shift $(($# < 3 ? $# : 3))
     : > "$LOG"
+    rm -f "$SANDBOX/ps-at"
     RC=0
     env -u LUCIDOS_AGENT_SANDBOXED -u LUCIDOS_THREAD_ID ${thread:+LUCIDOS_THREAD_ID=$thread} PATH="$STUBS:$PATH" \
         "$COPY/scripts/confinement-tests.sh" "$@" > "$SANDBOX/output" 2>&1 || RC=$?
@@ -158,6 +176,21 @@ test_macos_refused_in_a_thread_asks_the_engine() {
     assert_eq "lucidos confinement-tests run" "$(grep '^lucidos ' "$LOG")" "the CLI call"
 }
 
+test_linux_below_a_supervisor_asks_the_engine() {
+    echo "test: Linux inside a sandbox asks the engine in a thread, and fails elsewhere"
+    stub_line_above bash claude lucidos-confine lucidos-confine lucidos-engine
+    route Linux 71 thread-1 --hold-secs 0
+    assert_eq 0 "$RC" "exit follows the CLI"
+    assert_eq 0 "$(called cargo)" "nothing ran here"
+    assert_eq "lucidos confinement-tests run --hold-secs 0" "$(grep '^lucidos ' "$LOG")" "the CLI call"
+    route Linux 71
+    assert_eq 1 "$RC" "no thread"
+    assert_eq 0 "$(called cargo)" "nothing ran without a thread"
+    route Linux 71 thread-1 --here
+    assert_eq 2 "$(called cargo)" "--here stays here"
+    stub_line_above bash zsh lucidos-engine
+}
+
 test_the_hold_reaches_the_cli() {
     echo "test: --hold-secs reaches the CLI on the engine route"
     route Darwin 71 thread-1 --hold-secs 0
@@ -201,6 +234,7 @@ HEAD_SHA="$(git -C "$REPO" rev-parse HEAD)"
 
 run_in_repo() { # [script args...]
     stub uname "echo Linux"
+    rm -f "$SANDBOX/ps-at"
     : > "$LOG"
     RC=0
     PATH="$STUBS:$PATH" "$REPO/scripts/confinement-tests.sh" "$@" > /dev/null 2>&1 || RC=$?
@@ -309,7 +343,7 @@ test_every_confinement_test_is_ignored() {
     assert_eq "" "$(unignored_confinement_tests $files)" "no confinement test without its ignore"
     count="$(git -C "$ROOT" grep -c 'confinement test: ./scripts/confinement-tests.sh runs it' -- 'crates/*.rs' |
         awk -F: '{ n += $2 } END { print n }')"
-    assert_eq 33 "$count" "the thirty-three known confinement tests are ignored"
+    assert_eq 124 "$count" "every known confinement test is ignored"
 }
 
 test_linux_runs_here
@@ -318,6 +352,7 @@ test_a_sandbox_that_cannot_apply_ran_nothing
 test_linux_routes_only_unavailable
 test_macos_trial_applies_runs_here
 test_macos_refused_in_a_thread_asks_the_engine
+test_linux_below_a_supervisor_asks_the_engine
 test_the_hold_reaches_the_cli
 test_the_hold_is_ignored_in_place
 test_a_run_that_did_not_happen_fails

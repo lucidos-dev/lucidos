@@ -5,8 +5,10 @@ use uuid::Uuid;
 use crate::engine::cc_question_wait::QuestionWaitRegistry;
 use crate::engine::continuation_reason::ANSWERED_AFTER_IDLE_REASON;
 use crate::engine::event_bus::{BusEvent, EmitResult, EventBus};
+use crate::engine::permission::prepare::PreparedQuestion;
 use crate::engine::permission::Resolution;
 use crate::engine::question_park_sql::{engine_raised_card_sql, CARD_EVENT_TYPES_SQL};
+use crate::engine::question_parsing::synth_question_id;
 use crate::engine::resume_anchor::ChatResumeAnchor;
 use crate::engine::thread_events::{
     sanitize_tool_summary, AnswerKind, EventChannel, EventMeta, MessageOrigin, QuestionBatch,
@@ -20,12 +22,12 @@ pub use crate::engine::ports::event_wait::{
     answer_kind_note, answer_pending_question, answer_pending_question_picked_by,
     answer_pending_question_placed, answer_pending_question_with_event_id,
     answer_releases_held_messages, answered_question_recap, build_hook_answers, card_message,
-    is_engine_card, lookup_active_question_tool_use_id, lookup_option_label,
-    lookup_pending_question_tool_use_id, lookup_question_channel, parse_answer_images,
-    resolve_pending_question_as_canceled, resolve_pending_question_as_superseded,
-    try_lookup_pending_question_tool_use_id, unwrap_tool_use_id_row, with_answer_images,
-    AnswerImages, AnswerResult, CardMessage, QuestionAsker, QuestionWalkError, QuestionWalkOutcome,
-    ACTIVE_QUESTION_SQL, PENDING_QUESTION_SQL, SUPERSEDABLE_QUESTION_SQL, TYPED_REPLY_NOTE,
+    lookup_active_question_tool_use_id, lookup_option_label, lookup_pending_question_tool_use_id,
+    lookup_question_channel, parse_answer_images, resolve_pending_question_as_canceled,
+    resolve_pending_question_as_superseded, try_lookup_pending_question_tool_use_id,
+    unwrap_tool_use_id_row, with_answer_images, AnswerImages, AnswerResult, CardMessage,
+    QuestionAsker, QuestionWalkError, QuestionWalkOutcome, ACTIVE_QUESTION_SQL,
+    PENDING_QUESTION_SQL, SUPERSEDABLE_QUESTION_SQL, TYPED_REPLY_NOTE,
 };
 
 pub(crate) async fn resolve_pending_question_as_canceled_svc(
@@ -395,13 +397,16 @@ impl EventWaitServiceImpl {
             )
             .into());
         }
-        let first_asked = user_question_already_asked(
-            self.pool(),
-            thread_id,
-            &synth_question_id(outer_tool_use_id, 0),
-        )
-        .await
-        .map_err(|e| format!("DB lookup for question state failed: {e}"))?;
+        let first_asked = prepared_card
+            .as_ref()
+            .is_some_and(|card| card.replay.is_some())
+            || user_question_already_asked(
+                self.pool(),
+                thread_id,
+                &synth_question_id(outer_tool_use_id, 0),
+            )
+            .await
+            .map_err(|e| format!("DB lookup for question state failed: {e}"))?;
         if !first_asked {
             check_option_widgets(&engine.app_manager, &parsed, thread_id)?;
             check_message_embeds(message.as_ref().map(|m| m.text), &parsed)?;
@@ -434,20 +439,24 @@ impl EventWaitServiceImpl {
                 .register(thread_id, &sub_id)
                 .await;
 
-            let (already_asked, prior) =
-                match question_replay(self.pool(), thread_id, &sub_id, prepared_card.as_deref())
-                    .await
-                {
-                    Ok(replay) => replay,
-                    Err(e) => {
-                        drop(waiter);
-                        self.state
-                            .question_wait_registry
-                            .forget_if_unsubscribed(thread_id, &sub_id)
-                            .await;
-                        return Err(e);
-                    }
-                };
+            let (already_asked, prior) = match question_replay(
+                self.pool(),
+                thread_id,
+                &sub_id,
+                prepared_card.as_ref(),
+            )
+            .await
+            {
+                Ok(replay) => replay,
+                Err(e) => {
+                    drop(waiter);
+                    self.state
+                        .question_wait_registry
+                        .forget_if_unsubscribed(thread_id, &sub_id)
+                        .await;
+                    return Err(e);
+                }
+            };
             if let Some(prior) = prior {
                 drop(waiter);
                 self.state
@@ -499,7 +508,7 @@ impl EventWaitServiceImpl {
                             multi_select: q.multi_select,
                             owner_approval: None,
                             permission_request: permission_request.clone(),
-                            prepared_card: prepared_card.clone(),
+                            prepared_card: prepared_card.as_ref().map(|card| card.card_id.clone()),
                             hook_input: None,
                         },
                         meta: EventMeta {
@@ -592,10 +601,6 @@ pub(crate) fn should_emit_cc_resume_side_effects(
         Some(EventChannel::CODING_AGENT) | None => true,
         Some(EventChannel::Chat) | Some(EventChannel::Trigger) => false,
     }
-}
-
-pub(crate) fn synth_question_id(outer: &str, index: usize) -> String {
-    format!("{outer}#q{index}")
 }
 
 pub(crate) fn batch_ending_answer(answer_kind: &serde_json::Value) -> Option<AnswerKind> {
@@ -731,7 +736,7 @@ async fn question_replay(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
     tool_use_id: &str,
-    prepared_card: Option<&str>,
+    prepared_card: Option<&PreparedQuestion>,
 ) -> Result<(bool, Option<serde_json::Value>), QuestionWalkError> {
     let (posted, mismatch, matched, answer): (bool, bool, bool, Option<serde_json::Value>) =
         sqlx::query_as(
@@ -748,11 +753,14 @@ async fn question_replay(
         )
         .bind(thread_id)
         .bind(tool_use_id)
-        .bind(prepared_card)
+        .bind(prepared_card.map(|card| &card.card_id))
         .fetch_one(pool)
         .await?;
     if mismatch || (answer.is_some() && prepared_card.is_some() && !matched) {
         return Err(crate::engine::permission::prepare::QUESTION_REPLAY_MISMATCH.into());
+    }
+    if let Some(prior) = prepared_card.and_then(|card| card.replay.as_ref()) {
+        return Ok((true, Some(serde_json::to_value(prior)?)));
     }
     Ok((posted, answer.filter(|value| !value.is_null())))
 }

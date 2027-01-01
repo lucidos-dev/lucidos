@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import { clampWithin, readableVisualViewport, safeAreaTopPx } from '../utils/dom';
+import { clampWithin, onNativeKeyboard, safeAreaTopPx, visibleViewport } from '../utils/dom';
 import { ANCHOR_GAP } from './anchorGap';
 import { notePressOutcome } from '../utils/tapGesture';
 import { primaryPointerIsDown } from '../utils/pointerPress';
@@ -42,9 +42,9 @@ export function computeAnchorPosition(
   topInset = 0,
 ): AnchorPosition {
   const rect = anchor.getBoundingClientRect();
-  const vv = readableVisualViewport();
-  const viewTop = (vv?.offsetTop ?? 0) + topInset;
-  const viewBottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+  const visible = visibleViewport();
+  const viewTop = visible.top + topInset;
+  const viewBottom = visible.bottom;
   const roomBelow = viewBottom - CLAMP_MARGIN - (rect.bottom + ANCHOR_GAP);
   const roomAbove = rect.top - ANCHOR_GAP - (viewTop + CLAMP_MARGIN);
   const wantBelow = panelHeight <= roomBelow || roomBelow >= roomAbove;
@@ -144,6 +144,7 @@ export function useAnchoredPosition(
       vv.addEventListener('resize', schedule);
       vv.addEventListener('scroll', schedule);
     }
+    const stopNative = onNativeKeyboard(schedule);
     const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
     if (ro && panelRef.current) ro.observe(panelRef.current);
     const movingAnchor = 'addEventListener' in anchor ? (anchor as HTMLElement) : null;
@@ -202,6 +203,7 @@ export function useAnchoredPosition(
         vv.removeEventListener('resize', schedule);
         vv.removeEventListener('scroll', schedule);
       }
+      stopNative();
     };
   }, [anchor, panelRef, containerSelector, align]);
   useLayoutEffect(() => {

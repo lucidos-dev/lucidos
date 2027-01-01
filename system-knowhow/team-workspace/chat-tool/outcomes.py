@@ -24,7 +24,9 @@ if keyed and keyed[0] == thread_id:
     _root, (channel, thread_ts) = keyed
     body = f"{shorten(text, 1200)}\n<{thread_url(LUCIDOS_URL, thread_id)}|The whole thread>"
     subprocess.run(
-        ["lucidos", "proxy", PROXY, "/chat.postMessage", "-X", "POST",
+        # A repeat posts a second message: send at most once, and let any
+        # exit but 0 fail the run. Exit 3 means check the thread first.
+        ["lucidos", "proxy", PROXY, "/chat.postMessage", "-X", "POST", "--single-attempt",
          "-H", "Content-Type: application/json; charset=utf-8",
          "-d", json.dumps({"channel": channel, "thread_ts": thread_ts, "text": body}),
          "--fail"],

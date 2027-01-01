@@ -100,9 +100,7 @@ async fn worktree_diff_helpers_against_real_repo() {
     );
 
     let range = format!("{}...HEAD", base);
-    let out = run(&["diff", &range, "--no-color"], &wt_path).await;
-    assert!(out.status.success(), "git diff failed: {:?}", out);
-    let files = super::parse_diff_output(&String::from_utf8_lossy(&out.stdout));
+    let files = super::run_git_diff(&wt_path, &range, None).await.unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "README.md");
     assert_eq!(files[0].status, "modified");
@@ -418,6 +416,7 @@ async fn seed_cc_thread(bus: &crate::engine::event_bus::EventBus, thread_id: Uui
         thread_id,
         event: crate::engine::thread_events::ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "implement the ticket".into(),
@@ -849,4 +848,297 @@ async fn resolve_recorded_branch_keeps_the_name_when_git_cannot_be_asked() {
 
     pool.close().await;
     crate::test_support::teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_repository_that_reaches_into_a_private_folder_is_refused_everywhere() {
+    use crate::core::git::test_support::PrivateRepos;
+    if !crate::test_support::in_engine_child(
+        "api::repositories::tests::a_repository_that_reaches_into_a_private_folder_is_refused_everywhere",
+    )
+    .await
+    {
+        return;
+    }
+    let (_pool, db) = crate::test_support::setup_test_db().await;
+    let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+    let repos = PrivateRepos::new(workspace.path()).await;
+    let state = crate::api::permission_requests::tests::permission_test_state(
+        engine.clone(),
+        workspace.path().to_path_buf(),
+    )
+    .await;
+    let text = "This repository keeps its files in a private folder, so agents can't use it.";
+    let add = |path: String| {
+        add_repository(
+            State(state.clone()),
+            crate::api::gateway_stamp::test_support::stamped_device_headers("owner-phone"),
+            Json(AddRepositoryRequest {
+                name: path.clone(),
+                path,
+                description: None,
+            }),
+        )
+    };
+    for (shape, repo) in &repos.reaching {
+        let path = repo.display().to_string();
+        let refused = add(path.clone()).await.map(|(status, _)| status);
+        assert_eq!(
+            refused,
+            Err((StatusCode::FORBIDDEN, text.to_string())),
+            "{shape}"
+        );
+        // One that was registered before its folder became private.
+        let kept = RepositoryStore::register(
+            &state.pool,
+            &engine.event_bus,
+            shape,
+            &path,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let listed = list_repo_files(
+            State(state.clone()),
+            axum::extract::Path(kept.id),
+            Query(RepoFilesQuery { git_ref: None }),
+        )
+        .await
+        .map(|files| files.0);
+        assert_eq!(
+            listed,
+            Err((StatusCode::FORBIDDEN, text.to_string())),
+            "{shape}"
+        );
+        let reviewed =
+            crate::api::review::resolve_review_repo(&state, Some(&kept.id.to_string()), None).await;
+        let refused = reviewed.expect_err(shape);
+        assert_eq!(
+            (refused.status, refused.message.as_str()),
+            (StatusCode::FORBIDDEN, text),
+            "{shape}"
+        );
+    }
+    let added = add(repos.open.display().to_string()).await;
+    assert_eq!(added.map(|(status, _)| status), Ok(StatusCode::CREATED));
+    crate::test_support::teardown_test_db(&db).await;
+}
+
+/// Git settings that change a patch, each with a value that is not the default.
+const PATCH_SETTINGS: [(&str, &str); 20] = [
+    ("diff.external", "true"),
+    ("diff.shout.textconv", "tr a-z A-Z <"),
+    ("diff.shout.command", "true"),
+    ("color.ui", "always"),
+    ("color.diff", "always"),
+    ("diff.relative", "true"),
+    ("diff.noPrefix", "true"),
+    ("diff.mnemonicPrefix", "true"),
+    ("diff.srcPrefix", "x/"),
+    ("diff.dstPrefix", "y/"),
+    ("diff.orderFile", "order"),
+    ("diff.context", "0"),
+    ("diff.interHunkContext", "20"),
+    ("diff.renames", "false"),
+    ("diff.renameLimit", "1"),
+    ("diff.algorithm", "patience"),
+    ("diff.indentHeuristic", "false"),
+    ("diff.submodule", "log"),
+    ("diff.ignoreSubmodules", "all"),
+    ("diff.suppressBlankEmpty", "true"),
+];
+
+#[tokio::test]
+async fn the_diff_is_the_same_whatever_the_owners_git_settings_are() {
+    use crate::core::git::git_ran_ok;
+    let (_tmp, repo) = repo_with_files(&["order"]).await;
+    let run = |args: Vec<String>| {
+        let repo = repo.clone();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            git_ran_ok(&args, &repo).await.unwrap()
+        }
+    };
+    let git = |line: &str| run(line.split(' ').map(str::to_string).collect());
+    let write = |name: &str, text: String| {
+        let path = repo.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let numbered = |tag: &str| (1..40).map(|n| format!("{tag} {n}\n")).collect::<String>();
+    let commit = "0123456789012345678901234567890123456789";
+
+    write("order", "z*\nsub/*\n".into());
+    write(".gitattributes", "*.md diff=shout\n".into());
+    write("a.md", "one\n\nthree\nfour\n".into());
+    write("sub/long.txt", numbered("line"));
+    // Two renames with edits, so a limit of one finds neither.
+    write("sub/first.txt", numbered("first"));
+    write("sub/second.txt", numbered("second"));
+    let block = |name: &str| format!("# note\ndef {name}\n  run\nend\n\n");
+    write("indent.txt", block("a") + &block("c"));
+    // Two texts that the patience algorithm matches up in another way.
+    write("z.txt", "c\nc\na\nd\na\nb\nd\nu\n".into());
+    git("add .").await;
+    git(&format!(
+        "update-index --add --cacheinfo 160000,{commit},module"
+    ))
+    .await;
+    git("commit -m base").await;
+    git("checkout -b side").await;
+    write("a.md", "one\n\nthree\nfour changed\n".into());
+    let edited = numbered("line")
+        .replace("line 10\n", "line ten\n")
+        .replace("line 20\n", "line twenty\n");
+    write("sub/long.txt", edited);
+    git("mv sub/first.txt sub/moved-first.txt").await;
+    git("mv sub/second.txt sub/moved-second.txt").await;
+    write("sub/moved-first.txt", numbered("first") + "more\n");
+    write("sub/moved-second.txt", numbered("second") + "more\n");
+    write("indent.txt", block("a") + &block("b") + &block("c"));
+    write("z.txt", "c\nd\na\nd\na\nc\nd\nu\n".into());
+    git("add .").await;
+    let moved = commit.replace('0', "f");
+    git(&format!(
+        "update-index --add --cacheinfo 160000,{moved},module"
+    ))
+    .await;
+    git("commit -m change").await;
+
+    let shown = || async {
+        let files = run_git_diff(&repo, "main...side", None).await.unwrap();
+        serde_json::to_string_pretty(&files).unwrap()
+    };
+    let plain = shown().await;
+    let paths: Vec<String> = run_git_diff(&repo, "main...side", None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|file| file.path)
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "a.md",
+            "indent.txt",
+            "module",
+            "sub/long.txt",
+            "sub/moved-first.txt",
+            "sub/moved-second.txt",
+            "z.txt"
+        ]
+    );
+    let mut differing = Vec::new();
+    for (key, value) in PATCH_SETTINGS {
+        run(vec!["config".into(), key.into(), value.into()]).await;
+        let seen = run_git_diff(&repo, "main...side", None).await;
+        if seen.map(|files| serde_json::to_string_pretty(&files).unwrap()) != Ok(plain.clone()) {
+            differing.push(key);
+        }
+        run(vec!["config".into(), "--unset".into(), key.into()]).await;
+    }
+    assert!(differing.is_empty(), "these change the diff: {differing:?}");
+}
+
+#[tokio::test]
+async fn the_folder_picker_names_nothing_private() {
+    use crate::core::git::test_support::PrivateRepos;
+    if !crate::test_support::in_engine_child(
+        "api::repositories::tests::the_folder_picker_names_nothing_private",
+    )
+    .await
+    {
+        return;
+    }
+    let (_pool, db) = crate::test_support::setup_test_db().await;
+    let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+    let repos = PrivateRepos::new(workspace.path()).await;
+    let state = crate::api::permission_requests::tests::permission_test_state(
+        engine,
+        workspace.path().to_path_buf(),
+    )
+    .await;
+    let browse = |path: std::path::PathBuf| {
+        let query = BrowseQuery {
+            path: Some(path.display().to_string()),
+        };
+        let state = state.clone();
+        async move {
+            browse_directories(State(state), Query(query))
+                .await
+                .map(|found| found.0.directories)
+        }
+    };
+    let parent = repos.private.parent().unwrap().to_path_buf();
+    let link = parent.join("link");
+    std::os::unix::fs::symlink(&repos.private, &link).unwrap();
+
+    for private in [
+        repos.private.clone(),
+        repos.private.join("diary"),
+        repos.private.join("no-such-folder"),
+        link.clone(),
+        link.join("diary"),
+    ] {
+        let refused = browse(private.clone()).await;
+        assert_eq!(
+            refused.map_err(|(status, _)| status),
+            Err(StatusCode::FORBIDDEN),
+            "{}",
+            private.display()
+        );
+    }
+    assert_eq!(browse(parent).await, Ok(vec!["shared".to_string()]));
+    assert_eq!(browse(repos.open).await, Ok(vec!["knowhow".to_string()]));
+    crate::test_support::teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_real_patch_keeps_every_files_path_status_and_lines() {
+    use crate::core::git::git_ran_ok;
+    let (_tmp, repo) = repo_with_files(&["gone.png", "moved.png", "seen.txt"]).await;
+    let git = |args: &'static [&'static str]| {
+        let repo = repo.clone();
+        async move { git_ran_ok(args, &repo).await.unwrap() }
+    };
+    std::fs::write(repo.join("moved.png"), b"\0moved\0").unwrap();
+    std::fs::write(repo.join("gone.png"), b"\0gone\0").unwrap();
+    git(&["commit", "-am", "base"]).await;
+    git(&["checkout", "-b", "side"]).await;
+    std::fs::create_dir(repo.join("docs b")).unwrap();
+    git(&["mv", "moved.png", "docs b/i.png"]).await;
+    git(&["rm", "gone.png"]).await;
+    std::fs::write(repo.join("new image.png"), b"\0new\0").unwrap();
+    std::fs::write(repo.join("empty b"), "").unwrap();
+    std::fs::write(repo.join("my notes.md"), "text\n").unwrap();
+    std::fs::write(repo.join("seen.txt"), "body\n++ b/.lucidos/x\nmore\n").unwrap();
+    git(&["add", "."]).await;
+    git(&["commit", "-m", "change"]).await;
+
+    let files = run_git_diff(&repo, "main...side", None).await.unwrap();
+    let mut seen: Vec<(&str, &str)> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status.as_str()))
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(
+        seen,
+        [
+            ("docs b/i.png", "modified"),
+            ("empty b", "added"),
+            ("gone.png", "deleted"),
+            ("my notes.md", "added"),
+            ("new image.png", "added"),
+            ("seen.txt", "modified"),
+        ]
+    );
+    let text = files.iter().find(|f| f.path == "seen.txt").unwrap();
+    let added = text.hunks[0]
+        .lines
+        .iter()
+        .filter(|l| l.line_type == "addition")
+        .count();
+    assert_eq!(added, 3);
 }

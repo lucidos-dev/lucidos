@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # e2e-github.sh: run e2e suites on GitHub's runners (ADR 0382).
 #
-#   ./scripts/e2e-github.sh <all|api|browser|wasm|embedder|confinement> [--commit <sha>] [the suite's own flags]
+#   ./scripts/e2e-github.sh <all|api|browser|wasm|embedder|confinement|confinement-macos> [--commit <sha>] [the suite's own flags]
 #   ./scripts/e2e-github.sh main-check --commit <sha> [--attach <run-url> --branch <branch>]
 #   ./scripts/e2e-github.sh main-check --commit <sha> --dispatch-only [--branch <branch>]
 #
@@ -13,6 +13,7 @@
 #            (a *.spec.ts among the Playwright args narrows both legs to it)
 #
 # --commit tests that commit instead of HEAD.
+# confinement tests the Linux sandbox and confinement-macos the macOS one.
 # main-check also runs the engine, crates, script and frontend suites.
 # --attach picks up a main check run an earlier driver left going: it waits
 # for that run, reports it and cleans up, and pushes nothing.
@@ -36,9 +37,9 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 suite="${1:-}"
 shift || true
 case "$suite" in
-    all | api | browser | wasm | embedder | confinement | main-check) ;;
+    all | api | browser | wasm | embedder | confinement | confinement-macos | main-check) ;;
     *)
-        echo "usage: $0 <all|api|browser|wasm|embedder|confinement|main-check> [--commit <sha>] [flags]" >&2
+        echo "usage: $0 <all|api|browser|wasm|embedder|confinement|confinement-macos|main-check> [--commit <sha>] [flags]" >&2
         exit 1
         ;;
 esac
@@ -70,6 +71,7 @@ refuse() {
     exit 1
 }
 
+e2e_answer_help "${BASH_SOURCE[0]}" "$suite" "$@"
 for arg in "$@"; do
     [ "$arg" != -- ] || break
     [[ " ${E2E_GITHUB_LOCAL_ONLY_FLAGS[*]} " != *" $arg "* ]] || refuse "$arg"
@@ -105,9 +107,11 @@ fi
 # exit for whatever stops a run before it reaches GitHub. Confinement uses
 # 75 for this case: nothing was tested.
 pre_run_exit=1
-[ "$suite" != confinement ] || pre_run_exit=75
 local_fallback=""
-case "$suite" in confinement | main-check) local_fallback=no-local ;; esac
+case "$suite" in
+    confinement | confinement-macos) pre_run_exit=75 local_fallback=no-local ;;
+    main-check) local_fallback=no-local ;;
+esac
 if [ -n "$attach$attach_branch" ] && [ "$suite" != main-check ]; then
     echo "e2e-github.sh: --attach and --branch pick up a main check run; they need main-check" >&2
     exit 1
@@ -152,7 +156,7 @@ case "$suite" in
             shift
         done
         ;;
-    wasm | embedder | confinement)
+    wasm | embedder | confinement | confinement-macos)
         suites=("$suite")
         [ $# -eq 0 ] || refuse "an argument to $suite"
         ;;
@@ -162,6 +166,7 @@ case "$suite" in
         [ -n "$commit" ] || { echo "e2e-github.sh: main-check tests a named commit; pass --commit <sha>" >&2; exit 1; }
         pre_run_exit="$E2E_GITHUB_NO_VERDICT_EXIT"
         if [ -n "$dispatch_only" ]; then
+            pre_run_exit="$E2E_GITHUB_PRE_PUSH_EXIT"
             if [ -n "$attach_branch" ] && ! e2e_github_is_run_branch "$attach_branch"; then
                 echo "e2e-github.sh: --branch needs an e2e/<run-id> branch" >&2
                 exit "$pre_run_exit"
@@ -277,6 +282,8 @@ else
 fi
 request="$out_dir/e2e-request.json"
 
+before_push_exit="$E2E_GITHUB_NO_VERDICT_EXIT"
+[ -z "$dispatch_only" ] || before_push_exit="$pre_run_exit"
 remote_suites=()
 for s in "${suites[@]}"; do
     if [ "$s" = browser ] && [ "${#remote_specs[@]}" -eq 0 ]; then
@@ -286,7 +293,7 @@ for s in "${suites[@]}"; do
 done
 if [ -z "$attach_run" ] && [ "${#remote_suites[@]}" -eq 0 ] && [ "${#local_specs[@]}" -eq 0 ]; then
     echo "ERROR: nothing to run: every selected spec needs this host, and --commit runs no local leg." >&2
-    exit "$E2E_GITHUB_NO_VERDICT_EXIT"
+    exit "$before_push_exit"
 fi
 
 # The main check records coverage, and builds /harden's map from it. Any other
@@ -389,7 +396,7 @@ if [ -n "$attach_run" ] || [ "${#remote_suites[@]}" -gt 0 ]; then
         repo_objects="${GIT_OBJECT_DIRECTORY:-$(git -C "$PROJECT_DIR" rev-parse --path-format=absolute --git-path objects 2>/dev/null || true)}"
         alt_objects=""
         if [ -n "$repo_objects" ]; then
-            tmp_objects="$(mktemp -d "${TMPDIR:-/tmp}/lucidos-e2e-objects.XXXXXX")" || exit "$E2E_GITHUB_NO_VERDICT_EXIT"
+            tmp_objects="$(mktemp -d "${TMPDIR:-/tmp}/lucidos-e2e-objects.XXXXXX")" || exit "$before_push_exit"
             if [[ "$repo_objects" == *[:\"\\]* ]]; then
                 quoted_repo_objects="${repo_objects//\\/\\\\}"
                 quoted_repo_objects="\"${quoted_repo_objects//\"/\\\"}\""
@@ -408,13 +415,21 @@ if [ -n "$attach_run" ] || [ "${#remote_suites[@]}" -gt 0 ]; then
             fi
         }
         pushed_commit="$(run_with_tmp_objects e2e_github_build_commit "$PROJECT_DIR" "$request" "$run_id" "${commit:-HEAD}")" || {
+            rc=$?
             echo "ERROR: nothing was pushed." >&2
-            exit "$E2E_GITHUB_NO_VERDICT_EXIT"
+            if [ -n "$dispatch_only" ] && [ "$rc" -eq "$E2E_GITHUB_SCAN_EXIT" ]; then
+                exit "$rc"
+            fi
+            exit "$before_push_exit"
         }
         pushed_at="$(e2e_github_now)"
         # Keep a possibly accepted push recoverable even if the reply was lost.
         [ -z "$dispatch_only" ] || detached=1
         run_with_tmp_objects e2e_github_push "$PROJECT_DIR" "$pushed_commit" "$branch" || {
+            rc=$?
+            if [ -n "$dispatch_only" ] && { [ "$rc" -eq "$E2E_GITHUB_SCAN_EXIT" ] || [ "$rc" -eq "$E2E_GITHUB_PRE_PUSH_EXIT" ]; }; then
+                exit "$rc"
+            fi
             echo "ERROR: the push to $E2E_GITHUB_REMOTE/$branch was refused." >&2
             exit "$E2E_GITHUB_NO_VERDICT_EXIT"
         }

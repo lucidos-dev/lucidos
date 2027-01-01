@@ -121,6 +121,11 @@ pub enum Claim<'a> {
         approval_key_id: &'a str,
         binding_digest: &'a str,
     },
+    BrowserOrigin {
+        workspace_id: &'a str,
+        device_id: &'a str,
+        origin: &'a str,
+    },
 }
 
 impl Claim<'_> {
@@ -214,6 +219,18 @@ impl Claim<'_> {
                     device_id.to_string(),
                     approval_key_id.to_string(),
                     binding_digest.to_string(),
+                ],
+            ),
+            Claim::BrowserOrigin {
+                workspace_id,
+                device_id,
+                origin,
+            } => (
+                "browser-origin",
+                vec![
+                    workspace_id.to_string(),
+                    device_id.to_string(),
+                    origin.to_string(),
                 ],
             ),
         }

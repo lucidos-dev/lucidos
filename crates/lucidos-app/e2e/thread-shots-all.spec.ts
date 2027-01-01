@@ -135,19 +135,15 @@ function chatScenes(): Scene[] {
     },
     {
       slug: 'command-permission',
-      title: 'A command permission card (answered), then a checkpoint',
-      trigger: 'CommandPermissionRequested + CommandPermissionResolved + CommandCheckpointed',
+      title: 'A command permission card (answered)',
+      trigger: 'CommandPermissionRequested + CommandPermissionResolved',
       events: [
         ['CommandPermissionRequested', {
           request_id: permissionId, tool_use_id: randomUUID(), tool_name: 'bash',
           command: 'rm -rf artifacts/offsite/old-drafts', summary: 'Delete the old drafts folder',
         }],
         ['CommandPermissionResolved', { request_id: permissionId, allowed: true, persist_scope: 'session' }],
-        ['CommandCheckpointed', {
-          checkpoint_id: randomUUID(), command: 'rm -rf artifacts/offsite/old-drafts',
-          summary: 'Snapshot before deleting old-drafts', restores: 12, removes: 0,
-        }],
-        ...chatReply('Deleted the old drafts. You can undo it from the checkpoint.'),
+        ...chatReply('Deleted the old drafts.'),
       ],
     },
     {

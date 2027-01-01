@@ -340,3 +340,9 @@
 .managed-binary-override-body {
     padding-top: var(--space-sm);
 }
+
+@media (--phone-layout) {
+    .managed-binary-check-btn {
+        margin-top: var(--space-sm);
+    }
+}

@@ -814,6 +814,9 @@ async function run(argv) {
         case 'session.resume': {
           const sessionId = params.sessionId;
           if (!sessionId) return sendError(id, -32602, 'Missing sessionId');
+          if (process.env.FAKE_COPILOT_RESUME_ERROR) {
+            return sendError(id, -32000, process.env.FAKE_COPILOT_RESUME_ERROR);
+          }
           const availableTools = Array.isArray(params.tools?.availableTools)
             ? params.tools.availableTools
             : Array.isArray(params.availableTools)

@@ -11,6 +11,7 @@ const READ_ONLY_TABLES: &[&str] = &[
     "diagnostic_drop_cursor",
     "email_accounts",
     "event_history_generation",
+    "guided_origin_credentials",
     "raw_credential_grants",
     "snapshot_restore_boundary",
 ];

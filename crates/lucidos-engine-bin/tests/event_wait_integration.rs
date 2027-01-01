@@ -25,6 +25,8 @@ mod tools_wiring;
 
 #[path = "agent_loop_integration/draft_submission_event_wait_cases.rs"]
 mod draft_submission_cases;
+#[path = "event_wait_integration/review_coverage.rs"]
+mod review_coverage;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -630,6 +632,7 @@ async fn permission_held_case() {
                 allowed: false,
                 reason: None,
                 persist_scope: None,
+                unsaved_scope: None,
                 standing_deny: None,
                 covered_by: None,
             },
@@ -1123,6 +1126,20 @@ async fn trigger_grant_requested_at_creation_commits_with_its_answer() {
 }
 
 #[tokio::test]
+async fn a_grant_only_trigger_update_asks_the_owner() {
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_event_wait_engine(&db).await;
+    permission_requests_cases::run_a_grant_only_trigger_update_asks_the_owner(
+        engine.clone(),
+        &pool,
+    )
+    .await;
+    drop(engine);
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn engine_permission_card_can_wake_on_a_non_trigger_choice() {
     waking_engine_permission(false).await;
 }
@@ -1604,6 +1621,7 @@ async fn follow_up_retires_the_question_that_raced_message_routing() {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "Use the default".into(),
@@ -1862,15 +1880,15 @@ async fn review_spawn_resolves_external_repo_commits_and_reports_roster() {
 }
 
 #[tokio::test]
-async fn review_spawn_enforces_tier_floor_upward_override_and_clean_delta_skip() {
-    if !in_engine_child("review_spawn_enforces_tier_floor_upward_override_and_clean_delta_skip")
+async fn review_spawn_enforces_tier_floor_upward_override_and_review_coverage() {
+    if !in_engine_child("review_spawn_enforces_tier_floor_upward_override_and_review_coverage")
         .await
     {
         return;
     }
     let (pool, db) = setup_test_db().await;
     let (engine, workspace) = boot_event_wait_engine(&db).await;
-    lucidos_api::test_support::review_event_wait_cases::review_spawn_enforces_tier_floor_upward_override_and_clean_delta_skip(
+    lucidos_api::test_support::review_event_wait_cases::review_spawn_enforces_tier_floor_upward_override_and_review_coverage(
         engine.clone(),
         workspace.path().to_path_buf(),
     )

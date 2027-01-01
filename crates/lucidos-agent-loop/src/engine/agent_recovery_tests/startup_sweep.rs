@@ -524,6 +524,7 @@ mod settle_orphaned_live_sweep {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "hi".into(),
@@ -837,7 +838,7 @@ mod settle_orphaned_live_sweep {
             request_id.into(),
             false,
             Some(crate::engine::agent_permission::RESTART_CLOSED_REASON.into()),
-            None,
+            crate::engine::thread_events::CardGrant::NotAsked,
             None,
             meta(EventChannel::CodingAgent),
             "[test] CodingAgentPermissionResolved",
@@ -1388,6 +1389,7 @@ mod restart_boundary_reads {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "do the thing".into(),
@@ -1641,5 +1643,33 @@ mod restart_boundary_reads {
 
         pool.close().await;
         teardown_test_db(&db_name).await;
+    }
+}
+
+mod startup_sweep_concurrency {
+    use crate::engine::agent_recovery::{for_each_recovering, RECOVERY_GIT_CONCURRENCY};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_startup_sweep_fills_its_git_limit_and_never_passes_it() {
+        let total = RECOVERY_GIT_CONCURRENCY * 3;
+        let full_round = tokio::sync::Barrier::new(RECOVERY_GIT_CONCURRENCY);
+        let (running, peak, done) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
+        let sweep = for_each_recovering(0..total, |_| async {
+            peak.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+            full_round.wait().await;
+            running.fetch_sub(1, SeqCst);
+            done.fetch_add(1, SeqCst);
+        });
+        tokio::time::timeout(Duration::from_secs(5), sweep)
+            .await
+            .expect("a serial sweep never fills a round");
+        assert_eq!(peak.load(SeqCst), RECOVERY_GIT_CONCURRENCY);
+        assert_eq!(done.load(SeqCst), total);
     }
 }

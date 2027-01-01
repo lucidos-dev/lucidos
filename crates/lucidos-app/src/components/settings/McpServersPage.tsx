@@ -59,7 +59,7 @@ export interface McpServerRowProps {
   onSetRunning?: (running: boolean) => void;
   onSetAutoApprove?: (autoApprove: boolean) => void;
   onRemove?: () => void;
-  onSetToolDisabled?: (wireName: string, disabled: boolean) => void;
+  onSetToolDisabled?: (toolName: string, disabled: boolean) => void;
 }
 
 function mcpToolRow(tool: McpToolStatus, props: McpServerRowProps): VNode {
@@ -81,7 +81,7 @@ function mcpToolRow(tool: McpToolStatus, props: McpServerRowProps): VNode {
             loaded
             checked={!tool.disabled}
             ariaLabel={`Offer ${wire} to the agent`}
-            onChange={(on) => props.onSetToolDisabled?.(wire, !on)}
+            onChange={(on) => props.onSetToolDisabled?.(tool.name, !on)}
           />
         )}
       </div>
@@ -223,7 +223,7 @@ export interface McpServersBodyProps {
   onSetRunning: (server: McpServerStatus, running: boolean) => void;
   onSetAutoApprove: (server: McpServerStatus, autoApprove: boolean) => void;
   onRemove: (server: McpServerStatus) => void;
-  onSetToolDisabled: (server: McpServerStatus, wireName: string, disabled: boolean) => void;
+  onSetToolDisabled: (server: McpServerStatus, toolName: string, disabled: boolean) => void;
 }
 
 export function mcpServersBody(props: McpServersBodyProps): VNode {
@@ -304,8 +304,8 @@ export function mcpServersBody(props: McpServersBodyProps): VNode {
                       onSetRunning: (running) => props.onSetRunning(server, running),
                       onSetAutoApprove: (on) => props.onSetAutoApprove(server, on),
                       onRemove: () => props.onRemove(server),
-                      onSetToolDisabled: (wire, disabled) =>
-                        props.onSetToolDisabled(server, wire, disabled),
+                      onSetToolDisabled: (toolName, disabled) =>
+                        props.onSetToolDisabled(server, toolName, disabled),
                     }),
                   )}
                 </div>
@@ -426,9 +426,10 @@ export function McpServersPage() {
     });
   }
 
-  function setToolDisabled(server: McpServerStatus, wireName: string, disabled: boolean) {
-    const key = toolIntentKey(server.id, wireName);
-    setIntents(new Map(intentsNow.current).set(key, { serverId: server.id, wireName, disabled, ackedAt: null }));
+  function setToolDisabled(server: McpServerStatus, toolName: string, disabled: boolean) {
+    const key = toolIntentKey(server.id, toolName);
+    const wireName = server.tools.find((t) => t.name === toolName)?.wire_name ?? null;
+    setIntents(new Map(intentsNow.current).set(key, { serverId: server.id, toolName, wireName, disabled, ackedAt: null }));
     if (!sending.current.has(key)) void sendSwitch(server, key);
   }
 
@@ -436,7 +437,7 @@ export function McpServersPage() {
     sending.current.add(key);
     try {
       for (let sent = intentsNow.current.get(key); sent; sent = intentsNow.current.get(key)) {
-        await setMcpToolDisabled(server.id, sent.wireName, sent.disabled);
+        await setMcpToolDisabled(server.id, sent.toolName, sent.wireName, sent.disabled);
         const latest = intentsNow.current.get(key);
         if (latest && latest.disabled !== sent.disabled) continue;
         if (latest) setIntents(new Map(intentsNow.current).set(key, { ...latest, ackedAt: fetchEpoch.current }));

@@ -2,12 +2,12 @@ import { SESSION_END_REASONS } from '../../generated/thread-lifecycle';
 import { hasVisibleText, isMeaningfulText, mergeAdjacentTextEvents } from '../event-rendering';
 import { formatTokens } from '../../utils/formatTokens';
 import { AWAIT_EVENT_TOOL, waitReentryReason } from './event-waits';
-import { displayModelName, exchangeHasCCContent, exchangeQuietReply, isAgentReplyText, isChangeLifecycleEvent, exchangeResponseText, apiCallIdOf, parentToolUseIdOf } from './exchange';
+import { displayModelName, exchangeHasCCContent, exchangeQuietReply, isAgentReplyText, isChangeLifecycleEvent, exchangeResponseText, apiCallIdOf, parentToolUseIdOf, quietReplyEvent } from './exchange';
 import { describeCCTool, describeEngineTool, fullCommandForCCTool, fullCommandForEngineTool } from './tool-descriptions';
 import { TERMINAL_EVENT_TYPES, VOICE_ONLY_STEP_TYPES, cardReleasesHeldMessages, exchangeHoldsNoTurn, isCallBoundary, isLiveCallRow, isLiveReplyRow, isLiveUtteranceRow, isSettledLiveUtterance, isUningestedMessage, opensAwaitingAnswer, toolUseIdOf } from './exchange-grouping';
 import { CONTINUATION_AUTO_RECOVERY_REASON, IDLE_ENGINE_RESTART_INTERRUPT_REASON, isChildNote, isEngineDownAbort, isRedirectCancel, isSwitchTeardownAbort, isTurnlessBoundary, isUserStoppedWait, wakesNoAgent } from './thread-event-types';
 import { exchangeError } from './exchange-anchors';
-import type { ExchangeStatus } from '../exchange-status';
+import { ACTIVE_STATUSES, type ExchangeStatus } from '../exchange-status';
 import type { ContextAssembledData, ContextCapture, ContextSection, RecalledMemory, ResponseEvent, Step, StepOutcome } from '../types';
 import type { Exchange } from './exchange';
 import type { FireRetry, RetrySkipReason, ScriptTriggerRetryOutcome, SessionContinuity } from '../../generated/thread-event-wire';
@@ -146,6 +146,10 @@ export function memoryRecalledLabel(results: number): string {
   if (results === 1) return 'Recalled 1 memory';
   return `Recalled ${results} memories`;
 }
+function autoCommitFailedStep(reason: string): Step {
+  return { description: `Auto-commit failed: ${reason}`, outcome: 'error' };
+}
+
 export function compactedLabel(event: Extract<ThreadEvent, { type: 'CodingAgentCompacted' }>): string {
   const { pre_tokens: before, post_tokens: after } = event;
   if (before == null) return 'Compacted its context';
@@ -321,6 +325,9 @@ export function exchangeSteps(exchange: Exchange, isLast = true, threadIdle = fa
       case 'CodingAgentModelSubstituted':
         steps.push({ description: modelSubstitutedLabel(event), outcome: 'success' });
         break;
+      case 'CodingAgentAutoCommitFailed':
+        steps.push(autoCommitFailedStep(event.reason));
+        break;
       case 'ThoughtStreamed': {
         resolveLastPendingStep(steps, isThinking);
         const ctx = event as { context_tokens?: number; context_messages?: number; trimmed?: boolean; text?: string };
@@ -422,7 +429,7 @@ export function exchangeSteps(exchange: Exchange, isLast = true, threadIdle = fa
       case 'ResponseGenerated': case 'CodingAgentIdled':
         terminal = 'clean';
         break;
-      case 'ResponseCanceled': case 'ResponseAborted': case 'ResponseFailed':
+      case 'ResponseCanceled': case 'ResponseAborted': case 'ResponseFailed': case 'SupersededRunFailed':
         terminal = 'unclean';
         break;
       case 'ContinuationRequested':
@@ -501,6 +508,19 @@ function resolveLastPendingResponseStep(
     }
   }
   return null;
+}
+
+export function exchangeReplyEventId(exchange: Exchange): string | undefined {
+  const quiet = quietReplyEvent(exchange);
+  if (quiet) return quiet._eventId;
+  const isFailureEcho = failureEchoPredicate(exchange);
+  for (let i = exchange.steps.length - 1; i >= 0; i--) {
+    const { event } = exchange.steps[i];
+    if (!event._eventId || !isAgentReplyText(event)) continue;
+    const { text } = event as { text: string };
+    if (text.trim() && !isFailureEcho(text)) return event._eventId;
+  }
+  return undefined;
 }
 
 function failureEchoPredicate(exchange: Exchange): (text: string | undefined) => boolean {
@@ -597,6 +617,9 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
         break;
       case 'CodingAgentModelSubstituted':
         pushStep({ type: 'step', description: modelSubstitutedLabel(event), outcome: 'success', created });
+        break;
+      case 'CodingAgentAutoCommitFailed':
+        pushStep({ type: 'step', ...autoCommitFailedStep(event.reason), created });
         break;
       case 'ThoughtStreamed': {
         resolveLastPendingResponseStep(events, isThinking);
@@ -781,25 +804,6 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
         });
         break;
       }
-      case 'CommandCheckpointed': {
-        const e = event as {
-          checkpoint_id: string;
-          command: string;
-          summary: string;
-          restores?: number;
-          removes?: number;
-        };
-        events.push({
-          type: 'checkpoint',
-          checkpoint_id: e.checkpoint_id,
-          command: e.command,
-          summary: e.summary,
-          reverted: false,
-          restores: e.restores ?? 0,
-          removes: e.removes ?? 0,
-        });
-        break;
-      }
       case 'ChildReportFiled':
       case 'ChildThreadStopped':
       case 'ChildThreadDetached':
@@ -923,16 +927,6 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
         });
         break;
       }
-      case 'CommandCheckpointReverted': {
-        const id = (event as { checkpoint_id: string }).checkpoint_id;
-        for (const prior of events) {
-          if (prior.type === 'checkpoint' && prior.checkpoint_id === id) {
-            prior.reverted = true;
-            break;
-          }
-        }
-        break;
-      }
       case 'ResponseGenerated':
         terminal = 'clean';
         emptyCompletion = !hasVisibleText(event.text);
@@ -947,7 +941,7 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
       case 'UserQuestionAnswered':
         endedByQuietAnswer = event.quiet === true;
         break;
-      case 'ResponseCanceled': case 'ResponseAborted': case 'ResponseFailed':
+      case 'ResponseCanceled': case 'ResponseAborted': case 'ResponseFailed': case 'SupersededRunFailed':
         terminal = 'unclean';
         break;
       case 'ContinuationRequested':
@@ -990,7 +984,10 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
       && !events.some(isMeaningfulText)
       && !events.some(e => e.type === 'image')
     ) {
-      events.push({ type: 'empty' });
+      const reacted = exchange.steps.some(({ event }) => event.type === 'ReactionAdded' || event.type === 'ReactionJoined');
+      const reactionWake = exchange.userEvent.type === 'MessageReceived' && Boolean(exchange.userEvent.reaction_event_id);
+      if (!reacted && !reactionWake) events.push({ type: 'empty' });
+      else if (events.every(e => e.type === 'step' || e.type === 'text')) return [];
     }
   } else if (needsLiveThinkingRow({
     exchange,
@@ -1243,6 +1240,21 @@ function aborted(evidence: AbortEvidence): ExchangeVerdict {
   return { status: 'aborted', evidence };
 }
 
+const isUnstartedThinking = (e: ResponseEvent) =>
+  e.type === 'step' && isThinking(e) && e.outcome === 'pending' && !e.thinkingText;
+
+export function awaitsAgentRead(
+  threadIsCC: boolean,
+  readMarker: ReadMarker | undefined,
+  status: ExchangeStatus,
+  events: readonly ResponseEvent[],
+): boolean {
+  return threadIsCC
+    && readMarker === 'sent'
+    && ACTIVE_STATUSES.has(status)
+    && events.every(e => e.type !== 'text' && (e.type !== 'step' || isUnstartedThinking(e)));
+}
+
 export function exchangeIsWorking(exchange: Exchange, steps: readonly Step[], events: readonly ResponseEvent[]): boolean {
   return exchange.turnWorking === true || steps.length > 0 || events.some(e => e.type === 'step');
 }
@@ -1306,7 +1318,7 @@ export function exchangeVerdict(exchange: Exchange, streamingBuffer: string, isL
         if (supersededAborts.has(i)) break;
         if (wasCompleted) completedBeforeAbort = true;
         abortedBy = abortEvidenceOf(event); isComplete = true; break;
-      case 'ResponseFailed': isFailed = true; isComplete = true; break;
+      case 'ResponseFailed': case 'SupersededRunFailed': isFailed = true; isComplete = true; break;
       case 'SessionStarted':
         isCC = true; abnormalEndBy = null; isSessionEndedNormally = false; shutdownBy = null;
         break;

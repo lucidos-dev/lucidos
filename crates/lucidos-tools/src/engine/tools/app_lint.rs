@@ -6,6 +6,8 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::LazyLock;
 
+use crate::core::contained_path::pin_data_contained;
+use crate::core::data_access::check_data_read;
 use regex::Regex;
 use rustix::fs::{self, Dir, FileType, Mode, OFlags};
 
@@ -363,13 +365,9 @@ impl AppDisk {
             .and_then(|rest| rest.split_once('/'))
             .map(|(id, _)| id)
             .ok_or_else(invalid_app_file)?;
-        let data_dir = fs::open(
-            data,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        let apps_fd = open_child(&data_dir, "apps", OFlags::DIRECTORY)?;
-        let root_fd = open_child(&apps_fd, id, OFlags::DIRECTORY)?;
+        let root = pin_data_contained(data, format!("apps/{id}")).ok_or_else(invalid_app_file)?;
+        check_data_read(data.parent().unwrap_or(data), &root)?;
+        let root_fd = root.open_folder()?;
         Ok(Self {
             root_fd,
             app_prefix: format!("apps/{id}"),

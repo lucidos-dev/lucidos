@@ -181,6 +181,23 @@ describe('the plugin detail page modified notice', () => {
   it('counts the changed files and offers to send them to the author', () => {
     const el = showNotice(row({ ...MODIFIED_INSTALL, modified_paths: ['a.html', 'b.js', 'c.css'] }));
     expect(el.textContent).toContain('You changed 3 files in this plugin.');
+    expect(el.textContent).not.toContain('trigger');
+    expect(el.querySelector('button')?.textContent).toBe('Send changes to author');
+  });
+
+  it('offers no button when only trigger definitions changed', () => {
+    const el = showNotice(row({ ...MODIFIED_INSTALL, modified_paths: ['triggers/watch/trigger.toml'] }));
+    expect(el.textContent).toContain('You changed 1 file in this plugin.');
+    expect(el.textContent).toContain('Changes to a trigger cannot be sent to the author.');
+    expect(el.querySelector('button')).toBeNull();
+  });
+
+  it('says a trigger change stays behind when other files can be sent', () => {
+    const el = showNotice(row({
+      ...MODIFIED_INSTALL,
+      modified_paths: ['triggers/watch/knowhow/how.md', 'triggers/watch/trigger.toml'],
+    }));
+    expect(el.textContent).toContain('Changes to a trigger cannot be sent to the author.');
     expect(el.querySelector('button')?.textContent).toBe('Send changes to author');
   });
 

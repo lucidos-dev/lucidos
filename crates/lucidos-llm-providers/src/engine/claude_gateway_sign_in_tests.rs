@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 
 use super::*;
 use crate::llm::claude_gateway::account::RejectedToken;
-use crate::llm::claude_gateway::mock_gateway::MockGateway;
+use crate::llm::claude_gateway::mock_gateway::{ManualClock, MockGateway, ScriptedResolver};
 use crate::test_support::{
     seed_claude_gateway_sign_in, seed_preference, setup_test_db, teardown_test_db,
 };
@@ -66,6 +66,32 @@ async fn gateway_at_url(pool: &PgPool) -> MockGateway {
     .await
     .unwrap();
     gateway
+}
+
+#[tokio::test]
+async fn sign_in_start_makes_one_attempt_when_discovery_cannot_connect() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _callback_rx) = EventBus::new(pool.clone());
+    let gateway = MockGateway::start_with_dns().await;
+    let resolver = ScriptedResolver::new(usize::MAX);
+    let sign_in = Arc::new(ClaudeGatewaySignIn::default());
+    let clock = ManualClock::new(true);
+    let discovery = DiscoveryTransport::with_clock(resolver.client(), clock.clone());
+    let error = sign_in
+        .start_with_discovery(&pool, &bus, gateway.origin.clone(), None, &discovery)
+        .await
+        .unwrap_err()
+        .to_string();
+    pool.close().await;
+    teardown_test_db(&db).await;
+    assert!(
+        error.starts_with(&format!("could not reach {}/.well-known/", gateway.origin)),
+        "{error}"
+    );
+    assert_eq!(resolver.lookups(), 1);
+    assert!(clock.pauses().is_empty());
+    assert!(gateway.paths().is_empty());
+    assert!(matches!(sign_in.state(), SignInState::Idle));
 }
 
 #[tokio::test]

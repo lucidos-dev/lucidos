@@ -181,16 +181,11 @@ fn tool_definitions(tools: ToolSet) -> Vec<Value> {
     if tools.advertises(TOOL_ASK_USER_QUESTION) {
         out.push(serde_json::json!({
             "name": TOOL_ASK_USER_QUESTION,
-            "description": "Ask the Lucidos user one question and block until they answer. \
-                The Lucidos UI renders the options as clickable buttons. Use whenever you \
-                need the user's decision instead of guessing.",
+            "description": "Ask the Lucidos user to decide and wait for their answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "question": {
-                        "type": "string",
-                        "description": "Full question text shown on the card"
-                    },
+                    "question": { "type": "string" },
                     "options": {
                         "type": "array",
                         "items": {
@@ -202,54 +197,27 @@ fn tool_definitions(tools: ToolSet) -> Vec<Value> {
                                         "label": { "type": "string" },
                                         "description": {
                                             "type": "string",
-                                            "description": "Markdown under the label. A \
-                                                picture or a widget embed draws here: \
-                                                ![label](app:<id>?params={...})"
+                                            "description": "Markdown below the label; widget: ![label](app:<id>?params={...})"
                                         },
                                         "preview": { "type": "string" },
-                                        "emits": {
-                                            "type": "object",
-                                            "description": "Record this domain event if a verified device picks the option.",
-                                            "properties": {
-                                                "event_type": { "type": "string" },
-                                                "payload": { "type": "object", "additionalProperties": true },
-                                                "ref_event_id": { "type": "string", "format": "uuid" },
-                                                "digest": { "type": "string" }
-                                            },
-                                            "required": ["event_type", "payload"]
-                                        },
                                         "quiet": {
                                             "type": "boolean",
-                                            "description": "True for an option that \
-                                                needs nothing more from you, such as \
-                                                \"Leave it as is\" or \"Not now\". \
-                                                Picking it ends your turn and requires \
-                                                quiet_reply. Never for an option that \
-                                                promises work, and never on every option."
+                                            "description": "Ends the turn; only for options promising no work"
                                         },
                                         "quiet_reply": {
                                             "type": "string",
-                                            "description": "Required when quiet is \
-                                                true (and only then): the fixed answer \
-                                                the thread shows when this is picked, \
-                                                written as your own reply."
+                                            "description": "Fixed reply, required only when quiet"
                                         }
                                     },
-                                    "required": ["label"]
+                                    "required": ["label"],
+                                    "additionalProperties": true
                                 }
                             ]
                         },
-                        "description": "Up to 4 options: a short label, or {label, description} \
-                            to draw a picture or a widget. For free text, omit or give one suggestion. \
-                            NEVER include an \"Other\" / \"Something else\" / \"Let me type \
-                            it\" label: there is no text-entry option, so tapping one just \
-                            sends you that label back as the answer. The user can always \
-                            type a reply in the prompt instead, or cancel the question."
+                        "description": "Up to 4 buttons. For free text, omit or give one suggestion. \
+                            Never include an \"Other\" option; the user can type a reply."
                     },
-                    "multi_select": {
-                        "type": "boolean",
-                        "description": "Allow picking several options"
-                    }
+                    "multi_select": { "type": "boolean" }
                 },
                 "required": ["question"]
             }
@@ -580,25 +548,30 @@ mod tests {
     }
 
     #[test]
-    fn ask_user_question_options_schema_bans_a_text_entry_escape_label() {
+    fn ask_user_question_advertises_a_compact_schema_without_emits() {
         let req = JsonRpcRequest {
             id: Some(Value::from(3)),
             method: "tools/list".to_string(),
             params: Value::Null,
         };
         let resp = handle(&req, &dummy_client(), "http://unused", "tid", ToolSet::All).unwrap();
-        let options_desc = resp.result.unwrap()["tools"][1]["inputSchema"]["properties"]["options"]
-            ["description"]
-            .as_str()
-            .expect("options must document itself")
-            .to_string();
-        for needle in ["NEVER include an \"Other\"", "no text-entry option"] {
-            assert!(
-                options_desc.contains(needle),
-                "options description must ban the escape-hatch label (missing: {needle:?}): \
-                 {options_desc}"
-            );
-        }
+        let result = resp.result.unwrap();
+        let tool = &result["tools"][1];
+        assert_eq!(tool["name"], TOOL_ASK_USER_QUESTION);
+        let advertised = tool.to_string();
+        assert!(
+            advertised.len() <= 1000,
+            "{} bytes: {advertised}",
+            advertised.len()
+        );
+        assert!(!advertised.contains("emits"));
+        let options = &tool["inputSchema"]["properties"]["options"];
+        let options_desc = options["description"].as_str().unwrap();
+        assert!(options_desc.contains("Never include an \"Other\""));
+        assert!(options_desc.contains("type a reply"));
+        let object = &options["items"]["anyOf"][1];
+        assert_eq!(object["required"], serde_json::json!(["label"]));
+        assert_eq!(object["additionalProperties"], true);
     }
 
     #[test]

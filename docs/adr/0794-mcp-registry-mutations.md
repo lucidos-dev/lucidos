@@ -82,3 +82,26 @@ removes them. Nobody checked it line by line against the code.
   call can reach.
 - Keeping the whole `RunningServer` in the dispatch snapshot was rejected in
   favour of immutable handles and two display values.
+
+## Addendum (2026-12-30): one server's setup, start, enable and removal take turns
+
+**A changed setup never leaves the old process running.** Setup saves the row,
+stops the old process, then starts the new one. If the start fails, the server
+is off and the reply says so. The owner chose this over keeping the old process
+until the new one works. That would spare a mistyped setup its downtime, but
+the old key and settings would stay in use while Settings shows the new ones.
+A setup that was not saved leaves the running process alone.
+
+**Removal and setup take the start lock.** Start and Stop already did. A start
+reads the row after it gets its turn, and fails with "was removed" if it is gone.
+
+**A switch flipped during a start is kept.** A start reads the row once more
+before it adds the server. It holds the lock that both switches write under.
+
+**One function marks a thread as using a server.** It runs under a second, short
+lock that Stop and Remove also take. A Stop or a removal is therefore never
+undone by an enable that began before it. That lock is never held during a
+start, so a sub-thread opens without waiting for a slow server.
+
+Lock order: the start lock, then the switch lock or the enable lock, then the
+running map.

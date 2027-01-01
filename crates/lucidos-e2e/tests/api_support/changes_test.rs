@@ -1,7 +1,7 @@
 use crate::support::{
     as_stamped_device, base_url, commit_on_new_branch, db_url, git, git_in, http_client,
-    insert_session_started, local_process_client, seed_cc_thread_summary, user_client,
-    workspace_path, E2E_DEVICE_ID,
+    insert_session_started, local_process_client, seed_cc_thread_summary, temp_workspace,
+    user_client, workspace_path, E2E_DEVICE_ID,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -42,12 +42,16 @@ async fn seed_change_for_test(
     );
 }
 
-async fn certify_branch(repo_root: &str, branch: &str) -> String {
-    let head =
-        String::from_utf8(git_in(std::path::Path::new(repo_root), &["rev-parse", branch]).stdout)
-            .unwrap()
-            .trim()
-            .to_string();
+async fn certify_branch(pool: &sqlx::PgPool, owner: Uuid, repo_root: &str, branch: &str) -> String {
+    insert_session_started(pool, owner, branch).await;
+    let head = crate::support::seed_review(
+        std::path::Path::new(repo_root),
+        owner,
+        "main",
+        branch,
+        "harden",
+    )
+    .await;
     let response = local_process_client()
         .post(format!("{}/api/v1/internal/mark-hardened", base_url()))
         .json(&json!({ "repo_root": repo_root, "branch_name": branch, "head_sha": head }))
@@ -238,6 +242,7 @@ async fn apply_unplanned_change_is_blocked() {
 
 #[tokio::test]
 async fn apply_now_announces_a_refused_apply_once() {
+    let _tree = crate::support::workspace_tree_lock().write().await;
     let client = user_client().await;
     let ws = workspace_path();
     let repo_root = ws.to_str().unwrap();
@@ -646,8 +651,8 @@ async fn sequential_apply_two_changes_succeeds() {
     .await;
 
     let _tree = crate::support::workspace_tree_lock().write().await;
-    certify_branch(repo_root, &branch1).await;
-    certify_branch(repo_root, &branch2).await;
+    certify_branch(&pool, thread1_id, repo_root, &branch1).await;
+    certify_branch(&pool, thread2_id, repo_root, &branch2).await;
 
     let url1 = format!("{}/api/v1/changes/{}/apply", base_url(), change1_id);
     let resp1 = as_stamped_device(client.post(&url1), E2E_DEVICE_ID)
@@ -888,7 +893,7 @@ async fn a_parents_commits_after_an_apply_come_back_as_a_new_change() {
         true,
     )
     .await;
-    let head = certify_branch(repo_root, &branch).await;
+    let head = certify_branch(&pool, parent, repo_root, &branch).await;
     assert_eq!(
         marker_state(&client, "planned-state", repo_root, &branch).await,
         "SATISFIED"
@@ -939,7 +944,7 @@ async fn a_parents_commits_after_an_apply_come_back_as_a_new_change() {
     )
     .await;
 
-    certify_branch(repo_root, &branch).await;
+    certify_branch(&pool, parent, repo_root, &branch).await;
     let body2 = apply_ok(&client, second).await;
     assert_eq!(body2["files_changed"], 1, "second apply: {body2:?}");
     let range = format!(
@@ -1334,7 +1339,7 @@ async fn a_set_aside_change_waits_out_of_the_way_until_brought_back() {
         .contains(&change_id.to_string()));
 
     let _tree = crate::support::workspace_tree_lock().write().await;
-    certify_branch(ws.to_str().unwrap(), &branch).await;
+    certify_branch(&pool, thread_id, ws.to_str().unwrap(), &branch).await;
     let applied = apply_ok(&client, change_id).await;
     assert_eq!(applied["status"], "applied", "{applied}");
     assert!(ws.join(&file).exists(), "the set-aside work merged intact");
@@ -1363,6 +1368,7 @@ async fn a_set_aside_change_waits_out_of_the_way_until_brought_back() {
 
 #[tokio::test]
 async fn archive_sets_aside_unproposed_branch_work_but_never_a_decided_one() {
+    let _tree = crate::support::workspace_tree_lock().write().await;
     let client = user_client().await;
     let ws = workspace_path();
     let pool = sqlx::PgPool::connect(&db_url())
@@ -1462,13 +1468,13 @@ async fn archive_sets_aside_unproposed_branch_work_but_never_a_decided_one() {
 
 #[tokio::test]
 async fn a_plan_only_change_applies_only_once_its_plan_is_approved() {
+    let _tree = crate::support::workspace_tree_lock().write().await;
     let client = user_client().await;
     let ws = workspace_path();
     let repo_root = ws.to_str().unwrap();
     let pool = sqlx::PgPool::connect(&db_url())
         .await
         .expect("Failed to connect to E2E workspace database");
-    let _tree = crate::support::workspace_tree_lock().write().await;
 
     for state in ["proposed", "planned", "plan_only"] {
         let suffix = Uuid::new_v4().as_simple().to_string()[..8].to_string();
@@ -1729,7 +1735,7 @@ async fn client_disconnect_mid_apply_completes_and_records_outcome() {
     )
     .await;
     mark_planned_simple(repo_str, &branch, &head_sha).await;
-    certify_branch(repo_str, &branch).await;
+    certify_branch(&pool, thread_id, repo_str, &branch).await;
 
     let apply_url = format!("{}/api/v1/changes/{}/apply", base_url(), change_id);
     let client_for_req = client.clone();
@@ -2018,7 +2024,7 @@ async fn restart_recovers_open_apply_request_and_surfaces_failed_copies() {
         std::env::var_os("E2E_SNAPSHOT_ENGINE_BIN")
             .expect("E2E_SNAPSHOT_ENGINE_BIN must be set by e2e-api.sh"),
     );
-    let ws_tmp = tempfile::tempdir().expect("temp workspace");
+    let ws_tmp = temp_workspace();
     let (_repo_tmp, repo_root) = init_temp_git_repo();
     let repo_str = repo_root.to_str().unwrap();
 

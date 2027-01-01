@@ -64,6 +64,7 @@ fn accepted_message(
     Ok((
         ThreadEvent::MessageReceived {
             provider: provider.clone(),
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: *wake_mode,
             text: message.clone(),
@@ -321,7 +322,7 @@ pub(super) async fn accepted_input_recorded(
                         OR (m.event_type <> 'CodingAgentCommandReceived'
                             AND NOT (m.payload @> '{"queued_for_permission":true}'))
                         OR EXISTS (SELECT 1 FROM events e WHERE e.thread_id=m.thread_id AND (
-                            (e.event_type IN ('ChatTurnSettingsResolved', 'ResponseFailed')
+                            (e.event_type IN ('ChatTurnSettingsResolved', 'ResponseFailed', 'SupersededRunFailed')
                                 AND e.payload->>'request_event_id'=m.id::text)
                             OR (e.event_type='PromptInjected' AND e.payload->>'injected_message_id'=m.id::text)
                             OR (e.event_type IN ('CodingAgentPromptSent','CodingAgentInputRead')

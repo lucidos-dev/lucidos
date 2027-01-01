@@ -10,7 +10,6 @@ use copilot_sdk::rpc::SandboxConfig;
 use copilot_sdk::SessionId;
 use uuid::Uuid;
 
-use crate::auth::normalized_enterprise_host;
 use crate::managed::PROFILES_DIR;
 use crate::runtime::agent_sandbox::{Sandbox, SandboxedCommand};
 use crate::runtime::lucidos_cli::lucidos_cli_dir;
@@ -164,7 +163,7 @@ pub fn build_spawn_command(
         .env("COPILOT_DISABLE_KEYTAR", "1")
         .env("COPILOT_TELEMETRY_DISABLED", "true");
 
-    if let Some(host) = normalized_enterprise_host(enterprise_domain) {
+    if let Some(host) = enterprise_domain {
         cmd.env("GH_HOST", host);
     }
 

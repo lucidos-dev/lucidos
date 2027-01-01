@@ -288,10 +288,10 @@ describe('isTextareaHeightAnimating', () => {
   const origCancelRaf = globalThis.cancelAnimationFrame;
 
   afterEach(() => {
+    vi.useRealTimers();
     frames.length = 0;
     globalThis.requestAnimationFrame = origRaf;
     globalThis.cancelAnimationFrame = origCancelRaf;
-    vi.useRealTimers();
   });
 
   function animatingTextarea() {
@@ -352,11 +352,11 @@ describe('easeEmptiedTextarea', () => {
   const origCancelRaf = globalThis.cancelAnimationFrame;
 
   afterEach(() => {
+    vi.useRealTimers();
     frames.length = 0;
     globalThis.requestAnimationFrame = origRaf;
     globalThis.cancelAnimationFrame = origCancelRaf;
     motionPreference.value = 'system';
-    vi.useRealTimers();
   });
 
   function emptiedBox() {

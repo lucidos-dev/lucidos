@@ -66,9 +66,11 @@ export async function arrangeDashboard(dashboard: Dashboard, tiles: DashboardTil
 export async function addToDashboard(dashboard: Dashboard, tile: DashboardTileRef, name: string, noun: TileNoun): Promise<void> {
   try {
     const answer = await addToDashboardApi(dashboard, tile);
-    showToast(answer.made_reusable
+    const added = answer.made_reusable
       ? `Added "${name}" to the ${dashboard} dashboard and made it reusable, so its tile stays if its thread is deleted.`
-      : `Added "${name}" to the ${dashboard} dashboard.`, 'success');
+      : `Added "${name}" to the ${dashboard} dashboard.`;
+    if (answer.note) showToast(`${added} ${answer.note}`, 'warning');
+    else showToast(added, 'success');
   } catch (error) {
     showToast(`Couldn't add ${noun} "${name}" to the ${dashboard} dashboard: ${errorDetail(error)}`, 'error');
   }

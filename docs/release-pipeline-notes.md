@@ -247,10 +247,12 @@ devices hold. `report_coexisting_app` compares this instance's port with
 `service_desktop_app_port`. Two ports get an info line. One shared port gets a
 warning.
 
-## Instance discovery is the `port` marker
+## Instance discovery is the `port` marker or the unit
 
-`service_list_instance_names` lists exactly the `<prefix>/*/` directories that
-carry a `port` marker. That file is the whole meaning of "installed".
+`service_list_instance_names` lists the `<prefix>/*/` directories that carry a
+`port` marker. It adds each service unit that belongs to the prefix, which finds
+a data folder outside it (ADR 0959). A foreground install has no unit, so for it
+the marker is the whole meaning of "installed":
 
 - No marker means the instance is invisible to `--list`.
 - No marker means `--all` never targets it.

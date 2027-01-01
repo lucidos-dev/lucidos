@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const MIN_SUPPORTED_VERSION: u32 = 5;
 const GATEWAY: &[&str] = &["trusted-remote-client", "opaque-remote-content"];
 const ENGINE: &[&str] = &["workspace-api-v1"];

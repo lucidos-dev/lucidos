@@ -42,6 +42,10 @@ source "$SCRIPT_DIR/headless_tarball.sh"
 # shellcheck source=scripts/lib/stage_runtime.sh
 source "$SCRIPT_DIR/stage_runtime.sh"
 
+# install.sh records each install in the private subtree. Never the real one here.
+LUCIDOS_PRIVATE_DIR="$(mktemp -d)/private"
+export LUCIDOS_PRIVATE_DIR
+
 PASS=0
 FAIL=0
 fail() { echo "  FAIL: $*"; FAIL=$((FAIL+1)); }
@@ -224,6 +228,28 @@ if [ "$got" = "/home/u/.xdg/systemd/user/lucidos-gateway-test.service" ]; then p
 if [ "$(service_log_dir /opt/x/test)" = "/opt/x/test/logs" ]; then pass "log dir = <data>/logs"; else fail "log dir: $(service_log_dir /opt/x/test)"; fi
 if [ "$(service_runtime_root /opt/x)" = "/opt/x/runtime/current" ]; then pass "runtime root = shared current symlink"; else fail "runtime root: $(service_runtime_root /opt/x)"; fi
 if [ "$(service_health_url 5252)" = "https://127.0.0.1:5252/~/api/v1/health" ]; then pass "health url (loopback TLS, sigil namespace)"; else fail "health url: $(service_health_url 5252)"; fi
+
+# ── service_absolute_path: every path a unit holds goes through it ───────────
+echo ""
+echo "test: service_absolute_path makes a path absolute, with no . or .. left"
+ABS="$(cd "$(mktemp -d)" && pwd -P)"
+mkdir -p "$ABS/work" "$ABS/real/deep"; ln -s "$ABS/real/deep" "$ABS/link"
+abs_case() {   # <input> <want> <label>
+    local got; got="$(cd "$ABS/work" && service_absolute_path "$1")"
+    if [ "$got" = "$2" ]; then pass "$3"; else fail "$3: '$1' gave '$got' (want '$2')"; fi
+}
+abs_case "" "" "an empty value stays empty"
+abs_case /opt/x /opt/x "an absolute path is unchanged"
+abs_case / / "the root is unchanged"
+abs_case /opt//x/./y/ /opt/x/y "extra slashes and dots go"
+abs_case host.crt "$ABS/work/host.crt" "a relative path starts at the current folder"
+abs_case . "$ABS/work" "a dot is the current folder"
+abs_case ../host.crt "$ABS/host.crt" ".. climbs from the current folder"
+abs_case "$ABS/link/../f" "$ABS/real/f" ".. behind a symlink climbs from its target"
+abs_case "$ABS/none/../f" "$ABS/f" ".. behind a missing folder climbs by name"
+abs_case ../../../../../../../../../../../../f /f ".. stops at the root"
+abs_case "a b/%c&d" "$ABS/work/a b/%c&d" "spaces and special characters survive"
+rm -rf "$ABS"
 
 # ── PURE: bind-value validation + network.toml render/parse round-trip ────────
 echo ""
@@ -1040,6 +1066,21 @@ out="$(PATH="$FB:$PATH" HOME="$FAKEHOME" LUCIDOS_GATEWAY_DATA='' \
 if [ $rc -eq 0 ] && [ ! -e "$PREFIX/test" ]; then pass "purged normally once the agent left the domain"; else fail "expected a normal purge (rc=$rc): $out"; fi
 rm -rf "$FB" "$PREFIX" "$FAKEHOME"
 
+echo ""
+echo "test: --all --purge drops this prefix's install record and keeps the others"
+FB="$(make_fakebin "" 0 2)"; PREFIX="$(mktemp -d)"; OTHER="$(mktemp -d)"; FAKEHOME="$(mktemp -d)"
+fake_purge_gateway "$PREFIX"
+mkdir -p "$PREFIX/test" "$FAKEHOME/Library/LaunchAgents"; printf '5300\n' > "$PREFIX/test/port"
+printf 'x\n' > "$FAKEHOME/Library/LaunchAgents/com.lucidos.gateway.test.plist"
+lucidos_record_install "$PREFIX" "$PREFIX/test"
+lucidos_record_install "$OTHER" "$OTHER/test"
+out="$(PATH="$FB:$PATH" HOME="$FAKEHOME" LUCIDOS_GATEWAY_DATA='' \
+        bash "$UNINSTALL" --prefix "$PREFIX" --all --purge 2>&1)"; rc=$?
+records="$(cat "$LUCIDOS_PRIVATE_DIR"/installs/* 2>&1)"
+if [ $rc -eq 0 ] && [ ! -e "$PREFIX/runtime" ] && ! has "$records" "$PREFIX/"; then pass "dropped the purged prefix's record"; else fail "record kept (rc=$rc): $records: $out"; fi
+if has "$records" "$OTHER/test"; then pass "kept the other install's record"; else fail "lost the other record: $records"; fi
+rm -rf "$FB" "$PREFIX" "$OTHER" "$FAKEHOME"
+
 # ── INTEGRATION: uninstall --list ────────────────────────────────────────────
 echo ""
 echo "test: uninstall.sh --list shows installed instances + ports (fake managers, no real launchd)"
@@ -1225,6 +1266,18 @@ else
 fi
 rm -rf "$FB" "$PREFIX" "$FAKEHOME"
 
+echo ""
+echo "test: uninstall.sh takes a relative --prefix"
+FB="$(make_fakebin "" 1)"; WORK="$(mktemp -d)"; FAKEHOME="$(mktemp -d)"
+mkdir -p "$WORK/pfx/default"; printf '5252\n' > "$WORK/pfx/default/port"
+out="$(cd "$WORK" && PATH="$FB:$PATH" HOME="$FAKEHOME" LUCIDOS_GATEWAY_DATA='' bash "$UNINSTALL" --prefix pfx --name default 2>&1)"; rc=$?
+if [ $rc -eq 0 ] && has "$out" "$WORK/pfx/default"; then
+    pass "the kept folder is named by its full path"
+else
+    fail "expected $WORK/pfx/default in the summary (rc=$rc): $out"
+fi
+rm -rf "$FB" "$WORK" "$FAKEHOME"
+
 # ── INTEGRATION: uninstall removes the systemd unit FILE without a user bus ───
 echo ""
 echo "test: uninstall.sh removes the systemd unit file even when the user bus is unreachable"
@@ -1247,6 +1300,207 @@ fi
 if has "$out" "session unreachable"; then pass "warned that a running service can't be stopped from here"; else fail "missing the unreachable-bus warning: $out"; fi
 if [ -d "$PREFIX/test" ]; then pass "instance data kept (no --purge)"; else fail "data deleted without --purge"; fi
 rm -rf "$FB" "$PREFIX" "$FAKEHOME"
+
+# ── INTEGRATION: an instance whose folders only its unit records ─────────────
+echo ""
+echo "test: uninstall.sh finds an instance through its unit"
+# Real rendered units under a fake HOME. The gateway fake purges any folder with
+# a port file, and logs it, so a wrong target shows.
+unit_fixture() {
+    FB="$(make_fakebin "" 1)"; BOX="$(cd "$(mktemp -d)" && pwd -P)"
+    FAKEHOME="$BOX/home"; PREFIX="$BOX/a"; OTHER="$BOX/b"
+    mkdir -p "$FAKEHOME"
+    fake_pgrep 1
+    unit_runtime "$PREFIX"; unit_runtime "$OTHER"
+}
+unit_runtime() {   # <prefix>
+    local gateway; gateway="$(service_runtime_program "$1/runtime/current")"
+    mkdir -p "$(dirname "$gateway")"
+    cat > "$gateway" <<'FAKE_GATEWAY'
+#!/bin/sh
+case "$1" in
+    --build-id) printf 'workspace-storage\n' ;;
+    --purge-install-data)
+        [ -z "${FAKE_PURGE_FAILS:-}" ] || exit 1
+        [ -f "$2/port" ] && rm -rf -- "$2" ;;
+    *) exit 1 ;;
+esac
+FAKE_GATEWAY
+    printf '#!/bin/sh\nexit 0\n' > "$(service_runtime_cli "$1/runtime/current")"
+    chmod +x "$gateway" "$(service_runtime_cli "$1/runtime/current")"
+}
+unit_file() { service_launchd_plist_path "$FAKEHOME" "$1"; }
+add_unit() {   # <slug> <prefix> <data> <port>
+    mkdir -p "$3"; printf '%s\n' "$4" > "$3/port"
+    service_write_file "$(unit_file "$1")" "$(service_launchd_plist "$(service_launchd_label "$1")" \
+        "$(service_runtime_program "$2/runtime/current")" "$3" /dev/null /dev/null \
+        "$(service_runtime_env_pairs "$2/runtime/current" "$3" "$4")")"
+}
+un() {   # <LUCIDOS_GATEWAY_DATA> <uninstall.sh args...>
+    local data="$1"; shift
+    # The real bus and launchd stay out of reach: the fakes answer for both.
+    PATH="$FB:$PATH" HOME="$FAKEHOME" XDG_CONFIG_HOME='' LUCIDOS_PREFIX='' LUCIDOS_INSTANCE='' \
+        LUCIDOS_GATEWAY_DATA="$data" bash "$UNINSTALL" "$@" 2>&1
+}
+expect() {   # <label> <output> <test args...>: one condition
+    local label="$1" output="$2"; shift 2
+    if "$@"; then pass "$label"; else fail "$label ($*): $output"; fi
+}
+hasnt() { ! has "$@"; }
+gone() { [ ! -e "$1" ]; }
+# launchd answers for its domain, as it does in a login session.
+reachable() { printf 'loaded\n' > "$FB/state/st.$(id -u)"; }
+
+unit_fixture; reachable
+add_unit default "$PREFIX" "$BOX/mnt/my data" 5252
+add_unit away "$OTHER" "$BOX/mnt/away" 5300
+out="$(un '' --prefix "$PREFIX" --list)"
+expect "--list shows the custom folder" "$out" has "$out" "$BOX/mnt/my data"
+expect "--list shows its port" "$out" has "$out" 5252
+expect "--list leaves out an instance of another prefix" "$out" hasnt "$out" "away"
+
+before="$(cat "$(unit_file default)")"
+for how in "--name default" "--all"; do
+    # shellcheck disable=SC2086 # two words on purpose
+    out="$(un '' --prefix "$PREFIX" $how --purge)"; rc=$?
+    expect "$how --purge refuses a custom folder" "$out" [ "$rc" -ne 0 ]
+    expect "$how --purge prints the exact command" "$out" has "$out" "LUCIDOS_GATEWAY_DATA=$(printf '%q' "$BOX/mnt/my data") sh -s -- --name default --prefix $PREFIX --purge"
+    expect "$how --purge kept the folder" "$out" [ -f "$BOX/mnt/my data/port" ]
+    expect "$how --purge kept the unit" "$out" [ "$(cat "$(unit_file default)" 2>/dev/null)" = "$before" ]
+    expect "$how --purge kept the runtime" "$out" [ -d "$PREFIX/runtime" ]
+done
+
+out="$(un '' --prefix "$PREFIX" --name default)"; rc=$?
+expect "a plain uninstall succeeds" "$out" [ "$rc" -eq 0 ]
+expect "a plain uninstall removes the unit" "$out" gone "$(unit_file default)"
+expect "it keeps the custom folder and names it" "$out" has "$out" "$BOX/mnt/my data"
+expect "it says how to reuse or delete that folder" "$out" has "$out" "LUCIDOS_GATEWAY_DATA="
+out="$(un '' --prefix "$PREFIX" --all --purge)"; rc=$?
+expect "--all --purge with none left keeps the runtime" "$out" [ -d "$PREFIX/runtime" ]
+expect "it names the runtime" "$out" has "$out" "$PREFIX/runtime"
+expect "it claims no purge" "$out" hasnt "$out" "uninstalled + purged"
+out="$(un "$BOX/mnt/my data" --prefix "$PREFIX" --name default --purge)"; rc=$?
+expect "a kept custom folder can still be purged by name" "$out" gone "$BOX/mnt/my data"
+expect "that purge succeeds" "$out" [ "$rc" -eq 0 ]
+expect "the other prefix is untouched" "$out" [ -f "$(unit_file away)" ]
+expect "and so is its data" "$out" [ -f "$BOX/mnt/away/port" ]
+rm -rf "$FB" "$BOX"
+
+echo ""
+echo "test: a purge that names the custom folder deletes it"
+unit_fixture; reachable
+add_unit default "$PREFIX" "$BOX/mnt/data" 5252
+out="$(FAKE_PURGE_FAILS=1 un "$BOX/mnt/data" --prefix "$PREFIX" --name default --purge)"; rc=$?
+expect "a failed purge fails the run" "$out" [ "$rc" -ne 0 ]
+out="$(un '' --prefix "$PREFIX" --all --purge)"
+expect "after it, --all --purge keeps the runtime the folder needs" "$out" [ -d "$PREFIX/runtime" ]
+add_unit default "$PREFIX" "$BOX/mnt/data" 5252
+out="$(un "$BOX/mnt/data" --prefix "$PREFIX" --name default --purge)"; rc=$?
+expect "the named folder is deleted" "$out" gone "$BOX/mnt/data"
+expect "its unit is removed" "$out" gone "$(unit_file default)"
+out="$(un '' --prefix "$PREFIX" --all --purge)"
+expect "a finished purge still names the runtime" "$out" has "$out" "$PREFIX/runtime"
+expect "and the certificate" "$out" has "$out" "tls forget"
+rm -rf "$FB" "$BOX"
+
+echo ""
+echo "test: --all --purge stays inside its prefix"
+unit_fixture; reachable
+add_unit default "$PREFIX" "$PREFIX/default" 5252
+add_unit away "$OTHER" "$OTHER/away" 5300
+away="$(cat "$(unit_file away)")"
+out="$(un '' --prefix "$PREFIX" --all --purge)"
+expect "this prefix's instance and runtime are gone" "$out" gone "$PREFIX/runtime"
+expect "the other unit is unchanged" "$out" [ "$(cat "$(unit_file away)")" = "$away" ]
+expect "the other data is kept" "$out" [ -f "$OTHER/away/port" ]
+expect "the other runtime is kept" "$out" [ -d "$OTHER/runtime" ]
+rm -rf "$FB" "$BOX"
+# The same name in both: the unit serves the other prefix, and the folder here
+# is leftover data.
+unit_fixture; reachable
+add_unit default "$OTHER" "$OTHER/default" 5252
+mkdir -p "$PREFIX/default"; printf '5252\n' > "$PREFIX/default/port"
+unit="$(cat "$(unit_file default)")"
+out="$(un '' --prefix "$PREFIX" --all --purge)"
+expect "leftover data of the same name is purged" "$out" gone "$PREFIX/default"
+expect "the unit of the other prefix is unchanged" "$out" [ "$(cat "$(unit_file default)" 2>/dev/null)" = "$unit" ]
+expect "its data is kept" "$out" [ -f "$OTHER/default/port" ]
+out="$(un '' --prefix "$PREFIX" --name default)"; rc=$?
+expect "--name stops when the instance is elsewhere" "$out" [ "$rc" -ne 0 ]
+expect "and prints the prefix to use" "$out" has "$out" "--prefix $OTHER"
+out="$(un "$OTHER/default" --prefix "$PREFIX" --name default --purge)"; rc=$?
+expect "naming a live folder of another prefix is refused" "$out" [ "$rc" -ne 0 ]
+expect "and that folder is kept" "$out" [ -f "$OTHER/default/port" ]
+unit_runtime "$PREFIX"
+out="$(un "$BOX/kept" --prefix "$OTHER" --name default)"; rc=$?
+expect "a plain uninstall naming another folder stops" "$out" [ "$rc" -ne 0 ]
+expect "and says which folder the instance uses" "$out" has "$out" "$OTHER/default"
+expect "and keeps its unit" "$out" [ -f "$(unit_file default)" ]
+mkdir -p "$BOX/kept"; printf '5252\n' > "$BOX/kept/port"
+out="$(un "$BOX/kept" --prefix "$PREFIX" --name default --purge)"
+expect "LUCIDOS_GATEWAY_DATA purges a kept folder of the same name" "$out" gone "$BOX/kept"
+expect "and leaves the unit of the other prefix" "$out" [ -f "$(unit_file default)" ]
+rm -rf "$FB" "$BOX"
+
+echo ""
+echo "test: an instance whose runtime moved is removed from its old prefix"
+for purge in "" --purge; do
+    unit_fixture; reachable
+    add_unit default "$OTHER" "$PREFIX/default" 5252
+    # Only the moved runtime can purge.
+    rm -f "$(service_runtime_program "$PREFIX/runtime/current")"
+    # shellcheck disable=SC2086 # empty on purpose
+    out="$(un '' --prefix "$PREFIX" --name default $purge)"; rc=$?
+    expect "uninstall ${purge:-without --purge} succeeds" "$out" [ "$rc" -eq 0 ]
+    expect "the unit is gone" "$out" gone "$(unit_file default)"
+    if [ -n "$purge" ]; then
+        expect "the data is gone" "$out" gone "$PREFIX/default"
+    else
+        expect "the data is kept" "$out" [ -f "$PREFIX/default/port" ]
+    fi
+    rm -rf "$FB" "$BOX"
+done
+
+echo ""
+echo "test: a folder that another instance's service uses is never touched"
+unit_fixture; reachable
+add_unit default "$PREFIX" "$PREFIX/odd" 5252
+out="$(un '' --prefix "$PREFIX" --list)"
+expect "--list shows one instance, not two" "$out" hasnt "$out" "odd  "
+out="$(un '' --prefix "$PREFIX" --name odd --purge)"; rc=$?
+expect "--name odd is refused" "$out" [ "$rc" -ne 0 ]
+expect "and names the owner" "$out" has "$out" "'default'"
+expect "the folder is kept" "$out" [ -f "$PREFIX/odd/port" ]
+# Two services on one folder: either can go, and the data waits for the last.
+add_unit twin "$PREFIX" "$PREFIX/odd" 5252
+out="$(un "$PREFIX/odd" --prefix "$PREFIX" --name twin --purge)"; rc=$?
+expect "a purge of a shared folder is refused" "$out" [ "$rc" -ne 0 ]
+expect "and keeps the folder" "$out" [ -f "$PREFIX/odd/port" ]
+out="$(un '' --prefix "$PREFIX" --name twin)"; rc=$?
+expect "a plain uninstall removes the extra service" "$out" gone "$(unit_file twin)"
+expect "and leaves the other" "$out" [ -f "$(unit_file default)" ]
+rm -rf "$FB" "$BOX"
+
+echo ""
+echo "test: a unit that cannot be read stops the run before any change"
+unit_fixture; reachable
+add_unit default "$PREFIX" "$BOX/mnt/data" 5252
+UF="$(unit_file default)"
+sed 's|<key>LUCIDOS_GATEWAY_DATA</key>|& <!-- edited -->|' "$UF" > "$UF.new"; mv "$UF.new" "$UF"
+for args in "--name default" "--name default --purge" "--all --purge"; do
+    # shellcheck disable=SC2086 # words on purpose
+    out="$(un '' --prefix "$PREFIX" $args)"; rc=$?
+    expect "$args stops" "$out" [ "$rc" -ne 0 ]
+    expect "$args names the unit" "$out" has "$out" "$UF"
+    expect "$args keeps the unit" "$out" [ -f "$UF" ]
+done
+add_unit good "$PREFIX" "$PREFIX/good" 5300
+out="$(un '' --prefix "$PREFIX" --name good --purge)"; rc=$?
+expect "a purge refuses beside an unreadable unit" "$out" [ "$rc" -ne 0 ]
+expect "and changes nothing" "$out" [ -f "$PREFIX/good/port" ]
+out="$(un "$BOX/mnt/data" --prefix "$PREFIX" --name default --purge)"; rc=$?
+expect "LUCIDOS_GATEWAY_DATA gets past the refusal" "$out" gone "$BOX/mnt/data"
+rm -rf "$FB" "$BOX"
 
 # ── INTEGRATION: install.sh --uninstall delegates to uninstall.sh ─────────────
 echo ""

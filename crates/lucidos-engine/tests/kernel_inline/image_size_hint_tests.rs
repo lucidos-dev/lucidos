@@ -2,6 +2,7 @@ pub use super::*;
 
 mod tests {
     use super::*;
+    use crate::core::pinned_path::PinnedPath;
     use std::cell::RefCell;
 
     fn fixed(path: &str) -> Option<(u32, u32)> {
@@ -108,7 +109,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("x.png");
         image::RgbImage::new(30, 20).save(&file).unwrap();
-        let size = measure_workspace_image("artifacts/x.png", |_| Some(file.clone()));
+        let size = measure_workspace_image("artifacts/x.png", |_| PinnedPath::resolve(&file).ok());
         assert_eq!(size, Some((30, 20)));
     }
 
@@ -130,7 +131,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("photo.jpg");
         std::fs::write(&file, jpeg).unwrap();
-        let size = measure_workspace_image("artifacts/photo.jpg", |_| Some(file.clone()));
+        let size =
+            measure_workspace_image("artifacts/photo.jpg", |_| PinnedPath::resolve(&file).ok());
         assert_eq!(size, Some((20, 30)));
     }
 
@@ -144,12 +146,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            measure_workspace_image("artifacts/x.svg", |_| Some(svg.clone())),
+            measure_workspace_image("artifacts/x.svg", |_| PinnedPath::resolve(&svg).ok()),
             None
         );
         let missing = dir.path().join("gone.png");
         assert_eq!(
-            measure_workspace_image("artifacts/gone.png", |_| Some(missing.clone())),
+            measure_workspace_image("artifacts/gone.png", |_| PinnedPath::resolve(&missing).ok()),
             None
         );
     }

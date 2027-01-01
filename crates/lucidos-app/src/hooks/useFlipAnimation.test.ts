@@ -129,13 +129,16 @@ describe('rowEndScale', () => {
 });
 
 describe('startTogetherOnNextFrame', () => {
-    const fakeAnim = () => ({ pause: vi.fn(), play: vi.fn(), startTime: null as number | null });
+    const fakeAnim = () => ({ pause: vi.fn(), play: vi.fn(), cancel: vi.fn(), startTime: null as number | null });
     let frames: FrameRequestCallback[] = [];
     beforeEach(() => {
         frames = [];
         vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { frames.push(cb); return frames.length; });
     });
-    afterEach(() => vi.unstubAllGlobals());
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+    });
 
     it('holds every animation until the next frame, then starts them together', () => {
         const anims = [fakeAnim(), fakeAnim()];
@@ -152,6 +155,27 @@ describe('startTogetherOnNextFrame', () => {
         frames[0](0);
         expect(anim.play).not.toHaveBeenCalled();
         expect(anim.startTime).toBeNull();
+    });
+
+    it('cancels the paused batch when requestAnimationFrame does not fire', () => {
+        vi.useFakeTimers();
+        const lateFrames: FrameRequestCallback[] = [];
+        vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { lateFrames.push(cb); return lateFrames.length; });
+        const cancelFrame = vi.fn();
+        vi.stubGlobal('cancelAnimationFrame', cancelFrame);
+        const anims = [fakeAnim(), fakeAnim()];
+        startTogetherOnNextFrame(anims as unknown as Animation[], () => true);
+        for (const a of anims) expect(a.pause).toHaveBeenCalled();
+
+        vi.advanceTimersByTime(300);
+        expect(cancelFrame).toHaveBeenCalledWith(1);
+        for (const a of anims) expect(a.cancel).toHaveBeenCalled();
+
+        lateFrames[0](0);
+        for (const a of anims) {
+            expect(a.play).not.toHaveBeenCalled();
+            expect(a.startTime).toBeNull();
+        }
     });
 });
 

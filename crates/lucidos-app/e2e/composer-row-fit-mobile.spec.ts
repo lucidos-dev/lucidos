@@ -4,6 +4,7 @@ import {
   composerControl,
 } from './helpers';
 import { createCCThreadWithChange, cleanupCCThread } from './db-helpers';
+import { TOUCH_TARGET_PX } from './touch-area-probe';
 
 interface RowMetrics {
   boxLeft: number;
@@ -12,7 +13,8 @@ interface RowMetrics {
   contentRight: number;
   items: Array<{ left: number; right: number; top: number; bottom: number; label: string }>;
   iconLefts: number[];
-  iconWidth: number;
+  rootPx: number;
+  iconWidths: number[];
   leadingDesc: string[];
   folded: boolean;
   changeActionUp: boolean;
@@ -40,11 +42,13 @@ async function measureRow(page: Page): Promise<RowMetrics | null> {
     return {
       boxLeft: r.left,
       boxRight: r.right,
-      contentLeft: r.left + (parseFloat(cs.paddingLeft) || 0),
+      contentLeft: r.left + (parseFloat(cs.paddingLeft) || 0)
+        + (parseFloat(getComputedStyle(row.firstElementChild!).marginLeft) || 0),
       contentRight: r.right - (parseFloat(cs.paddingRight) || 0),
       items,
       iconLefts: leading.map(el => el.getBoundingClientRect().left),
-      iconWidth: leading[0]?.getBoundingClientRect().width ?? 0,
+      rootPx: parseFloat(getComputedStyle(document.documentElement).fontSize),
+      iconWidths: leading.map(el => el.getBoundingClientRect().width),
       leadingDesc: leading.map(nameOf),
       folded: !!row.querySelector('[data-fold-key=""]'),
       changeActionUp: !!row.querySelector('.prompt-actions-right > [data-thread-action]'),
@@ -86,8 +90,12 @@ async function setScaleAndSettle(page: Page, scale: number, where: string): Prom
     scale,
   );
   const m = await settledMetrics(page, where, bannerShowing);
-  expect(m.iconWidth, `${where}: the root font size never took`)
-    .toBeCloseTo(2.25 * 16 * (scale / 100), 0);
+  expect(m.rootPx, `${where}: the root font size never took`).toBeCloseTo(16 * (scale / 100), 1);
+  for (const width of m.iconWidths) {
+    expect(width, `${where}: a leading icon left its floor`).toBeGreaterThanOrEqual(2.25 * m.rootPx - 0.5);
+    expect(width, `${where}: a leading icon outgrew the touch target`)
+      .toBeLessThanOrEqual(Math.max(2.25 * m.rootPx, TOUCH_TARGET_PX) + 0.5);
+  }
   return m;
 }
 

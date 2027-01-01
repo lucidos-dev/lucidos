@@ -50,26 +50,26 @@ pub async fn root_commit_sha(repo_root: &Path) -> Option<String> {
     roots.into_iter().next()
 }
 
-/// INVARIANT: Auto-commit harmless dirty files (docs/plans), then return whether the repo
-/// is still dirty. This prevents apply/revert from blocking on safe changes.
-/// Also re-attaches HEAD to main if detached (a precondition for accurate
-/// dirty-file detection -- detached HEAD reports false diffs).
-///
-/// Returns `true` if the repo has uncommitted changes (after any auto-commit).
-///
-/// An unanswerable `git status` also returns `true`, the same tri-state rule
-/// [`worktree_dirtiness`] follows. A `false` here is what lets `apply_change`
-/// reach `ff_main_to_locked`, whose `checkout -f main` discards whatever the repo root
-/// holds uncommitted. `git status` exits non-zero when the path is not a work
-/// tree, and when a filter such as git-crypt blows up on a locked repo. Neither
-/// says there is nothing to lose. Reporting dirty costs the user a retry behind
-/// an accurate refusal.
-///
-/// An auto-commit that does not land returns `true` for the same reason. Only a
-/// committed file is safe from the force-checkout.
+pub enum MainTree {
+    Clean,
+    Data,
+    Blocked,
+}
+
+/// Only plan files qualify for automatic commits outside the workspace gate.
 pub async fn auto_commit_safe_files_if_dirty(repo_root: &Path) -> bool {
     ensure_head_on_main(repo_root).await;
-    let output = match git_cmd(&["status", "--porcelain"], repo_root).await {
+    !matches!(check_main_tree(repo_root).await, MainTree::Clean)
+}
+
+/// Classify every blocking path before touching the index. Only the workspace can commit `Data`.
+pub async fn check_main_tree(repo_root: &Path) -> MainTree {
+    let output = match git_cmd(
+        &["--no-optional-locks", "status", "--porcelain", "-z"],
+        repo_root,
+    )
+    .await
+    {
         Ok(o) if o.status.success() => o,
         Ok(o) => {
             log_legacy!(
@@ -77,7 +77,7 @@ pub async fn auto_commit_safe_files_if_dirty(repo_root: &Path) -> bool {
                 repo_root.display(),
                 String::from_utf8_lossy(&o.stderr).trim()
             );
-            return true;
+            return MainTree::Blocked;
         }
         Err(e) => {
             log_legacy!(
@@ -85,43 +85,46 @@ pub async fn auto_commit_safe_files_if_dirty(repo_root: &Path) -> bool {
                 repo_root.display(),
                 e
             );
-            return true;
+            return MainTree::Blocked;
         }
     };
     let status = String::from_utf8_lossy(&output.stdout);
-    let mut dirty_files: Vec<&str> = Vec::new();
-    let mut add_paths: Vec<&str> = Vec::new();
-    for entry in status
-        .lines()
-        .filter(|l| porcelain_line_blocks_merge(l))
-        .map(|l| &l[3..])
-    {
-        match entry.split_once(" -> ") {
-            Some((from, to)) => {
-                dirty_files.push(from.trim());
-                dirty_files.push(to.trim());
-                add_paths.push(to.trim());
-            }
-            None => {
-                dirty_files.push(entry.trim());
-                add_paths.push(entry.trim());
-            }
+    let mut dirty_files = Vec::new();
+    let mut add_paths = Vec::new();
+    let mut unstaged_only = true;
+    let mut entries = status.split_terminator('\0');
+    while let Some(entry) = entries.next() {
+        if !porcelain_line_blocks_merge(entry) {
+            continue;
+        }
+        let Some(path) = entry.get(3..) else {
+            return MainTree::Blocked;
+        };
+        let xy = &entry.as_bytes()[..2];
+        if xy.contains(&b'U') || matches!(xy, b"AA" | b"DD") {
+            return MainTree::Blocked;
+        }
+        unstaged_only &= xy[0] == b' ';
+        dirty_files.push(path);
+        add_paths.push(path);
+        // With -z a rename or copy lists the destination first, then the source.
+        if xy.iter().any(|c| matches!(c, b'R' | b'C')) {
+            let Some(from) = entries.next() else {
+                return MainTree::Blocked;
+            };
+            dirty_files.push(from);
         }
     }
     if dirty_files.is_empty() {
-        return false;
+        return MainTree::Clean;
     }
     let auto_committable = dirty_files.iter().all(|f| is_plan_file(f));
     if auto_committable {
         let mut add_args: Vec<&str> = vec!["add", "--"];
         add_args.extend(add_paths.iter());
         let commit_args = ["commit", "-m", "chore: commit docs changes"];
-        // INVARIANT: Try both, then ask git whether the tree is clean. Neither exit code
-        // answers that on its own. A swallowed failure used to report clean
-        // while the files were still uncommitted, and the `checkout -f main`
-        // downstream discarded them. Trusting the codes instead fails the other
-        // way: `git commit` exits non-zero with nothing left to commit, which a
-        // sibling apply reaching these same files first produces.
+        // INVARIANT: Check status after both commands. A failed commit can mean
+        // another writer already committed the same files.
         for args in [add_args.as_slice(), commit_args.as_slice()] {
             match git_cmd(args, repo_root).await {
                 Ok(o) if o.status.success() => {}
@@ -139,7 +142,7 @@ pub async fn auto_commit_safe_files_if_dirty(repo_root: &Path) -> bool {
                 ),
             }
         }
-        return match git_cmd(&["status", "--porcelain"], repo_root).await {
+        let blocked = match git_cmd(&["status", "--porcelain"], repo_root).await {
             Ok(o) if o.status.success() => {
                 let still_dirty = String::from_utf8_lossy(&o.stdout)
                     .lines()
@@ -168,18 +171,35 @@ pub async fn auto_commit_safe_files_if_dirty(repo_root: &Path) -> bool {
                 true
             }
         };
+        return if blocked {
+            MainTree::Blocked
+        } else {
+            MainTree::Clean
+        };
     }
-    true
+    // The data writer rebuilds the index from HEAD. Never give it staged work.
+    if unstaged_only
+        && dirty_files
+            .iter()
+            .all(|path| path.starts_with("data/") || is_plan_file(path))
+    {
+        MainTree::Data
+    } else {
+        MainTree::Blocked
+    }
 }
 
 fn porcelain_line_blocks_merge(line: &str) -> bool {
     line.len() >= 4 && !line.starts_with("??")
 }
 
+pub const AUTO_COMMIT_FALLBACK_SUBJECT: &str = "chore: auto-commit coding agent changes";
+
 fn is_internal_auto_commit(subject: &str) -> bool {
     matches!(
         subject,
-        "Coding agent changes (auto-committed)"
+        AUTO_COMMIT_FALLBACK_SUBJECT
+            | "Coding agent changes (auto-committed)"
             | "Coding agent changes (recovered after restart)"
             | "Coding agent changes (pre-merge auto-commit)"
             | "Coding agent changes (post-merge auto-commit)"
@@ -483,48 +503,6 @@ pub async fn git_failure_reason_env(
     }
 }
 
-/// INVARIANT: Stage everything and commit, logging a failure instead of returning it.
-///
-/// For [`auto_commit_preserving_marker`], which has nowhere to hand an error
-/// back. A dropped commit costs the user the edits their coding agent left
-/// uncommitted, so the failure has to reach the log. Its `or_unknown(true)`
-/// probe expects a clean tree sometimes, and git reports that as a non-zero
-/// exit, so that one arm stays quiet.
-///
-/// A failed `add` still commits. `git add -A` reports per-path errors and
-/// exits non-zero while having staged everything it could, so returning early
-/// would drop the paths that DID stage. One unreadable path in the worktree
-/// would then cost the user every other edit in it.
-async fn stage_and_commit_logged(worktree_path: &Path, message: &str) {
-    if let Ok(conflicted) = conflicted_paths(worktree_path).await {
-        if !conflicted.is_empty() {
-            log_legacy!(
-                "[Git] Auto-commit skipped in {}: {} path(s) still hold merge conflict markers ({})",
-                worktree_path.display(),
-                conflicted.len(),
-                conflicted.join(", ")
-            );
-            return;
-        }
-    }
-    if let Some(reason) = git_failure_reason(&["add", "-A"], worktree_path).await {
-        log_legacy!(
-            "[Git] git add -A reported a failure in {}: {}. Committing whatever staged",
-            worktree_path.display(),
-            reason
-        );
-    }
-    if let Some(reason) = git_failure_reason(&["commit", "-m", message], worktree_path).await {
-        if !reason.contains("nothing to commit") {
-            log_legacy!(
-                "[Git] Auto-commit failed at git commit in {}: {}",
-                worktree_path.display(),
-                reason
-            );
-        }
-    }
-}
-
 /// INVARIANT: Stage all changes and commit them with `message`, then confirm it landed.
 ///
 /// Every apply path commits through this before it merges, because merging
@@ -549,17 +527,34 @@ pub async fn commit_worktree_or_err(worktree_path: &Path, message: &str) -> Resu
     }
     let conflicted = conflicted_paths(worktree_path).await?;
     if !conflicted.is_empty() {
-        return Err(format!(
-            "{} path(s) still hold merge conflict markers ({}). Resolve or abort the merge first",
-            conflicted.len(),
-            conflicted.join(", ")
-        ));
+        return Err(merge_conflicts_reason(&conflicted));
     }
+    stage_and_commit(worktree_path, message, None).await?;
+    Ok(true)
+}
+
+fn merge_conflicts_reason(paths: &[String]) -> String {
+    format!(
+        "{} path(s) still hold merge conflict markers ({}). Resolve or abort the merge first",
+        paths.len(),
+        paths.join(", ")
+    )
+}
+
+async fn stage_and_commit(
+    worktree_path: &Path,
+    message: &str,
+    trace: Option<&tempfile::NamedTempFile>,
+) -> Result<(), String> {
     let add = git_failure_reason(&["add", "-A"], worktree_path).await;
-    let commit = git_failure_reason(&["commit", "-m", message], worktree_path).await;
+    let env = trace
+        .filter(|_| add.is_none())
+        .map(|file| ("GIT_TRACE2_EVENT", file.path().as_os_str()));
+    let commit =
+        git_failure_reason_env(&["commit", "-m", message], worktree_path, env.as_slice()).await;
     let left = uncommitted_paths(worktree_path).await?;
     if left.is_empty() {
-        return Ok(true);
+        return Ok(());
     }
     let reasons: Vec<String> = [("git add -A", add), ("git commit", commit)]
         .into_iter()
@@ -575,7 +570,12 @@ pub async fn commit_worktree_or_err(worktree_path: &Path, message: &str) -> Resu
 
 async fn uncommitted_paths(worktree_path: &Path) -> Result<Vec<String>, String> {
     let status = git_cmd(
-        &["status", "--porcelain", "--ignore-submodules=dirty"],
+        &[
+            "status",
+            "--porcelain",
+            "--ignore-submodules=dirty",
+            "--untracked-files=normal",
+        ],
         worktree_path,
     )
     .await?;
@@ -725,36 +725,188 @@ pub async fn git_commit_no_edit(worktree_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// INVARIANT: Auto-commit dirty worktree files, re-stamping a fresh harden
-/// certificate only when the auto-commit changes no code or docs outside
-/// `docs/plans/` and engine-injected paths. Unreviewed edits made after
-/// hardening never inherit the previous commit's certificate.
-///
-/// Short-circuits when the worktree is clean. `or_unknown(true)` takes the
-/// commit path on an unreadable `git status` rather than dropping edits.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoCommitOutcome {
+    Clean,
+    Committed,
+    SkippedConflicts(Vec<String>),
+    HookRejected(String),
+    Failed(String),
+}
+
+impl AutoCommitOutcome {
+    pub fn failure_reason(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::Clean | Self::Committed => None,
+            Self::SkippedConflicts(paths) => Some(merge_conflicts_reason(paths).into()),
+            Self::HookRejected(reason) | Self::Failed(reason) => Some(reason.as_str().into()),
+        }
+    }
+}
+
+/// INVARIANT: Unreviewed edits never inherit the previous commit's harden certificate.
 pub async fn auto_commit_preserving_marker(
     pool: &sqlx::PgPool,
     worktree_path: &Path,
     repo_root: &Path,
     branch_name: &str,
     message: &str,
-) {
-    let has_changes = worktree_dirtiness(worktree_path).await.or_unknown(true);
-    if !has_changes {
-        return;
+) -> AutoCommitOutcome {
+    auto_commit_worktree(pool, worktree_path, repo_root, branch_name, message, false).await
+}
+
+/// Observe a hook veto so a live agent can repair its commit.
+pub async fn auto_commit_for_hook_repair(
+    pool: &sqlx::PgPool,
+    worktree_path: &Path,
+    repo_root: &Path,
+    branch_name: &str,
+    message: &str,
+) -> AutoCommitOutcome {
+    auto_commit_worktree(pool, worktree_path, repo_root, branch_name, message, true).await
+}
+
+async fn auto_commit_worktree(
+    pool: &sqlx::PgPool,
+    worktree_path: &Path,
+    repo_root: &Path,
+    branch_name: &str,
+    message: &str,
+    trace_hook: bool,
+) -> AutoCommitOutcome {
+    let outcome = try_auto_commit(
+        pool,
+        worktree_path,
+        repo_root,
+        branch_name,
+        message,
+        trace_hook,
+    )
+    .await;
+    if let Some(reason) = outcome.failure_reason() {
+        log!(
+            "[Git] Auto-commit failed in {}: {}",
+            lucidos_diagnostic_log::private(worktree_path.display()),
+            lucidos_diagnostic_log::private(reason)
+        );
+    }
+    outcome
+}
+
+pub async fn worktree_has_committable_changes(worktree_path: &Path) -> Result<bool, String> {
+    Ok(!uncommitted_paths(worktree_path).await?.is_empty())
+}
+
+// INVARIANT: Only a veto from this commit's own hook warrants repair. Nested Git commands
+// share the trace file and reuse child IDs. Neither stderr nor hook presence proves a veto.
+fn commit_hook_rejected(trace: &tempfile::NamedTempFile) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+    const MAX_TRACE_BYTES: u64 = 4 * 1024 * 1024;
+    let mut session = None;
+    let mut hook = None;
+    for line in BufReader::new(trace.as_file().take(MAX_TRACE_BYTES))
+        .lines()
+        .map_while(Result::ok)
+    {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(sid) = event["sid"].as_str() else {
+            continue;
+        };
+        if session.is_none() && event["event"] == "version" {
+            session = Some(sid.to_owned());
+        }
+        if session.as_deref() != Some(sid) {
+            continue;
+        }
+        let Some(child) = event["child_id"].as_u64() else {
+            continue;
+        };
+        match event["event"].as_str() {
+            Some("child_start")
+                if event["child_class"] == "hook"
+                    && matches!(
+                        event["hook_name"].as_str(),
+                        Some("pre-commit" | "prepare-commit-msg" | "commit-msg")
+                    ) =>
+            {
+                hook = Some(child)
+            }
+            Some("child_exit") if hook == Some(child) => {
+                if event["code"].as_i64().is_some_and(|code| code > 0) {
+                    return true;
+                }
+                hook = None;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+async fn try_auto_commit(
+    pool: &sqlx::PgPool,
+    worktree_path: &Path,
+    repo_root: &Path,
+    branch_name: &str,
+    message: &str,
+    trace_hook: bool,
+) -> AutoCommitOutcome {
+    match worktree_has_committable_changes(worktree_path).await {
+        Ok(false) => return AutoCommitOutcome::Clean,
+        Ok(true) => {}
+        Err(reason) => return AutoCommitOutcome::Failed(reason),
+    }
+    match conflicted_paths(worktree_path).await {
+        Ok(paths) if !paths.is_empty() => return AutoCommitOutcome::SkippedConflicts(paths),
+        Ok(_) => {}
+        Err(reason) => return AutoCommitOutcome::Failed(reason),
     }
     let old_head = current_head_sha(worktree_path).await;
-    let fresh_tier = match (
-        &old_head,
-        HardenCertificate::load(pool, repo_root, branch_name).await,
-    ) {
-        (Some(head), Some(cert)) if cert.covers(head, HardenTier::Fast) => Some(cert.tier()),
-        _ => None,
-    };
-    stage_and_commit_logged(worktree_path, message).await;
-    let (Some(old_head), Some(tier)) = (old_head, fresh_tier) else {
-        return;
-    };
+    let certificate = HardenCertificate::load(pool, repo_root, branch_name).await;
+    let trace = trace_hook
+        .then(tempfile::NamedTempFile::new)
+        .and_then(|result| match result {
+            Ok(file) => Some(file),
+            Err(e) => {
+                log!(
+                    "[Git] Cannot trace hooks for automatic repair: {}",
+                    lucidos_diagnostic_log::private(e)
+                );
+                None
+            }
+        });
+    if let Err(reason) = stage_and_commit(worktree_path, message, trace.as_ref()).await {
+        if trace.as_ref().is_some_and(commit_hook_rejected) {
+            return AutoCommitOutcome::HookRejected(reason);
+        }
+        return AutoCommitOutcome::Failed(reason);
+    }
+    if let (Some(old_head), Some(cert)) = (old_head, certificate) {
+        if cert.covers(&old_head, HardenTier::Fast) {
+            restamp_after_plan_only_commit(
+                pool,
+                worktree_path,
+                repo_root,
+                branch_name,
+                &old_head,
+                cert.tier(),
+            )
+            .await;
+        }
+    }
+    AutoCommitOutcome::Committed
+}
+
+async fn restamp_after_plan_only_commit(
+    pool: &sqlx::PgPool,
+    worktree_path: &Path,
+    repo_root: &Path,
+    branch_name: &str,
+    old_head: &str,
+    tier: HardenTier,
+) {
     let Some(new_head) = current_head_sha(worktree_path).await else {
         return;
     };

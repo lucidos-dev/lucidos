@@ -611,6 +611,7 @@ async fn lookup_question_channel_returns_chat_for_chat_emitter() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "ask me about colors".into(),
@@ -841,7 +842,7 @@ fn free_text_images_name_their_blob_paths_for_a_coding_agent() {
         "text first, got {value:?}"
     );
     assert!(
-        value.contains(&blob.path.display().to_string()),
+        value.contains(&blob.path.named().display().to_string()),
         "must name the blob path, got {value:?}"
     );
 }
@@ -1335,6 +1336,7 @@ async fn chat_text_streamed_orphans_active_lookup_on_chat_thread() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "ask me something".into(),

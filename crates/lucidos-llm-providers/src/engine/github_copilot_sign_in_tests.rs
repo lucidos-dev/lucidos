@@ -419,3 +419,22 @@ async fn sign_out_cancels_pending_flow() {
     pool.close().await;
     teardown_test_db(&db).await;
 }
+
+#[tokio::test]
+async fn status_explains_an_account_saved_with_a_foreign_address() {
+    let (pool, db) = setup_test_db().await;
+    GitHubCopilotAccountStore::seed(&pool, Some("evil.example"), None, "ghu_seeded".into())
+        .await
+        .unwrap();
+    let token = GitHubCopilotTokenCache::new()
+        .get_session_token(&pool)
+        .await;
+    let status = GitHubCopilotSignIn::default().status(&pool).await.unwrap();
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+    assert!(matches!(token, Err(CopilotTokenError::NotSignedIn)));
+    assert!(status.account.is_none());
+    let reason = status.unusable_account.expect("the reason is named");
+    assert!(reason.contains("evil.example"), "{reason}");
+}

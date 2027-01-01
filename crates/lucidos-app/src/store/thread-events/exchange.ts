@@ -89,6 +89,8 @@ export function isUserBubbleEvent(userEvent: { type: string }): boolean {
 
 export function drawsInitiatorPanel(exchange: Exchange): boolean {
   return exchange.continuationFragment !== true && exchange.userEvent.type !== 'AgentSignInRequested'
+    && exchange.userEvent.type !== 'SupersededRunFailed'
+    && !(exchange.userEvent.type === 'MessageReceived' && exchange.userEvent.reaction_event_id)
     && !isResumeTurn(exchange) && !isSuccessorSessionOpening(exchange);
 }
 
@@ -374,6 +376,10 @@ export function exchangeEngineLimitDetail(exchange: Exchange): string {
 }
 
 export function exchangeQuietReply(exchange: Exchange): string | null {
+  return quietReplyEvent(exchange)?.text ?? null;
+}
+
+export function quietReplyEvent(exchange: Exchange) {
   let afterQuietPick = false;
   let streamed = '';
   for (const { event } of exchange.steps) {
@@ -387,7 +393,7 @@ export function exchangeQuietReply(exchange: Exchange): string | null {
     } else if (event.type === 'ResponseGenerated') {
       const text = event.text ?? '';
       const drawn = text.trim() && text.trim() !== streamed.trim() && !text.startsWith(ENGINE_LIMIT_PREFIX);
-      return drawn ? text : null;
+      return drawn ? event : null;
     }
   }
   return null;

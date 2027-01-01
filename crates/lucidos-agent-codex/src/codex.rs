@@ -18,7 +18,7 @@ use crate::runtime::agent_runtime::{
     InputWithdrawal, RunningAgent, SpawnArgs, WithdrawRequest,
 };
 use crate::runtime::agent_sandbox::SandboxedCommand;
-use crate::runtime::lucidos_cli::{ensure_workspace_bin_symlink, lucidos_cli_dir};
+use crate::runtime::lucidos_cli::{ensure_bin_symlink, lucidos_cli_dir};
 use crate::runtime::review_roster::CODEX_REVIEW_UNAVAILABLE;
 use crate::runtime::spawn_env::{
     apply_lucidos_env, command_secret_values, format_exit_status, AgentSandbox, StderrTail,
@@ -121,7 +121,7 @@ impl AgentRuntime for CodexRuntime {
                  (build with `cargo build -p lucidos-cli`)"
             );
         }
-        ensure_workspace_bin_symlink(args.worktree_path, cli_dir);
+        ensure_bin_symlink(args.workspace_path, args.worktree_path, cli_dir);
         let sandbox_writable_roots =
             sandbox_writable_roots(args.worktree_path, args.workspace_path).await;
         let home = std::env::var_os("HOME").map(PathBuf::from);

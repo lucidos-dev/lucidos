@@ -22,12 +22,17 @@ pub(crate) impl crate::engine::LucidosEngine {
             .load(std::sync::atomic::Ordering::Acquire);
         if !self.session_is_shutting_down(shutting_down) {
             let mut meta = meta.clone();
-            let cancel_actor = self
-                .agent_sessions
-                .lock()
-                .await
-                .get_mut(&thread_id)
-                .and_then(|s| s.cancel_actor.take());
+            let (session_actor, session_cause) = {
+                let mut guard = self.agent_sessions.lock().await;
+                match guard.get_mut(&thread_id) {
+                    Some(s) => (s.cancel_actor.take(), s.redirect_cause.take()),
+                    None => (None, None),
+                }
+            };
+            let cancel_actor = session_actor.or_else(|| self.take_cancel_actor(thread_id));
+            let cancel_cause = session_cause
+                .or_else(|| self.take_cancel_cause(thread_id))
+                .unwrap_or(crate::engine::thread_events::CancelCause::UserStop);
             if let Some(actor) = cancel_actor {
                 meta.actor = Some(actor);
             }
@@ -35,7 +40,7 @@ pub(crate) impl crate::engine::LucidosEngine {
                 &self.event_bus,
                 &self.pool,
                 thread_id,
-                crate::engine::thread_events::CancelCause::UserStop,
+                cancel_cause,
                 String::new(),
                 vec![],
                 None,

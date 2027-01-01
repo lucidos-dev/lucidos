@@ -45,9 +45,15 @@ Retired with ADR 0560: the authority a child thread's *legacy successor thread* 
 ### Handoff estimate
 The engine's answer to "does a handoff pay here?" at a *handoff checkpoint*. Calls left are the units of work left times the calls one unit takes. A checkpoint's `--progress <done>/<total>` gives the units left, else one.
 
-The calls per unit come from past runs of the same checkpoint in the same repository. Those runs share the model and effort, and entered at a similar context size. Without history, a default applies. Below 100k tokens it never says yes.
+The calls per unit come from past runs of the same checkpoint in the same repository. Those runs share the model and effort, and entered at a similar context size. Without history, a default applies. At or under 100k tokens it never says yes.
 
 The estimate reads the *prompt cache*'s warmth. With a warm cache, the handoff cost adds the narrative turn's reread of the old context at the cache-read price. With a cold cache, it is only the successor's own context, and staying adds one full rewrite of the old context. The handoff pays when the calls left, saving the gap between this context and a fresh one, outweigh that cost.
+
+A cache write is priced at the lifetime this session's own usage shows: a 1-hour write costs more than a 5-minute one. A write with no known lifetime takes the plain write rate, and a session that reports no write takes plain input.
+
+It also pays when the work left would take the session past its *context ceiling* and a fresh session would finish it below. The calls left times this session's own growth per call give the size ahead.
+
+When it does not pay, it names why: the context is small, a fresh session costs more than it saves, the thread holds an open change, or it has already handed off.
 
 ### Handoff checkpoint
 A named point in a coding-agent thread's work where the agent may continue in a *successor session*. A repository names its own in its plan skill, review flow or agent instructions, and Lucidos's own repo does the same. At one, the agent runs `lucidos successor offer --at <name>` and follows what it prints.

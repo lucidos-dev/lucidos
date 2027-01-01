@@ -9,7 +9,7 @@ use crate::engine::thread_events::MessageOrigin;
 use crate::llm::github_copilot::{
     device_flow, exchange_copilot_token, normalize_enterprise_domain, CopilotAccountReplacement,
     CopilotTokenError, DeviceAuthorization, GitHubCopilotAccountInfo, GitHubCopilotAccountStore,
-    GitHubCopilotTokenCache, GitHubDeviceEndpoints, PollOutcome,
+    GitHubCopilotTokenCache, GitHubDeviceEndpoints, PollOutcome, SavedCopilotHost,
 };
 
 pub use super::provider_host::{GitHubCopilotSignInState as SignInState, GitHubCopilotStatus};
@@ -67,8 +67,13 @@ impl GitHubCopilotSignIn {
             .await?
             .as_ref()
             .map(GitHubCopilotAccountInfo::from);
+        let unusable_account = match SavedCopilotHost::read(pool).await? {
+            SavedCopilotHost::Unusable { reason } => Some(reason),
+            SavedCopilotHost::SignedOut | SavedCopilotHost::GitHub { .. } => None,
+        };
         Ok(GitHubCopilotStatus {
             account,
+            unusable_account,
             sign_in: self.state(),
         })
     }

@@ -1000,7 +1000,7 @@ export function PromptInput() {
     </button>
   ) : null;
   const actionSlot = answersCard ? answerControl
-    : sendButton ?? (bannerActions && <ActionSlot occupant={bannerActions.slot} compact={composerCompact} />);
+    : sendButton ?? (bannerActions && <ActionSlot occupant={bannerActions.slot} compact={composerCompact === 'all'} />);
   const rowClass = bannerState
     ? 'prompt-actions-row thread-action-buttons'
     : 'prompt-actions-row';
@@ -1216,7 +1216,7 @@ export function PromptInput() {
           aria-hidden="true"
           onChange={handleFileSelect}
         />
-        <div class={rowClass} ref={promptActionsAreaRef} data-composer-compact={composerCompact || undefined}>
+        <div class={rowClass} ref={promptActionsAreaRef} data-composer-compact={composerCompact ?? undefined}>
           {hidden.length > 0 && (
             <OverflowMenu
               ariaLabel="More actions"

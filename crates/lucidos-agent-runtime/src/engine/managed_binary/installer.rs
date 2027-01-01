@@ -15,6 +15,21 @@ pub enum State {
 struct Attempt {
     in_progress: bool,
     error: Option<String>,
+    /// The version the attempt was for. Absent in a record an older engine wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
+
+/// What the install record and lock say about the managed copy.
+#[derive(Default)]
+pub(crate) struct OperationStatus {
+    pub active: bool,
+    pub error: Option<RecordedError>,
+}
+
+pub(crate) struct RecordedError {
+    pub message: String,
+    pub version: Option<String>,
 }
 
 pub enum InstallEvent {
@@ -43,16 +58,17 @@ fn save(root: &Path, attempt: &Attempt) -> Result<(), InstallError> {
 #[cfg(any(test, feature = "test-support"))]
 pub fn begin(root: &Path) -> Result<impl Drop, InstallError> {
     let lock = operation_lock(root)?;
-    mark_in_progress(root)?;
+    mark_in_progress(root, None)?;
     Ok(lock)
 }
 
-fn mark_in_progress(root: &Path) -> Result<(), InstallError> {
+fn mark_in_progress(root: &Path, version: Option<String>) -> Result<(), InstallError> {
     save(
         root,
         &Attempt {
             in_progress: true,
             error: None,
+            version,
         },
     )
 }
@@ -64,20 +80,26 @@ fn busy(root: &Path) -> bool {
     FileExt::try_lock_shared(&file).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
 }
 
-pub(crate) fn operation_status(root: &Path, display_name: &str) -> (bool, Option<String>) {
+pub(crate) fn operation_status(root: &Path, display_name: &str) -> OperationStatus {
     let attempt = fs::read(root.join("attempt.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Attempt>(&bytes).ok())
         .unwrap_or_default();
     let active = busy(root);
-    let error = if attempt.in_progress && !active {
+    let message = if attempt.in_progress && !active {
         Some(format!(
             "{display_name} installation was interrupted. Retry Install."
         ))
     } else {
         attempt.error
     };
-    (active, error)
+    OperationStatus {
+        active,
+        error: message.map(|message| RecordedError {
+            message,
+            version: attempt.version,
+        }),
+    }
 }
 
 pub struct Binary {
@@ -107,7 +129,8 @@ where
     F: FnMut(InstallEvent) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    mark_in_progress(root)?;
+    let version = Some(release.version().to_string());
+    mark_in_progress(root, version.clone())?;
     emit(InstallEvent::Started { updating }).await;
     let (send, mut receive) = tokio::sync::mpsc::channel(1);
     let notify = |progress| {
@@ -130,6 +153,7 @@ where
         &Attempt {
             in_progress: false,
             error: outcome.as_ref().err().cloned(),
+            version,
         },
     );
     let outcome = match (outcome, &journaled) {
@@ -283,5 +307,42 @@ mod tests {
             panic!("expected a start and a single terminal failure");
         };
         assert!(message.contains("503"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_records_the_version_it_was_for() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = BinaryLayout {
+            format: ArtifactFormat::RawBinary,
+            archive_root: "example",
+            executable: "example",
+        };
+        let release = ResolvedRelease::new(
+            semver::Version::new(1, 2, 3),
+            "http://127.0.0.1:9/archive",
+            &"0".repeat(64),
+            1,
+        )
+        .unwrap();
+        let quiet = |_| std::future::ready(());
+        run_install(root.path(), layout, "Example", false, &release, None, quiet)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        let error = operation_status(root.path(), "Example").error.unwrap();
+        assert_eq!(error.version.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn a_record_without_a_version_still_reads() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("attempt.json"),
+            r#"{"in_progress":true,"error":null}"#,
+        )
+        .unwrap();
+        let error = operation_status(root.path(), "Example").error.unwrap();
+        assert!(error.message.contains("interrupted"));
+        assert_eq!(error.version, None);
     }
 }

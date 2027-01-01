@@ -9,7 +9,9 @@ use super::build_watch_restart::{
     self as restart, decide, derive, read_record, same_inputs, timed_out, with_record, Derived,
     FirstBuild, LeaderState, Observation, Readiness, Step, TimingOut, WatcherMatch,
 };
-use super::engine_version::{BuildWatchRestart, EngineVersionExt, FrontendBuildWatch};
+use super::engine_version::{
+    BuildWatchRestart, EngineVersionExt, FrontendBuildWatch, VersionTracking,
+};
 use super::event_bus::{BusEvent, SystemEvent};
 use super::frontend_refresh::{
     read_build_watch_exit_cause, BuildWatchState, BuildWatchTracker, BUILD_WATCH_IDENTITY,
@@ -28,22 +30,53 @@ const BUILD_WATCH_STOP: &str = "../../scripts/build-watch-stop.sh";
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The build-watch's app directory, while this engine serves a dev checkout.
-fn build_watch_app(engine: &LucidosEngine) -> Option<PathBuf> {
-    let source = boot_service(engine).served_frontend_source.get()?;
-    let app = source.parent()?;
-    app.join(build_watch::SCRIPT)
-        .is_file()
-        .then(|| app.to_path_buf())
+/// An app folder whose build-watch scripts this engine may run.
+///
+/// INVARIANT: That is a folder of a source store, or the harness's own checkout
+/// for its pinned engine. Agents can write the scripts of any other checkout.
+#[derive(Clone, Debug)]
+pub(crate) struct WatchedApp(PathBuf);
+
+impl WatchedApp {
+    pub(crate) fn at(app: &Path, tracking: VersionTracking) -> Option<Self> {
+        let protected = lucidos_home::source_builds::store_holding(app).is_some();
+        (protected || tracking == VersionTracking::PinnedToBuild).then(|| Self(app.to_path_buf()))
+    }
+
+    /// Run one of the scripts, named relative to the app folder.
+    ///
+    /// INVARIANT: It starts in the app folder. The workspace is agent-writable,
+    /// and an interpreter loads modules from the folder it starts in.
+    pub(crate) fn script(&self, script: &str) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.arg(self.0.join(script))
+            .current_dir(&self.0)
+            .stdin(std::process::Stdio::null());
+        cmd
+    }
+}
+
+impl std::ops::Deref for WatchedApp {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// The app folder of the build-watch that this engine's frontend comes from.
+fn build_watch_app(engine: &LucidosEngine) -> Option<WatchedApp> {
+    let boot = boot_service(engine);
+    let app = boot.served_frontend_source.get()?.parent()?;
+    let watched = app.join(build_watch::SCRIPT).is_file();
+    WatchedApp::at(app, boot.version_tracking).filter(|_| watched)
 }
 
 /// One answer from the identity helper, or none when it could not run in time.
-async fn identity(app: &Path, args: &[&std::ffi::OsStr]) -> Option<String> {
-    let mut helper = tokio::process::Command::new("bash");
+async fn identity(app: &WatchedApp, args: &[&std::ffi::OsStr]) -> Option<String> {
+    let mut helper = app.script(BUILD_WATCH_IDENTITY);
     helper
-        .arg(app.join(BUILD_WATCH_IDENTITY))
         .args(args)
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     match tokio::time::timeout(IDENTITY_TIMEOUT, helper.output()).await {
@@ -60,9 +93,19 @@ fn read_trimmed(path: &Path) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+/// Which build `dist/` holds. In a store `dist` is a link to a folder that never
+/// changes, so the marker sits beside it.
+fn published_marker(app: &Path) -> PathBuf {
+    if app.join("dist").is_symlink() {
+        build_watch::dir(app).join("published")
+    } else {
+        app.join("dist/.published")
+    }
+}
+
 /// What `.build-watch/` and `dist/` show now. `watcher` is a restart's
 /// recorded watcher, checked against its start token.
-pub(crate) async fn observe(app: &Path, watcher: Option<(u32, &str)>) -> Observation {
+pub(crate) async fn observe(app: &WatchedApp, watcher: Option<(u32, &str)>) -> Observation {
     let dir = build_watch::dir(app);
     let dir_arg = dir.as_os_str();
     let leader = identity(app, &["state".as_ref(), dir_arg])
@@ -71,10 +114,10 @@ pub(crate) async fn observe(app: &Path, watcher: Option<(u32, &str)>) -> Observa
     let readiness = identity(app, &["ready".as_ref(), dir_arg])
         .await
         .map_or(Readiness::Waiting, |ready| Readiness::parse(&ready));
-    let leads = matches!(leader, LeaderState::Alive | LeaderState::Legacy);
+    let leads = leader == LeaderState::Alive;
     let pid_file = read_trimmed(&dir.join("pid")).and_then(|pid| pid.parse().ok());
     let leader_pid = pid_file.filter(|_| leads);
-    let leader_token = (leader == LeaderState::Alive)
+    let leader_token = leads
         .then(|| read_trimmed(&dir.join("pid.start")))
         .flatten();
     let first_build = std::fs::read_to_string(dir.join("first-build.json"))
@@ -94,7 +137,7 @@ pub(crate) async fn observe(app: &Path, watcher: Option<(u32, &str)>) -> Observa
         leader_token,
         readiness,
         first_build,
-        published: read_trimmed(&app.join("dist/.published")),
+        published: read_trimmed(&published_marker(app)),
         dist_servable: app.join("dist/index.html").is_file(),
         stop_id: restart::stop_id(&dir),
         watcher,
@@ -132,13 +175,11 @@ async fn blocking<T: Send + 'static>(
 
 /// Run the stop on a restart's own recorded watcher. Returns whether a
 /// process outside the record still holds the lock.
-async fn stop_restart_watcher(app: &Path, pid: u32, token: &str) -> bool {
-    let mut stop = tokio::process::Command::new("bash");
-    stop.arg(app.join(BUILD_WATCH_STOP))
-        .arg(build_watch::dir(app))
+async fn stop_restart_watcher(app: &WatchedApp, pid: u32, token: &str) -> bool {
+    let mut stop = app.script(BUILD_WATCH_STOP);
+    stop.arg(build_watch::dir(app))
         .arg(pid.to_string())
         .arg(token)
-        .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     match tokio::time::timeout(STOP_TIMEOUT, stop.output()).await {
         Ok(Ok(out)) => {
@@ -158,7 +199,7 @@ async fn stop_restart_watcher(app: &Path, pid: u32, token: &str) -> bool {
 
 /// Settle an unsettled restart, if this tick can. Every engine on the checkout
 /// runs this, and the record's lock lets exactly one write each outcome.
-pub(crate) async fn settle_restart(app: &Path) -> std::io::Result<()> {
+pub(crate) async fn settle_restart(app: &WatchedApp) -> std::io::Result<()> {
     let dir = build_watch::dir(app);
     let Some(seen) = read_record(&dir).filter(|record| record.unsettled()) else {
         return Ok(());
@@ -216,16 +257,14 @@ pub(crate) async fn settle_restart(app: &Path) -> std::io::Result<()> {
 
 /// Spawn the start script for a new restart, in its own process group. A
 /// signal to the engine's group then never reaches it or its watcher.
-fn spawn_start(app: &Path, restart: &BuildWatchRestart) {
+fn spawn_start(app: &WatchedApp, restart: &BuildWatchRestart) {
     let now_ms = crate::engine::now_epoch_millis();
     let wait_secs = ((restart.deadline_ms - now_ms) / 1000).max(1);
-    let mut start = tokio::process::Command::new("bash");
+    let mut start = app.script(BUILD_WATCH_START);
     start
-        .arg(app.join(BUILD_WATCH_START))
-        .arg(app)
+        .arg(&**app)
         .env("LUCIDOS_BUILD_WATCH_RESTART_ID", &restart.restart_id)
         .env("LUCIDOS_BUILD_WATCH_WAIT_SECS", wait_secs.to_string())
-        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .process_group(0);

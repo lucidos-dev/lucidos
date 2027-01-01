@@ -1,4 +1,10 @@
-use lucidos_gateway_base::{cleanup_process::CleanupCommand, registry::Workspace, BoxError};
+use crate::worktree_records::{
+    copy_git_record, exists, holds_record, link_key, place_record, rebase_gitdir, same_record,
+    saved_records, saved_worktree, Repository, RECOVERY_HEAD, RECOVERY_PACK,
+};
+use lucidos_gateway_base::{
+    cleanup_process::CleanupCommand, offline_git::offline_git, registry::Workspace, BoxError,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -13,13 +19,68 @@ pub struct Listing {
     pub finish_available: bool,
     /// Whether Trash holds, or "Finish delete" will make, a database copy.
     pub database_backup: bool,
+    /// An older Empty Trash may have deleted part of this entry.
+    pub possibly_incomplete: bool,
     pub bytes: Option<u64>,
     pub warning: Option<String>,
 }
 
+impl Listing {
+    fn new(id: String, name: String) -> Self {
+        Self {
+            id,
+            name,
+            status: "legacy".into(),
+            restore_available: false,
+            machine_made: false,
+            finish_available: false,
+            database_backup: false,
+            possibly_incomplete: false,
+            bytes: None,
+            warning: None,
+        }
+    }
+
+    /// The entry stays listed, but no action may start on it.
+    fn needs_attention(&mut self, reason: impl Into<String>) {
+        self.status = "needs-attention".into();
+        self.restore_available = false;
+        self.finish_available = false;
+        self.warning = Some(reason.into());
+    }
+
+    fn note(&mut self, text: &str) {
+        let warning = self.warning.get_or_insert_with(String::new);
+        if !warning.is_empty() {
+            warning.push(' ');
+        }
+        warning.push_str(text);
+    }
+
+    fn withhold_restore_without(&mut self, copies: Result<(), BoxError>, root: &Path) {
+        if let (true, Err(error)) = (self.restore_available, copies) {
+            self.restore_available = false;
+            self.note(&format!(
+                "This entry can't be restored: {error}. Its remaining files are in {}.",
+                root.display()
+            ));
+        }
+    }
+
+    fn check_audit(&mut self, repaired: Result<(), BoxError>) {
+        if let Err(error) = repaired {
+            self.needs_attention(format!(
+                "The deletion record of this entry could not be checked, so it can't be restored or emptied: {error}"
+            ));
+        }
+    }
+}
+
+/// One row per Trash entry. An entry that cannot be read becomes a row that
+/// says why, so it never hides the others.
 pub fn list(app_data: &Path) -> Result<Vec<Listing>, BoxError> {
     let mut out = Vec::new();
-    for (directory, prefix) in [("deleted", "workspace"), ("deleted-snapshots", "snapshots")] {
+    for (directory, prefix) in [("deleted", ""), ("deleted-snapshots", "snapshots:")] {
         let parent = app_data.join(directory);
         let entries = match std::fs::read_dir(&parent) {
             Ok(entries) => entries,
@@ -27,153 +88,174 @@ pub fn list(app_data: &Path) -> Result<Vec<Listing>, BoxError> {
             Err(e) => return Err(e.into()),
         };
         for item in entries {
-            let item = item?;
-            let name = item
-                .file_name()
-                .into_string()
-                .map_err(|_| "Trash entry name is not UTF-8")?;
+            let file_name = item?.file_name();
+            let name = file_name.to_string_lossy();
             if name.starts_with(".preparing-") {
                 continue;
             }
-            let mut row = Listing {
-                id: if directory == "deleted" {
-                    name.clone()
-                } else {
-                    format!("{prefix}:{name}")
-                },
-                name,
-                status: "legacy".into(),
-                restore_available: false,
-                machine_made: false,
-                finish_available: false,
-                database_backup: false,
-                bytes: None,
-                warning: None,
-            };
-            if !item.file_type()?.is_dir() {
-                row.status = "needs-attention".into();
-                row.warning = Some("Trash entry is not a directory".into());
-                out.push(row);
-                continue;
-            }
-            if directory == "deleted"
-                && row.id.starts_with("database-")
-                && !legacy_folder(&parent, &row.id)?
-            {
-                match DatabaseEntry::load(&parent, &row.id) {
-                    Ok((entry, root)) => {
-                        entry.repair_audit(&root)?;
-                        if !entry.abandoned_staging.is_empty() {
-                            row.warning = Some(format!("Abandoned staging databases were preserved and still use disk space: {}", entry.abandoned_staging.join(", ")));
-                        }
-                        row.name = entry.database;
-                        row.restore_available = entry.phase == Phase::Prepared
-                            || (entry.dump_ready && entry.phase != Phase::Restored);
-                        row.status = serde_json::to_value(&entry.phase)?
-                            .as_str()
-                            .ok_or("invalid phase")?
-                            .into();
-                        row.bytes = crate::cleanup::allocated_bytes(&root).ok();
-                    }
-                    Err(_) => {
-                        row.status = "needs-attention".into();
-                        row.warning = Some("Database Trash journal could not be read".into());
-                    }
+            let path = parent.join(&file_name);
+            let mut row = Listing::new(format!("{prefix}{name}"), name.clone().into_owned());
+            if file_name.to_str().is_none() {
+                row.needs_attention(
+                    "The name of this Trash entry is not valid UTF-8, so Lucidos can't restore or empty it.",
+                );
+            } else if let Err(error) = describe(&mut row, &parent, &path) {
+                if !exists(&path).unwrap_or(true) {
+                    continue;
                 }
-                out.push(row);
-                continue;
-            }
-            let journal = item.path().join("entry.json");
-            match std::fs::symlink_metadata(&journal) {
-                Ok(metadata) => {
-                    let read = (|| -> Result<Entry, BoxError> {
-                        if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
-                            return Err("invalid Trash journal".into());
-                        }
-                        Ok(serde_json::from_reader(std::fs::File::open(&journal)?)?)
-                    })();
-                    match read {
-                        Ok(entry) => {
-                            entry.repair_audit(&item.path())?;
-                            row.restore_available = match entry.phase {
-                                Phase::Prepared => entry.source_identity.is_some(),
-                                Phase::Moved
-                                | Phase::DatabaseDropped
-                                | Phase::Completed
-                                | Phase::Restoring => entry.workspace.is_none() || entry.dump_ready,
-                                Phase::Restored => false,
-                            };
-                            if entry.workspace.is_some()
-                                && !entry.dump_ready
-                                && matches!(entry.phase, Phase::DatabaseDropped | Phase::Completed)
-                            {
-                                row.warning = Some("No committed database recovery copy; full workspace restore is unavailable".into());
-                            }
-                            if let Some(recovery) = &entry.recovery {
-                                if !recovery.abandoned_staging.is_empty() {
-                                    row.warning = Some(format!("Abandoned staging databases were preserved and still use disk space: {}", recovery.abandoned_staging.join(", ")));
-                                }
-                            }
-                            if !entry.source_repositories.is_empty() {
-                                let warning = row.warning.get_or_insert_with(String::new);
-                                if !warning.is_empty() {
-                                    warning.push(' ');
-                                }
-                                warning.push_str("Linked worktrees restore with detached HEADs at saved commits; reattach branches explicitly. Archives without saved commits require manual recovery.");
-                            }
-                            row.finish_available = entry.workspace.is_some()
-                                && matches!(
-                                    entry.phase,
-                                    Phase::Prepared | Phase::Moved | Phase::DatabaseDropped
-                                );
-                            row.machine_made = entry
-                                .workspace
-                                .as_ref()
-                                .is_some_and(|ws| ws.cleanup.origin.is_machine_made());
-                            row.database_backup = entry.dump_ready
-                                || entry.workspace.as_ref().is_some_and(|ws| {
-                                    ws.cleanup.backs_up_database_on_delete()
-                                        && matches!(entry.phase, Phase::Prepared | Phase::Moved)
-                                });
-                            row.name = entry
-                                .workspace
-                                .as_ref()
-                                .map(|ws| ws.name.clone())
-                                .unwrap_or_else(|| entry.original_dir.display().to_string());
-                            row.status = match entry.phase {
-                                Phase::Prepared => "prepared",
-                                Phase::Moved => "moved",
-                                Phase::DatabaseDropped => "database-dropped",
-                                Phase::Completed => "completed",
-                                Phase::Restoring => "restoring",
-                                Phase::Restored => "restored",
-                            }
-                            .into();
-                        }
-                        Err(_) => {
-                            row.status = "needs-attention".into();
-                            row.warning = Some(
-                                "Trash journal could not be read; keep this entry for recovery"
-                                    .into(),
-                            );
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    row.status = "needs-attention".into();
-                    row.warning = Some("Trash journal is unavailable".into());
-                }
-            }
-            match crate::cleanup::allocated_bytes(&item.path()) {
-                Ok(bytes) => row.bytes = Some(bytes),
-                Err(_) => row.warning = Some("Trash size is unavailable".into()),
+                row.needs_attention(format!("This Trash entry could not be read: {error}"));
             }
             out.push(row);
         }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
+}
+
+fn describe(row: &mut Listing, parent: &Path, path: &Path) -> Result<(), BoxError> {
+    if !std::fs::symlink_metadata(path)?.is_dir() {
+        row.needs_attention("Trash entry is not a directory");
+        return Ok(());
+    }
+    if interrupted_purge(parent, &row.name)? {
+        if let Some(name) = row.name.strip_prefix(PURGING_PREFIX) {
+            row.name = name.to_owned();
+        }
+        row.needs_attention("Emptying Trash stopped partway. This entry can't be restored. Empty Trash again to remove it.");
+        row.bytes = crate::cleanup::allocated_bytes(path).ok();
+        return Ok(());
+    }
+    if row.id.starts_with("database-") && !legacy_folder(parent, &row.id)? {
+        return describe_database(row, parent);
+    }
+    let journal = path.join("entry.json");
+    match std::fs::symlink_metadata(&journal) {
+        Ok(metadata) => {
+            let read = (|| -> Result<Entry, BoxError> {
+                if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+                    return Err("invalid Trash journal".into());
+                }
+                Ok(serde_json::from_reader(std::fs::File::open(&journal)?)?)
+            })();
+            match read {
+                Ok(entry) => {
+                    describe_entry(row, &entry, path);
+                    row.check_audit(entry.repair_audit(path));
+                }
+                Err(_) => row.needs_attention(
+                    "Trash journal could not be read; keep this entry for recovery",
+                ),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => row.needs_attention("Trash journal is unavailable"),
+    }
+    match crate::cleanup::allocated_bytes(path) {
+        Ok(bytes) => row.bytes = Some(bytes),
+        Err(_) => {
+            row.warning
+                .get_or_insert_with(|| "Trash size is unavailable".into());
+        }
+    }
+    Ok(())
+}
+
+fn describe_database(row: &mut Listing, parent: &Path) -> Result<(), BoxError> {
+    let Ok((entry, root)) = DatabaseEntry::load(parent, &row.id) else {
+        row.needs_attention("Database Trash journal could not be read");
+        return Ok(());
+    };
+    if !entry.abandoned_staging.is_empty() {
+        row.warning = Some(abandoned_staging_note(&entry.abandoned_staging));
+    }
+    row.restore_available =
+        entry.phase == Phase::Prepared || (entry.dump_ready && entry.phase != Phase::Restored);
+    if !entry.can_cancel_without_database()
+        && matches!(entry.phase, Phase::Moved | Phase::Completed)
+    {
+        row.withhold_restore_without(require_dump(&root), &root);
+    }
+    row.status = serde_json::to_value(&entry.phase)?
+        .as_str()
+        .ok_or("invalid phase")?
+        .into();
+    row.bytes = crate::cleanup::allocated_bytes(&root).ok();
+    row.check_audit(entry.repair_audit(&root));
+    row.name = entry.database;
+    Ok(())
+}
+
+fn describe_entry(row: &mut Listing, entry: &Entry, root: &Path) {
+    row.restore_available = match entry.phase {
+        Phase::Prepared => entry.source_identity.is_some(),
+        Phase::Moved | Phase::DatabaseDropped | Phase::Completed | Phase::Restoring => {
+            entry.workspace.is_none() || entry.dump_ready
+        }
+        Phase::Restored => false,
+    };
+    if entry.workspace.is_some()
+        && !entry.dump_ready
+        && matches!(entry.phase, Phase::DatabaseDropped | Phase::Completed)
+    {
+        row.warning = Some(
+            "No committed database recovery copy; full workspace restore is unavailable".into(),
+        );
+    }
+    if let Some(recovery) = &entry.recovery {
+        if !recovery.abandoned_staging.is_empty() {
+            row.warning = Some(abandoned_staging_note(&recovery.abandoned_staging));
+        }
+    }
+    if let Some(text) = entry.recovered_files_note() {
+        row.note(&text);
+    }
+    if !entry.source_repositories.is_empty() {
+        row.note("Linked worktrees restore with detached HEADs at saved commits; reattach branches explicitly. A worktree whose Git record was never removed keeps its branch. Archives without saved commits require manual recovery.");
+    }
+    if entry.awaits_restore() {
+        row.withhold_restore_without(entry.require_recovery_copies(root), root);
+    }
+    row.possibly_incomplete = entry.may_be_half_emptied(root);
+    if row.possibly_incomplete {
+        row.note(
+            "Emptying Trash may have stopped partway through this entry. Some files may be missing.",
+        );
+    }
+    row.finish_available = entry.workspace.is_some()
+        && matches!(
+            entry.phase,
+            Phase::Prepared | Phase::Moved | Phase::DatabaseDropped
+        );
+    row.machine_made = entry
+        .workspace
+        .as_ref()
+        .is_some_and(|ws| ws.cleanup.origin.is_machine_made());
+    row.database_backup = entry.dump_ready
+        || entry.workspace.as_ref().is_some_and(|ws| {
+            ws.cleanup.backs_up_database_on_delete()
+                && matches!(entry.phase, Phase::Prepared | Phase::Moved)
+        });
+    row.name = entry
+        .workspace
+        .as_ref()
+        .map(|ws| ws.name.clone())
+        .unwrap_or_else(|| entry.original_dir.display().to_string());
+    row.status = match entry.phase {
+        Phase::Prepared => "prepared",
+        Phase::Moved => "moved",
+        Phase::DatabaseDropped => "database-dropped",
+        Phase::Completed => "completed",
+        Phase::Restoring => "restoring",
+        Phase::Restored => "restored",
+    }
+    .into();
+}
+
+fn abandoned_staging_note(databases: &[String]) -> String {
+    format!(
+        "Abandoned staging databases were preserved and still use disk space: {}",
+        databases.join(", ")
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -197,6 +279,12 @@ pub struct Entry {
     pub created_at: chrono::DateTime<chrono::Utc>,
     #[serde(default)]
     pub source_repositories: Vec<PathBuf>,
+    /// Repositories that no longer held the record of a worktree at delete.
+    #[serde(default)]
+    pub missing_repositories: Vec<PathBuf>,
+    /// Folders in `.lucidos/recovered-worktrees` that a restore filled.
+    #[serde(default)]
+    pub recovered_worktrees: Vec<PathBuf>,
     #[serde(default)]
     pub recovery: Option<Recovery>,
     #[serde(default)]
@@ -205,6 +293,9 @@ pub struct Entry {
     pub deletion_operation: Option<String>,
     #[serde(default)]
     source_identity: Option<(u64, u64)>,
+    /// Decided when a restore begins, because the restore changes the evidence.
+    #[serde(default)]
+    pub possibly_incomplete: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -345,7 +436,7 @@ impl Entry {
             let Some(name) = name.to_str().filter(|name| name.starts_with("workspace-")) else {
                 continue;
             };
-            if legacy_folder(parent, name)? {
+            if lacks_journal_by_design(parent, name)? {
                 continue;
             }
             let (entry, root) = Self::load(parent, name)?;
@@ -382,7 +473,7 @@ impl Entry {
             let Some(name) = name.to_str().filter(|name| name.starts_with("workspace-")) else {
                 continue;
             };
-            if legacy_folder(parent, name)? {
+            if lacks_journal_by_design(parent, name)? {
                 continue;
             }
             let (entry, root) = Self::load(parent, name)?;
@@ -394,6 +485,17 @@ impl Entry {
             }
         }
         Ok(found)
+    }
+
+    /// Where an interrupted removal left the workspace's folder. Trash wins:
+    /// something can recreate the original folder after the move.
+    pub fn removal_location(&self, root: &Path) -> Result<PathBuf, BoxError> {
+        let staged = root.join("workspace");
+        Ok(if self.phase != Phase::Prepared || staged.try_exists()? {
+            staged
+        } else {
+            self.original_dir.clone()
+        })
     }
 
     pub fn reconcile_moved(&mut self, root: &Path) -> Result<(), BoxError> {
@@ -511,12 +613,10 @@ impl Entry {
         if self.phase == Phase::Restoring && self.recovery.is_some() {
             return Ok(());
         }
-        if !matches!(
-            self.phase,
-            Phase::Completed | Phase::DatabaseDropped | Phase::Moved
-        ) {
+        if !self.awaits_restore() {
             return Err("interrupted deletion needs reconciliation before restore".into());
         }
+        self.require_recovery_copies(root)?;
         match std::fs::symlink_metadata(&self.original_dir) {
             Ok(_) => return Err("workspace destination is occupied".into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -556,8 +656,78 @@ impl Entry {
             destination,
             snapshots,
         });
+        self.possibly_incomplete = self.may_be_half_emptied(root);
         self.phase = Phase::Restoring;
         self.save(root)
+    }
+
+    /// The folder is in Trash and no restore has started.
+    fn awaits_restore(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Completed | Phase::DatabaseDropped | Phase::Moved
+        )
+    }
+
+    /// Refuses a restore that would start and then never finish.
+    fn require_recovery_copies(&self, root: &Path) -> Result<(), BoxError> {
+        let workspace = root.join("workspace");
+        if crate::workspace_storage::physical_directory(&workspace)?.is_none() {
+            return Err("its workspace folder is gone".into());
+        }
+        if self.workspace.is_some() {
+            require_dump(root)?;
+        }
+        if self.source_repositories.is_empty() {
+            return Ok(());
+        }
+        let backup = root.join("git-worktrees");
+        if !is_file(&backup.join("complete"))? {
+            return Err("its saved Git worktree records are incomplete".into());
+        }
+        let source = self.recovery_source();
+        for (index, stored) in self.source_repositories.iter().enumerate() {
+            let repository = workspace.join(stored);
+            if !exists(&repository)? {
+                let records = source.join(stored).join("worktrees");
+                for record in saved_records(&backup.join(index.to_string()))? {
+                    let name = record.file_name().ok_or("invalid worktree record name")?;
+                    let old = records.join(name);
+                    saved_worktree(&record, &old, [&source, &self.original_dir]).map_err(|e| {
+                        format!(
+                            "the saved record of worktree {} is unreadable: {e}",
+                            name.to_string_lossy()
+                        )
+                    })?;
+                }
+                continue;
+            }
+            for record in saved_records(&backup.join(index.to_string()))? {
+                let name = record.file_name().ok_or("invalid worktree record name")?;
+                let live = repository.join("worktrees").join(name);
+                if exists(&live)? && same_record(&record, &live)? {
+                    continue;
+                }
+                for file in [RECOVERY_HEAD, RECOVERY_PACK] {
+                    if !is_file(&record.join(file))? {
+                        return Err(format!(
+                            "the saved commit of worktree {} is gone",
+                            name.to_string_lossy()
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn may_be_half_emptied(&self, root: &Path) -> bool {
+        match self.phase {
+            Phase::Completed => crate::trash_actions::changed_since_a_batch(root),
+            Phase::Restoring | Phase::Restored => self.possibly_incomplete,
+            Phase::Prepared | Phase::Moved | Phase::DatabaseDropped => false,
+        }
     }
 
     pub fn recover_snapshots(&self, root: &Path, target: &Path) -> Result<(), BoxError> {
@@ -588,10 +758,10 @@ impl Entry {
         Ok(())
     }
 
-    pub fn recover_folder(&self, root: &Path) -> Result<(), BoxError> {
-        let recovery = self.recovery.as_ref().ok_or("missing recovery identity")?;
+    pub fn recover_folder(&mut self, root: &Path) -> Result<(), BoxError> {
+        let recovery = self.recovery.clone().ok_or("missing recovery identity")?;
         let source = root.join("workspace");
-        let target = self.recovery_folder();
+        let target = &self.recovery_folder().to_owned();
         let target_parent = target.parent().ok_or("workspace parent missing")?;
         if source.try_exists()? {
             let actual = folder_identity(&source)?;
@@ -610,6 +780,7 @@ impl Entry {
         std::fs::File::open(root)?.sync_all()?;
         std::fs::File::open(target_parent)?.sync_all()?;
         self.restore_worktrees(root)?;
+        self.set_worktrees_aside(root)?;
         if let Some(destination) = &recovery.destination {
             crate::workspace_git_links::repair(&self.original_dir, &destination.source, target)?;
             crate::workspace_relocation::record_move(
@@ -744,6 +915,19 @@ impl Entry {
         if source_identity.is_some() {
             preflight_folder_move(&original_dir, parent)?;
         }
+        let Repositories {
+            present: source_repositories,
+            missing: missing_repositories,
+        } = source_repositories(&original_dir)?;
+        if !source_repositories.is_empty() {
+            let original = original_dir.canonicalize()?;
+            for stored in &source_repositories {
+                let repository = Repository::new(stored, &original, &original);
+                for record in repository.records()? {
+                    repository.check(&record, None)?;
+                }
+            }
+        }
         use std::io::Read;
         let mut token = [0u8; 16];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
@@ -753,10 +937,13 @@ impl Entry {
             deletion_operation,
             source_identity,
             dump_ready: false,
-            source_repositories: source_repositories(&original_dir)?,
+            source_repositories,
+            missing_repositories,
+            recovered_worktrees: Vec::new(),
             workspace,
             original_dir,
             recovery: None,
+            possibly_incomplete: false,
             phase: Phase::Prepared,
             created_at: chrono::Utc::now(),
         };
@@ -824,10 +1011,14 @@ impl Entry {
 
     /// Redo a worktree backup an interrupted delete left without its
     /// `complete` marker. Only a Prepared entry still has the folder in place.
+    /// Refuse early if a later prune would refuse.
     pub fn complete_worktree_backup(&self, root: &Path) -> Result<(), BoxError> {
         let backup = root.join("git-worktrees");
-        if self.source_repositories.is_empty() || backup.join("complete").is_file() {
+        if self.source_repositories.is_empty() {
             return Ok(());
+        }
+        if backup.join("complete").is_file() {
+            return self.check_live_records(root);
         }
         if self.phase != Phase::Prepared {
             return Err("worktree recovery copy is incomplete".into());
@@ -847,33 +1038,14 @@ impl Entry {
         let backup = root.join("git-worktrees");
         std::fs::create_dir(&backup)?;
         for (index, repository) in self.source_repositories.iter().enumerate() {
-            let repository = if repository.is_absolute() {
-                repository.clone()
-            } else {
-                original.join(repository)
-            };
-            let records = match std::fs::read_dir(repository.join("worktrees")) {
-                Ok(records) => records,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
+            let repository = Repository::new(repository, &original, &original);
             let destination = backup.join(index.to_string());
             std::fs::create_dir(&destination)?;
-            for record in records {
-                let record = record?;
-                if !record.file_type()?.is_dir() {
-                    return Err("unexpected Git worktree administrative entry".into());
-                }
-                let gitdir = std::fs::read(record.path().join("gitdir"))?;
-                use std::os::unix::ffi::OsStringExt;
-                let gitdir = PathBuf::from(std::ffi::OsString::from_vec(
-                    gitdir.strip_suffix(b"\n").unwrap_or(&gitdir).to_vec(),
-                ));
-                if gitdir.starts_with(&original) {
-                    let target = destination.join(record.file_name());
-                    copy_git_record(&record.path(), &target)?;
-                    backup_index_objects(&record.path(), &target)?;
-                }
+            for record in repository.records()? {
+                let name = record.file_name().ok_or("invalid worktree record name")?;
+                let target = destination.join(name);
+                repository.back_up(&record, &target)?;
+                backup_index_objects(&record, &target)?;
             }
             std::fs::File::open(&destination)?.sync_all()?;
         }
@@ -891,32 +1063,39 @@ impl Entry {
         if !std::fs::symlink_metadata(backup.join("complete"))?.is_file() {
             return Err("worktree recovery copy is incomplete".into());
         }
+        let target = self.recovery_folder();
+        let source = self.recovery_source();
         let mut records = Vec::new();
-        for (index, repository) in self.source_repositories.iter().enumerate() {
-            let repository = if repository.is_absolute() {
-                repository.clone()
-            } else {
-                self.recovery_folder().join(repository)
-            };
-            let directory = backup.join(index.to_string());
-            let saved = match std::fs::read_dir(&directory) {
-                Ok(saved) => saved,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-            for record in saved {
-                let record = record?;
-                if !record.file_type()?.is_dir() {
-                    return Err("invalid worktree recovery record".into());
-                }
-                let destination = repository.join("worktrees").join(record.file_name());
+        let mut restored = Vec::new();
+        for (index, stored) in self.source_repositories.iter().enumerate() {
+            let repository = target.join(stored);
+            if !exists(&repository)? {
+                continue;
+            }
+            for record in saved_records(&backup.join(index.to_string()))? {
+                let name = record.file_name().ok_or("invalid worktree record name")?;
+                let destination = repository.join("worktrees").join(name);
+                restored.push((repository.clone(), destination.clone()));
                 let staging = tempfile::tempdir()?;
                 let staged = staging.path().join("record");
-                copy_git_record(&record.path(), &staged)?;
-                if let Some(recovery) = self.recovery_destination() {
-                    rebase_saved_gitdir(&staged, &self.original_dir, recovery)?;
+                copy_git_record(&record, &staged)?;
+                if self.recovery_destination().is_some() {
+                    rebase_gitdir(
+                        &staged,
+                        &source.join(stored).join("worktrees").join(name),
+                        &destination,
+                        [&source, &self.original_dir],
+                        target,
+                    )?;
                 }
-                let commit = std::fs::read(staged.join("lucidos-recovery-head"))
+                let occupied = exists(&destination)?;
+                // Delete keeps some live records, so they still match as saved.
+                if occupied
+                    && (same_record(&record, &destination)? || same_record(&staged, &destination)?)
+                {
+                    continue;
+                }
+                let commit = std::fs::read(staged.join(RECOVERY_HEAD))
                     .map_err(|_| "missing saved worktree commit; manual recovery required")?;
                 let oid = commit.strip_suffix(b"\n").unwrap_or(&commit);
                 if !valid_object_id(oid) {
@@ -924,33 +1103,21 @@ impl Entry {
                 }
                 std::fs::write(staged.join("HEAD"), &commit)?;
                 std::fs::File::open(staged.join("HEAD"))?.sync_all()?;
-                std::fs::remove_file(staged.join("lucidos-recovery-head"))?;
-                match std::fs::symlink_metadata(&destination) {
-                    Ok(_) => {
-                        if same_record(&staged, &destination)? {
-                            continue;
-                        }
-                        return Err("Git worktree administrative record is occupied".into());
+                std::fs::remove_file(staged.join(RECOVERY_HEAD))?;
+                if occupied {
+                    if same_record(&staged, &destination)? {
+                        continue;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
+                    return Err("Git worktree administrative record is occupied".into());
                 }
                 records.push((repository.clone(), staging, destination));
             }
         }
         for (repository, validated, destination) in records {
             let saved = validated.path().join("record");
-            let pack = saved.join("index-objects.pack");
+            let pack = saved.join(RECOVERY_PACK);
             if pack.try_exists()? {
-                let output = cleanup_git_command()?
-                    .arg("--git-dir")
-                    .arg(&repository)
-                    .arg("unpack-objects")
-                    .stdin(std::fs::File::open(&pack)?)
-                    .cleanup_output()?;
-                if !output.status.success() {
-                    return Err("could not recover staged Git objects".into());
-                }
+                unpack_saved_objects(cleanup_git_command()?, &repository, &pack)?;
             }
             let commit = std::fs::read_to_string(saved.join("HEAD"))?;
             let output = cleanup_git_command()?
@@ -968,15 +1135,145 @@ impl Entry {
             let staging = tempfile::tempdir_in(parent)?;
             let staged = staging.path().join("record");
             copy_git_record(&saved, &staged)?;
-            if staged.join("index-objects.pack").try_exists()? {
-                std::fs::remove_file(staged.join("index-objects.pack"))?;
+            if staged.join(RECOVERY_PACK).try_exists()? {
+                std::fs::remove_file(staged.join(RECOVERY_PACK))?;
             }
             std::fs::File::open(&staged)?.sync_all()?;
             rename_exclusive(&staged, &destination)?;
             std::fs::File::open(parent)?.sync_all()?;
             std::fs::File::open(&repository)?.sync_all()?;
         }
+        for (repository, record) in restored {
+            link_key(&repository, &record)?;
+        }
         Ok(())
+    }
+
+    /// Move each worktree whose Git record is gone out of `.lucidos/worktrees`,
+    /// with its saved record. The engine deletes such a worktree there.
+    fn set_worktrees_aside(&mut self, root: &Path) -> Result<(), BoxError> {
+        let target = self.recovery_folder().to_owned();
+        let source = self.recovery_source();
+        let mut saved = Vec::new();
+        for (index, stored) in self.source_repositories.iter().enumerate() {
+            if exists(&target.join(stored))? {
+                continue;
+            }
+            let records = source.join(stored).join("worktrees");
+            for record in saved_records(&root.join("git-worktrees").join(index.to_string()))? {
+                let name = record.file_name().ok_or("invalid worktree record name")?;
+                let worktree =
+                    saved_worktree(&record, &records.join(name), [&source, &self.original_dir])?;
+                saved.push((worktree, record));
+            }
+        }
+        let worktrees = Path::new(WORKTREES);
+        let mut missing = Vec::new();
+        if crate::workspace_storage::physical_directory(&target.join(worktrees))?.is_some() {
+            for item in std::fs::read_dir(target.join(worktrees))? {
+                let item = item?;
+                if item.file_type()?.is_dir()
+                    && crate::workspace_git_links::missing_record(
+                        &self.original_dir,
+                        &source,
+                        &target,
+                        &item.path(),
+                    )?
+                    .is_some()
+                {
+                    missing.push(item.file_name());
+                }
+            }
+        }
+        if missing.is_empty() && saved.is_empty() {
+            return Ok(());
+        }
+        let recovered = target.join(RECOVERED_WORKTREES);
+        if crate::workspace_storage::physical_directory(&recovered)?.is_none() {
+            std::fs::create_dir_all(&recovered)?;
+        }
+        for name in missing {
+            let worktree = target.join(worktrees).join(&name);
+            let record = saved
+                .iter()
+                .position(|(path, _)| *path == worktrees.join(&name));
+            if let Some(record) = record {
+                place_record(&saved.swap_remove(record).1, &worktree)?;
+            }
+            let folder = free_folder(&recovered, &name)?;
+            self.note_recovered(root, &folder)?;
+            rename_exclusive(&worktree, &folder)?;
+            std::fs::File::open(target.join(worktrees))?.sync_all()?;
+        }
+        for (worktree, record) in saved {
+            if recovered_record(&recovered, &record)? {
+                continue;
+            }
+            let name = worktree.file_name().ok_or("invalid Git worktree link")?;
+            let folder = free_folder(&recovered, name)?;
+            let staging = tempfile::tempdir_in(&recovered)?;
+            let staged = staging.path().join("worktree");
+            std::fs::create_dir(&staged)?;
+            place_record(&record, &staged)?;
+            self.note_recovered(root, &folder)?;
+            rename_exclusive(&staged, &folder)?;
+        }
+        std::fs::File::open(&recovered)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Save the name first, so an interrupted restore can still report it.
+    fn note_recovered(&mut self, root: &Path, folder: &Path) -> Result<(), BoxError> {
+        let name = PathBuf::from(folder.file_name().ok_or("invalid recovery folder")?);
+        if self.recovered_worktrees.contains(&name) {
+            return Ok(());
+        }
+        self.recovered_worktrees.push(name);
+        self.save(root)
+    }
+
+    /// Where the saved Git paths say the workspace was.
+    fn recovery_source(&self) -> PathBuf {
+        self.recovery_destination().map_or_else(
+            || self.canonical_original(),
+            |recovery| recovery.source.clone(),
+        )
+    }
+
+    /// What the Trash row says about worktrees kept as plain files.
+    fn recovered_files_note(&self) -> Option<String> {
+        let list = |paths: Vec<PathBuf>| {
+            let paths: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+            paths.join(", ")
+        };
+        if self.phase == Phase::Restored {
+            let folder = self.recovery_folder().join(RECOVERED_WORKTREES);
+            let folders: Vec<_> = self
+                .recovered_worktrees
+                .iter()
+                .map(|name| folder.join(name))
+                .collect();
+            return (!folders.is_empty()).then(|| {
+                format!(
+                    "The Git repository of some worktrees was missing. Their files are in: {}.",
+                    list(folders)
+                )
+            });
+        }
+        let missing: Vec<_> = self
+            .missing_repositories
+            .iter()
+            .map(|path| match path.parent() {
+                Some(checkout) if path.ends_with(".git") => checkout.to_owned(),
+                _ => path.clone(),
+            })
+            .collect();
+        (!missing.is_empty()).then(|| {
+            format!(
+                "Missing Git repository: {}. Its worktrees are kept as files. Restore puts them in {RECOVERED_WORKTREES}.",
+                list(missing)
+            )
+        })
     }
 
     pub fn prune_worktrees(&self, root: &Path) -> Result<(), BoxError> {
@@ -988,47 +1285,84 @@ impl Entry {
         {
             return Err("worktree recovery copy is incomplete".into());
         }
-        for repository in &self.source_repositories {
-            let repository = if repository.is_absolute() {
-                repository.clone()
-            } else {
-                root.join("workspace").join(repository)
-            };
-            let output = cleanup_git_command()?
-                .arg("--git-dir")
-                .arg(&repository)
-                .args(["worktree", "prune", "--expire", "now"])
-                .cleanup_output()?;
-            if !output.status.success() {
-                return Err(format!(
-                    "worktree prune failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                )
-                .into());
+        self.check_live_records(root)?;
+        let entry = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid Trash identity")?;
+        self.each_saved_record(root, |repository, saved| repository.remove(saved, entry))
+    }
+
+    fn check_live_records(&self, root: &Path) -> Result<(), BoxError> {
+        self.each_saved_record(root, |repository, saved| match repository.live(saved)? {
+            Some(live) => repository.check(&live, Some(saved)),
+            None => Ok(()),
+        })
+    }
+
+    fn each_saved_record(
+        &self,
+        root: &Path,
+        act: impl Fn(&Repository<'_>, &Path) -> Result<(), BoxError>,
+    ) -> Result<(), BoxError> {
+        let original = self.canonical_original();
+        let staged = root.join("workspace");
+        let current = if exists(&staged)? { &staged } else { &original };
+        for (index, stored) in self.source_repositories.iter().enumerate() {
+            let repository = Repository::new(stored, &original, current);
+            for saved in saved_records(&root.join("git-worktrees").join(index.to_string()))? {
+                act(&repository, &saved)?;
             }
         }
         Ok(())
     }
+
+    /// Git records canonical paths. The folder itself may already be in Trash.
+    fn canonical_original(&self) -> PathBuf {
+        let parent = self.original_dir.parent().map(Path::canonicalize);
+        match (parent, self.original_dir.file_name()) {
+            (Some(Ok(parent)), Some(name)) => parent.join(name),
+            _ => self.original_dir.clone(),
+        }
+    }
 }
 
-fn rebase_saved_gitdir(
-    staged: &Path,
-    original: &Path,
-    recovery: &RecoveryDestination,
-) -> Result<(), BoxError> {
-    use std::os::unix::ffi::OsStrExt;
-    let file = staged.join("gitdir");
-    let raw = std::fs::read(&file)?;
-    let gitdir = Path::new(std::ffi::OsStr::from_bytes(
-        raw.strip_suffix(b"\n").unwrap_or(&raw),
-    ));
-    let suffix = gitdir
-        .strip_prefix(&recovery.source)
-        .or_else(|_| gitdir.strip_prefix(original))?;
-    let path = recovery.target.join(suffix);
-    std::fs::write(&file, [path.as_os_str().as_bytes(), b"\n"].concat())?;
-    std::fs::File::open(file)?.sync_all()?;
+fn is_file(path: &Path) -> Result<bool, BoxError> {
+    Ok(exists(path)? && std::fs::symlink_metadata(path)?.is_file())
+}
+
+fn require_dump(root: &Path) -> Result<(), BoxError> {
+    let dump = root.join("database.dump");
+    if !is_file(&dump)? || std::fs::symlink_metadata(&dump)?.len() == 0 {
+        return Err("its database recovery copy is unavailable".into());
+    }
     Ok(())
+}
+
+const WORKTREES: &str = ".lucidos/worktrees";
+const RECOVERED_WORKTREES: &str = ".lucidos/recovered-worktrees";
+
+/// The first unused folder for `name`, so no earlier recovery is replaced.
+fn free_folder(recovered: &Path, name: &std::ffi::OsStr) -> Result<PathBuf, BoxError> {
+    let mut folder = recovered.join(name);
+    let mut next = 2;
+    while exists(&folder)? {
+        let mut numbered = name.to_owned();
+        numbered.push(format!("-{next}"));
+        folder = recovered.join(numbered);
+        next += 1;
+    }
+    Ok(folder)
+}
+
+fn recovered_record(recovered: &Path, saved: &Path) -> Result<bool, BoxError> {
+    for item in std::fs::read_dir(recovered)? {
+        let item = item?;
+        if item.file_type()?.is_dir() && holds_record(&item.path(), saved)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn backup_index_objects(record: &Path, destination: &Path) -> Result<(), BoxError> {
@@ -1045,7 +1379,7 @@ fn backup_index_objects(record: &Path, destination: &Path) -> Result<(), BoxErro
     let mut saved_head = std::fs::File::options()
         .write(true)
         .create_new(true)
-        .open(destination.join("lucidos-recovery-head"))?;
+        .open(destination.join(RECOVERY_HEAD))?;
     saved_head.write_all(&head.stdout)?;
     saved_head.sync_all()?;
     let mut objects = std::collections::BTreeSet::from([oid.to_vec()]);
@@ -1073,7 +1407,7 @@ fn backup_index_objects(record: &Path, destination: &Path) -> Result<(), BoxErro
         }
         objects.insert(oid.to_vec());
     }
-    let pack = std::fs::File::create(destination.join("index-objects.pack"))?;
+    let pack = std::fs::File::create(destination.join(RECOVERY_PACK))?;
     let mut input = tempfile::tempfile()?;
     for oid in objects {
         input.write_all(&oid)?;
@@ -1084,7 +1418,13 @@ fn backup_index_objects(record: &Path, destination: &Path) -> Result<(), BoxErro
     let output = cleanup_git_command()?
         .arg("--git-dir")
         .arg(record)
-        .args(["pack-objects", "--stdout", "--revs"])
+        .args([
+            "pack-objects",
+            "--stdout",
+            "--revs",
+            // A partial clone keeps lacking what it never downloaded.
+            "--missing=allow-promisor",
+        ])
         .stdin(input)
         .cleanup_output_to(pack.try_clone()?)?;
     if !output.status.success() {
@@ -1095,68 +1435,30 @@ fn backup_index_objects(record: &Path, destination: &Path) -> Result<(), BoxErro
     Ok(())
 }
 
+fn unpack_saved_objects(
+    mut git: std::process::Command,
+    repository: &Path,
+    pack: &Path,
+) -> Result<(), BoxError> {
+    let output = git
+        .arg("--git-dir")
+        .arg(repository)
+        .arg("unpack-objects")
+        .stdin(std::fs::File::open(pack)?)
+        .cleanup_bulk_output()?;
+    if !output.status.success() {
+        return Err("could not recover staged Git objects".into());
+    }
+    Ok(())
+}
+
 fn valid_object_id(oid: &[u8]) -> bool {
     matches!(oid.len(), 40 | 64) && oid.iter().all(u8::is_ascii_hexdigit)
 }
 
-fn same_record(saved: &Path, destination: &Path) -> Result<bool, BoxError> {
-    fn files(root: &Path) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>, BoxError> {
-        fn walk(
-            root: &Path,
-            at: &Path,
-            out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
-        ) -> Result<(), BoxError> {
-            for item in std::fs::read_dir(at)? {
-                let item = item?;
-                if item.file_name() == "index-objects.pack" {
-                    continue;
-                }
-                let kind = item.file_type()?;
-                if kind.is_dir() {
-                    walk(root, &item.path(), out)?;
-                } else if kind.is_file() {
-                    out.insert(
-                        item.path().strip_prefix(root)?.to_owned(),
-                        std::fs::read(item.path())?,
-                    );
-                } else {
-                    return Err("unsafe Git recovery record".into());
-                }
-            }
-            Ok(())
-        }
-        folder_identity(root)?;
-        let mut out = std::collections::BTreeMap::new();
-        walk(root, root, &mut out)?;
-        Ok(out)
-    }
-    Ok(files(saved)? == files(destination)?)
-}
-
-fn copy_git_record(source: &Path, destination: &Path) -> Result<(), BoxError> {
-    std::fs::create_dir(destination)?;
-    for item in std::fs::read_dir(source)? {
-        let item = item?;
-        let target = destination.join(item.file_name());
-        let kind = item.file_type()?;
-        if kind.is_dir() {
-            copy_git_record(&item.path(), &target)?;
-        } else if kind.is_file() {
-            std::fs::copy(item.path(), &target)?;
-            std::fs::File::open(target)?.sync_all()?;
-        } else {
-            return Err(
-                "Git worktree recovery records must not contain symlinks or special files".into(),
-            );
-        }
-    }
-    std::fs::File::open(destination)?.sync_all()?;
-    Ok(())
-}
-
 fn cleanup_git_command() -> Result<std::process::Command, BoxError> {
     let path = resolve_cleanup_git(std::env::var_os("PATH").as_deref())?;
-    Ok(std::process::Command::new(path))
+    Ok(offline_git(path))
 }
 
 fn resolve_cleanup_git(path: Option<&std::ffi::OsStr>) -> Result<PathBuf, BoxError> {
@@ -1197,34 +1499,12 @@ fn resolve_cleanup_git_in(
 }
 
 pub fn retained_branches(workspace: &Path) -> Result<Vec<String>, BoxError> {
-    use std::os::unix::ffi::OsStringExt;
-    let repositories = source_repositories(workspace)?;
+    let repositories = source_repositories(workspace)?.present;
     let original = workspace.canonicalize()?;
     let mut branches = std::collections::BTreeSet::new();
-    for repository in repositories {
-        let repository = if repository.is_absolute() {
-            repository
-        } else {
-            original.join(repository)
-        };
-        let records = match std::fs::read_dir(repository.join("worktrees")) {
-            Ok(records) => records,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        for record in records {
-            let record = record?;
-            if !record.file_type()?.is_dir() {
-                return Err("invalid Git administrative record".into());
-            }
-            let gitdir = std::fs::read(record.path().join("gitdir"))?;
-            let gitdir = PathBuf::from(std::ffi::OsString::from_vec(
-                gitdir.strip_suffix(b"\n").unwrap_or(&gitdir).to_vec(),
-            ));
-            if !gitdir.starts_with(&original) {
-                continue;
-            }
-            let head = std::fs::read_to_string(record.path().join("HEAD"))?;
+    for stored in repositories {
+        for record in Repository::new(&stored, &original, &original).records()? {
+            let head = std::fs::read_to_string(record.join("HEAD"))?;
             if let Some(branch) = head.trim_end_matches('\n').strip_prefix("ref: refs/heads/") {
                 branches.insert(branch.to_owned());
             }
@@ -1233,16 +1513,35 @@ pub fn retained_branches(workspace: &Path) -> Result<Vec<String>, BoxError> {
     Ok(branches.into_iter().collect())
 }
 
-fn source_repositories(workspace: &Path) -> Result<Vec<PathBuf>, BoxError> {
+#[derive(Default)]
+struct Repositories {
+    /// Relative when the repository is inside the workspace.
+    present: Vec<PathBuf>,
+    missing: Vec<PathBuf>,
+}
+
+/// A broken `.git` in the workspace folder itself is never "missing".
+fn source_repositories(workspace: &Path) -> Result<Repositories, BoxError> {
     use std::os::unix::ffi::OsStringExt;
     let mut candidates = vec![workspace.to_owned()];
-    let worktrees = workspace.join(".lucidos/worktrees");
+    let mut missing = std::collections::BTreeSet::new();
+    let worktrees = workspace.join(WORKTREES);
     match std::fs::read_dir(&worktrees) {
         Ok(entries) => {
             for entry in entries {
                 let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    candidates.push(entry.path());
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let canonical = workspace.canonicalize()?;
+                let worktree = canonical.join(WORKTREES).join(entry.file_name());
+                match crate::workspace_git_links::missing_record(
+                    &canonical, &canonical, &canonical, &worktree,
+                )? {
+                    Some(record) => {
+                        missing.insert(repository_of(&record));
+                    }
+                    None => candidates.push(entry.path()),
                 }
             }
         }
@@ -1279,7 +1578,19 @@ fn source_repositories(workspace: &Path) -> Result<Vec<PathBuf>, BoxError> {
                 .unwrap_or(repository),
         );
     }
-    Ok(repositories.into_iter().collect())
+    Ok(Repositories {
+        present: repositories.into_iter().collect(),
+        missing: missing.into_iter().collect(),
+    })
+}
+
+fn repository_of(record: &Path) -> PathBuf {
+    match record.parent() {
+        Some(records) if records.ends_with("worktrees") => {
+            records.parent().unwrap_or(records).to_owned()
+        }
+        _ => record.to_owned(),
+    }
 }
 
 fn publish_prepared_entry(pending: tempfile::TempDir) -> Result<PathBuf, BoxError> {
@@ -1311,6 +1622,64 @@ pub fn legacy_folder(parent: &Path, name: &str) -> Result<bool, BoxError> {
         && !parent.join(name).join("entry.json").try_exists()?)
 }
 
+/// Renamed entries that Empty Trash is deleting. They may still hold a journal.
+pub const PURGING_PREFIX: &str = ".purging-";
+
+/// Whether Empty Trash started to delete this entry and stopped partway.
+/// Older versions deleted in place, so a saved batch is their only proof.
+pub fn interrupted_purge(parent: &Path, name: &str) -> Result<bool, BoxError> {
+    if name.starts_with(PURGING_PREFIX) {
+        return Ok(true);
+    }
+    if !name.starts_with("workspace-") && !name.starts_with("database-") {
+        return Ok(false);
+    }
+    match std::fs::symlink_metadata(parent.join(name).join("entry.json")) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(!legacy_folder(parent, name)?
+            && parent
+                .parent()
+                .is_some_and(|home| crate::trash_actions::named_by_a_batch(home, name))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn lacks_journal_by_design(parent: &Path, name: &str) -> Result<bool, BoxError> {
+    Ok(legacy_folder(parent, name)? || interrupted_purge(parent, name)?)
+}
+
+/// Refuses a tree that holds another mount, before anything deletes it.
+pub fn require_single_mount(root: &Path) -> Result<(), BoxError> {
+    require_single_mount_by(root, &cleanup_mount_identity)
+}
+
+fn require_single_mount_by(
+    root: &Path,
+    identity: &dyn Fn(&Path) -> Result<u64, BoxError>,
+) -> Result<(), BoxError> {
+    fn walk(
+        directory: &Path,
+        mount: u64,
+        identity: &dyn Fn(&Path) -> Result<u64, BoxError>,
+    ) -> Result<(), BoxError> {
+        if identity(directory)? != mount {
+            return Err(format!(
+                "{} is a separate mount; unmount it and retry",
+                directory.display()
+            )
+            .into());
+        }
+        for item in std::fs::read_dir(directory)? {
+            let item = item?;
+            if item.file_type()?.is_dir() {
+                walk(&item.path(), mount, identity)?;
+            }
+        }
+        Ok(())
+    }
+    walk(root, identity(root)?, identity)
+}
+
 #[derive(Default)]
 struct BlockedResources {
     workspaces: std::collections::HashSet<String>,
@@ -1335,10 +1704,15 @@ pub fn require_no_unfinished_workspace_restore(app_data: &Path) -> Result<(), Bo
         let Some(id) = name.to_str().filter(|name| name.starts_with("workspace-")) else {
             continue;
         };
-        if legacy_folder(&parent, id)? {
+        if lacks_journal_by_design(&parent, id)? {
             continue;
         }
-        let (entry, _) = Entry::load(&parent, id)?;
+        let (entry, _) = Entry::load(&parent, id).map_err(|e| {
+            format!(
+                "Trash entry {} cannot be read: {e}. Move that folder out of Trash, then run the uninstall again.",
+                parent.join(id).display()
+            )
+        })?;
         if entry.workspace.is_some() && entry.phase == Phase::Restoring {
             return Err("A workspace restore from Trash is unfinished. Recover it in the gateway before purging this install.".into());
         }
@@ -1385,7 +1759,7 @@ fn scan_blocked_resources(parent: &Path) -> Result<BlockedResources, BoxError> {
             if name.starts_with(".preparing-") {
                 continue;
             }
-            if legacy_folder(parent, name)? {
+            if lacks_journal_by_design(parent, name)? {
                 continue;
             }
             if name.starts_with("workspace-") && !item.path().join("entry.json").try_exists()? {
@@ -1417,7 +1791,7 @@ fn scan_blocked_resources(parent: &Path) -> Result<BlockedResources, BoxError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn descriptor_mount_identity_requires_one_kernel_value() {
         assert_eq!(
@@ -1428,6 +1802,20 @@ mod tests {
         for invalid in ["", "mnt_id: invalid", "mnt_id: 0", "mnt_id: 1\nmnt_id: 2"] {
             assert!(mount_identity_from_fdinfo(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn a_nested_mount_is_refused_by_name() {
+        let root = tempfile::tempdir().unwrap();
+        let mounted = root.path().join("data/drive");
+        std::fs::create_dir_all(&mounted).unwrap();
+        require_single_mount(root.path()).unwrap();
+        let error = require_single_mount_by(root.path(), &|path| {
+            Ok(if path.starts_with(&mounted) { 2 } else { 1 })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("data/drive"), "{error}");
     }
 
     #[test]
@@ -1877,6 +2265,108 @@ mod tests {
         assert!(root.join("workspace").is_dir());
     }
 
+    fn conflicting_audit(
+        home: &Path,
+        resource: &str,
+    ) -> lucidos_gateway_base::cleanup_audit::Audit {
+        let audit = lucidos_gateway_base::cleanup_audit::Audit::begin(
+            home,
+            resource,
+            lucidos_gateway_base::cleanup_audit::Actor::Device {
+                device_id: "test-device".into(),
+            },
+        )
+        .unwrap();
+        audit.completed(home).unwrap();
+        for event in std::fs::read_dir(home.join("cleanup-events")).unwrap() {
+            let path = event.unwrap().path();
+            if path.to_str().unwrap().ends_with("-WorkspaceDeleted.json") {
+                std::fs::write(path, b"{}").unwrap();
+            }
+        }
+        audit
+    }
+
+    fn completed_folder(home: &Path, name: &str) -> (Entry, PathBuf) {
+        let source = home.join(name);
+        std::fs::create_dir(&source).unwrap();
+        let (mut entry, root) = Entry::prepare_folder(&home.join("deleted"), source).unwrap();
+        entry.move_folder(&root).unwrap();
+        entry.phase = Phase::Completed;
+        entry.save(&root).unwrap();
+        (entry, root)
+    }
+
+    #[test]
+    fn a_conflicting_audit_record_never_hides_the_other_entries() {
+        for database in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path();
+            let healthy = completed_folder(home, "healthy").1;
+            let audit = conflicting_audit(home, "damaged");
+            let damaged = if database {
+                let (mut entry, root) =
+                    DatabaseEntry::prepare(&home.join("deleted"), "lucidos_damaged").unwrap();
+                std::fs::write(root.join("database.dump"), b"dump").unwrap();
+                entry.commit_dump(&root).unwrap();
+                entry.audit = Some(audit);
+                entry.phase = Phase::Completed;
+                assert!(entry.save(&root).is_err());
+                root
+            } else {
+                let (mut entry, root) = completed_folder(home, "damaged");
+                entry.audit = Some(audit);
+                assert!(entry.save(&root).is_err());
+                root
+            };
+            let rows = list(home).unwrap();
+            assert_eq!(rows.len(), 2);
+            let row = |root: &Path| {
+                let id = root.file_name().unwrap().to_str().unwrap();
+                rows.iter().find(|row| row.id == id).unwrap()
+            };
+            assert!(row(&healthy).restore_available);
+            let bad = row(&damaged);
+            assert_eq!(bad.status, "needs-attention");
+            assert!(!bad.restore_available && !bad.finish_available);
+            assert!(bad.name.ends_with("damaged") && bad.bytes.is_some());
+            let warning = bad.warning.as_deref().unwrap();
+            assert!(warning.contains("deletion record"), "{warning}");
+            assert!(warning.contains("identity mismatch"), "{warning}");
+            let batch = crate::trash_actions::freeze(home).unwrap();
+            assert_eq!(batch.members.len(), 1);
+            assert_eq!(batch.members[0].id, row(&healthy).id);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_never_hides_the_other_entries() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        completed_folder(home, "healthy");
+        let name = std::ffi::OsStr::from_bytes(b"old-\xff-folder");
+        std::fs::create_dir(home.join("deleted").join(name)).unwrap();
+        let rows = list(home).unwrap();
+        assert_eq!(rows.len(), 2);
+        let bad = rows
+            .iter()
+            .find(|row| row.name.starts_with("old-"))
+            .unwrap();
+        assert_eq!(bad.status, "needs-attention");
+        assert!(!bad.restore_available && !bad.finish_available);
+        assert!(bad.warning.as_deref().unwrap().contains("UTF-8"));
+        assert_eq!(rows.iter().filter(|row| row.restore_available).count(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_trash_folder_still_fails_the_list() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("deleted"), b"not a folder").unwrap();
+        assert!(list(temp.path()).is_err());
+    }
+
     #[test]
     fn listing_keeps_legacy_and_corrupt_entries_visible_without_exposing_credentials() {
         let temp = tempfile::tempdir().unwrap();
@@ -1910,7 +2400,7 @@ mod tests {
         assert!(!json.contains("secret"));
         assert!(!json.contains("private"));
     }
-    fn git(dir: &Path, args: &[&str]) -> String {
+    pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .current_dir(dir)
             .args(args)
@@ -1926,6 +2416,54 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn a_worktree_backup_starts_no_program_and_keeps_a_partial_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (source, clone) = (temp.path().join("source"), temp.path().join("clone"));
+        std::fs::create_dir(&source).unwrap();
+        git(&source, &["init", "-q"]);
+        for text in ["one", "two"] {
+            std::fs::write(source.join("file.txt"), text).unwrap();
+            git(&source, &["add", "."]);
+            git(&source, &["commit", "-qm", text]);
+        }
+        git(&source, &["config", "uploadpack.allowFilter", "true"]);
+        let url = format!("file://{}", source.display());
+        let into = clone.to_str().unwrap();
+        git(&source, &["clone", "-q", "--filter=blob:none", &url, into]);
+        std::fs::write(clone.join("file.txt"), "staged").unwrap();
+        git(&clone, &["add", "."]);
+        let staged = git(&clone, &["rev-parse", ":file.txt"]);
+
+        let ran = temp.path().join("ran");
+        let planted = temp.path().join("planted.sh");
+        std::fs::write(&planted, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let planted = planted.to_str().unwrap();
+        git(&clone, &["config", "core.fsmonitor", planted]);
+        let remote = format!("ext::{planted}");
+        git(&clone, &["config", "remote.origin.url", &remote]);
+        git(&clone, &["config", "protocol.ext.allow", "always"]);
+
+        let saved = temp.path().join("saved");
+        std::fs::create_dir(&saved).unwrap();
+        let backup = backup_index_objects(&clone.join(".git"), &saved);
+        assert!(!ran.exists(), "git started a planted program");
+        backup.unwrap();
+
+        let restored = temp.path().join("restored");
+        std::fs::create_dir(&restored).unwrap();
+        git(&restored, &["init", "-q"]);
+        let unpacked = std::process::Command::new("git")
+            .current_dir(&restored)
+            .args(["unpack-objects", "-q"])
+            .stdin(std::fs::File::open(saved.join("index-objects.pack")).unwrap())
+            .status();
+        assert!(unpacked.unwrap().success());
+        assert_eq!(git(&restored, &["cat-file", "-p", staged.trim()]), "staged");
     }
 
     #[test]
@@ -2082,6 +2620,39 @@ mod tests {
     }
 
     #[test]
+    fn restore_preflight_needs_each_saved_record_of_a_missing_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("workspace");
+        let worktrees = source.join(".lucidos/worktrees");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        let repo = temp.path().join("external");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
+        let linked = worktrees.join("scratch");
+        git(&repo, &["worktree", "add", linked.to_str().unwrap()]);
+        let (mut entry, root) =
+            Entry::prepare(&temp.path().join("deleted"), &workspace(), source, |_| {
+                Ok(())
+            })
+            .unwrap();
+        std::fs::remove_dir_all(root.join("git-worktrees")).unwrap();
+        std::fs::create_dir_all(root.join("git-worktrees/0")).unwrap();
+        entry.complete_worktree_backup(&root).unwrap();
+        entry.move_folder(&root).unwrap();
+        entry.phase = Phase::DatabaseDropped;
+        entry.save(&root).unwrap();
+        entry.prune_worktrees(&root).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+        entry.workspace = None;
+        entry.require_recovery_copies(&root).unwrap();
+
+        std::fs::remove_file(root.join("git-worktrees/0/scratch/gitdir")).unwrap();
+        let error = entry.require_recovery_copies(&root).unwrap_err();
+        assert!(error.to_string().contains("scratch"), "{error}");
+    }
+
+    #[test]
     fn detached_recovery_preserves_conflict_stages() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
@@ -2144,6 +2715,24 @@ mod tests {
     }
 
     #[test]
+    fn unpacking_a_large_repository_may_outlast_the_short_limit() {
+        let slow_git = || {
+            let mut git = std::process::Command::new("sh");
+            git.args(["-c", "sleep 0.6; cat > /dev/null"]);
+            git
+        };
+        lucidos_gateway_base::cleanup_process::shorten_timeout_for_test(
+            std::time::Duration::from_millis(100),
+        );
+        let error = slow_git().cleanup_output().unwrap_err().to_string();
+        assert!(error.contains("deadline"), "{error}");
+        let temp = tempfile::tempdir().unwrap();
+        let pack = temp.path().join("pack");
+        std::fs::write(&pack, "objects").unwrap();
+        unpack_saved_objects(slow_git(), temp.path(), &pack).unwrap();
+    }
+
+    #[test]
     fn recovery_copy_refuses_symlinks_without_reading_their_targets() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("record");
@@ -2156,7 +2745,7 @@ mod tests {
         assert!(!backup.join("index").exists());
         assert_eq!(std::fs::read(&target).unwrap(), b"not a Git record");
     }
-    fn workspace() -> Workspace {
+    pub(crate) fn workspace() -> Workspace {
         serde_json::from_value(
             serde_json::json!({"id":"scratch","name":"Scratch","port":9200,"dir":"scratch"}),
         )
@@ -2265,7 +2854,7 @@ impl DatabaseEntry {
             let Some(name) = name.to_str().filter(|name| name.starts_with("database-")) else {
                 continue;
             };
-            if legacy_folder(parent, name)? {
+            if lacks_journal_by_design(parent, name)? {
                 continue;
             }
             let (entry, root) = Self::load(parent, name)?;
@@ -2356,12 +2945,8 @@ impl DatabaseEntry {
         repair_audit(root, &self.phase, self.audit.as_ref())
     }
     pub fn commit_dump(&mut self, root: &Path) -> Result<(), BoxError> {
-        let dump = root.join("database.dump");
-        let metadata = std::fs::symlink_metadata(&dump)?;
-        if !metadata.is_file() || metadata.len() == 0 {
-            return Err("database recovery copy is unavailable".into());
-        }
-        std::fs::File::open(dump)?.sync_all()?;
+        require_dump(root)?;
+        std::fs::File::open(root.join("database.dump"))?.sync_all()?;
         self.dump_ready = true;
         self.save(root)
     }
@@ -2370,10 +2955,7 @@ impl DatabaseEntry {
         if !self.dump_ready || self.phase == Phase::Restored {
             return Err("database recovery copy is not committed or already restored".into());
         }
-        let metadata = std::fs::symlink_metadata(root.join("database.dump"))?;
-        if !metadata.is_file() || metadata.len() == 0 {
-            return Err("database recovery copy is unavailable".into());
-        }
+        require_dump(root)?;
         if self.restore_operation.is_none() {
             self.restore_operation = Some(database_operation()?);
         }
@@ -2461,7 +3043,7 @@ mod database_journal_tests {
             recovery.folder.0 = recovery.folder.0.wrapping_add(7);
         }
         loaded.save(&root).unwrap();
-        let (reloaded, _) =
+        let (mut reloaded, _) =
             Entry::load(&parent, root.file_name().unwrap().to_str().unwrap()).unwrap();
         reloaded.recover_folder(&root).unwrap();
         assert!(original.is_dir());

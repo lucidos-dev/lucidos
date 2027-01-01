@@ -1,5 +1,7 @@
 //! INVARIANT: Bounded private evidence for the gateway bundle builder. Never a send path.
 use super::{ApiError, AppState};
+use crate::core::{credentials::stored_oauth_values, oauth_event_content};
+use crate::engine::thread_events::ThreadEvent;
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
@@ -19,6 +21,7 @@ mod thread_timeline;
 
 const FAILURE_TYPES: &[&str] = &[
     "ResponseFailed",
+    "SupersededRunFailed",
     "EngineSupervisorRespawned",
     "InternalFaultRecorded",
 ];
@@ -26,32 +29,59 @@ use lucidos_diagnostic_log::snapshot::{
     FAILURE_WINDOW_DAYS, MAX_CURRENT_FAULTS, MAX_EVENT_PAYLOAD_BYTES, MAX_FAILURE_EVENTS,
 };
 
-fn event_record(id: uuid::Uuid, ts: DateTime<Utc>, kind: &str, payload: String) -> Record {
+fn event_record(
+    id: uuid::Uuid,
+    ts: DateTime<Utc>,
+    kind: &str,
+    payload: &str,
+    secrets: &[String],
+) -> Result<Record, sqlx::Error> {
     let kind = FAILURE_TYPES
         .iter()
         .copied()
         .find(|known| *known == kind)
         .unwrap_or("unknown");
-    let payload = match serde_json::from_str(&payload) {
-        Ok(value) => thread_timeline::mask_payload_secrets(value).to_string(),
-        Err(_) => payload,
+    let (masked_payload, extra_parts) = match serde_json::from_str::<serde_json::Value>(payload) {
+        Ok(mut value) => {
+            let extra = if ThreadEvent::RUN_FAILURE_EVENT_TYPES.contains(&kind) {
+                value
+                    .as_object()
+                    .map(thread_timeline::response_failed_fragments)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            oauth_event_content::mask_json(&mut value, secrets)?;
+            (
+                thread_timeline::mask_payload_secrets(value).to_string(),
+                extra,
+            )
+        }
+        Err(_) => (
+            oauth_event_content::mask_text(payload, secrets)?
+                .unwrap_or_else(|| payload.to_string()),
+            Vec::new(),
+        ),
     };
-    let line = lucidos_diagnostic_log::Line::typed(
-        "event",
-        vec![
-            lucidos_diagnostic_log::Fragment::literal("event "),
-            lucidos_diagnostic_log::Fragment::literal(kind),
-            lucidos_diagnostic_log::Fragment::value(&id, format!(" {id} ")),
-            lucidos_diagnostic_log::Fragment::value(&private(()), payload),
-        ],
-    );
-    Record {
+    let mut parts = vec![
+        lucidos_diagnostic_log::Fragment::literal("event "),
+        lucidos_diagnostic_log::Fragment::literal(kind),
+        lucidos_diagnostic_log::Fragment::value(&id, format!(" {id}")),
+    ];
+    parts.extend(extra_parts);
+    parts.push(lucidos_diagnostic_log::Fragment::literal(" "));
+    parts.push(lucidos_diagnostic_log::Fragment::value(
+        &private(()),
+        masked_payload,
+    ));
+    let line = lucidos_diagnostic_log::Line::typed("event", parts);
+    Ok(Record {
         ts: ts.to_rfc3339(),
         pid: 0,
         label: "Event".into(),
         msg: String::new(),
         line: Some(line),
-    }
+    })
 }
 
 pub(super) async fn snapshot(
@@ -121,20 +151,26 @@ async fn collect(state: &AppState) -> Result<Snapshot, Box<dyn std::error::Error
     // INVARIANT: Bound each payload in SQL before materializing it; even the owner's copy
     // must not read an unbounded conversation/tool payload into this response.
     let rows = evidence_rows(&state.pool).await?;
+    let secrets = if rows.is_empty() {
+        Vec::new()
+    } else {
+        stored_oauth_values(&state.pool).await?
+    };
     let mut snapshot = Snapshot {
         healthy: state.engine.database_health().is_reachable() && !state.engine.is_shutting_down(),
         ..Default::default()
     };
     for row in rows {
         let kind: String = row.try_get("event_type")?;
+        let payload: String = row.try_get("payload")?;
         let record = event_record(
             row.try_get("id")?,
             row.try_get("created")?,
             &kind,
-            row.try_get("payload")?,
-        );
+            &payload,
+            &secrets,
+        )?;
         if kind == "InternalFaultRecorded" {
-            let payload: String = row.try_get("payload")?;
             if let Ok(crate::engine::event_bus::SystemEvent::InternalFaultRecorded { kind }) =
                 serde_json::from_str::<crate::engine::event_bus::SystemEvent>(&payload)
             {
@@ -205,8 +241,10 @@ mod tests {
             uuid::Uuid::nil(),
             Utc::now(),
             "PRIVATE_KIND_MARKER",
-            "PRIVATE_PAYLOAD_MARKER token=opaque-value".into(),
-        );
+            "PRIVATE_PAYLOAD_MARKER token=opaque-value",
+            &[],
+        )
+        .unwrap();
         let maintainer = r.render(Destination::Maintainer);
         assert!(maintainer.contains("unknown"));
         assert!(!maintainer.contains("PRIVATE_"));
@@ -215,6 +253,77 @@ mod tests {
             .contains("PRIVATE_PAYLOAD_MARKER"));
         assert!(!serde_json::to_string(&r).unwrap().contains("opaque-value"));
     }
+
+    #[test]
+    fn response_failed_event_record_surfaces_closed_vocabulary_metadata_without_leaks() {
+        let payload = serde_json::json!({
+            "error": "Failed to create sparse-checkout app worktree: git checkout PRIVATE_BRANCH_MARKER timed out after 30s",
+            "agent_exit": {"stage": "startup", "code": 1},
+        })
+        .to_string();
+        let r = event_record(
+            uuid::Uuid::nil(),
+            Utc::now(),
+            "ResponseFailed",
+            &payload,
+            &[],
+        )
+        .unwrap();
+        let maintainer = r.render(Destination::Maintainer);
+        assert!(maintainer.contains("code=worktree_timeout"), "{maintainer}");
+        assert!(maintainer.contains("exit_stage=startup"), "{maintainer}");
+        assert!(maintainer.contains("exit_code=1"), "{maintainer}");
+        assert!(!maintainer.contains("PRIVATE_"), "{maintainer}");
+        assert!(r
+            .render(Destination::Owner)
+            .contains("PRIVATE_BRANCH_MARKER"));
+    }
+    #[tokio::test]
+    async fn oauth_diagnostic_evidence_masks_legacy_event_content() {
+        use crate::core::secret_store::{OAuthAccessToken, OAuthRefreshToken, Secret};
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let thread = uuid::Uuid::new_v4();
+        let refresh = "fixture-diagnostic-refresh-value";
+        sqlx::query("INSERT INTO oauth_accounts (provider, access_token, refresh_token, scopes) VALUES ('fixture', $1, $2, '')")
+            .bind(Secret::<OAuthAccessToken>::new("fixture-diagnostic-access-value"))
+            .bind(Secret::<OAuthRefreshToken>::new(refresh))
+            .execute(&pool).await.unwrap();
+        let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO events (id, event_type, payload, thread_id, aggregate, aggregate_id) VALUES (gen_random_uuid(), 'ResponseFailed', $1, $2, 'thread', $3) RETURNING id")
+            .bind(serde_json::json!({"error":format!("failed {refresh}")}))
+            .bind(thread).bind(thread.to_string()).fetch_one(&pool).await.unwrap();
+        let rows = evidence_rows(&pool).await.unwrap();
+        let evidence = event_record(
+            id,
+            Utc::now(),
+            "ResponseFailed",
+            rows[0].get::<&str, _>("payload"),
+            &stored_oauth_values(&pool).await.unwrap(),
+        )
+        .unwrap();
+        let context = lucidos_diagnostic_log::bundle::ReportContext {
+            thread_id: thread,
+            failed_event_id: Some(id),
+        };
+        let ThreadTimeline::Available(records) =
+            thread_timeline::collect(&pool, context).await.unwrap()
+        else {
+            panic!("the selected failure must have a timeline");
+        };
+        for record in [&evidence, &records[0]] {
+            assert!(record
+                .render(Destination::Owner)
+                .contains("failed [REDACTED]"));
+            assert!(!serde_json::to_string(record).unwrap().contains(refresh));
+        }
+        sqlx::query("ALTER TABLE oauth_accounts RENAME TO unavailable_oauth_accounts")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(thread_timeline::collect(&pool, context).await.is_err());
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
     #[tokio::test]
     async fn diagnostic_snapshot_reads_only_failures_and_current_faults() {
         use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};

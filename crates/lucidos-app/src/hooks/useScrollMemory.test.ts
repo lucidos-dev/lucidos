@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { signal } from '@preact/signals';
 import {
   parseSavedScroll,
   isFullyRestorable,
@@ -2667,6 +2668,244 @@ describe('a return puts back the line the reader was on, not only its turn', () 
     onResize();
 
     expect(el.scrollTop).toBe(700);
+    detach();
+  });
+});
+
+describe('cold-start deep-link settled before useScrollMemory attaches', () => {
+  const IDS = ['t0', 't1', 't2', 't3', 't4', 't5'];
+  let origCSS: unknown;
+  let origQuerySelectorAll: unknown;
+  let origGetComputedStyle: typeof globalThis.getComputedStyle;
+
+  function setupInstantLanding(targetId: string, clientHeight = 400) {
+    const el = mockTranscript({ ids: IDS, turnHeight: 400, clientHeight, scrollTop: 0 });
+    const target = el.querySelector(`[data-event-id="${targetId}"]`) as HTMLElement;
+    Object.defineProperty(el, 'offsetParent', { value: {}, configurable: true });
+    Object.defineProperty(target, 'offsetParent', { value: el, configurable: true });
+    (target as any).classList ??= { add() {}, remove() {}, contains: () => false };
+    const scrollendListeners = new Set<() => void>();
+    const origAdd = el.addEventListener.bind(el);
+    const origRemove = el.removeEventListener.bind(el);
+    el.addEventListener = ((type: string, fn: any, opts?: any) => {
+      if (type === 'scrollend') scrollendListeners.add(fn);
+      else origAdd(type, fn, opts);
+    }) as typeof el.addEventListener;
+    el.removeEventListener = ((type: string, fn: any, opts?: any) => {
+      if (type === 'scrollend') scrollendListeners.delete(fn);
+      else origRemove(type, fn, opts);
+    }) as typeof el.removeEventListener;
+    const fireScrollEnd = () => {
+      for (const fn of [...scrollendListeners]) {
+        scrollendListeners.delete(fn);
+        fn();
+      }
+    };
+    setActiveScrollElement(el);
+    (globalThis.document as any).querySelectorAll = (sel: string) =>
+      sel.includes(targetId) ? [target] : [];
+    osReducesMotion.value = true;
+    return { el, target, fireScrollEnd };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    origCSS = (globalThis as any).CSS;
+    (globalThis as any).CSS = { escape: (s: string) => s };
+    origQuerySelectorAll = (globalThis.document as any).querySelectorAll;
+    origGetComputedStyle = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = (() => ({
+      display: 'block',
+      visibility: 'visible',
+      scrollMarginTop: '8px',
+    })) as unknown as typeof globalThis.getComputedStyle;
+  });
+
+  afterEach(() => {
+    clearPendingEventScroll();
+    setActiveScrollElement(null);
+    osReducesMotion.value = false;
+    (globalThis as any).CSS = origCSS;
+    (globalThis.document as any).querySelectorAll = origQuerySelectorAll;
+    globalThis.getComputedStyle = origGetComputedStyle;
+  });
+
+  it('keeps the deep-link landing instead of restoring the saved anchor when scrollend releases the claim first', () => {
+    localStorage.setItem('k', 'anchor:0:t4');
+    const { el, fireScrollEnd } = setupInstantLanding('t1');
+
+    scrollToEventAndPulse('t1');
+    const landedTop = el.scrollTop;
+    expect(landedTop).toBe(392);
+    expect(hasPendingEventScroll()).toBe(true);
+
+    fireScrollEnd();
+    expect(hasPendingEventScroll()).toBe(false);
+
+    let settled = 0;
+    const detach = attachScrollMemory(el, 'k', {
+      live: () => ({
+        shouldRestore: () => !hasPendingEventScroll(),
+        onRestoreSettled: () => { settled++; },
+      }),
+      resetOnEmpty: true,
+      followsLiveEdge: true,
+      anchorsToContent: true,
+    });
+
+    expect(el.scrollTop).toBe(landedTop);
+    expect(settled).toBe(1);
+    detach();
+    expect(localStorage.getItem('k')).not.toBe('anchor:0:t4');
+  });
+
+  it('does not overwrite the settled deep-link landing when placementHeld later releases', () => {
+    localStorage.setItem('k', 'anchor:0:t4');
+    const { el, fireScrollEnd } = setupInstantLanding('t1');
+    const held = signal(true);
+
+    scrollToEventAndPulse('t1');
+    const landedTop = el.scrollTop;
+    fireScrollEnd();
+    expect(hasPendingEventScroll()).toBe(false);
+
+    const detach = attachScrollMemory(el, 'k', {
+      live: () => ({ shouldRestore: () => !hasPendingEventScroll() }),
+      resetOnEmpty: true,
+      followsLiveEdge: true,
+      anchorsToContent: true,
+      placementHeld: held,
+    });
+
+    held.value = false;
+    expect(el.scrollTop).toBe(landedTop);
+    detach();
+  });
+
+  it('does not re-arm live-edge follow when an off-edge deep-link settled before mount', () => {
+    localStorage.setItem('k', LIVE_EDGE_VALUE);
+    const { el, fireScrollEnd } = setupInstantLanding('t1');
+
+    scrollToEventAndPulse('t1');
+    const landedTop = el.scrollTop;
+    fireScrollEnd();
+    expect(hasPendingEventScroll()).toBe(false);
+
+    const detach = attachScrollMemory(el, 'k', {
+      live: () => ({ shouldRestore: () => !hasPendingEventScroll() }),
+      resetOnEmpty: true,
+      followsLiveEdge: true,
+      anchorsToContent: true,
+    });
+
+    expect(el.scrollTop).toBe(landedTop);
+    expect(followingLiveEdge.value).toBe(false);
+    detach();
+  });
+
+  it('keeps live-edge follow armed when an at-edge deep-link settled before mount', () => {
+    localStorage.setItem('k', LIVE_EDGE_VALUE);
+    stopFollowingBottom();
+    const { el, fireScrollEnd } = setupInstantLanding('t5', 800);
+
+    scrollToEventAndPulse('t5');
+    const landedTop = el.scrollTop;
+    expect(landedTop).toBe(1600);
+    fireScrollEnd();
+    expect(hasPendingEventScroll()).toBe(false);
+
+    const detach = attachScrollMemory(el, 'k', {
+      live: () => ({ shouldRestore: () => !hasPendingEventScroll() }),
+      resetOnEmpty: true,
+      followsLiveEdge: true,
+      anchorsToContent: true,
+    });
+
+    expect(el.scrollTop).toBe(landedTop);
+    expect(followingLiveEdge.value).toBe(true);
+    detach();
+    stopFollowingBottom();
+    expect(localStorage.getItem('k')).toBe(LIVE_EDGE_VALUE);
+  });
+
+  it('catches up to content growth between scrollend and attach when an at-edge deep-link settled before mount', () => {
+    localStorage.setItem('k', LIVE_EDGE_VALUE);
+    stopFollowingBottom();
+    const { el, fireScrollEnd } = setupInstantLanding('t5', 800);
+
+    scrollToEventAndPulse('t5');
+    expect(el.scrollTop).toBe(1600);
+    fireScrollEnd();
+    expect(hasPendingEventScroll()).toBe(false);
+
+    el.setTurnHeightOf('t5', 900);
+
+    const detach = attachScrollMemory(el, 'k', {
+      live: () => ({ shouldRestore: () => !hasPendingEventScroll() }),
+      resetOnEmpty: true,
+      followsLiveEdge: true,
+      anchorsToContent: true,
+    });
+
+    expect(el.scrollTop).toBe(2100);
+    expect(followingLiveEdge.value).toBe(true);
+    detach();
+    stopFollowingBottom();
+    expect(localStorage.getItem('k')).toBe(LIVE_EDGE_VALUE);
+  });
+
+  it('does not let an outgoing thread consume the incoming thread settled deep-link on a shared container', () => {
+    localStorage.setItem('incoming', 'anchor:0:t4');
+    const { el, fireScrollEnd } = setupInstantLanding('t1');
+
+    let outgoingCurrent = true;
+    const detachOutgoing = attachScrollMemory(el, 'outgoing', {
+      live: () => ({ shouldRestore: () => !hasPendingEventScroll() }),
+      resetOnEmpty: true,
+      followsLiveEdge: true,
+      anchorsToContent: true,
+      isCurrent: () => outgoingCurrent,
+    });
+
+    outgoingCurrent = false;
+    scrollToEventAndPulse('t1');
+    const landedTop = el.scrollTop;
+    expect(landedTop).toBe(392);
+    fireScrollEnd();
+    expect(hasPendingEventScroll()).toBe(false);
+
+    detachOutgoing();
+
+    const detachIncoming = attachScrollMemory(el, 'incoming', {
+      live: () => ({ shouldRestore: () => !hasPendingEventScroll() }),
+      resetOnEmpty: true,
+      followsLiveEdge: true,
+      anchorsToContent: true,
+      isCurrent: () => true,
+    });
+
+    expect(el.scrollTop).toBe(landedTop);
+    detachIncoming();
+    expect(localStorage.getItem('incoming')).not.toBe('anchor:0:t4');
+  });
+
+  it('restores normally on a subsequent plain open after clearPendingEventScroll()', () => {
+    localStorage.setItem('k', 'anchor:0:t4');
+    const { el, fireScrollEnd } = setupInstantLanding('t1');
+
+    scrollToEventAndPulse('t1');
+    fireScrollEnd();
+
+    clearPendingEventScroll();
+
+    const detach = attachScrollMemory(el, 'k', {
+      live: () => ({ shouldRestore: () => !hasPendingEventScroll() }),
+      resetOnEmpty: true,
+      followsLiveEdge: true,
+      anchorsToContent: true,
+    });
+
+    expect(el.scrollTop).toBe(1600);
     detach();
   });
 });

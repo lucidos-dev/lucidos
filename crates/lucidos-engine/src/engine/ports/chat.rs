@@ -418,30 +418,66 @@ impl QuestionCardRefusal {
     }
 }
 
-pub const PARENT_ACTS_READ_RULE: &str = "SUB-THREAD READ DECISION: \
-    Your report goes to your parent agent, which acts on it, and the user reads your \
-    parent. A routine result (a pass, nothing found, already fixed, a ready change, a status, \
-    a review verdict) is a no, because your parent carries the read. That replaces the yes \
-    for an answer and no change. Your parent asks the user for any approval. Say yes only for \
-    a failure, a gap the user must know about, or something only the user can do or \
-    decide, such as a payment, a sign-in or an approval. \
-    On its own, a decision that an open card in this workspace already asks is a no. Blocked \
-    lists the thread that holds that question or permission card. \
-    A turn the user opens in this thread is answered as usual. \
-    Your no also clears an earlier yes the user has not read yet, so say yes again while \
-    that earlier item still needs the user.";
+macro_rules! must_see {
+    () => {
+        "a failure, a gap the user must know about, or something only the user can do or \
+         decide, such as a payment, a sign-in or an approval. "
+    };
+}
 
-pub const PARENT_MAY_ACT_READ_RULE: &str =
-    "SUB-THREAD READ DECISION, only when you wake your parent: \
-    Your report goes to your parent agent, which acts on it, and the user reads your \
-    parent. A routine result (a pass, nothing found, already fixed, a ready change, a status, \
-    a review verdict) is a no, because your parent carries the read. That replaces the yes \
-    for an answer and no change. Your parent asks the user for any approval. Say yes only for \
-    a failure, a gap the user must know about, or something only the user can do or \
-    decide, such as a payment, a sign-in or an approval. \
-    On its own, a decision that an open card in this workspace already asks is a no. Blocked \
-    lists the thread that holds that question or permission card. \
-    A turn the user opens in this thread is answered as usual.";
+macro_rules! open_card_is_no_read {
+    () => {
+        "On its own, a decision that an open card in this workspace already asks is a no. Blocked \
+         lists the thread that holds that question or permission card. "
+    };
+}
+
+macro_rules! users_turn_is_answered {
+    () => {
+        "A turn the user opens in this thread is answered as usual."
+    };
+}
+
+macro_rules! parent_carries_the_read {
+    () => {
+        concat!(
+            "Your report goes to your parent agent, which acts on it, and the user reads your \
+             parent. A routine result (a pass, nothing found, already fixed, a ready change, a \
+             status, a review verdict) is a no, because your parent carries the read. That \
+             replaces the yes for an answer and no change. Your parent asks the user for any \
+             approval. Say yes only for ",
+            must_see!(),
+            open_card_is_no_read!(),
+            users_turn_is_answered!(),
+        )
+    };
+}
+
+pub const PARENT_ACTS_READ_RULE: &str = concat!(
+    "SUB-THREAD READ DECISION: ",
+    parent_carries_the_read!(),
+    " Your no also clears an earlier yes the user has not read yet, so say yes again while \
+     that earlier item still needs the user."
+);
+
+pub const PARENT_MAY_ACT_READ_RULE: &str = concat!(
+    "SUB-THREAD READ DECISION, only when you wake your parent: ",
+    parent_carries_the_read!(),
+);
+
+pub const BRIEF_NAMES_READER_READ_RULE: &str = concat!(
+    "SUB-THREAD READ DECISION: Your report is filed for your parent agent, which reads it on its \
+     next turn. It wakes nobody. Your brief says who reads the result, and your parent's latest \
+     message on that wins. When the result is for your parent, or for a batch your parent \
+     reports on, a routine result (a pass, nothing found, nothing useful, already fixed, a \
+     ready change, a status, a review verdict) is a no. That replaces the yes for an answer and no change. When \
+     the user waits for this answer or reads this thread, or no reader is named, decide as \
+     usual. Whoever reads it, say yes for ",
+    must_see!(),
+    "A check that could not run is a failure. ",
+    open_card_is_no_read!(),
+    users_turn_is_answered!(),
+);
 
 pub const WAKE_THRESHOLD: f64 = 0.3;
 
@@ -575,9 +611,10 @@ impl WakeDuty {
 
     pub fn read_rule(self) -> &'static str {
         match self {
+            Self::NoParent => "",
             Self::Decide => PARENT_MAY_ACT_READ_RULE,
-            duty if duty.parent_acts() => PARENT_ACTS_READ_RULE,
-            _ => "",
+            Self::Declared(WakeMode::NoWake) => BRIEF_NAMES_READER_READ_RULE,
+            Self::Declared(WakeMode::Wake | WakeMode::WakeWhenAllDone) => PARENT_ACTS_READ_RULE,
         }
     }
 

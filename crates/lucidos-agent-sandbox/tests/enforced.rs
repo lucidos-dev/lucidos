@@ -175,6 +175,59 @@ fn everything_else_stays_open() {
 
 #[test]
 #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+fn each_start_protects_what_the_policy_names_at_that_moment() {
+    require_sandbox();
+    let t = Tree::new();
+    let late = t.top.join("open/late");
+    let mut policy = t.policy();
+    policy.hidden.push(late.clone());
+    std::fs::write(t.top.join("open/before"), "x").unwrap();
+    assert!(t.sandboxed_under(&policy, &format!("cat '{}'", t.at("open/before"))));
+
+    std::fs::create_dir(&late).unwrap();
+    std::fs::write(late.join("secret"), "s3cret").unwrap();
+    std::fs::write(t.top.join("open/after"), "x").unwrap();
+    assert!(!t.sandboxed_under(&policy, &format!("cat '{}'", t.at("open/late/secret"))));
+    assert!(t.sandboxed_under(&policy, &format!("cat '{}'", t.at("open/after"))));
+}
+
+/// `Ruleset::open` takes its path for a folder, as a stale listing would.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+fn a_wrong_kind_opens_the_entry_itself_and_nothing_else() {
+    use lucidos_agent_sandbox::landlock::Ruleset;
+
+    require_sandbox();
+    let t = Tree::new();
+    for name in ["file", "target", "beside"] {
+        std::fs::write(t.top.join("open").join(name), "keep").unwrap();
+    }
+    std::os::unix::fs::symlink(t.top.join("open/target"), t.top.join("open/link")).unwrap();
+    let policy = Policy {
+        write_scope: Some(Vec::new()),
+        ..t.policy()
+    };
+    let open = t.top.join("open");
+    // Landlock confines the calling thread alone.
+    let writable = std::thread::spawn(move || {
+        let ruleset = Ruleset::for_policy(&policy).unwrap();
+        for name in ["file", "link", "gone"] {
+            ruleset.open(&open.join(name)).unwrap();
+        }
+        ruleset.restrict_self().unwrap();
+        ["file", "link", "target", "beside"].map(|name| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(open.join(name))
+                .is_ok()
+        })
+    });
+    assert_eq!(writable.join().unwrap(), [true, false, false, false]);
+}
+
+#[test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
 fn a_missing_program_still_fails_as_a_spawn() {
     require_sandbox();
     let t = Tree::new();
@@ -462,4 +515,125 @@ fn set_xattr(path: &str) -> String {
             "command -v python3 >/dev/null || exit 0; python3 -c 'import os,sys; os.setxattr(sys.argv[1], \"user.lucidos\", b\"x\")' '{path}'"
         )
     }
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static FORKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn count_fork() {
+    FORKS.set(FORKS.get() + 1);
+}
+
+/// A `fork` copies the memory map, which takes 80 ms in an engine that holds 3 GB.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+fn a_confined_start_never_copies_the_process() {
+    require_sandbox();
+    // SAFETY: the handler only touches a thread-local counter.
+    assert_eq!(
+        unsafe { libc::pthread_atfork(Some(count_fork), None, None) },
+        0
+    );
+    let t = Tree::new();
+    let mut hooked = std::process::Command::new("true");
+    // SAFETY: the hook does nothing.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut hooked, || Ok(())) };
+    hooked.output().unwrap();
+    assert_eq!(FORKS.replace(0), 1, "the counter sees a fork");
+
+    let out = command("/bin/sh", &t.policy())
+        .unwrap()
+        .args(["-c", "cat private/secret; echo ran"])
+        .current_dir(&t.top)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n");
+    assert_eq!(FORKS.get(), 0);
+    assert_eq!(
+        std::fs::read_to_string(t.top.join("private/secret")).unwrap(),
+        "s3cret",
+        "the starting process stays free"
+    );
+}
+
+#[test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+fn two_hundred_workspaces_confine_inactive_and_compile_fast() {
+    require_sandbox();
+    let scratch = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(scratch.path()).unwrap();
+    let data = top.join("gateway");
+    std::fs::create_dir_all(&data).unwrap();
+
+    let active = top.join("workspaces/active");
+    std::fs::create_dir_all(active.join(".lucidos/worktrees")).unwrap();
+    std::fs::create_dir_all(active.join(".lucidos/tmp")).unwrap();
+    std::fs::write(active.join(".lucidos/grants"), "none").unwrap();
+
+    let inactive_sample = top.join("workspaces/ws-0");
+    std::fs::create_dir_all(inactive_sample.join(".lucidos/tmp")).unwrap();
+    std::fs::write(inactive_sample.join(".lucidos/grants"), "none").unwrap();
+
+    let mut workspaces = vec![active.clone()];
+    workspaces.extend((0..200).map(|i| top.join(format!("workspaces/ws-{i}"))));
+    let writable = [
+        ".lucidos/worktrees",
+        ".lucidos/pi-sessions",
+        ".lucidos/copilot-sessions",
+        ".lucidos/runtime",
+        ".lucidos/tmp",
+        ".lucidos/exhaust",
+        ".lucidos/staging",
+    ];
+    let policy = Policy::for_topology_with_active(&[data], &active, &workspaces, &writable);
+
+    let start = std::time::Instant::now();
+    let out = command("/usr/bin/true", &policy).unwrap().output().unwrap();
+    let elapsed = start.elapsed();
+    assert!(out.status.success(), "{out:?}");
+    if cfg!(target_os = "macos") {
+        // 2s accommodates nice +10 / parallel-test host jitter while staying far
+        // below the multi-second ungrouped-profile Seatbelt compile regression.
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "200-workspace Seatbelt compile + spawn took {elapsed:?} (expected < 2s)"
+        );
+    }
+
+    let run = |script: &str| {
+        command("/bin/sh", &policy)
+            .unwrap()
+            .args(["-c", script])
+            .current_dir(&top)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+
+    // Active writable subpath succeeds.
+    assert!(run(&format!(
+        "echo ok > '{}'",
+        active.join(".lucidos/tmp/ok").display()
+    )));
+    // Active protected .lucidos file fails.
+    assert!(!run(&format!(
+        "echo bad > '{}'",
+        active.join(".lucidos/grants").display()
+    )));
+    // Inactive .lucidos/tmp fails (no writable carve-out for inactive workspaces).
+    assert!(!run(&format!(
+        "echo bad > '{}'",
+        inactive_sample.join(".lucidos/tmp/bad").display()
+    )));
+    // Fenced ancestor cannot be moved.
+    assert!(!run(&format!(
+        "mv '{}' '{}'",
+        top.join("workspaces").display(),
+        top.join("workspaces-moved").display()
+    )));
 }

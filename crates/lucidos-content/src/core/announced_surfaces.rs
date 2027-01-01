@@ -274,8 +274,17 @@ pub const TABLES: &[TableRule] = &[
         },
     },
     TableRule {
+        table: "guided_origin_credentials",
+        owners: &["core/credentials/origin.rs"],
+        announcement: Announcement::Silent {
+            reason: "Which credentials row the access guide made, per origin \
+                     address. No list shows it, and the row itself announces \
+                     through CredentialCreated and CredentialUpdated.",
+        },
+    },
+    TableRule {
         table: "credentials",
-        owners: &["core/credentials.rs"],
+        owners: &["core/credentials.rs", "core/credentials/origin.rs"],
         announcement: Announcement::Announced {
             events: &[
                 "CredentialCreated",
@@ -376,6 +385,7 @@ pub const TABLES: &[TableRule] = &[
         owners: &[
             "api/threads/delete.rs",
             "core/image_migration.rs",
+            "core/store/oauth_history_repair.rs",
             "engine/event_bus/mod.rs",
         ],
         announcement: Announcement::Silent {
@@ -383,6 +393,7 @@ pub const TABLES: &[TableRule] = &[
                      and is private; announcing an append would be circular. \
                      image_migration rewrites historical payloads in place, \
                      which is a data migration rather than a state change. \
+                     ADR 0930 permits a bounded OAuth payload repair that invalidates cached history. \
                      api/threads/delete.rs is the one REMOVAL, and it is the \
                      exception ADR 0192 sanctions: the owner deleting their own \
                      thread. It announces ThreadsDeleted, which lands on the \
@@ -461,8 +472,8 @@ pub const TABLES: &[TableRule] = &[
         announcement: Announcement::Silent {
             reason: "The derived vector index. Entries are rebuilt from the \
                      events and artifacts that were themselves announced; \
-                     MemoryRebuildProgress covers the only user-visible \
-                     operation on it. A thread delete removes the rows sourced \
+                     MemoryRebuildProgress and MemoryRebuildEnded cover the \
+                     only user-visible operation on it. A thread delete removes the rows sourced \
                      to that thread's events, first and in the same \
                      transaction, because the events are the only way to find \
                      them; ThreadsDeleted carries the count.",
@@ -533,6 +544,10 @@ pub const TABLES: &[TableRule] = &[
                       Nothing user-visible changed, and announcing every \
                       refresh would put an events row on the timeline each time \
                       a token neared expiry.",
+            }, ExemptWriter {
+                function: "split_joined_github_scopes",
+                why: "A boot correction of how a past grant was spelled. The \
+                      access itself did not change, and nobody chose anything.",
             }],
         },
     },
@@ -821,6 +836,7 @@ pub const TABLES: &[TableRule] = &[
             "api/threads_compose.rs",
             "core/changes_projection.rs",
             "core/image_migration.rs",
+            "core/store/oauth_history_repair.rs",
             "core/store/threads/backfill.rs",
             "core/store/threads/compose.rs",
             "engine/agent_recovery/has_diff.rs",
@@ -841,7 +857,8 @@ pub const TABLES: &[TableRule] = &[
                  McpServerRemoved for enabled_mcp_servers. The compose columns \
                  are announced by the ThreadComposeChanged each writer emits. \
                  The reconcile and backfill writers repair drift in that \
-                 derivation rather than introducing new state. keep_alive_turn \
+                 derivation rather than introducing new state. OAuth history repair masks the stored first-message preview. \
+                 keep_alive_turn \
                  spans a cache keep-alive run, from after its PromptInjected \
                  anchor to its keep-alive CodingAgentIdled. \
                  cache_keep_alive_status projects CacheKeepAliveStatusChanged, \

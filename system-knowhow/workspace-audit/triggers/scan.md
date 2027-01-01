@@ -3,6 +3,8 @@ name: Workspace audit: triggers, Scan
 description: Part of Workspace audit: triggers. Its index lists the sections it covers.
 ---
 
+<!-- domain-event: LucidosReleaseCommitsReconciled: Release correction evidence, not a publication trigger. -->
+
 One part of the `system-knowhow/workspace-audit/triggers` audit section. Load every part of the section to run it; the section file lists them.
 
 ## Scan
@@ -24,6 +26,8 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
   Read each `CodingAgentToolCalled` trigger's condition on `name`. Flag one that names `Bash` as **stale** when the sessions it watches run Codex or Pi: it never fires for them.
   See `system-knowhow/coding-agent-events.md` § Backend selection.
 - **A handoff treated as landing.** `ChangeHandoffStarted` records the start of publication. Use `ChangeApplied` to react to a source change landing.
+- **A delete filter on a count that is no longer recorded.** Flag `ThreadsDeleted` filters on `worktrees_removed` or `widgets_removed` as **broken**: new records omit both.
+  See `system-knowhow/thread-events/thread-lifecycle.md`.
 - **Triggers watching `SubThreadCardOpened`.** Flag these as **broken**.
   The event addresses a thread's own wait. See the event wait section of
   `system-knowhow/thread-events.md`.
@@ -64,6 +68,10 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
   Check subscriptions against `system-knowhow/thread-events.md`, rather than deriving event names from `system-knowhow/js-sdk/lucidos-media.md` § `lucidos.media`.
   Flag a subscription on the bridge operation as **broken**.
 
+- **Late run failures missed by a failure trigger.** `ResponseFailed` does not fire when a newer run was asked for first.
+  Check failure recipes against `system-knowhow/thread-events/concrete-payload-shapes-selected.md` § `SupersededRunFailed`.
+  Flag a recipe that promises every failed run but subscribes only to `ResponseFailed` as **stale**.
+
 - **Timing updates counted as new waits.** Reconcile `EventWaitTimingUpdated` by wait ID.
   See `system-knowhow/thread-events.md` for the event lifecycle.
 
@@ -101,6 +109,7 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
 
 - **Memory failures counted per attempt.** `MemoryExtractionFailed` records one exhausted extraction operation, including a deadline expiry.
   An empty facts array is successful. Check filters against `system-knowhow/thread-events.md`.
+  `MemoryRebuildEnded` also reports failed runs: read `outcome` and both counts.
 
 - **Plan-only changes counted as code landings.** Filters on change events must inspect `content` when they distinguish planning from implementation.
   Use plan kind and approval scope for planning stages, as documented in `system-knowhow/thread-events.md`.
@@ -137,6 +146,8 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
 - **Child reports missed by wake-only subscriptions.** Check subscriptions that
   need every report for both `ChildThreadCompleted` and `ChildReportFiled`.
   See `system-knowhow/thread-events/concrete-payload-shapes-selected-3.md` § `ChildReportFiled`.
+  Flag automation that treats every coding-agent idle as a successful commit as **stale**.
+  Check its failure handling against the `CodingAgentAutoCommitFailed` row in [coding-agent thread events](../../thread-events/coding-agent-claude-code-codex.md).
 
 - **Hardening failures filtered out by wake mode.** An integrated hardening hold can
   send a waking failure even in `no-wake` mode. A held parent receives a filed report.
@@ -207,6 +218,11 @@ Per the engine prompt's taxonomy section and the worked example in `docs/taxonom
   The engine now refuses a new subscription on a dead name, so this check finds rows armed before that.
 
 - **A subscription on a history-only event.** `OwnerApprovalRequested` and `OwnerApprovalSpent` still read in the `engine` bucket, but nothing emits them since ADR 0688. A trigger on one silently stopped firing. Severity: **broken**. Re-point it to `PermissionRequestPrepared`, `PermissionGranted` or `PermissionSpent`, as their rows in `system-knowhow/thread-events.md` describe.
+
+- **Release corrections start a release publisher.** Flag release publishers
+  that subscribe to `LucidosReleaseCommitsReconciled` as **broken**. The event
+  supplies missing merge evidence; it does not announce a new release. See
+  [Plan and implementation stages](../../thread-events/concrete-payload-shapes-selected-3.md#plan-and-implementation-stages).
 
 - **A durable wait or trigger subscription on snapshot progress.**
   `SnapshotProgress` is transient activity, not a persisted completion event.

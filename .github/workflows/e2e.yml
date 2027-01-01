@@ -57,6 +57,7 @@ jobs:
       has_macos: ${{ steps.plan.outputs.has_macos }}
       suites: ${{ steps.plan.outputs.suites }}
       has_suites: ${{ steps.plan.outputs.has_suites }}
+      confinement: ${{ steps.plan.outputs.confinement }}
       has_confinement: ${{ steps.plan.outputs.has_confinement }}
       linux_engine_run: ${{ steps.find-linux.outputs.linux_engine_run }}
       linux_engine_artifact: ${{ steps.find-linux.outputs.linux_engine_artifact }}
@@ -429,8 +430,12 @@ jobs:
   confinement:
     needs: plan
     if: github.repository == 'lucidos-dev/lucidos' && needs.plan.outputs.has_confinement == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.confinement) }}
+    name: ${{ matrix.id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
@@ -439,7 +444,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           prefix-key: v0-rust-e2e
-          shared-key: linux
+          shared-key: ${{ runner.os == 'macOS' && 'macos' || 'linux' }}
           save-if: false
       - name: Block parcel.pyke.io (the ONNX Runtime mirror must be enough, ADR 0595)
         shell: bash
@@ -449,6 +454,9 @@ jobs:
         run: |
           git config --global user.name "Lucidos e2e"
           git config --global user.email "lucidos-e2e@users.noreply.github.com"
+      - name: Install ripgrep and a PostgreSQL client of the server's version (Linux)
+        if: runner.os == 'Linux'
+        run: |
           sudo apt-get update -qq >/dev/null
           sudo apt-get install -y -qq ripgrep >/dev/null
           # The runner's own pg_dump is older than the pg18 test server.
@@ -458,14 +466,38 @@ jobs:
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null
           sudo apt-get install -y -qq "postgresql-client-${PG_IMAGE##*pg}" >/dev/null
           echo "/usr/lib/postgresql/${PG_IMAGE##*pg}/bin" >> "$GITHUB_PATH"
-      - name: Run the confinement tests
-        run: ./scripts/e2e-github-shard.sh run confinement confinement
+      # The tests need a real one to prove an agent cannot reach it.
+      - name: Start a user service manager (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      - name: Install ripgrep and tmux (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          command -v rg >/dev/null || brew install ripgrep
+          command -v tmux >/dev/null || brew install tmux
+      # What seed-cache saved on main. A miss downloads and compiles as before.
+      - id: keys
+        if: runner.os == 'macOS'
+        run: ./scripts/e2e-github-shard.sh cache-keys
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: runner.os == 'macOS'
+        with:
+          path: ${{ runner.temp }}/pg/${{ steps.keys.outputs.postgres_dir }}
+          key: e2e-macos-15-${{ steps.keys.outputs.postgres }}
+      - name: Start Postgres with pgvector (macOS runners have no Docker)
+        if: runner.os == 'macOS'
+        run: ./scripts/e2e-github-shard.sh native-postgres "$RUNNER_TEMP/pg"
+      - name: Run ${{ matrix.id }}
+        run: ./scripts/e2e-github-shard.sh run "${{ matrix.id }}" confinement
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: always()
         with:
-          name: e2e-out-confinement
+          name: e2e-out-${{ matrix.id }}
           overwrite: true
-          path: e2e-out/confinement
+          path: e2e-out/${{ matrix.id }}
           retention-days: 1
 
   # The only jobs that save a cache. Mirror main moves at each release, and

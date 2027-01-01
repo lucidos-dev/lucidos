@@ -4,6 +4,9 @@
     --header-mark-tap: 2.1rem;
     --header-nav-gap: 0.35rem;
     --header-mark-group-gap-max: 1rem;
+    --header-mark-group-width: calc(
+        2 * var(--mobile-header-icon-box) + var(--header-mark-tap) + 2 * var(--header-mark-group-gap-max)
+    );
     --header-mark-art-scale: 0.74;
 
     --header-nav-edge-reserve: calc(2 * var(--mobile-header-icon-box) + 0.25rem);
@@ -61,9 +64,7 @@
     display: grid;
     grid-template-columns: 1fr auto 1fr;
     align-items: center;
-    flex: 0 1 calc(
-        2 * var(--mobile-header-icon-box) + var(--header-mark-tap) + 2 * var(--header-mark-group-gap-max)
-    );
+    flex: 0 1 var(--header-mark-group-width);
 }
 
 .header-mark-group > .home-thread-btn {
@@ -260,6 +261,35 @@
     overscroll-behavior: contain;
     z-index: calc(var(--z-toast) + 50);
     animation: modal-in var(--duration-fast) ease;
+}
+
+@media (--phone-layout) {
+    :root {
+        --brand-menu-row-min-height: var(--icon-tap-target);
+        --header-nav-hit-target: var(--icon-tap-target);
+    }
+
+    .brand-mark {
+        position: relative;
+    }
+
+    .brand-mark::before {
+        content: '';
+        position: absolute;
+        inset: min(0rem, calc((100% - var(--icon-tap-target)) / 2));
+    }
+
+    .header-mark-group > .brand-mark-slot {
+        z-index: 1;
+    }
+
+    :root:not([data-keyboard-active]):not([data-overlay-open]) .header-nav-cluster > .header-mark-group {
+        pointer-events: none;
+    }
+
+    :root:not([data-keyboard-active]):not([data-overlay-open]) .header-mark-group > * {
+        pointer-events: auto;
+    }
 }
 
 @media (--desktop-layout) {

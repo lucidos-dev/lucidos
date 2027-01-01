@@ -7,7 +7,10 @@ pub(crate) mod claude_gateway;
 mod claude_prefill;
 pub(crate) mod github_copilot;
 pub(crate) mod image;
+#[cfg(any(test, feature = "test-support"))]
+mod mock_hold;
 pub(crate) mod provider_build;
+pub(crate) mod renewal;
 mod web_search;
 
 #[cfg(test)]

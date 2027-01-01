@@ -32,6 +32,8 @@ For each finding, capture: **location**, **what's wrong**, **which reference own
 
   The fix differs only by caller: `lucidos.proxy(name).fetch(...)` in an app, `lucidos proxy <name>` in a script, `proxy_request` for the LLM. Severity: **drift**, since the call still works. Give a pasted literal token its own line in the report: the file is git-tracked, so the credential needs rotating, not just rerouting. Owns the rule: `system-knowhow/js-sdk/lucidos-media.md` § `lucidos.proxy` and `system-knowhow/lucidos-cli/subcommands-13.md` § `lucidos proxy`.
 
+- **Proxy paths encoded twice.** Look for `%252F`, `%253F` or a nested `encodeURIComponent` in a path passed to `lucidos.proxy`, `lucidos proxy` or `proxy_request`. The upstream gets the doubled form. Check the original value first: an id that itself holds `%2F` is correct as `%252F`. Otherwise flag it as **broken** and recommend encoding once. See `system-knowhow/js-sdk/lucidos-media.md` § `lucidos.proxy` and `system-knowhow/lucidos-cli/subcommands-13.md` § `lucidos proxy`.
+
 - **Results classified from output text.** Flag a recipe that treats text starting with `Error:` as proof a tool failed. Check its recorded `outcome` and `failure_kind`, or the legacy `success` bit. See `system-knowhow/thread-events/concrete-payload-shapes-selected-3.md` § `ToolResult`.
 
 - **Program or folder grant writes assumed to wake the thread.** These grant requests save quietly by default. Pass `wake_on_grant_answer: true` or `--wake-on-grant-answer true` only when the calling thread must follow up after an answer. Coding-agent start cards settle the pending start as part of answering. See `system-knowhow/triggers/grouping-triggers.md`.
@@ -119,3 +121,9 @@ For each finding, capture: **location**, **what's wrong**, **which reference own
   `system-knowhow/js-sdk/lucidos-threads-thread-management.md` § "lucidos.threads.users". A hit in the Factory
   app means the team copied it before the rename: copy its three files again
   (`system-knowhow/team-workspace.md` § 5).
+- **The retired `people` namespace.** The `retired-thread-people` scan finds
+  `lucidos.threads.people`. It is gone, with no alias (ADR 0655), so a call is
+  **broken**. The fix is two edits:
+  - Call `lucidos.threads.users` instead.
+  - Read `user` where the code reads `person` from the `list()` result. An
+    unchanged `person` is `undefined`, with no error to point at it.

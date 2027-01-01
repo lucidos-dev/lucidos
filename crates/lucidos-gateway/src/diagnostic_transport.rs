@@ -151,7 +151,10 @@ pub(crate) async fn send_paired(
     if !is_plain_target(target) {
         return Err(ApiError::bad_request("Invalid paired workspace identifier").unchanged());
     }
-    if !state.remote_gateways().contains_pairing(remote) {
+    if !state
+        .remote_gateways()
+        .contains_pairing(&remote.name, &remote.pairing_id)
+    {
         return Err(unavailable("The receiving pairing changed").unchanged());
     }
     let path = format!("{GATEWAY_API_PREFIX}{WORKSPACE_CALLS_PATH}/{target}/diagnostic-bundles");

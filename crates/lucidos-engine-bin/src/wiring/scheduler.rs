@@ -154,7 +154,7 @@ impl SchedulerHost for EngineSchedulerHost {
     }
 
     fn plain_text_body(&self, markdown: &str) -> String {
-        lucidos_engine::engine::notification_plain_text::plain_text_body(markdown)
+        lucidos_engine::core::plain_text::plain_text_body(markdown)
     }
 
     fn awaits_owner(&self, error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
@@ -359,7 +359,6 @@ impl SchedulerHost for EngineSchedulerHost {
     ) {
         lucidos_engine::engine::failure_terminator::ensure_failure_terminator_emitted(
             &self.engine.event_bus,
-            self.engine.pool(),
             thread_id,
             request_event_id,
             channel,

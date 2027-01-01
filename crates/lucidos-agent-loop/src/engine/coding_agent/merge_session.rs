@@ -153,7 +153,8 @@ pub(crate) impl LucidosEngine {
                     emit_background_task_failure(
                         &engine,
                         thread_id,
-                        &e,
+                        e.as_ref(),
+                        crate::engine::event_bus::late_failure::RunStart::stored(origin_id),
                         "[MergeConflict] spawn_merge_session failure",
                     )
                     .await;

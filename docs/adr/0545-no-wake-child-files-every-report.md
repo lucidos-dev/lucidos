@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-10-21
 - **Amends**: [0451](0451-spawn-declares-the-wake-mode.md), [0503](0503-build-chain.md)
+- **Amended by**: [0942](0942-wake-mode-is-not-readership.md). `no-wake` no longer means the user reads the child
 
 Plan: `docs/plans/2026-10-21-no-wake-child-files-every-report.md`.
 

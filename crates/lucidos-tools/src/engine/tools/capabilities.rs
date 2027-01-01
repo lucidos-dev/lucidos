@@ -20,7 +20,9 @@ pub(crate) impl LucidosEngine {
         };
 
         let data_dir = self.workspace_path.join(crate::core::DATA_DIR);
-        let intents = IntentStore::load_all(&data_dir);
+        let access =
+            crate::core::agent_sandbox::FileAccessCheck::for_workspace(&self.workspace_path);
+        let intents = IntentStore::load_all(&access, &data_dir);
 
         // INVARIANT: The self-curated context mode. Read here rather than beside its own
         // consumers so the tools array, the system prompt and the turn's
@@ -46,6 +48,7 @@ pub(crate) impl LucidosEngine {
                     Some(svc) => svc.tree_ready().await,
                     None => false,
                 },
+                reactions: crate::core::prefs::REACTIONS_ENABLED.read(&self.pool).await,
                 coding_agents: self
                     .agent_registry()
                     .ids()

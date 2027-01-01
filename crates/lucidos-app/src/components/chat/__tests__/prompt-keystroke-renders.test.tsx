@@ -4,7 +4,7 @@ import { render } from 'preact';
 import { useLayoutEffect } from 'preact/hooks';
 import { patchDraft, setDraft, _resetComposeDraftsForTesting } from '../../../store/composeDrafts';
 
-const renderSpy = vi.fn(() => false);
+const renderSpy = vi.fn(() => null);
 
 vi.mock('../../../hooks/useComposerCompact', () => ({
   useComposerCompact: renderSpy,

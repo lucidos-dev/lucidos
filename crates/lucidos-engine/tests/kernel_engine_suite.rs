@@ -24,6 +24,9 @@ mod suite_tests {
     mod engine {
         pub use crate::engine::*;
 
+        #[path = "kernel_engine/agent_file_use_tests.rs"]
+        mod agent_file_use_tests;
+
         #[path = "kernel_engine/announced_surfaces_tests.rs"]
         mod announced_surfaces_tests;
 

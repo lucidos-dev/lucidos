@@ -1,5 +1,6 @@
 import type { ComponentChildren } from 'preact';
 import { settingsGateway } from '../../store/actions/settingsGateway';
+import { ChangeServerRow } from './ChangeServerRow';
 import { MobileAccessPage } from './MobileAccessPage';
 import { RemoteGatewayPageNotice, SettingsGatewaySwitcher } from './remoteGatewaySections';
 import { UpdatesPage } from './UpdatesPage';
@@ -18,6 +19,7 @@ function ThisGatewayOnly({ page, children }: { page: string; children: Component
 export function GatewayAccessPage() {
   return (
     <>
+      <ChangeServerRow />
       <SettingsGatewaySwitcher />
       <MobileAccessPage gateway={settingsGateway.value} />
     </>

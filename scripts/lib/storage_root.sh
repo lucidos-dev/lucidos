@@ -66,6 +66,40 @@ gateway_data_dir() {
     printf '%s\n' "${LUCIDOS_GATEWAY_DATA:-$(lucidos_private_entry gateway)}"
 }
 
+# lucidos_record_install <prefix> <data>: record a headless install, so the
+# agent sandbox protects its runtime. lucidos_installs::records writes the same
+# shape, and a repeat adds no second file.
+lucidos_record_install() {
+    local dir prefix data text name staged newline='
+'
+    prefix="$(cd "$1" && pwd -P)" || return 1
+    data="$(cd "$2" 2>/dev/null && pwd -P)" || data="$2"
+    case "$data" in /*) ;; *) data="$(pwd -P)/$data" ;; esac
+    case "$prefix$data" in *"$newline"*) return 1 ;; esac
+    dir="$(lucidos_private_entry installs)"
+    ensure_storage_root "$(dirname "$dir")" || return 1
+    ensure_storage_root "$dir" || return 1
+    text="prefix=$prefix${newline}data=$data"
+    for name in "$dir"/*; do
+        if [ -f "$name" ] && [ "$(cat "$name")" = "$text" ]; then return 0; fi
+    done
+    staged="$(mktemp "$dir/.install-XXXXXXXX")" || return 1
+    printf '%s\n' "$text" > "$staged" && mv "$staged" "$dir/${staged##*/.}"
+}
+
+# lucidos_forget_install <prefix>: drop every record of <prefix>.
+lucidos_forget_install() {
+    local dir name prefix
+    prefix="$(cd "$1" 2>/dev/null && pwd -P)" || prefix="$1"
+    dir="$(lucidos_private_entry installs)"
+    for name in "$dir"/*; do
+        [ -f "$name" ] || continue
+        if [ "$(sed -n 's/^prefix=//p' "$name")" = "$prefix" ]; then
+            rm -f "$name" || return 1
+        fi
+    done
+}
+
 # ensure_storage_root <dir>: create <dir> and any missing parents owner-only,
 # then set <dir> to 0700 unconditionally, so an older root converges.
 ensure_storage_root() {

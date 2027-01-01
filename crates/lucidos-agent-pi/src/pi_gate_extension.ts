@@ -128,56 +128,29 @@ export default function (pi: any) {
   pi.registerTool({
     name: QUESTION_TOOL,
     label: "Ask the user",
-    description:
-      "Ask the Lucidos user one question and block until they answer. " +
-      "The Lucidos UI renders the options as clickable buttons. " +
-      "Use whenever you need the user's decision instead of guessing.",
-    promptSnippet: "Ask the Lucidos user one question and wait for the answer",
+    description: "Ask the Lucidos user to decide and wait for their answer.",
+    promptSnippet: "Ask the user to decide",
     parameters: Type.Object({
-      question: Type.String({ description: "Full question text shown on the card" }),
+      question: Type.String(),
       options: Type.Optional(
         Type.Array(
           Type.Union([
             Type.String(),
             Type.Object({
               label: Type.String(),
-              description: Type.Optional(Type.String({ description: "Markdown under the label" })),
+              description: Type.Optional(Type.String({ description: "Markdown below the label; widget: ![label](app:<id>?params={...})" })),
               preview: Type.Optional(Type.String()),
-              emits: Type.Optional(
-                Type.Object(
-                  {
-                    event_type: Type.String(),
-                    payload: Type.Record(Type.String(), Type.Unknown()),
-                    ref_event_id: Type.Optional(Type.String({ format: "uuid" })),
-                    digest: Type.Optional(Type.String()),
-                  },
-                  { description: "Record this domain event if a verified device picks the option." },
-                ),
-              ),
-              quiet: Type.Optional(
-                Type.Boolean({
-                  description:
-                    "True for an option that needs nothing more from you, such as \"Not now\". " +
-                    "Picking it ends your turn and requires quiet_reply. Never for an option that promises work.",
-                }),
-              ),
-              quiet_reply: Type.Optional(
-                Type.String({
-                  description:
-                    "Required when quiet is true (and only then): the fixed answer the thread shows when this is picked.",
-                }),
-              ),
-            }),
+              quiet: Type.Optional(Type.Boolean({ description: "Ends the turn; only for options promising no work" })),
+              quiet_reply: Type.Optional(Type.String({ description: "Fixed reply, required only when quiet" })),
+            }, { additionalProperties: true }),
           ]),
           {
-            description:
-              "Up to 4 options: a short label, or {label, description}. For free text, omit or give one suggestion. " +
-              "Never include an \"Other\" or \"Let me type it\" option: " +
-              "the user can always type a reply instead.",
+            description: "Up to 4 buttons. For free text, omit or give one suggestion. " +
+              "Never include an \"Other\" option; the user can type a reply.",
           },
         ),
       ),
-      multi_select: Type.Optional(Type.Boolean({ description: "Allow picking several options" })),
+      multi_select: Type.Optional(Type.Boolean()),
     }),
     async execute(toolCallId: string, params: unknown, signal: AbortSignal | undefined) {
       const answer = await runGate(command, { kind: "question", toolCallId, input: params }, signal);
@@ -204,6 +177,7 @@ export default function (pi: any) {
           content: [{ type: "text", text: "Review verdict recorded." }],
           details: { verdict: params },
           isError: false,
+          terminate: true,
         };
       },
     });

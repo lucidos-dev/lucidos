@@ -8,7 +8,8 @@ use crate::engine::event_bus::{BusEvent, EventEmitter, SystemEvent};
 use crate::engine::thread_events::MessageOrigin;
 
 pub use lucidos_events::core::mcp_servers::{
-    shell_word, LaunchLineMode, LaunchSpec, McpEnvValue, McpServer,
+    candidate_wire_tool_name, shell_word, LaunchLineMode, LaunchSpec, McpEnvValue, McpLaunchLine,
+    McpServer, McpToolKey, McpToolSwitches,
 };
 
 /// INVARIANT: The columns every read selects, in the order [`row_to_server`] unpacks them.
@@ -16,7 +17,22 @@ pub use lucidos_events::core::mcp_servers::{
 /// points at nothing so far.
 const SERVER_COLUMNS: &str = "id, name, command, args, env, \
                               COALESCE(env_credentials, '{}'::jsonb), auto_approve, \
-                              created_at, tools, tools_observed_at, disabled_tools";
+                              created_at, tools, tools_observed_at, disabled_tools, \
+                              legacy_disabled_wire_names, legacy_reenabled_tools";
+
+const SWITCH_COLUMNS: &str = "disabled_tools, legacy_disabled_wire_names, legacy_reenabled_tools";
+
+type SwitchesRow = (Vec<String>, Vec<String>, Vec<String>);
+
+fn switches_of(
+    (disabled_tools, legacy_disabled_wire_names, legacy_reenabled_tools): SwitchesRow,
+) -> McpToolSwitches {
+    McpToolSwitches {
+        disabled_tools,
+        legacy_disabled_wire_names,
+        legacy_reenabled_tools,
+    }
+}
 
 type McpServerRow = (
     String,
@@ -29,6 +45,8 @@ type McpServerRow = (
     chrono::DateTime<chrono::Utc>,
     serde_json::Value,
     Option<chrono::DateTime<chrono::Utc>>,
+    Vec<String>,
+    Vec<String>,
     Vec<String>,
 );
 
@@ -71,13 +89,6 @@ pub fn validate_server_id(id: &str) -> Result<(), Box<dyn std::error::Error + Se
     Ok(())
 }
 
-fn normalize_disabled_tools(names: &[String]) -> Vec<String> {
-    let mut set: Vec<String> = names.to_vec();
-    set.sort();
-    set.dedup();
-    set
-}
-
 /// INVARIANT: The registry of external MCP servers whose tools the agent can call.
 ///
 /// **No caller can skip the event.** [`Self::register`], [`Self::unregister`],
@@ -109,6 +120,8 @@ fn row_to_server(row: McpServerRow) -> Result<McpServer, Box<dyn std::error::Err
         tools,
         tools_observed_at,
         disabled_tools,
+        legacy_disabled_wire_names,
+        legacy_reenabled_tools,
     ) = row;
     let pointers = pointers_of(env_credentials)?;
     let env = secret_store::open_json_values(&McpServerEnv::SPEC, env)?
@@ -130,7 +143,11 @@ fn row_to_server(row: McpServerRow) -> Result<McpServer, Box<dyn std::error::Err
         created_at,
         tools: serde_json::from_value(tools)?,
         tools_observed_at,
-        disabled_tools,
+        switches: switches_of((
+            disabled_tools,
+            legacy_disabled_wire_names,
+            legacy_reenabled_tools,
+        )),
     })
 }
 
@@ -434,55 +451,53 @@ impl McpServerStore {
         Ok(result.rows_affected() > 0)
     }
 
+    /// INVARIANT: Set one tool, by its own MCP name, on or off. Returns `None` when
+    /// no such server exists. A request for the state the tool already has
+    /// writes and emits nothing, so its Undo cannot flip the tool.
     pub async fn set_tool_disabled(
         pool: &PgPool,
         event_bus: &dyn EventEmitter,
         id: &str,
-        wire_name: &str,
+        tool_name: &str,
         disabled: bool,
         actor: Option<MessageOrigin>,
-    ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<McpToolSwitches>, Box<dyn std::error::Error + Send + Sync>> {
         let mut tx = pool.begin().await?;
-        let current: Option<Vec<String>> =
-            sqlx::query_scalar("SELECT disabled_tools FROM mcp_servers WHERE id = $1 FOR UPDATE")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some(current) = current else {
+        let current: Option<SwitchesRow> = sqlx::query_as(&format!(
+            "SELECT {SWITCH_COLUMNS} FROM mcp_servers WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(current) = current.map(switches_of) else {
             return Ok(None);
         };
-        let current = normalize_disabled_tools(&current);
-        let mut wanted: Vec<String> = current
-            .iter()
-            .filter(|name| name.as_str() != wire_name)
-            .cloned()
-            .collect();
-        if disabled {
-            wanted.push(wire_name.to_string());
-        }
-        let wanted = normalize_disabled_tools(&wanted);
-        let changed = wanted != current;
-        if changed {
-            sqlx::query("UPDATE mcp_servers SET disabled_tools = $2 WHERE id = $1")
-                .bind(id)
-                .bind(&wanted)
-                .execute(&mut *tx)
-                .await?;
-        }
+        let Some(wanted) = current.toggled(id, tool_name, disabled) else {
+            return Ok(Some(current));
+        };
+        sqlx::query(
+            "UPDATE mcp_servers SET disabled_tools = $2, legacy_reenabled_tools = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&wanted.disabled_tools)
+        .bind(&wanted.legacy_reenabled_tools)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
-        if changed {
-            event_bus
-                .emit_or_log(
-                    BusEvent::System(SystemEvent::McpServerDisabledToolsChanged {
-                        server_id: id.to_string(),
-                        disabled_tools: wanted.clone(),
-                        previous: Some(current),
-                        actor,
-                    }),
-                    "[MCP] McpServerDisabledToolsChanged",
-                )
-                .await;
-        }
+        event_bus
+            .emit_or_log(
+                BusEvent::System(SystemEvent::McpServerDisabledToolsChanged {
+                    server_id: id.to_string(),
+                    keyed_by: McpToolKey::ToolName,
+                    disabled_tools: wanted.disabled_tools.clone(),
+                    previous: Some(current.disabled_tools),
+                    legacy_reenabled_tools: wanted.legacy_reenabled_tools.clone(),
+                    previous_legacy_reenabled_tools: Some(current.legacy_reenabled_tools),
+                    actor,
+                }),
+                "[MCP] McpServerDisabledToolsChanged",
+            )
+            .await;
         Ok(Some(wanted))
     }
 
@@ -1007,7 +1022,7 @@ mod tests {
         McpServerStore::set_tools(&pool, "srv", &[tool("alpha")])
             .await
             .unwrap();
-        McpServerStore::set_tool_disabled(&pool, &bus, "srv", "mcp__srv__alpha", true, None)
+        McpServerStore::set_tool_disabled(&pool, &bus, "srv", "alpha", true, None)
             .await
             .unwrap();
 
@@ -1016,7 +1031,7 @@ mod tests {
             .unwrap();
         assert_eq!(again.tools.len(), 1, "the manifest survives a re-register");
         assert!(again.tools_observed_at.is_some());
-        assert_eq!(again.disabled_tools, vec!["mcp__srv__alpha".to_string()]);
+        assert_eq!(again.switches.disabled_tools, vec!["alpha".to_string()]);
 
         crate::test_support::teardown_test_db(&db_name).await;
     }
@@ -1037,9 +1052,10 @@ mod tests {
         let switch = tokio::spawn({
             let (pool, bus) = (pool.clone(), bus.clone());
             async move {
-                McpServerStore::set_tool_disabled(&pool, &bus, "srv", "mcp__srv__beta", true, None)
+                McpServerStore::set_tool_disabled(&pool, &bus, "srv", "beta", true, None)
                     .await
                     .unwrap()
+                    .map(|switches| switches.disabled_tools)
             }
         });
         loop {
@@ -1055,15 +1071,13 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
-        sqlx::query(
-            "UPDATE mcp_servers SET disabled_tools = ARRAY['mcp__srv__alpha'] WHERE id = 'srv'",
-        )
-        .execute(&mut *holder)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE mcp_servers SET disabled_tools = ARRAY['alpha'] WHERE id = 'srv'")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
         holder.commit().await.unwrap();
 
-        let both = vec!["mcp__srv__alpha".to_string(), "mcp__srv__beta".to_string()];
+        let both = vec!["alpha".to_string(), "beta".to_string()];
         assert_eq!(switch.await.unwrap(), Some(both.clone()));
         let stored: Vec<String> =
             sqlx::query_scalar("SELECT disabled_tools FROM mcp_servers WHERE id = 'srv'")
@@ -1097,42 +1111,37 @@ mod tests {
         assert_eq!(emitted(&pool, "McpServerUpdated").await, 0);
         assert_eq!(emitted(&pool, "McpServerDisabledToolsChanged").await, 0);
 
-        let switch = |wire: &'static str, disabled: bool| {
+        let switch = |tool: &'static str, disabled: bool| {
             let (pool, bus) = (pool.clone(), bus.clone());
             async move {
-                McpServerStore::set_tool_disabled(&pool, &bus, "srv", wire, disabled, None)
+                McpServerStore::set_tool_disabled(&pool, &bus, "srv", tool, disabled, None)
                     .await
                     .unwrap()
+                    .map(|switches| switches.disabled_tools)
             }
         };
-        switch("mcp__srv__beta", true)
-            .await
-            .expect("the server exists");
-        let stored = switch("mcp__srv__alpha", true)
-            .await
-            .expect("the server exists");
+        switch("beta", true).await.expect("the server exists");
+        let stored = switch("alpha", true).await.expect("the server exists");
         assert_eq!(
             stored,
-            vec!["mcp__srv__alpha".to_string(), "mcp__srv__beta".to_string()],
+            vec!["alpha".to_string(), "beta".to_string()],
             "stored as a set, in one order whatever the order of the switches"
         );
         assert_eq!(emitted(&pool, "McpServerDisabledToolsChanged").await, 2);
 
-        assert!(switch("mcp__srv__alpha", true).await.is_some());
+        assert!(switch("alpha", true).await.is_some());
         assert_eq!(
             emitted(&pool, "McpServerDisabledToolsChanged").await,
             2,
             "re-sending the current state changed nothing"
         );
 
-        let stored = switch("mcp__srv__alpha", false)
-            .await
-            .expect("the server exists");
-        assert_eq!(stored, vec!["mcp__srv__beta".to_string()]);
+        let stored = switch("alpha", false).await.expect("the server exists");
+        assert_eq!(stored, vec!["beta".to_string()]);
         assert_eq!(emitted(&pool, "McpServerDisabledToolsChanged").await, 3);
 
         assert!(
-            McpServerStore::set_tool_disabled(&pool, &bus, "missing", "mcp__x__y", true, None)
+            McpServerStore::set_tool_disabled(&pool, &bus, "missing", "y", true, None)
                 .await
                 .unwrap()
                 .is_none()
@@ -1142,6 +1151,70 @@ mod tests {
             3,
             "a write that matched no row must not announce"
         );
+
+        crate::test_support::teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn a_legacy_entry_holds_its_tools_and_each_toggle_states_both_lists() {
+        let (pool, db_name) = crate::test_support::setup_test_db().await;
+        let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
+        McpServerStore::register(&pool, &bus, "srv", "Srv", "cmd", &[], &HashMap::new(), None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE mcp_servers SET legacy_disabled_wire_names = ARRAY['mcp__srv__a_b'] \
+             WHERE id = 'srv'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let events = || async {
+            let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+                "SELECT payload FROM events WHERE event_type = 'McpServerDisabledToolsChanged' \
+                 ORDER BY created",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            rows
+        };
+
+        let unchanged = McpServerStore::set_tool_disabled(&pool, &bus, "srv", "a_b", true, None)
+            .await
+            .unwrap()
+            .expect("the server exists");
+        assert!(unchanged.disabled_tools.is_empty());
+        assert!(
+            events().await.is_empty(),
+            "switching off a tool already off through a legacy entry announces nothing"
+        );
+
+        let on = McpServerStore::set_tool_disabled(&pool, &bus, "srv", "a.b", false, None)
+            .await
+            .unwrap()
+            .expect("the server exists");
+        assert_eq!(on.legacy_reenabled_tools, vec!["a.b".to_string()]);
+        assert_eq!(
+            on.legacy_disabled_wire_names,
+            vec!["mcp__srv__a_b".to_string()]
+        );
+        assert!(on.tool_disabled("srv", "a_b"), "the sibling stays off");
+        assert!(!on.tool_disabled("srv", "a.b"));
+
+        let payload = events().await.pop().expect("the switch-on announced");
+        let data = &payload["data"];
+        assert_eq!(data["keyed_by"], "tool-name");
+        assert_eq!(data["disabled_tools"], serde_json::json!([]));
+        assert_eq!(data["previous"], serde_json::json!([]));
+        assert_eq!(data["legacy_reenabled_tools"], serde_json::json!(["a.b"]));
+        assert_eq!(
+            data["previous_legacy_reenabled_tools"],
+            serde_json::json!([])
+        );
+
+        let stored = McpServerStore::get(&pool, "srv").await.unwrap().unwrap();
+        assert_eq!(stored.switches, on);
 
         crate::test_support::teardown_test_db(&db_name).await;
     }

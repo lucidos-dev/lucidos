@@ -27,6 +27,7 @@ async fn message(bus: &EventBus, thread_id: Uuid) {
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do the thing".into(),
@@ -460,6 +461,7 @@ async fn a_child_that_stops_blocking_wakes_its_parent() {
         child,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "a sub-task".into(),

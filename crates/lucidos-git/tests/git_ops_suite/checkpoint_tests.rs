@@ -1,7 +1,10 @@
 use super::*;
 use std::fs;
 
-async fn git(args: &[&str], dir: &Path) {
+const GUARD_KNOWHOW: &str =
+    include_str!("../../../../system-knowhow/running-python/pick-the-right-tool.md");
+
+async fn git(args: &[&str], dir: &Path) -> String {
     let out = git_cmd(args, dir).await.unwrap();
     assert!(
         out.status.success(),
@@ -9,6 +12,15 @@ async fn git(args: &[&str], dir: &Path) {
         args,
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+async fn ref_exists(root: &Path, ref_name: &str) -> bool {
+    git_cmd(&["rev-parse", "--verify", "--quiet", ref_name], root)
+        .await
+        .unwrap()
+        .status
+        .success()
 }
 
 fn fresh_id() -> String {
@@ -21,530 +33,266 @@ async fn init_repo(root: &Path) {
     git(&["config", "user.name", "Test"], root).await;
 }
 
-async fn undo(root: &Path, id: &str) -> u32 {
-    revert_command_effects(root, id).await.unwrap()
+async fn commit_all(root: &Path) {
+    git(&["add", "-A"], root).await;
+    git(&["commit", "-m", "init"], root).await;
+}
+
+async fn checkpoint(root: &Path) -> String {
+    let id = fresh_id();
+    create_command_checkpoint(root, &id, uuid::Uuid::new_v4(), "run_bash")
+        .await
+        .unwrap();
+    id
+}
+
+async fn restore(root: &Path, id: &str, path: &str) {
+    let command = command_checkpoint_restore_command(id).replace("<path>", path);
+    let args: Vec<&str> = command.split(' ').skip(1).collect();
+    git(&args, root).await;
 }
 
 #[tokio::test]
-async fn checkpoint_restores_deleted_overwritten_and_untracked() {
+async fn the_copy_restores_deleted_overwritten_and_untracked_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     init_repo(root).await;
-    fs::create_dir_all(root.join("data/artifacts")).unwrap();
+    fs::create_dir_all(root.join("data/artifacts/sub")).unwrap();
     fs::write(root.join("data/artifacts/keep.txt"), "original").unwrap();
-    fs::write(root.join("data/artifacts/del.txt"), "deleteme").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
+    fs::write(root.join("data/artifacts/sub/del.txt"), "deleteme").unwrap();
+    commit_all(root).await;
     fs::write(root.join("data/artifacts/untracked.txt"), "untracked").unwrap();
 
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
+    let id = checkpoint(root).await;
 
-    fs::remove_file(root.join("data/artifacts/del.txt")).unwrap();
+    fs::remove_dir_all(root.join("data/artifacts/sub")).unwrap();
     fs::write(root.join("data/artifacts/keep.txt"), "CLOBBERED").unwrap();
     fs::remove_file(root.join("data/artifacts/untracked.txt")).unwrap();
-    fs::write(root.join("data/artifacts/new.txt"), "created-after").unwrap();
-    create_command_post_image(root, id).await.unwrap();
 
-    let effects = diff_checkpoint_effects(root, id).await.unwrap().unwrap();
-    assert_eq!(effects.restores, 3, "two deletions and one overwrite");
-    assert_eq!(effects.removes(), 1);
-    assert_eq!(effects.created[0], "data/artifacts/new.txt");
+    restore(root, &id, "data/artifacts").await;
 
-    assert_eq!(undo(root, id).await, 1);
-
-    assert_eq!(
-        fs::read_to_string(root.join("data/artifacts/del.txt")).unwrap(),
-        "deleteme"
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("data/artifacts/keep.txt")).unwrap(),
-        "original"
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("data/artifacts/untracked.txt")).unwrap(),
-        "untracked"
-    );
-    assert!(!root.join("data/artifacts/new.txt").exists());
-
-    let head_subject = git_cmd(&["log", "-1", "--format=%s"], root).await.unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&head_subject.stdout).trim(),
-        "init",
-        "checkpoint must not have moved HEAD"
-    );
-
-    assert!(diff_checkpoint_effects(root, id).await.unwrap().is_some());
-}
-
-#[tokio::test]
-async fn undo_removes_only_what_the_command_created() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::write(root.join("seed.txt"), "seed").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    fs::write(root.join("by-command.txt"), "from the command").unwrap();
-    create_command_post_image(root, id).await.unwrap();
-
-    fs::write(root.join("later.txt"), "written by something else").unwrap();
-    fs::create_dir_all(root.join("later-dir")).unwrap();
-    fs::write(root.join("later-dir/x.txt"), "also later").unwrap();
-
-    assert_eq!(undo(root, id).await, 1);
-    assert!(!root.join("by-command.txt").exists());
-    assert!(root.join("later.txt").exists());
-    assert!(root.join("later-dir/x.txt").exists());
-    assert!(root.join("seed.txt").exists());
-}
-
-#[tokio::test]
-async fn undo_restores_only_what_the_command_deleted_or_overwrote() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::write(root.join("deleted.txt"), "deleted by the command").unwrap();
-    fs::write(root.join("overwritten.txt"), "before the command").unwrap();
-    fs::write(root.join("unrelated.txt"), "v1").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    fs::remove_file(root.join("deleted.txt")).unwrap();
-    fs::write(root.join("overwritten.txt"), "clobbered").unwrap();
-    create_command_post_image(root, id).await.unwrap();
-
-    fs::write(root.join("unrelated.txt"), "v2, edited after the command").unwrap();
-
-    undo(root, id).await;
-    assert_eq!(
-        fs::read_to_string(root.join("deleted.txt")).unwrap(),
-        "deleted by the command"
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("overwritten.txt")).unwrap(),
-        "before the command"
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("unrelated.txt")).unwrap(),
-        "v2, edited after the command",
-        "undo must not revert an edit the command did not make"
-    );
-}
-
-#[tokio::test]
-async fn an_overwritten_file_edited_again_or_a_deleted_file_recreated_is_kept() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::write(root.join("overwritten.txt"), "original").unwrap();
-    fs::write(root.join("deleted.txt"), "original").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    fs::write(root.join("overwritten.txt"), "clobbered").unwrap();
-    fs::remove_file(root.join("deleted.txt")).unwrap();
-    create_command_post_image(root, id).await.unwrap();
-
-    fs::write(root.join("overwritten.txt"), "edited by hand").unwrap();
-    fs::write(root.join("deleted.txt"), "recreated by hand").unwrap();
-
-    undo(root, id).await;
-    assert_eq!(
-        fs::read_to_string(root.join("overwritten.txt")).unwrap(),
-        "edited by hand"
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("deleted.txt")).unwrap(),
-        "recreated by hand"
-    );
-}
-
-#[tokio::test]
-async fn undo_restores_a_deleted_directory_tree() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::create_dir_all(root.join("data/app/sub")).unwrap();
-    fs::write(root.join("data/app/sub/a.txt"), "a").unwrap();
-    fs::write(root.join("data/app/b.txt"), "b").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    fs::remove_dir_all(root.join("data/app")).unwrap();
-    create_command_post_image(root, id).await.unwrap();
-
-    undo(root, id).await;
-    assert_eq!(
-        fs::read_to_string(root.join("data/app/sub/a.txt")).unwrap(),
-        "a"
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("data/app/b.txt")).unwrap(),
-        "b"
-    );
-}
-
-#[tokio::test]
-async fn undo_puts_back_a_directory_the_command_replaced_with_a_file() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::create_dir_all(root.join("data/cfg")).unwrap();
-    fs::write(root.join("data/cfg/x"), "inner").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    fs::remove_dir_all(root.join("data/cfg")).unwrap();
-    fs::write(root.join("data/cfg"), "a file now").unwrap();
-    create_command_post_image(root, id).await.unwrap();
-
-    assert_eq!(undo(root, id).await, 1);
-    assert_eq!(
-        fs::read_to_string(root.join("data/cfg/x")).unwrap(),
-        "inner"
-    );
-}
-
-#[tokio::test]
-async fn undo_puts_back_a_file_the_command_replaced_with_a_directory() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::create_dir_all(root.join("data")).unwrap();
-    fs::write(root.join("data/foo"), "a file").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    fs::remove_file(root.join("data/foo")).unwrap();
-    fs::create_dir_all(root.join("data/foo")).unwrap();
-    fs::write(root.join("data/foo/x"), "inner").unwrap();
-    create_command_post_image(root, id).await.unwrap();
-
-    assert_eq!(undo(root, id).await, 1);
-    assert_eq!(fs::read_to_string(root.join("data/foo")).unwrap(), "a file");
-}
-
-#[tokio::test]
-async fn a_created_file_edited_since_the_command_is_kept() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::write(root.join("seed.txt"), "seed").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    fs::write(root.join("report.md"), "generated").unwrap();
-    create_command_post_image(root, id).await.unwrap();
-
-    fs::write(root.join("report.md"), "generated, then edited by hand").unwrap();
-
-    assert_eq!(undo(root, id).await, 0);
-    assert_eq!(
-        fs::read_to_string(root.join("report.md")).unwrap(),
-        "generated, then edited by hand"
-    );
-}
-
-#[tokio::test]
-async fn removing_created_files_prunes_only_directories_it_emptied() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::create_dir_all(root.join("data/keep")).unwrap();
-    fs::write(root.join("data/keep/existing.txt"), "was here first").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    fs::create_dir_all(root.join("data/artifacts/plugins")).unwrap();
-    fs::write(root.join("data/artifacts/plugins/app.zip"), "zip").unwrap();
-    fs::write(root.join("data/keep/added.txt"), "added").unwrap();
-    create_command_post_image(root, id).await.unwrap();
-
-    assert_eq!(undo(root, id).await, 2);
-    assert!(!root.join("data/artifacts/plugins").exists());
-    assert!(!root.join("data/artifacts").exists());
-    assert!(root.join("data/keep/existing.txt").exists());
-    assert!(root.join("data").exists());
-}
-
-#[tokio::test]
-async fn a_command_touching_only_ignored_paths_has_no_effects() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::write(root.join(".gitignore"), ".lucidos/\n").unwrap();
-    fs::create_dir_all(root.join(".lucidos/tmp/stage")).unwrap();
-    fs::write(root.join(".lucidos/tmp/stage/f"), "scratch").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    fs::remove_dir_all(root.join(".lucidos/tmp/stage")).unwrap();
-    create_command_post_image(root, id).await.unwrap();
-
-    let effects = diff_checkpoint_effects(root, id).await.unwrap().unwrap();
-    assert!(
-        effects.is_empty(),
-        "an ignored-only change must produce no effects, got {effects:?}"
-    );
-}
-
-#[test]
-fn safe_repo_path_refuses_anything_outside_the_workspace() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("ws");
-    fs::create_dir_all(root.join("data")).unwrap();
-    fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
-    std::os::unix::fs::symlink(tmp.path().join("elsewhere"), root.join("link")).unwrap();
-
-    assert!(safe_repo_path(&root, "data/ours.txt").is_some());
-    for escape in ["../outside.txt", "/etc/hosts", "link/target.txt", ""] {
-        assert!(
-            safe_repo_path(&root, escape).is_none(),
-            "{escape} must not resolve to a removable path"
+    for (path, content) in [
+        ("sub/del.txt", "deleteme"),
+        ("keep.txt", "original"),
+        ("untracked.txt", "untracked"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(root.join("data/artifacts").join(path)).unwrap(),
+            content,
+            "{path}"
         );
     }
 }
 
+/// `git restore` without `--overlay` deletes a tracked file that its source lacks.
 #[tokio::test]
-async fn an_unanswerable_comparison_removes_nothing() {
+async fn restoring_a_folder_keeps_files_committed_after_the_copy() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     init_repo(root).await;
-    fs::write(root.join("kept.txt"), "still here").unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::write(root.join("data/old.txt"), "old").unwrap();
+    commit_all(root).await;
 
-    let created = vec!["kept.txt".to_string()];
+    let id = checkpoint(root).await;
+    fs::remove_file(root.join("data/old.txt")).unwrap();
+    fs::write(root.join("data/later.txt"), "later work").unwrap();
+    commit_all(root).await;
+
+    restore(root, &id, "data").await;
+
     assert_eq!(
-        remove_created_files(root, "no-such-checkpoint", &created).await,
-        0
+        fs::read_to_string(root.join("data/old.txt")).unwrap(),
+        "old"
     );
-    assert!(root.join("kept.txt").exists());
-}
-
-#[tokio::test]
-async fn undo_removes_a_created_symlink_dangling_or_not() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::write(root.join("real.txt"), "target content").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    std::os::unix::fs::symlink("real.txt", root.join("live-link")).unwrap();
-    std::os::unix::fs::symlink("gone.txt", root.join("dangling-link")).unwrap();
-    create_command_post_image(root, id).await.unwrap();
-
-    let effects = diff_checkpoint_effects(root, id).await.unwrap().unwrap();
-    assert_eq!(effects.removes(), 2, "both links are created entries");
-
-    assert_eq!(undo(root, id).await, 2);
-    assert!(std::fs::symlink_metadata(root.join("live-link")).is_err());
-    assert!(std::fs::symlink_metadata(root.join("dangling-link")).is_err());
     assert_eq!(
-        fs::read_to_string(root.join("real.txt")).unwrap(),
-        "target content"
+        fs::read_to_string(root.join("data/later.txt")).unwrap(),
+        "later work"
     );
 }
 
 #[tokio::test]
-async fn a_created_symlink_repointed_since_the_command_is_kept() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::write(root.join("a.txt"), "a").unwrap();
-    fs::write(root.join("b.txt"), "b").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    std::os::unix::fs::symlink("a.txt", root.join("link")).unwrap();
-    create_command_post_image(root, id).await.unwrap();
-
-    fs::remove_file(root.join("link")).unwrap();
-    std::os::unix::fs::symlink("b.txt", root.join("link")).unwrap();
-
-    assert_eq!(undo(root, id).await, 0);
-    assert_eq!(
-        std::fs::read_link(root.join("link")).unwrap(),
-        Path::new("b.txt")
-    );
-}
-
-#[tokio::test]
-async fn effects_are_unavailable_without_a_post_image() {
+async fn a_checkpoint_leaves_the_index_the_tree_and_head_alone() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     init_repo(root).await;
     fs::write(root.join("a.txt"), "v1").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
+    commit_all(root).await;
+    fs::write(root.join("staged.txt"), "staged").unwrap();
+    git(&["add", "staged.txt"], root).await;
+    fs::write(root.join("a.txt"), "v2, unstaged").unwrap();
+    fs::write(root.join("untracked.txt"), "untracked").unwrap();
+    let head = git(&["rev-parse", "HEAD"], root).await;
+    let status = git(&["status", "--porcelain"], root).await;
 
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    fs::write(root.join("a.txt"), "v2").unwrap();
-    fs::write(root.join("b.txt"), "new").unwrap();
+    checkpoint(root).await;
 
-    assert!(diff_checkpoint_effects(root, id).await.unwrap().is_none());
-    assert_eq!(undo(root, id).await, 0);
-    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "v1");
-    assert!(root.join("b.txt").exists(), "restore-only leaves it");
+    assert_eq!(git(&["rev-parse", "HEAD"], root).await, head);
+    assert_eq!(git(&["status", "--porcelain"], root).await, status);
+    assert_eq!(
+        fs::read_to_string(root.join("a.txt")).unwrap(),
+        "v2, unstaged"
+    );
 }
 
 #[tokio::test]
-async fn restore_missing_checkpoint_errors() {
+async fn a_checkpoint_holds_no_git_ignored_file() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     init_repo(root).await;
-    fs::write(root.join("f.txt"), "x").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-    assert!(restore_command_checkpoint(root, "nope").await.is_err());
-}
+    fs::write(root.join(".gitignore"), ".lucidos/\n").unwrap();
+    fs::create_dir_all(root.join(".lucidos/tmp")).unwrap();
+    fs::write(root.join(".lucidos/tmp/f"), "scratch").unwrap();
+    commit_all(root).await;
 
-#[tokio::test]
-async fn checkpoint_in_repo_without_head_is_parentless() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::write(root.join("a.txt"), "v1").unwrap();
-    let id = &fresh_id();
-    create_command_checkpoint(root, id).await.unwrap();
-    fs::write(root.join("a.txt"), "v2").unwrap();
-    create_command_post_image(root, id).await.unwrap();
-    assert_eq!(undo(root, id).await, 0);
-    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "v1");
-    delete_command_checkpoint_pair(root, id).await;
-    assert!(diff_checkpoint_effects(root, id).await.unwrap().is_none());
-}
+    let id = checkpoint(root).await;
 
-#[tokio::test]
-async fn retention_reclaims_only_pairs_past_the_window() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    init_repo(root).await;
-    fs::write(root.join("f.txt"), "x").unwrap();
-    git(&["add", "-A"], root).await;
-    git(&["commit", "-m", "init"], root).await;
-
-    let old = &fresh_id();
-    let fresh = &fresh_id();
-    for id in [old, fresh] {
-        create_command_checkpoint(root, id).await.unwrap();
-        create_command_post_image(root, id).await.unwrap();
-    }
-    let tree = git_cmd(
-        &[
-            "rev-parse",
-            &format!("{}^{{tree}}", command_checkpoint_ref(old)),
-        ],
-        root,
-    )
-    .await
-    .unwrap();
-    let tree = String::from_utf8_lossy(&tree.stdout).trim().to_string();
-    let backdated = git_cmd_env(
-        &["commit-tree", &tree, "-m", "old"],
-        root,
-        &[
-            ("GIT_COMMITTER_DATE", OsStr::new("1000000000 +0000")),
-            ("GIT_AUTHOR_DATE", OsStr::new("1000000000 +0000")),
-            ("GIT_COMMITTER_NAME", OsStr::new("Lucidos")),
-            ("GIT_COMMITTER_EMAIL", OsStr::new("lucidos@localhost")),
-            ("GIT_AUTHOR_NAME", OsStr::new("Lucidos")),
-            ("GIT_AUTHOR_EMAIL", OsStr::new("lucidos@localhost")),
-        ],
-    )
-    .await
-    .unwrap();
-    let backdated = String::from_utf8_lossy(&backdated.stdout)
-        .trim()
-        .to_string();
-    git(
-        &["update-ref", &command_checkpoint_ref(old), &backdated],
+    let files = git(
+        &["ls-tree", "-r", "--name-only", &command_checkpoint_ref(&id)],
         root,
     )
     .await;
+    assert_eq!(files, ".gitignore");
+}
+
+#[tokio::test]
+async fn a_checkpoint_works_before_the_first_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_repo(root).await;
+    fs::write(root.join("a.txt"), "v1").unwrap();
+    let id = checkpoint(root).await;
+    fs::remove_file(root.join("a.txt")).unwrap();
+    restore(root, &id, "a.txt").await;
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "v1");
+}
+
+#[tokio::test]
+async fn a_checkpoint_outside_a_git_repository_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join(".git"), "gitdir: nowhere").unwrap();
+    let copied =
+        create_command_checkpoint(tmp.path(), &fresh_id(), uuid::Uuid::new_v4(), "run_bash").await;
+    assert!(copied.is_err());
+}
+
+#[tokio::test]
+async fn another_thread_finds_a_copy_by_its_thread_and_date() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_repo(root).await;
+    fs::write(root.join("a.txt"), "v1").unwrap();
+    commit_all(root).await;
+
+    let thread = uuid::Uuid::new_v4();
+    let id = fresh_id();
+    create_command_checkpoint(root, &id, thread, "run_python_background")
+        .await
+        .unwrap();
+    checkpoint(root).await;
+
+    let command = GUARD_KNOWHOW
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("git log --no-walk"))
+        .expect("the knowhow lists the copies");
+    let out = std::process::Command::new("sh")
+        .args(["-c", command])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(out.stdout).unwrap();
+    let ours: Vec<&str> = listed
+        .lines()
+        .filter(|line| line.contains(&thread.to_string()))
+        .collect();
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    let [line] = ours[..] else {
+        panic!("one copy belongs to the thread: {listed}");
+    };
+    assert!(line.starts_with(&command_checkpoint_ref(&id)), "{line}");
+    assert!(line.contains("run_python_background"), "{line}");
+    let today = chrono::Utc::now().format("%Y-").to_string();
+    assert!(line.contains(&today), "{line}");
+}
+
+#[tokio::test]
+async fn restoring_a_path_with_glob_characters_leaves_its_siblings_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_repo(root).await;
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::write(root.join("data/report[1].csv"), "bracketed").unwrap();
+    fs::write(root.join("data/report1.csv"), "old sibling").unwrap();
+    commit_all(root).await;
+
+    let id = checkpoint(root).await;
+    fs::remove_file(root.join("data/report[1].csv")).unwrap();
+    fs::write(root.join("data/report1.csv"), "newer sibling").unwrap();
+
+    restore(root, &id, "data/report[1].csv").await;
+
+    assert_eq!(
+        fs::read_to_string(root.join("data/report[1].csv")).unwrap(),
+        "bracketed"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("data/report1.csv")).unwrap(),
+        "newer sibling"
+    );
+}
+
+#[test]
+fn the_knowhow_teaches_the_same_restore_command() {
+    let taught =
+        command_checkpoint_restore_command("ID").replace(&command_checkpoint_ref("ID"), "<ref>");
+    assert!(GUARD_KNOWHOW.contains(&taught), "{taught}");
+    let days = CHECKPOINT_RETENTION_SECS / (24 * 60 * 60);
+    assert!(GUARD_KNOWHOW.contains(&format!("for {days} days")));
+}
+
+async fn backdate(root: &Path, ref_name: &str) {
+    let tree = git(&["rev-parse", "HEAD^{tree}"], root).await;
+    let mut env = lucidos_core::core::git::lucidos_identity_env();
+    env.extend([
+        ("GIT_COMMITTER_DATE", OsStr::new("1000000000 +0000")),
+        ("GIT_AUTHOR_DATE", OsStr::new("1000000000 +0000")),
+    ]);
+    let commit = git_cmd_env(&["commit-tree", &tree, "-m", "old"], root, &env)
+        .await
+        .unwrap();
+    let commit = String::from_utf8_lossy(&commit.stdout).trim().to_string();
+    git(&["update-ref", ref_name, &commit], root).await;
+}
+
+#[tokio::test]
+async fn retention_reclaims_only_copies_past_the_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_repo(root).await;
+    fs::write(root.join("f.txt"), "x").unwrap();
+    commit_all(root).await;
+
+    let fresh = command_checkpoint_ref(&checkpoint(root).await);
+    let fresh_post = "refs/lucidos/command-post-images/fresh";
+    git(&["update-ref", fresh_post, &fresh], root).await;
+    let old = command_checkpoint_ref(&fresh_id());
+    let old_post = "refs/lucidos/command-post-images/old";
+    let unrelated = "refs/lucidos/unrelated/old";
+    for ref_name in [old.as_str(), old_post, unrelated] {
+        backdate(root, ref_name).await;
+    }
 
     prune_expired_checkpoints(root, 1_100_000_000, CHECKPOINT_RETENTION_SECS).await;
 
-    assert!(
-        diff_checkpoint_effects(root, old).await.unwrap().is_none(),
-        "the expired pair is reclaimed, both refs"
-    );
-    assert!(
-        diff_checkpoint_effects(root, fresh)
-            .await
-            .unwrap()
-            .is_some(),
-        "a pair inside the window survives"
-    );
-    let head = git_cmd(&["rev-parse", "--verify", "refs/heads/main"], root)
-        .await
-        .unwrap();
-    assert!(head.status.success(), "refs/heads/main must survive");
-}
-
-#[test]
-fn parse_diff_tree_classifies_each_status() {
-    let blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
-    let zeros = "0".repeat(40);
-    let mut out: Vec<u8> = Vec::new();
-    for (status, path) in [("A", "new.txt"), ("M", "changed.txt"), ("D", "gone.txt")] {
-        out.extend_from_slice(format!(":100644 100644 {zeros} {blob} {status}").as_bytes());
-        out.push(0);
-        out.extend_from_slice(path.as_bytes());
-        out.push(0);
+    for (ref_name, kept) in [
+        (old.as_str(), false),
+        (old_post, false),
+        (fresh.as_str(), true),
+        (fresh_post, true),
+        (unrelated, true),
+        ("refs/heads/main", true),
+    ] {
+        assert_eq!(ref_exists(root, ref_name).await, kept, "{ref_name}");
     }
-    let effects = parse_diff_tree_z(&out);
-    assert_eq!(effects.restores, 2);
-    assert_eq!(effects.created, vec!["new.txt".to_string()]);
-}
-
-#[test]
-fn parse_diff_tree_skips_malformed_records() {
-    let blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
-    let zeros = "0".repeat(40);
-    let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(b":100644 100644 short");
-    out.push(0);
-    out.extend_from_slice(b"truncated.txt");
-    out.push(0);
-    out.extend_from_slice(format!(":000000 100644 {zeros} {blob} A").as_bytes());
-    out.push(0);
-    out.extend_from_slice(&[0xff, 0xfe]);
-    out.push(0);
-    let effects = parse_diff_tree_z(&out);
-    assert!(effects.is_empty());
-}
-
-#[test]
-fn empty_effects_mean_nothing_to_show_and_nothing_to_undo() {
-    assert!(CheckpointEffects::default().is_empty());
-    assert!(!CheckpointEffects {
-        restores: 1,
-        created: vec![],
-    }
-    .is_empty());
 }

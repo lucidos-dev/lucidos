@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn write_lucidos_cli_skill_writes_file() {
     let tmp = tempfile::tempdir().unwrap();
-    write_lucidos_cli_skill(tmp.path(), LUCIDOS_CLI_SKILL).unwrap();
+    write_lucidos_cli_skill(tmp.path(), tmp.path(), LUCIDOS_CLI_SKILL).unwrap();
     let skill = tmp.path().join(".claude/skills/lucidos-cli/SKILL.md");
     let content = std::fs::read_to_string(&skill).unwrap();
     assert!(content.contains("lucidos data write"));
@@ -42,12 +42,12 @@ fn workspace_bin_dir_is_under_dotlucidos() {
 
 #[cfg(unix)]
 #[test]
-fn ensure_workspace_bin_symlink_creates_symlink_to_cli() {
+fn ensure_bin_symlink_creates_symlink_to_cli() {
     let ws = tempfile::tempdir().unwrap();
     let cli = tempfile::tempdir().unwrap();
     std::fs::write(cli.path().join(LUCIDOS_BIN_NAME), b"").unwrap();
 
-    let bin_dir = ensure_workspace_bin_symlink(ws.path(), Some(cli.path()))
+    let bin_dir = ensure_bin_symlink(ws.path(), ws.path(), Some(cli.path()))
         .expect("should install symlink when cli_dir is given");
 
     assert_eq!(bin_dir, ws.path().join(".lucidos").join("bin"));
@@ -57,9 +57,9 @@ fn ensure_workspace_bin_symlink_creates_symlink_to_cli() {
 }
 
 #[test]
-fn ensure_workspace_bin_symlink_returns_none_when_no_cli_dir() {
+fn ensure_bin_symlink_returns_none_when_no_cli_dir() {
     let ws = tempfile::tempdir().unwrap();
-    assert!(ensure_workspace_bin_symlink(ws.path(), None).is_none());
+    assert!(ensure_bin_symlink(ws.path(), ws.path(), None).is_none());
     assert!(
         !ws.path().join(".lucidos/bin").exists(),
         "bin dir must not be created when there's no binary to point to"
@@ -67,21 +67,21 @@ fn ensure_workspace_bin_symlink_returns_none_when_no_cli_dir() {
 }
 
 #[test]
-fn ensure_workspace_bin_symlink_returns_none_when_cli_binary_missing() {
+fn ensure_bin_symlink_returns_none_when_cli_binary_missing() {
     let ws = tempfile::tempdir().unwrap();
     let cli = tempfile::tempdir().unwrap();
-    assert!(ensure_workspace_bin_symlink(ws.path(), Some(cli.path())).is_none());
+    assert!(ensure_bin_symlink(ws.path(), ws.path(), Some(cli.path())).is_none());
 }
 
 #[cfg(unix)]
 #[test]
-fn ensure_workspace_bin_symlink_is_idempotent() {
+fn ensure_bin_symlink_is_idempotent() {
     let ws = tempfile::tempdir().unwrap();
     let cli = tempfile::tempdir().unwrap();
     std::fs::write(cli.path().join(LUCIDOS_BIN_NAME), b"").unwrap();
 
-    let first = ensure_workspace_bin_symlink(ws.path(), Some(cli.path())).unwrap();
-    let second = ensure_workspace_bin_symlink(ws.path(), Some(cli.path())).unwrap();
+    let first = ensure_bin_symlink(ws.path(), ws.path(), Some(cli.path())).unwrap();
+    let second = ensure_bin_symlink(ws.path(), ws.path(), Some(cli.path())).unwrap();
     assert_eq!(first, second);
 
     let link = first.join(LUCIDOS_BIN_NAME);
@@ -91,15 +91,15 @@ fn ensure_workspace_bin_symlink_is_idempotent() {
 
 #[cfg(unix)]
 #[test]
-fn ensure_workspace_bin_symlink_replaces_stale_target() {
+fn ensure_bin_symlink_replaces_stale_target() {
     let ws = tempfile::tempdir().unwrap();
     let old_cli = tempfile::tempdir().unwrap();
     let new_cli = tempfile::tempdir().unwrap();
     std::fs::write(old_cli.path().join(LUCIDOS_BIN_NAME), b"").unwrap();
     std::fs::write(new_cli.path().join(LUCIDOS_BIN_NAME), b"").unwrap();
 
-    ensure_workspace_bin_symlink(ws.path(), Some(old_cli.path())).unwrap();
-    ensure_workspace_bin_symlink(ws.path(), Some(new_cli.path())).unwrap();
+    ensure_bin_symlink(ws.path(), ws.path(), Some(old_cli.path())).unwrap();
+    ensure_bin_symlink(ws.path(), ws.path(), Some(new_cli.path())).unwrap();
 
     let link = ws.path().join(".lucidos/bin").join(LUCIDOS_BIN_NAME);
     let target = std::fs::read_link(&link).unwrap();
@@ -380,6 +380,19 @@ fn lucidos_cli_dir_is_the_resolved_dir_when_nothing_was_pinned() {
     assert_eq!(lucidos_cli_dir(), CLI_DIR.as_deref());
 }
 
+#[test]
+fn a_launch_folder_in_a_store_is_no_cli_for_agents() {
+    let (pin, launch) = (Path::new("/ws/cli"), Path::new("/launch"));
+    for (pinned, in_a_store, found) in [
+        (Some(pin), true, Some(pin)),
+        (Some(pin), false, Some(pin)),
+        (None, false, Some(launch)),
+        (None, true, None),
+    ] {
+        assert_eq!(cli_for_agents(pinned, Some(launch), |_| in_a_store), found);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn file_id_changes_when_a_rename_replaces_the_path() {
@@ -433,5 +446,118 @@ mod guard_tests {
                 );
             }
         }
+    }
+}
+
+/// A worktree in its workspace, and a folder outside both that links lead to.
+struct Planted {
+    _tmp: tempfile::TempDir,
+    workspace: PathBuf,
+    worktree: PathBuf,
+    outside: PathBuf,
+}
+
+fn planted() -> Planted {
+    let tmp = tempfile::tempdir().unwrap();
+    let top = tmp.path().canonicalize().unwrap();
+    let workspace = top.join("ws");
+    let worktree = workspace
+        .join(crate::paths::WORKTREES_SUBPATH)
+        .join("thread-1");
+    let outside = top.join("outside");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    for name in ["SKILL.md", LUCIDOS_BIN_NAME] {
+        std::fs::write(outside.join(name), "outside").unwrap();
+    }
+    Planted {
+        _tmp: tmp,
+        workspace,
+        worktree,
+        outside,
+    }
+}
+
+impl Planted {
+    fn link(&self, rel: &str, target: &Path) {
+        let link = self.worktree.join(rel);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    fn write_skill(&self) -> std::io::Result<()> {
+        write_lucidos_cli_skill(&self.workspace, &self.worktree, LUCIDOS_CLI_SKILL)
+    }
+
+    fn link_cli(&self, cli_dir: &Path) -> Option<PathBuf> {
+        ensure_bin_symlink(&self.workspace, &self.worktree, Some(cli_dir))
+    }
+
+    fn assert_outside_untouched(&self) {
+        for name in ["SKILL.md", LUCIDOS_BIN_NAME] {
+            let path = self.outside.join(name);
+            assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "outside");
+        }
+        assert_eq!(std::fs::read_dir(&self.outside).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn a_link_planted_at_the_skill_is_replaced_and_never_followed() {
+    for target in ["SKILL.md", "missing"] {
+        let p = planted();
+        p.link(LUCIDOS_CLI_SKILL_REL_PATH, &p.outside.join(target));
+        p.write_skill().unwrap();
+        p.assert_outside_untouched();
+        let skill = p.worktree.join(LUCIDOS_CLI_SKILL_REL_PATH);
+        assert!(std::fs::symlink_metadata(&skill).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(skill).unwrap(), LUCIDOS_CLI_SKILL);
+    }
+}
+
+#[test]
+fn a_linked_folder_above_the_skill_is_refused() {
+    for folder in [".claude/skills/lucidos-cli", ".claude/skills", ".claude"] {
+        let p = planted();
+        p.link(folder, &p.outside);
+        p.write_skill().unwrap_err();
+        p.assert_outside_untouched();
+    }
+}
+
+#[test]
+fn a_skills_folder_that_links_within_the_worktree_still_gets_the_skill() {
+    let p = planted();
+    std::fs::create_dir_all(p.worktree.join(".agents/skills")).unwrap();
+    p.link(".claude/skills", Path::new("../.agents/skills"));
+    p.write_skill().unwrap();
+    let real = p.worktree.join(".agents/skills/lucidos-cli/SKILL.md");
+    assert_eq!(std::fs::read_to_string(real).unwrap(), LUCIDOS_CLI_SKILL);
+}
+
+#[test]
+fn a_link_planted_at_the_cli_is_replaced_and_never_followed() {
+    let p = planted();
+    let cli = tempfile::tempdir().unwrap();
+    std::fs::write(cli.path().join(LUCIDOS_BIN_NAME), b"").unwrap();
+    p.link(".lucidos/bin/lucidos", &p.outside.join(LUCIDOS_BIN_NAME));
+    let bin = p.link_cli(cli.path()).unwrap();
+    p.assert_outside_untouched();
+    let target = std::fs::read_link(bin.join(LUCIDOS_BIN_NAME)).unwrap();
+    assert_eq!(target, cli.path().join(LUCIDOS_BIN_NAME));
+}
+
+#[test]
+fn a_linked_folder_above_the_cli_link_is_refused() {
+    let cli = tempfile::tempdir().unwrap();
+    std::fs::write(cli.path().join(LUCIDOS_BIN_NAME), b"").unwrap();
+    for folder in [".lucidos/bin", ".lucidos"] {
+        let p = planted();
+        std::fs::remove_file(p.outside.join(LUCIDOS_BIN_NAME)).unwrap();
+        p.link(folder, &p.outside);
+        assert!(p.link_cli(cli.path()).is_none(), "{folder}");
+        let names = std::fs::read_dir(&p.outside).unwrap().count();
+        assert_eq!(names, 1, "{folder}: something was made through the link");
     }
 }

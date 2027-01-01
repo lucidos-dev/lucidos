@@ -5,6 +5,7 @@ use axum::http::{header, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::path::Path;
 
+use crate::live_connections::Access;
 use crate::{proxy, server::GatewayState};
 
 use lucidos_gateway_base::auth;
@@ -133,12 +134,17 @@ pub(crate) async fn serve(
             }
         });
         if let Some(device) = device {
-            proxy::track_websocket(splice, state.device_splices(), &device.id, None, |id| {
-                match &gateway {
-                    Some(gateway) => state.paired_gateways().contains(&gateway.pairing_id),
-                    None => state.device_is_paired(id),
-                }
-            });
+            let access = match gateway {
+                Some(gateway) => Access::Pairing(gateway.pairing_id),
+                None => Access::Device(device.id),
+            };
+            let still_held = || state.access_is_held(&access);
+            proxy::track_websocket(
+                splice,
+                state.live_connections(),
+                vec![access.clone()],
+                still_held,
+            );
         }
         out.body(Body::empty())
             .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())

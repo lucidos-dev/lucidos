@@ -1,9 +1,10 @@
 use super::idle_snapshot::{CodingAgentIdleSnapshot, IdleTurn};
+use super::run::TurnCommit;
 use crate::engine::agent_session::apply_now::ApplyNowExt;
 use crate::engine::agent_session::lifecycle::{
     auto_resume_after_api_error, classify_session_end_action, conflict_abort_deletes_temp_state,
     conflict_resolution_cleanup_action, discarded_worktree_removal, held_completion_release,
-    lane_thread_end, should_auto_commit_on_cleanup, transient_api_failure_error,
+    lane_run_terminal, lane_thread_end, should_auto_commit_on_cleanup, transient_api_failure_error,
     ConflictResolutionCleanupAction, HeldCompletionRelease, SafetyNetAction, SafetyNetInput,
     SessionEndAction, TerminalKind, TurnCancel, WorktreeRemoval, MAX_API_ERROR_AUTO_RESUMES,
 };
@@ -380,6 +381,7 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
         images: Vec<String>,
         msg_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::engine::AgentUserInput>,
         claude_text_buf: String,
+        mut turn_commit: TurnCommit,
         last_terminal_kind: Option<TerminalKind>,
         withheld_api_error: Option<String>,
         external_terminal_emitted: Arc<std::sync::atomic::AtomicBool>,
@@ -547,13 +549,14 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
 
         if is_shutdown {
             if let Some(ref wt) = worktree_path {
-                if should_auto_commit_on_cleanup(false, &last_terminal_kind) {
+                if turn_commit.ready() && should_auto_commit_on_cleanup(false, &last_terminal_kind)
+                {
                     auto_commit_preserving_marker(
                         &self.pool,
                         wt,
                         &repo_root,
                         &branch_name,
-                        "Coding agent changes (auto-committed on shutdown)",
+                        crate::engine::git_ops::AUTO_COMMIT_FALLBACK_SUBJECT,
                     )
                     .await;
                 }
@@ -612,7 +615,7 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
             *lane_answered = true;
             match lane_thread_end(
                 has_unmerged,
-                &last_terminal_kind,
+                &lane_run_terminal(last_terminal_kind.clone(), &net_action),
                 continuation_pending,
                 successor_starting,
                 pending_stop,
@@ -815,6 +818,7 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                             )
                             .await;
                             self.emit_entity_events_for_change_apply(
+                                std::path::Path::new(&change.repo_root),
                                 &change.files,
                                 Some(&pre_sha),
                                 Some(&post_sha),
@@ -897,14 +901,9 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
             if should_auto_commit_on_cleanup(should_discard, &last_terminal_kind) {
                 self.commit_dirty_logged("Coding agent changes", "coding agent cleanup")
                     .await;
-                auto_commit_preserving_marker(
-                    &self.pool,
-                    wt,
-                    &repo_root,
-                    &branch_name,
-                    "Coding agent changes (auto-committed)",
-                )
-                .await;
+                turn_commit
+                    .cleanup(self, thread_id, meta, wt, &repo_root, &branch_name)
+                    .await;
             }
 
             if should_discard {
@@ -950,6 +949,10 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                         e
                     );
                 }
+            } else if !turn_commit.ready() {
+                // A repair may have lost its live session before it returned a Result.
+                turn_commit.report(self, thread_id, meta).await;
+                proposed_change = false;
             } else {
                 let actual_branch = worktree_current_branch(wt).await;
                 let base = default_local_branch(&repo_root).await;
@@ -1276,6 +1279,7 @@ mod tests {
                 vec![],
                 &mut inputs,
                 String::new(),
+                TurnCommit::Ready,
                 Some(TerminalKind::Canceled(CancelCause::UserStop)),
                 None,
                 terminal,
@@ -1383,6 +1387,7 @@ mod tests {
                 vec![],
                 &mut old_inputs,
                 String::new(),
+                TurnCommit::Ready,
                 Some(TerminalKind::Canceled(CancelCause::UserStop)),
                 None,
                 old_terminal,
@@ -1482,6 +1487,7 @@ mod tests {
                 vec![],
                 &mut inputs,
                 String::new(),
+                TurnCommit::Ready,
                 None,
                 None,
                 terminal,
@@ -2275,6 +2281,7 @@ mod tests {
         }
         async fn emit_entity_events_for_change_apply(
             &self,
+            _repo_root: &std::path::Path,
             _files: &[String],
             _pre_merge_sha: Option<&str>,
             _post_merge_sha: Option<&str>,
@@ -2529,6 +2536,9 @@ mod tests {
         fn landing_lane_snapshot(&self) -> crate::engine::ports::landing::LaneSnapshot {
             unimplemented!()
         }
+        fn report_lane_run_started(&self, _batch_id: Uuid, _thread_id: Uuid) {
+            unimplemented!()
+        }
         fn report_lane_thread_end(
             &self,
             _batch_id: Uuid,
@@ -2580,6 +2590,27 @@ mod tests {
         async fn landing_order(&self) -> crate::engine::git_ops::LandingOrder {
             unimplemented!()
         }
+        async fn settle_source_main(&self) {
+            unimplemented!()
+        }
+        fn origin_guide(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Option<lucidos_core::engine::boot_types::OriginGuide> {
+            unimplemented!()
+        }
+        async fn save_origin_access(
+            &self,
+            _: &str,
+            _: &str,
+            _: crate::engine::thread_events::MessageOrigin,
+        ) -> Result<bool, String> {
+            unimplemented!()
+        }
+        async fn confirm_source_main(&self, _commit: &str) -> Result<(), String> {
+            unimplemented!()
+        }
         fn landing_setting_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
             unimplemented!()
         }
@@ -2588,7 +2619,21 @@ mod tests {
         ) -> sqlx::Result<crate::engine::thread_events::apply::ApplyEstimates> {
             unimplemented!()
         }
-        async fn reviewed_heads(&self, _branch_name: &str) -> Result<Vec<String>, sqlx::Error> {
+        async fn reviewed_heads(
+            &self,
+            _repo_root: &Path,
+            _branch_name: &str,
+        ) -> Result<Vec<String>, sqlx::Error> {
+            unimplemented!()
+        }
+        async fn review_coverage(
+            &self,
+            _repo_root: &Path,
+            _branch_name: &str,
+            _head: &str,
+            _cycle: Option<&str>,
+            _fast_fork: Option<&str>,
+        ) -> crate::engine::git_ops::ReviewCoverage {
             unimplemented!()
         }
         async fn send_approved_plan_reentry(
@@ -2653,6 +2698,7 @@ mod tests {
                 vec![],
                 &mut inputs,
                 String::new(),
+                TurnCommit::Ready,
                 Some(TerminalKind::Generated),
                 None,
                 terminal,

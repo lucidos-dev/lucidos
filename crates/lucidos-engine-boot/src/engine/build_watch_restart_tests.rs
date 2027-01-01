@@ -163,11 +163,7 @@ fn a_start_that_died_before_its_watcher_settles_after_the_grace() {
         let outcome = settled(decide(&record(), &obs(leader), LATER));
         assert_eq!(outcome.reason.as_deref(), expected, "{leader:?}");
     }
-    for leader in [
-        LeaderState::Alive,
-        LeaderState::Legacy,
-        LeaderState::Unknown,
-    ] {
+    for leader in [LeaderState::Alive, LeaderState::Unknown] {
         assert_eq!(
             decide(&record(), &obs(leader), LATER),
             Step::Wait,
@@ -309,7 +305,6 @@ fn settle(record: RestartRecord, outcome: Outcome) -> RestartRecord {
 fn with_no_record_the_live_leader_decides() {
     for (leader, expected) in [
         (LeaderState::Alive, Derived::Running),
-        (LeaderState::Legacy, Derived::Running),
         (LeaderState::Unknown, Derived::Running),
         (LeaderState::Gone, Derived::Stopped),
         (LeaderState::Orphaned, Derived::Stopped),

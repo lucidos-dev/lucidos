@@ -192,6 +192,7 @@ async fn only_pending_permission_prompts_relay() {
         allowed: false,
         reason: None,
         persist_scope: None,
+        unsaved_scope: None,
     };
     bus.emit_atomically(
         source,

@@ -364,6 +364,17 @@ pub fn waiting_queued_card_sql(alias: &str) -> String {
     )
 }
 
+/// INVARIANT: When the card was first asked. A queued card is stored again, with a
+/// later time, once it is posted.
+pub fn card_first_asked_sql(alias: &str) -> String {
+    format!(
+        "(SELECT min(first.created) FROM events first \
+          WHERE first.aggregate_id = {alias}.aggregate_id \
+            AND first.event_type IN ({CARD_EVENT_TYPES_SQL}) \
+            AND first.payload->>'tool_use_id' = {alias}.payload->>'tool_use_id')"
+    )
+}
+
 /// Include overtaken cards: their tool callers can still be waiting for an answer.
 /// Retire queued cards first so closing a posted card cannot release them.
 pub async fn retirable_agent_cards(

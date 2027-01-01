@@ -554,6 +554,45 @@ class GraphTests(Fixture):
         self.write(baseline, self.run_check("graph", "--baseline"))
         self.run_check("graph", failure=f"{wire}: new crate exceeds 150000")
 
+    def test_turn_marker_radius_exception_is_bounded(self):
+        session, cli, outsider = "lucidos-agent-session", "lucidos-cli", "lucidos-outside"
+        root, markers = "lucidos-engine-bin", "lucidos-turn-markers"
+        self.package(session, (outsider, None), kinds=("test",))
+        self.package(cli, kinds=("test",))
+        self.package(root, (session, None))
+        self.package(outsider)
+        self.write(f"crates/{session}/tests/feature.rs", "\n" * 90_000)
+        cli_source = self.write(f"crates/{cli}/tests/feature.rs", "\n" * 70_000)
+        tiers = "crates/crate-tiers.tsv"
+        old_tiers = f"{session}\t6\tengine\n{cli}\t4\n{root}\t8\tengine\n{outsider}\t-4\n"
+        self.write(tiers, old_tiers)
+        baseline = "crates/crate-graph-baseline.tsv"
+        self.write(baseline, self.run_check("graph", "--baseline"))
+        self.git("add", "crates")
+        self.git("commit", "-qm", "baseline")
+
+        self.package(markers)
+        self.write(tiers, old_tiers + f"{markers}\t-3\n")
+        edge = {"name": markers, "kind": None, "path": str(self.repo / "crates" / markers)}
+        for consumer in self.packages[:2]:
+            consumer["dependencies"].append(edge)
+        self.write(baseline, self.run_check("graph", "--baseline"))
+        self.run_check("graph")
+
+        cli_source.write_text("\n" * 70_001)
+        self.run_check("graph", failure=f"{markers}: new crate exceeds 160000")
+        cli_source.write_text("\n" * 70_000)
+
+        self.packages[-1]["dependencies"].append({"name": "any-registry-crate", "kind": None})
+        self.run_check("graph", failure=f"{markers}: expected a dependency-free")
+        self.packages[-1]["dependencies"].clear()
+
+        newcomer = "lucidos-new-consumer"
+        self.package(newcomer, (markers, None))
+        self.write(tiers, old_tiers + f"{markers}\t-3\n{newcomer}\t5\n")
+        self.write(baseline, self.run_check("graph", "--baseline"))
+        self.run_check("graph", failure=f"{markers}: expected a dependency-free")
+
     def test_coding_agent_variant_branch_guard(self):
         engine = "lucidos-engine"
         leaf = "lucidos-agent-sample"

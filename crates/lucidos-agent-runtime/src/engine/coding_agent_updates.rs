@@ -18,7 +18,7 @@ use crate::core::{
 use crate::engine::event_bus::{BusEvent, EventEmitter, SystemEvent};
 use crate::engine::managed_binary::{
     lock_named, newer_than, operation_status, InstallError, InstallEvent, InstallPolicy,
-    ResolvedRelease, RootLock, State, UpstreamSpec,
+    OperationStatus, RecordedError, ResolvedRelease, RootLock, State, UpstreamSpec,
 };
 use crate::engine::thread_events::MessageOrigin;
 
@@ -273,6 +273,26 @@ fn pending_flags(
     (update_pending, rollback)
 }
 
+/// Whether a recorded install error still concerns what is installed now. It
+/// does until something works, then only for the update it was about.
+fn error_matters(
+    error: &RecordedError,
+    state: State,
+    source: &str,
+    update_pending: bool,
+    latest: Option<&str>,
+) -> bool {
+    if state != State::Installed {
+        return source != "override";
+    }
+    source == "managed"
+        && update_pending
+        && error
+            .version
+            .as_deref()
+            .is_none_or(|version| Some(version) == latest)
+}
+
 async fn probe_provider(
     probe: impl std::future::Future<Output = bool> + Send + 'static,
 ) -> Option<bool> {
@@ -388,12 +408,20 @@ async fn status_for(
     let fixture = root
         .as_ref()
         .is_ok_and(|root| spec.uses_fixture_source(root));
-    let (active, error) = match root {
-        Ok(root) => operation_status(&root, &driver.display_name),
-        Err(error) => (false, Some(error.describe(&driver.display_name))),
+    let (operation, root_error) = match root {
+        Ok(root) => (operation_status(&root, &driver.display_name), None),
+        Err(error) => (
+            OperationStatus::default(),
+            Some(error.describe(&driver.display_name)),
+        ),
     };
     let hint = hints.for_agent(driver, fixture, &binary);
-    let state = install_state(active, binary.valid, spec.supported(), hint.as_ref());
+    let state = install_state(
+        operation.active,
+        binary.valid,
+        spec.supported(),
+        hint.as_ref(),
+    );
     let rollback = hint.as_ref().is_some_and(|hint| hint.rollback);
     let (latest, size, check_error) = hint
         .map(|hint| (hint.version, hint.size_bytes, hint.error))
@@ -405,6 +433,18 @@ async fn status_for(
         latest.as_deref(),
         rollback,
     );
+    let recorded_error = operation
+        .error
+        .filter(|error| {
+            error_matters(
+                error,
+                state,
+                binary.source,
+                update_pending,
+                latest.as_deref(),
+            )
+        })
+        .map(|error| error.message);
     let skipped = !rollback
         && latest
             .as_deref()
@@ -423,7 +463,7 @@ async fn status_for(
         update_pending,
         skipped,
         rollback,
-        last_error: binary.error.or(error),
+        last_error: binary.error.or(root_error).or(recorded_error),
         provider_missing: provider_available != Some(true),
         check_error: check_error.or_else(|| {
             provider_available.is_none().then(|| {
@@ -1034,6 +1074,88 @@ mod tests {
             ),
             (false, false)
         );
+    }
+
+    #[test]
+    fn an_install_error_shows_only_while_it_still_matters() {
+        use State::{Installed, NotInstalled, UnavailableOnThisPlatform};
+        for (why, version, state, source, pending, shows) in [
+            (
+                "a failed first install",
+                Some("1.1.0"),
+                NotInstalled,
+                "not-found",
+                false,
+                true,
+            ),
+            (
+                "a first install with no version",
+                None,
+                NotInstalled,
+                "not-found",
+                false,
+                true,
+            ),
+            (
+                "an unsupported host",
+                None,
+                UnavailableOnThisPlatform,
+                "not-found",
+                false,
+                true,
+            ),
+            (
+                "the user's own path",
+                Some("1.1.0"),
+                Installed,
+                "override",
+                false,
+                false,
+            ),
+            (
+                "a binary on PATH",
+                Some("1.1.0"),
+                Installed,
+                "path",
+                true,
+                false,
+            ),
+            (
+                "a current managed copy",
+                Some("1.1.0"),
+                Installed,
+                "managed",
+                false,
+                false,
+            ),
+            (
+                "the update that failed",
+                Some("1.1.0"),
+                Installed,
+                "managed",
+                true,
+                true,
+            ),
+            (
+                "a later update",
+                Some("1.0.9"),
+                Installed,
+                "managed",
+                true,
+                false,
+            ),
+            ("an old record", None, Installed, "managed", true, true),
+        ] {
+            let error = RecordedError {
+                message: "checksum mismatch".into(),
+                version: version.map(str::to_owned),
+            };
+            assert_eq!(
+                error_matters(&error, state, source, pending, Some("1.1.0")),
+                shows,
+                "{why}"
+            );
+        }
     }
 
     #[test]

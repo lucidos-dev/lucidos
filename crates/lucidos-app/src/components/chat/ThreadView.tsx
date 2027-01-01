@@ -32,6 +32,7 @@ import { threadScrollKey } from '../../store/savedScroll';
 import { useThreadScrollIndicator } from '../../hooks/useThreadScrollIndicator';
 import { useDelayedFlag, useLingeringFlag, useMinimumVisibleFlag } from '../../hooks/useDelayedLoading';
 import { ThreadSkeleton } from './ThreadSkeleton';
+import { ThreadReactions } from './ReactionRow';
 import { wholeHistoryLoaded, showThreadSkeletonNow, threadIsLoadingNow, type ThreadLoadingState } from './threadSkeletonGate';
 import { forceWebKitRepaint, forceWebKitRepaintBurst, createRepaintThrottle, repaintNudgeShift, settledScrollTop } from '../../utils/webkitRepaint';
 import { isWebKit } from '../../utils/platform';
@@ -1004,10 +1005,12 @@ export function ThreadView() {
                     {hasFeed ? (
                         <div class="thread-feed" key="feed">
                             {renderFromIndex === 0 && <ContinuedFromNotice meta={eventThread.meta} />}
-                            {renderExchanges(
-                                exchanges, threadId!, streamingBuffer, renderFromIndex, edge.rowsHidden,
-                                sideQuestionsFor(threadId!),
-                            )}
+                            <ThreadReactions threadId={eventThread.meta.id}>
+                                {renderExchanges(
+                                    exchanges, threadId!, streamingBuffer, renderFromIndex, edge.rowsHidden,
+                                    sideQuestionsFor(threadId!),
+                                )}
+                            </ThreadReactions>
                             <StoppedChildNotice meta={eventThread.meta} />
                             <ContinuedInNotice meta={eventThread.meta} />
                             <CacheWarmLine

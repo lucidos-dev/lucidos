@@ -91,6 +91,37 @@ fn raw_conservative(text: &str) -> bool {
         || url.contains("/~/api/v1/control/trash")
 }
 
+/// The conservative markers `command` matched, in words, or `None`.
+pub(super) fn conservative_concern(command: &str) -> Option<String> {
+    [command.to_string(), guard::strip_shell_quotes(command)]
+        .iter()
+        .find_map(|text| raw_conservative_concern(text))
+}
+
+fn raw_conservative_concern(text: &str) -> Option<String> {
+    if !raw_conservative(text) {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let database = [
+        ("dropdb", lower.contains("dropdb")),
+        ("pg_ctl", lower.contains("pg_ctl")),
+        ("DROP DATABASE", super::sql_drop_database(&lower)),
+    ]
+    .into_iter()
+    .filter(|(_, found)| *found)
+    .map(|(word, _)| format!("`{word}`"))
+    .collect::<Vec<_>>();
+    Some(if lower.contains("lucidos_") && !database.is_empty() {
+        format!(
+            "it mentions `lucidos_` together with {}",
+            database.join(" and ")
+        )
+    } else {
+        "it mentions a gateway route that deletes workspaces".to_string()
+    })
+}
+
 const PROOF: Operation<'static> = Operation::Workspace(Fallback::Off);
 
 pub(super) fn destructive(command: &str) -> Option<Catastrophe> {
@@ -1158,7 +1189,7 @@ fn python_literal_text(code: &str, at: usize, allow_triple: bool) -> Option<(&st
     python_literal_raw(code, at, allow_triple).filter(|(text, _)| !text.contains('\\'))
 }
 
-fn decode_simple_escapes(raw: &str) -> (String, bool) {
+pub(super) fn decode_simple_escapes(raw: &str) -> (String, bool) {
     let mut out = String::with_capacity(raw.len());
     let mut complete = true;
     let mut chars = raw.chars();
@@ -1182,7 +1213,11 @@ fn decode_simple_escapes(raw: &str) -> (String, bool) {
     (out, complete)
 }
 
-fn python_literal_raw(code: &str, at: usize, allow_triple: bool) -> Option<(&str, usize)> {
+pub(super) fn python_literal_raw(
+    code: &str,
+    at: usize,
+    allow_triple: bool,
+) -> Option<(&str, usize)> {
     let quote = at + usize::from(code[at..].starts_with(['r', 'R', 'u', 'U']));
     let q = code[quote..]
         .chars()

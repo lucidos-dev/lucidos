@@ -3,6 +3,7 @@ import { focusedThreadId, promptAnimating, promptSendCollapsing, activeThreadIsC
 import { composeViewActive, homeWelcomeActive } from '../../store/activeExchanges';
 import { PromptInput } from '../chat/PromptInput';
 import { FollowLiveEdgeToggle } from '../chat/FollowToggle';
+import { keepFocusOnBarePress } from '../chat/promptFocus';
 import { CreateThreadView } from '../chat/CreateThreadView';
 import { ThreadView } from '../chat/ThreadView';
 import { HomeWelcomeTitle } from '../chat/HomeWelcomeTitle';
@@ -120,7 +121,7 @@ export function ThreadPane() {
         {tid && !isComposingDraft && !isHomeWelcome
           ? <div key="thread" class="thread-view-clip"><ThreadView /></div>
           : <CreateThreadView key="compose" />}
-        <div key="prompt" class="prompt-area" ref={promptRef}>
+        <div key="prompt" class="prompt-area" ref={promptRef} onMouseDown={keepFocusOnBarePress}>
           <FollowLiveEdgeToggle />
           <PromptInput />
         </div>

@@ -46,7 +46,22 @@ pub fn ensure_at(path: &Path) -> std::io::Result<String> {
     ensure_with(path, || {})
 }
 
+/// Mints a new secret over whatever `path` holds. A reader sees the old one or
+/// the new one, never a partial file, and a failure leaves the old one.
+pub fn replace_at(path: &Path) -> std::io::Result<String> {
+    let _mint_lock = hold_mint_lock(path)?;
+    publish_minted(path, || {})
+}
+
 fn ensure_with(path: &Path, before_publish: impl FnOnce()) -> std::io::Result<String> {
+    let _mint_lock = hold_mint_lock(path)?;
+    if let Some(token) = read_published(path)? {
+        return Ok(token);
+    }
+    publish_minted(path, before_publish)
+}
+
+fn hold_mint_lock(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         lucidos_home::ensure_storage_root(parent)?;
     }
@@ -56,9 +71,10 @@ fn ensure_with(path: &Path, before_publish: impl FnOnce()) -> std::io::Result<St
         .truncate(false)
         .open(mint_lock(path)?)?;
     mint_lock.lock()?;
-    if let Some(token) = read_published(path)? {
-        return Ok(token);
-    }
+    Ok(mint_lock)
+}
+
+fn publish_minted(path: &Path, before_publish: impl FnOnce()) -> std::io::Result<String> {
     let minted = mint_hex(TOKEN_BYTES)?;
     let staged = sibling(path, &format!("{}.tmp", std::process::id()))?;
     write_owner_only(&staged, &minted)?;
@@ -188,6 +204,20 @@ mod tests {
         write_owner_only(&path, "abc").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "a world-readable token is a leaked token");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_token_publishes_a_new_owner_only_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("secret");
+        let first = ensure_at(&path).unwrap();
+        let second = replace_at(&path).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(ensure_at(&path).unwrap(), second);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

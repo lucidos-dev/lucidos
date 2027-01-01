@@ -72,6 +72,7 @@ pub(crate) impl LucidosEngine {
                         return Err(refusal.into());
                     }
                     session.pending_stop = Some(reason);
+                    session.cancel_actor = actor.clone();
                     Some(session.stop.clone())
                 }
                 None => None,

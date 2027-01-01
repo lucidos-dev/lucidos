@@ -21,27 +21,37 @@ pub fn inherited_tmpdir_is_scratch() -> bool {
 pub fn roots() -> &'static [PathBuf] {
     static ROOTS: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let mut paths: Vec<PathBuf> = inherited_tmpdir()
-            .into_iter()
-            .filter(|path| inherited_is_usable(path, home.as_deref()))
-            .collect();
-        paths.extend(["/tmp", "/private/tmp", "/var/tmp"].map(PathBuf::from));
-        #[cfg(target_os = "macos")]
-        if let Some(path) = user_temp_dir() {
-            paths.push(path);
-        }
-        paths.retain(|path| path.is_absolute() && path.parent().is_some());
-        let aliases: Vec<_> = paths.iter().filter_map(|p| p.canonicalize().ok()).collect();
-        paths.extend(aliases);
-        paths.sort();
-        paths.dedup();
-        paths
+        roots_for(inherited_tmpdir(), home.as_deref())
     });
     &ROOTS
 }
 
+/// The temporary folders the operating system owns, whatever `TMPDIR` says.
+pub fn system_roots() -> &'static [PathBuf] {
+    static ROOTS: LazyLock<Vec<PathBuf>> = LazyLock::new(|| roots_for(None, None));
+    &ROOTS
+}
+
+pub fn roots_for(tmpdir: Option<PathBuf>, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = tmpdir
+        .into_iter()
+        .filter(|path| inherited_is_usable(path, home))
+        .collect();
+    paths.extend(["/tmp", "/private/tmp", "/var/tmp"].map(PathBuf::from));
+    #[cfg(target_os = "macos")]
+    if let Some(path) = user_temp_dir() {
+        paths.push(path);
+    }
+    paths.retain(|path| path.is_absolute() && path.parent().is_some());
+    let aliases: Vec<_> = paths.iter().filter_map(|p| p.canonicalize().ok()).collect();
+    paths.extend(aliases);
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 #[cfg(target_os = "macos")]
-fn user_temp_dir() -> Option<PathBuf> {
+pub(crate) fn user_temp_dir() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     // SAFETY: a null buffer with length zero queries the required size.
     let size = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };

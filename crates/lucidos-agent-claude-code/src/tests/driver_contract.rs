@@ -89,13 +89,16 @@ fn claude_code_driver_pref_keys_and_specs() {
 #[test]
 fn claude_code_driver_tool_canonicalization_and_grants() {
     let driver = ClaudeCodeDriver::new();
-    assert_eq!(
-        driver.canonicalize_tool_name("Bash"),
-        CanonicalTool::Command {
-            persisted_name: "Bash",
-            auto_allow_safe_without_opt_in: false,
-        }
-    );
+    for tool in ["Bash", "Monitor", "PowerShell"] {
+        assert_eq!(
+            driver.canonicalize_tool_name(tool),
+            CanonicalTool::Command {
+                persisted_name: "Bash",
+                auto_allow_safe_without_opt_in: false,
+            },
+            "{tool}"
+        );
+    }
     assert_eq!(
         driver.canonicalize_tool_name("Edit"),
         CanonicalTool::FileWrite

@@ -31,6 +31,7 @@ lucidos-gateway-stamp = { path = "../lucidos-gateway-stamp" }
 lucidos-home = { path = "../lucidos-home" }
 lucidos-local-token = { path = "../lucidos-local-token", features = ["client"] }
 lucidos-owner-lock = { path = "../lucidos-owner-lock" }
+lucidos-turn-markers = { path = "../lucidos-turn-markers" }
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }

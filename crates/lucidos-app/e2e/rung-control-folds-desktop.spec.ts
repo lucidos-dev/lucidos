@@ -57,8 +57,8 @@ test.describe('The rung pill folds into the ⋯ menu', () => {
     const input = await waitForVisibleInput(page);
     await input.fill(uniqueMessage('rung-compose'));
     await expect(page.locator('.prompt-actions-row:visible .rung-pill:not([data-pending])')).toBeVisible();
-    await capRow(page, 30 * await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize)));
-    await expect(page.locator('.prompt-actions-row:visible')).toHaveAttribute('data-composer-compact', 'true');
+    await capRow(page, 20 * await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize)));
+    await expect(page.locator('.prompt-actions-row:visible')).toHaveAttribute('data-composer-compact', 'all');
     const icon = await widthIn(page, '.icon-btn');
     await capRow(page, await widthIn(page, '.rung-pill') + await widthIn(page, '.send-cancel-morph') + 8 + 1.5 * icon);
 

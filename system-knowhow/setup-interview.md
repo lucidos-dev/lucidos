@@ -82,8 +82,8 @@ value, `not-set` included, skip the literacy card. The user already answered,
 usually in the first-run setup or in Settings.
 
 **Leave `memory_module` alone.** The user picks it in the *memory choice* when
-the workspace first opens. Tree costs money, so never set it here. If they ask
-about memory, point them at Settings → System → Memory, which shows the cost
+the workspace first opens. Tree costs money, so Lucidos refuses a write from
+you. If they ask about memory, point them at Settings → System → Memory, which shows the cost
 first.
 
 Then open with one or two sentences and the first card at once. Say concretely

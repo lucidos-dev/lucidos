@@ -7,6 +7,7 @@ use lucidos_landing::LandingServiceImpl;
 
 pub fn register(engine: &Arc<LucidosEngine>) -> Arc<LandingServiceImpl> {
     lucidos_git::register_main_landed_hook(lucidos_landing::landing_gateway::report_main_landed);
+    lucidos_landing::engine::source_trust::note_own_pushes();
     LandingServiceImpl::register(engine)
 }
 

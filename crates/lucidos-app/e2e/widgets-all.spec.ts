@@ -58,6 +58,31 @@ async function openThread(page: Page, threadId: string): Promise<void> {
 
 const card = (page: Page) => page.locator('.chat-exchange .inline-widget:visible').first();
 
+async function openVideo(page: Page, threadId: string, size: 'medium' | 'tall') {
+  if (isMobileViewport(page)) await page.setViewportSize({ width: 402, height: 874 });
+  await page.addInitScript(() => {
+    const observe = new MutationObserver(() => {
+      const box = document.querySelector<HTMLElement>('.chat-exchange .inline-widget .widget-box');
+      if (!box?.dataset.size) return;
+      document.documentElement.dataset.firstVideoSize = box.dataset.size;
+      observe.disconnect();
+    });
+    observe.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-size'] });
+  });
+  await openThread(page, threadId);
+  await expect(page.locator('html')).toHaveAttribute('data-first-video-size', size);
+  const gaps = await card(page).evaluate(el => {
+    const box = el.getBoundingClientRect();
+    const parent = el.parentElement!.getBoundingClientRect();
+    const style = getComputedStyle(el.parentElement!);
+    return {
+      left: box.left - parent.left - parseFloat(style.paddingLeft) - parseFloat(style.borderLeftWidth),
+      right: parent.right - box.right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth),
+    };
+  });
+  expect(Math.abs(gaps.left - gaps.right)).toBeLessThanOrEqual(1);
+}
+
 test.describe('Widgets', () => {
   let threadId: string;
   let appId: string;
@@ -97,7 +122,7 @@ test.describe('Widgets', () => {
     });
     expect(response.ok()).toBeTruthy();
     seedThreadShowingWidget(threadId, 'lucidos-video-player', { params: { clip: path } });
-    await openThread(page, threadId);
+    await openVideo(page, threadId, 'medium');
     const frame = card(page).frameLocator('iframe');
     const poster = frame.locator('#poster');
     const video = frame.locator('video');
@@ -127,7 +152,7 @@ test.describe('Widgets', () => {
     });
     expect(response.ok()).toBeTruthy();
     seedThreadShowingWidget(threadId, 'lucidos-video-player', { params: { clip: path } });
-    await openThread(page, threadId);
+    await openVideo(page, threadId, 'tall');
 
     const box = card(page).locator('.widget-box');
     const frame = card(page).frameLocator('iframe');

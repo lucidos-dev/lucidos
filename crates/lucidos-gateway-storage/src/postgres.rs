@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use lucidos_gateway_constants::database_marker;
 use lucidos_local_token::SHARED_PG_PASSWORD_FILE;
 use lucidos_pg_url::{redact, Host, PgUrl, PG_MAX_IDENTIFIER_BYTES};
 
@@ -23,7 +24,7 @@ pub const PG_MAX_CONNECTIONS: u32 = 500;
 
 #[derive(Clone, Debug)]
 pub enum PgBackend {
-    Docker,
+    Docker { container: String },
     Embedded { bin: PathBuf, lib: PathBuf },
 }
 
@@ -34,7 +35,9 @@ impl PgBackend {
             .to_ascii_lowercase()
             .as_str()
         {
-            "docker" => Ok(PgBackend::Docker),
+            "docker" => Ok(PgBackend::Docker {
+                container: docker_container_name(),
+            }),
             "embedded" => {
                 let bin = std::env::var_os("LUCIDOS_PG_BIN_DIR")
                     .map(PathBuf::from)
@@ -48,7 +51,19 @@ impl PgBackend {
             other => Err(format!("unknown LUCIDOS_GATEWAY_PG_BACKEND '{other}'").into()),
         }
     }
+
+    /// A Docker backend whose container name Docker rejects, for test fixtures.
+    /// Every call fails at once and can neither read nor create a real cluster.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unreachable_for_tests() -> Self {
+        PgBackend::Docker {
+            container: UNREACHABLE_TEST_CONTAINER.into(),
+        }
+    }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+const UNREACHABLE_TEST_CONTAINER: &str = "lucidos-test-fixture/no-cluster";
 
 fn validate_embedded_pg_dirs(bin: &Path, lib: &Path) -> Result<(), BoxError> {
     let postgres = bin.join("postgres");
@@ -144,7 +159,7 @@ impl PgHandle {
                 container,
                 database,
             } => {
-                let _ = drop_database_docker(container, database);
+                let _ = drop_database_docker(container, database, None);
             }
             PgHandle::Embedded {
                 bin,
@@ -220,15 +235,219 @@ impl DatabaseStartup<'_> {
     }
 }
 
+/// Where the database a workspace's *migration marker* names is, seen from the
+/// Docker cluster at hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordedDatabase {
+    /// No marker, a bare name, or another database.
+    Unrecorded,
+    Here,
+    /// This cluster, which no longer has the database.
+    Missing,
+    Elsewhere,
+}
+
+impl RecordedDatabase {
+    /// Why the workspace must not open, or `None` when it may.
+    pub fn refusal(self, workspace: &Path) -> Option<String> {
+        let reason = match self {
+            Self::Unrecorded | Self::Here => return None,
+            Self::Missing => {
+                "This workspace's database is missing from Docker, so Lucidos did not create an \
+                 empty one. Use Restore from backup with a new name."
+            }
+            Self::Elsewhere => {
+                "This workspace's data is in another Docker, so Lucidos did not open it here. \
+                 Nothing was deleted. Switch back to the Docker you used before, then open the \
+                 workspace again."
+            }
+        };
+        Some(format!(
+            "{reason} If you moved the data here yourself, or want to use what this Docker has, \
+             delete {} and open the workspace again.",
+            database_marker::path(workspace).display()
+        ))
+    }
+}
+
+/// Only the Docker backend is checked: a packaged install owns its cluster.
+/// An unanswered query is an error, never a mismatch.
+pub fn recorded_database(
+    backend: &PgBackend,
+    app_data: &Path,
+    ws_id: &str,
+    workspace: &Path,
+) -> Result<RecordedDatabase, BoxError> {
+    if !matches!(backend, PgBackend::Docker { .. }) {
+        return Ok(RecordedDatabase::Unrecorded);
+    }
+    recorded_database_with(
+        database_marker::read(workspace)?.as_deref(),
+        &database_name(ws_id)?,
+        |sql| cleanup_query(backend, app_data, sql),
+    )
+}
+
+fn recorded_database_with(
+    marker: Option<&str>,
+    database: &str,
+    query: impl FnOnce(&str) -> Result<String, BoxError>,
+) -> Result<RecordedDatabase, BoxError> {
+    let Some(recorded) = marker.and_then(|text| database_marker::cluster_of(text, database)) else {
+        return Ok(RecordedDatabase::Unrecorded);
+    };
+    let answer = query(&format!(
+        "SELECT system_identifier::text || '/' || \
+         (SELECT count(*) FROM pg_database WHERE datname={}) FROM pg_control_system()",
+        sql_string_literal(database)
+    ))?;
+    match answer.trim().split_once('/') {
+        Some((cluster, "0" | "1")) if !cluster.is_empty() && cluster != recorded => {
+            Ok(RecordedDatabase::Elsewhere)
+        }
+        Some((cluster, "0")) if cluster == recorded => Ok(RecordedDatabase::Missing),
+        Some((cluster, "1")) if cluster == recorded => Ok(RecordedDatabase::Here),
+        _ => Err("invalid database cluster observation".into()),
+    }
+}
+
+/// INVARIANT: Runs before anything opens, creates, imports or reads the
+/// workspace's database.
+pub fn require_recorded_database(
+    backend: &PgBackend,
+    app_data: &Path,
+    ws_id: &str,
+    workspace: &Path,
+) -> Result<(), ProvisionError> {
+    match recorded_database(backend, app_data, ws_id, workspace)?.refusal(workspace) {
+        Some(message) => Err(ProvisionError::terminal(message)),
+        None => Ok(()),
+    }
+}
+
+const REMOVE_ELSEWHERE: &str =
+    "This workspace's data is in another Docker. Switch back to that Docker to remove it.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    New,
+    /// An interrupted removal, which may have dropped the database already.
+    Resumed,
+}
+
+/// INVARIANT: Runs before a removal copies, marks or drops the workspace's
+/// database. `folder` is where the workspace is now, which may be Trash.
+pub fn require_removable_database(
+    backend: &PgBackend,
+    app_data: &Path,
+    ws_id: &str,
+    folder: &Path,
+    removal: Removal,
+) -> Result<RecordedDatabase, BoxError> {
+    let recorded = recorded_database(backend, app_data, ws_id, folder)?;
+    match (recorded, removal) {
+        (RecordedDatabase::Elsewhere, _) => Err(REMOVE_ELSEWHERE.into()),
+        (RecordedDatabase::Missing, Removal::Resumed) => Ok(recorded),
+        _ => recorded
+            .refusal(folder)
+            .map_or(Ok(recorded), |message| Err(message.into())),
+    }
+}
+
+/// Whether an interrupted removal still has a database to copy and drop.
+pub fn removal_database_exists(
+    backend: &PgBackend,
+    app_data: &Path,
+    ws_id: &str,
+    folder: &Path,
+) -> Result<bool, BoxError> {
+    match require_removable_database(backend, app_data, ws_id, folder, Removal::Resumed)? {
+        RecordedDatabase::Here => Ok(true),
+        RecordedDatabase::Missing => Ok(false),
+        _ => cleanup_database_exists(backend, app_data, &database_name(ws_id)?),
+    }
+}
+
+/// The cluster the marker in `folder` records, which every step of a removal
+/// must reach. `None` when nothing is recorded or the backend is not checked.
+fn removal_cluster(
+    backend: &PgBackend,
+    database: &str,
+    folder: &Path,
+) -> Result<Option<String>, BoxError> {
+    if !matches!(backend, PgBackend::Docker { .. }) {
+        return Ok(None);
+    }
+    Ok(database_marker::read(folder)?
+        .as_deref()
+        .and_then(|text| database_marker::cluster_of(text, database))
+        .map(str::to_owned))
+}
+
+/// Drops a removed workspace's database. `folder` holds its *migration marker*.
+pub async fn drop_removed_database(
+    backend: &PgBackend,
+    ws_id: &str,
+    folder: &Path,
+    app_data: &Path,
+) -> Result<(), BoxError> {
+    let database = database_name(ws_id)?;
+    let PgBackend::Docker { container } = backend else {
+        return teardown_named_database(backend, &database, app_data).await;
+    };
+    let cluster = removal_cluster(backend, &database, folder)?;
+    teardown_docker_workspace(container, &database, cluster.as_deref()).await
+}
+
+/// Records that the workspace's data is in this Docker cluster, after a restore
+/// or an import. A database no engine has migrated gets no marker: the engine
+/// would take a marker without a migration table for a wiped database. A marker
+/// that already names this database here stays, because it proves the wipe.
+pub fn record_database(
+    backend: &PgBackend,
+    app_data: &Path,
+    ws_id: &str,
+    workspace: &Path,
+) -> Result<(), BoxError> {
+    if !matches!(backend, PgBackend::Docker { .. }) {
+        return Ok(());
+    }
+    let database = database_name(ws_id)?;
+    let answer = cleanup_query_database(
+        backend,
+        app_data,
+        &database,
+        "SELECT system_identifier::text || '/' || \
+         (to_regclass('_sqlx_migrations') IS NOT NULL)::text FROM pg_control_system()",
+    )?;
+    let Some((cluster, migrated)) = answer.trim().split_once('/') else {
+        return Err("invalid database cluster observation".into());
+    };
+    let entry = database_marker::entry(cluster, &database);
+    if migrated == "true" {
+        database_marker::write(workspace, &entry)?;
+    } else if database_marker::read(workspace)?.as_deref() != Some(entry.as_str()) {
+        database_marker::forget(workspace)?;
+    }
+    Ok(())
+}
+
+/// `workspace` is the workspace's folder, which holds its *migration marker*.
 pub async fn ensure(
     backend: &PgBackend,
     ws_id: &str,
+    workspace: &Path,
     app_data: &Path,
     startup: DatabaseStartup<'_>,
 ) -> Result<Provisioned, ProvisionError> {
     let database = database_name(ws_id).map_err(|e| ProvisionError::terminal(e.to_string()))?;
     match backend {
-        PgBackend::Docker => ensure_docker(&database, startup).await,
+        PgBackend::Docker { container } => {
+            ensure_docker(
+                backend, container, ws_id, &database, workspace, app_data, startup,
+            )
+            .await
+        }
         PgBackend::Embedded { bin, lib } => {
             ensure_embedded(bin, lib, app_data, &database, startup).await
         }
@@ -239,11 +458,9 @@ pub async fn ensure(
 /// Callers hold the gateway's Postgres lock, as for [`ensure`].
 pub async fn ensure_cluster(backend: &PgBackend, app_data: &Path) -> Result<(), ProvisionError> {
     match backend {
-        PgBackend::Docker => {
-            ensure_docker_cluster(&docker_container_name(), &shared_pg_password()?)
-                .await
-                .map(drop)
-        }
+        PgBackend::Docker { container } => ensure_docker_cluster(container, &shared_pg_password()?)
+            .await
+            .map(drop),
         PgBackend::Embedded { bin, lib } => start_embedded_cluster(bin, lib, app_data).map(drop),
     }
 }
@@ -275,7 +492,9 @@ pub async fn teardown_named_database(
 ) -> Result<(), BoxError> {
     validate_cleanup_database(database)?;
     match backend {
-        PgBackend::Docker => teardown_docker_workspace(database).await,
+        PgBackend::Docker { container } => {
+            teardown_docker_workspace(container, database, None).await
+        }
         PgBackend::Embedded { bin, lib } => {
             teardown_embedded_workspace(bin, lib, app_data, database).await
         }
@@ -297,13 +516,17 @@ pub fn validate_cleanup_database(database: &str) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// Copies a workspace's database. `folder` holds its *migration marker*.
 pub fn cleanup_dump(
     backend: &PgBackend,
     app_data: &Path,
     id: &str,
+    folder: &Path,
     path: &Path,
 ) -> Result<(), BoxError> {
-    cleanup_dump_named(backend, app_data, &database_name(id)?, path)
+    let database = database_name(id)?;
+    let cluster = removal_cluster(backend, &database, folder)?;
+    dump_database(backend, app_data, &database, cluster.as_deref(), path)
 }
 
 pub fn cleanup_dump_named(
@@ -312,18 +535,36 @@ pub fn cleanup_dump_named(
     database: &str,
     path: &Path,
 ) -> Result<(), BoxError> {
+    dump_database(backend, app_data, database, None, path)
+}
+
+/// Checks the cluster, then copies. One `docker exec` runs both, so they reach
+/// the same cluster.
+const GUARDED_DUMP: &str = r#"psql -X -q -v ON_ERROR_STOP=1 -U "$0" -d "$1" -c "$2" >/dev/null \
+    && shift 2 && exec pg_dump -U "$0" "$@""#;
+
+fn dump_database(
+    backend: &PgBackend,
+    app_data: &Path,
+    database: &str,
+    recorded: Option<&str>,
+    path: &Path,
+) -> Result<(), BoxError> {
     validate_cleanup_database(database)?;
     let mut command = match backend {
-        PgBackend::Docker => {
+        PgBackend::Docker { container } => {
             let mut command = Command::new("docker");
             command.args([
                 "exec",
                 "-e",
                 &format!("PGOPTIONS={PG_BULK_OPTIONS}"),
-                &docker_container_name(),
-                "pg_dump",
-                "-U",
+                container,
+                "sh",
+                "-c",
+                GUARDED_DUMP,
                 PG_USER,
+                PG_ADMIN_DATABASE,
+                &recorded.map_or_else(|| "SELECT 1".into(), require_cluster_sql),
             ]);
             command
         }
@@ -380,6 +621,78 @@ fn cleanup_database_exists_with(
 }
 
 #[cfg(test)]
+mod recorded_database_tests {
+    use super::*;
+
+    const DATABASE: &str = "lucidos_notes";
+
+    #[test]
+    fn the_marker_decides_where_the_database_is() {
+        use RecordedDatabase::*;
+        for (marker, answer, expected) in [
+            (Some("7/lucidos_notes"), "7/1", Here),
+            (Some("7/lucidos_notes"), "7/0", Missing),
+            (Some("7/lucidos_notes"), "8/1", Elsewhere),
+            (Some("7/lucidos_notes"), "8/0", Elsewhere),
+        ] {
+            let got = recorded_database_with(marker, DATABASE, |sql| {
+                assert!(sql.contains("'lucidos_notes'"), "{sql}");
+                Ok(answer.into())
+            });
+            assert_eq!(got.unwrap(), expected, "{marker:?} on {answer}");
+        }
+        for marker in [None, Some(DATABASE), Some("7/lucidos"), Some("7/lucidos_x")] {
+            let got = recorded_database_with(marker, DATABASE, |_| panic!("no query is needed"));
+            assert_eq!(got.unwrap(), Unrecorded, "{marker:?}");
+        }
+    }
+
+    #[test]
+    fn an_unanswered_query_is_never_a_mismatch() {
+        let marker = Some("7/lucidos_notes");
+        assert!(recorded_database_with(marker, DATABASE, |_| Err("starting up".into())).is_err());
+        for answer in ["", "7", "/1", "/0", "7/", "7/2", "psql: notice"] {
+            let got = recorded_database_with(marker, DATABASE, |_| Ok(answer.into()));
+            assert!(got.is_err(), "{answer:?} gave {got:?}");
+        }
+        let error = ProvisionError::from(BoxError::from("starting up"));
+        assert_eq!(error.kind, ProvisionErrorKind::Transient);
+    }
+
+    #[test]
+    fn a_refusal_names_the_file_that_lifts_it() {
+        let workspace = Path::new("/home/user/workspaces/myws");
+        for state in [RecordedDatabase::Missing, RecordedDatabase::Elsewhere] {
+            let message = state.refusal(workspace).unwrap();
+            assert!(message.ends_with(
+                "delete /home/user/workspaces/myws/.lucidos/database-migrated and open the \
+                 workspace again."
+            ));
+        }
+        for state in [RecordedDatabase::Unrecorded, RecordedDatabase::Here] {
+            assert_eq!(state.refusal(workspace), None);
+        }
+    }
+
+    #[test]
+    fn a_packaged_install_is_never_checked() {
+        let workspace = tempfile::tempdir().unwrap();
+        database_marker::write(workspace.path(), "1/lucidos_notes").unwrap();
+        let backend = PgBackend::Embedded {
+            bin: "/missing/bin".into(),
+            lib: "/missing/lib".into(),
+        };
+        let got = recorded_database(&backend, workspace.path(), "notes", workspace.path());
+        assert_eq!(got.unwrap(), RecordedDatabase::Unrecorded);
+        record_database(&backend, workspace.path(), "notes", workspace.path()).unwrap();
+        assert_eq!(
+            database_marker::read(workspace.path()).unwrap().as_deref(),
+            Some("1/lucidos_notes")
+        );
+    }
+}
+
+#[cfg(test)]
 mod cleanup_existence_tests {
     use super::*;
 
@@ -412,13 +725,24 @@ mod cleanup_existence_tests {
     }
 }
 
+/// Marks a workspace's database as being removed. `folder` holds its
+/// *migration marker*.
 pub fn cleanup_mark_original(
     backend: &PgBackend,
     app_data: &Path,
     id: &str,
+    folder: &Path,
     operation: &str,
 ) -> Result<(), BoxError> {
-    cleanup_mark_named_original(backend, app_data, &database_name(id)?, operation)
+    let database = database_name(id)?;
+    let (PgBackend::Docker { container }, Some(cluster)) =
+        (backend, removal_cluster(backend, &database, folder)?)
+    else {
+        return cleanup_mark_named_original(backend, app_data, &database, operation);
+    };
+    cleanup_mark_original_with(&database, operation, |sql| {
+        psql_guarded_docker(container, Some(&cluster), &[sql])
+    })
 }
 
 pub fn cleanup_mark_named_original(
@@ -526,14 +850,14 @@ pub fn cleanup_restore_named(
         |sql| cleanup_query(backend, app_data, sql),
         |database| {
             let mut command = match backend {
-                PgBackend::Docker => {
+                PgBackend::Docker { container } => {
                     let mut command = Command::new("docker");
                     command.args([
                         "exec",
                         "-i",
                         "-e",
                         &format!("PGOPTIONS={PG_BULK_OPTIONS}"),
-                        &docker_container_name(),
+                        container,
                         "pg_restore",
                         "-U",
                         PG_USER,
@@ -742,7 +1066,7 @@ pub fn cleanup_query_database(
     sql: &str,
 ) -> Result<String, BoxError> {
     match backend {
-        PgBackend::Docker => psql_query_docker(&docker_container_name(), database, sql),
+        PgBackend::Docker { container } => psql_query_docker(container, database, sql),
         PgBackend::Embedded { bin, lib } => {
             let socket = embedded_socket_dir(&embedded_data_dir(app_data))?;
             psql_query_embedded(bin, lib, &socket, database, sql)
@@ -780,17 +1104,22 @@ use lucidos_gateway_constants::WORKSPACE_DATABASE_PREFIX as DATABASE_PREFIX;
 pub const MAX_NEW_WORKSPACE_ID_BYTES: usize = PG_MAX_IDENTIFIER_BYTES - DATABASE_PREFIX.len();
 
 async fn ensure_docker(
+    backend: &PgBackend,
+    container: &str,
+    ws_id: &str,
     database: &str,
+    workspace: &Path,
+    app_data: &Path,
     startup: DatabaseStartup<'_>,
 ) -> Result<Provisioned, ProvisionError> {
-    let container = docker_container_name();
     let password = shared_pg_password()?;
-    let host_port = ensure_docker_cluster(&container, &password).await?;
+    let host_port = ensure_docker_cluster(container, &password).await?;
     let url = docker_database_url(host_port, database, &password);
+    require_recorded_database(backend, app_data, ws_id, workspace)?;
 
-    if database_exists_docker(&container, database)? {
+    if database_exists_docker(container, database)? {
         startup.admit_existing(database)?;
-        verify_database_docker(&container, database)?;
+        verify_database_docker(container, database)?;
     } else if let DatabaseStartup::Open {
         legacy_url: Some(source),
     } = startup
@@ -799,38 +1128,48 @@ async fn ensure_docker(
             source,
             &url,
             Toolchain::Host,
-            || create_database_docker(&container, database),
-            || drop_database_docker(&container, database),
-            || verify_database_docker(&container, database),
+            || create_database_docker(container, database),
+            || drop_database_docker(container, database, None),
+            || {
+                verify_database_docker(container, database)?;
+                record_database(backend, app_data, ws_id, workspace)
+            },
         )?;
     } else {
-        create_database_docker(&container, database)?;
-        verify_database_docker(&container, database)?;
+        create_database_docker(container, database)?;
+        verify_database_docker(container, database)?;
     }
 
     wait_for_pg(&url, Duration::from_secs(30)).await?;
     Ok(Provisioned {
         database_url: url,
         handle: PgHandle::Docker {
-            container,
+            container: container.to_string(),
             database: database.to_string(),
         },
     })
 }
 
-async fn teardown_docker_workspace(database: &str) -> Result<(), BoxError> {
-    let container = docker_container_name();
-    let host_port = match docker_container_state(&container)? {
-        ContainerState::Running => docker_published_port(&container)?,
+/// `recorded` is the cluster the database must be in, when it is known.
+async fn teardown_docker_workspace(
+    container: &str,
+    database: &str,
+    recorded: Option<&str>,
+) -> Result<(), BoxError> {
+    let host_port = match docker_container_state(container)? {
+        ContainerState::Running => docker_published_port(container)?,
         ContainerState::Stopped => {
-            run_docker(&["start", &container])?;
-            docker_published_port(&container)?
+            run_docker(&["start", container])?;
+            docker_published_port(container)?
+        }
+        ContainerState::Absent if recorded.is_some() => {
+            return Err(format!("the Docker container {container} is missing").into());
         }
         ContainerState::Absent => return Ok(()),
     };
     let admin_url = docker_database_url(host_port, PG_ADMIN_DATABASE, &shared_pg_password()?);
     wait_for_pg(&admin_url, Duration::from_secs(30)).await?;
-    drop_database_docker(&container, database)
+    drop_database_docker(container, database, recorded)
 }
 
 fn docker_container_name() -> String {
@@ -1079,6 +1418,12 @@ fn run_docker(args: &[&str]) -> Result<(), BoxError> {
 }
 
 fn psql_query_docker(container: &str, db: &str, sql: &str) -> Result<String, BoxError> {
+    psql_session_docker(container, db, &[sql])
+}
+
+/// Runs `statements` in one session, so all of them reach the same cluster. A
+/// failed statement stops the rest.
+fn psql_session_docker(container: &str, db: &str, statements: &[&str]) -> Result<String, BoxError> {
     let out = Command::new("docker")
         .args([
             "exec",
@@ -1093,10 +1438,9 @@ fn psql_query_docker(container: &str, db: &str, sql: &str) -> Result<String, Box
             PG_USER,
             "-d",
             db,
-            "-tAX",
-            "-c",
-            sql,
+            "-qtAX",
         ])
+        .args(statements.iter().flat_map(|sql| ["-c", sql]))
         .cleanup_output()?;
     if !out.status.success() {
         return Err(format!(
@@ -1121,15 +1465,46 @@ fn create_database_docker(container: &str, database: &str) -> Result<(), BoxErro
     psql_query_docker(container, PG_ADMIN_DATABASE, &sql).map(|_| ())
 }
 
-fn drop_database_docker(container: &str, database: &str) -> Result<(), BoxError> {
+/// INVARIANT: The statements run in the session that checked `recorded`. The
+/// active Docker can change between two commands, and the other one can have a
+/// database of the same name.
+fn psql_guarded_docker(
+    container: &str,
+    recorded: Option<&str>,
+    statements: &[&str],
+) -> Result<String, BoxError> {
+    let guard = recorded.map(require_cluster_sql);
+    let guarded: Vec<&str> = guard
+        .as_deref()
+        .into_iter()
+        .chain(statements.iter().copied())
+        .collect();
+    psql_session_docker(container, PG_ADMIN_DATABASE, &guarded)
+}
+
+fn drop_database_docker(
+    container: &str,
+    database: &str,
+    recorded: Option<&str>,
+) -> Result<(), BoxError> {
     let terminate = format!(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname={} AND pid <> pg_backend_pid()",
         sql_string_literal(database)
     );
     let drop = format!("DROP DATABASE IF EXISTS {}", quote_ident(database));
-    let _ = psql_query_docker(container, PG_ADMIN_DATABASE, &terminate);
-    psql_query_docker(container, PG_ADMIN_DATABASE, &drop)?;
-    psql_query_docker(container, PG_ADMIN_DATABASE, &drop_agent_role(database)).map(|_| ())
+    let _ = psql_guarded_docker(container, recorded, &[&terminate]);
+    let role = drop_agent_role(database);
+    psql_guarded_docker(container, recorded, &[&drop, &role]).map(|_| ())
+}
+
+fn require_cluster_sql(cluster: &str) -> String {
+    let body = format!(
+        "BEGIN IF (SELECT system_identifier::text FROM pg_control_system()) <> {} \
+         THEN RAISE EXCEPTION USING MESSAGE = {}; END IF; END",
+        sql_string_literal(cluster),
+        sql_string_literal(REMOVE_ELSEWHERE)
+    );
+    format!("DO {}", sql_string_literal(&body))
 }
 
 fn drop_agent_role(database: &str) -> String {
@@ -1158,7 +1533,7 @@ fn start_embedded_cluster(
     std::fs::create_dir_all(&data)
         .map_err(|e| ProvisionError::transient(format!("cannot create {}: {e}", data.display())))?;
     let socket_dir = embedded_socket_dir(&data)?;
-    ensure_embedded_cluster(bin, lib, &data, &socket_dir)?;
+    ensure_embedded_cluster(bin, lib, app_data, &socket_dir)?;
     Ok(socket_dir)
 }
 
@@ -1230,9 +1605,10 @@ fn teardown_embedded_workspace_with(
 fn ensure_embedded_cluster(
     bin: &Path,
     lib: &Path,
-    data: &Path,
+    app_data: &Path,
     socket_dir: &Path,
 ) -> Result<(), ProvisionError> {
+    let data = &embedded_data_dir(app_data);
     let bundled = bundled_major(bin, lib)?;
 
     if !data.join("PG_VERSION").exists() {
@@ -1269,6 +1645,7 @@ fn ensure_embedded_cluster(
     }
 
     remove_lock_naming_another_program(&embedded_socket_lock(socket_dir));
+    replace_password_if_idle(app_data, socket_dir);
     set_password_single_user(bin, lib, data, &embedded_password(socket_dir)?)?;
     write_auth_files(data)?;
     let log = data.join("server.log");
@@ -1344,7 +1721,7 @@ fn converge_running_auth(
     socket_dir: &Path,
 ) -> Result<(), ProvisionError> {
     let sql = alter_role_password_sql(&embedded_password(socket_dir)?);
-    psql_query_embedded(bin, lib, socket_dir, PG_ADMIN_DATABASE, &sql).map_err(|e| {
+    psql_secret_statement_embedded(bin, lib, socket_dir, &sql).map_err(|e| {
         ProvisionError::transient(format!(
             "setting the embedded Postgres password failed: {e}"
         ))
@@ -1371,6 +1748,31 @@ fn embedded_password(socket_dir: &Path) -> Result<String, ProvisionError> {
                 socket_dir.display()
             ))
         })
+}
+
+/// INVARIANT: Call this only while the cluster is stopped, and set the role's password
+/// before starting it. A running engine keeps the password it read at boot and
+/// reconnects with it, so any sign of one keeps the current password (ADR 0956).
+fn replace_password_if_idle(app_data: &Path, socket_dir: &Path) {
+    use lucidos_diagnostic_log::{private, ErrorKind as _};
+    match crate::workspace_storage::any_engine_may_run(app_data) {
+        Ok(true) => lucidos_gateway_base::log!(
+            "[Gateway] A workspace engine is running, so the embedded Postgres keeps its password"
+        ),
+        Ok(false) => {
+            let file = socket_dir.join(EMBEDDED_PASSWORD_FILE);
+            if let Err(e) = lucidos_local_token::replace_at(&file) {
+                lucidos_gateway_base::log!(
+                    "[Gateway] The embedded Postgres keeps its password, because a new one could not be written: {:?}",
+                    e.log_kind()
+                );
+            }
+        }
+        Err(e) => lucidos_gateway_base::log!(
+            "[Gateway] The embedded Postgres keeps its password, because running engines could not be ruled out: {}",
+            private(e)
+        ),
+    }
 }
 
 fn embedded_passfile(socket_dir: &Path) -> Result<PathBuf, ProvisionError> {
@@ -1664,6 +2066,21 @@ fn kill_pid_graceful_then_force(pid: i32) {
 #[cfg(not(unix))]
 fn kill_pid_graceful_then_force(_pid: i32) {}
 
+/// The URL an engine uses for `database` in the running embedded cluster under
+/// `app_data`. It reads the cluster's passfile and never writes one.
+pub fn running_embedded_database_url(app_data: &Path, database: &str) -> Result<String, BoxError> {
+    let data = embedded_data_dir(app_data);
+    if read_postmaster_pid(&data).is_none() {
+        return Err(format!("no embedded Postgres is running in {}", data.display()).into());
+    }
+    let socket_dir = embedded_socket_dir(&data)?;
+    let passfile = socket_dir.join(EMBEDDED_PASSFILE);
+    if !passfile.is_file() {
+        return Err(format!("the embedded Postgres has no {}", passfile.display()).into());
+    }
+    Ok(embedded_database_url(&socket_dir, database, &passfile))
+}
+
 fn embedded_database_url(socket_dir: &Path, database: &str, passfile: &Path) -> String {
     let enc = |path: &Path| urlencoding::encode(&path.to_string_lossy()).into_owned();
     format!(
@@ -1714,9 +2131,42 @@ fn psql_query_embedded(
     db: &str,
     sql: &str,
 ) -> Result<String, BoxError> {
+    let mut cmd = embedded_psql(bin, lib, socket_dir, db)?;
+    cmd.args(["-c", sql]);
+    psql_output(cmd)
+}
+
+/// INVARIANT: A statement that carries a secret reaches `psql` on standard input. Every
+/// process of this OS user can read another's arguments, a sandboxed agent's
+/// included. The pipe is filled before `psql` starts, so `sql` must fit its buffer.
+fn psql_secret_statement_embedded(
+    bin: &Path,
+    lib: &Path,
+    socket_dir: &Path,
+    sql: &str,
+) -> Result<(), BoxError> {
+    use std::io::Write as _;
+    let mut cmd = embedded_psql(bin, lib, socket_dir, PG_ADMIN_DATABASE)?;
+    let (statement, mut writer) = std::io::pipe()?;
+    writer.write_all(sql.as_bytes())?;
+    drop(writer);
+    cmd.stdin(statement);
+    psql_output(cmd).map(drop)
+}
+
+fn embedded_psql(
+    bin: &Path,
+    lib: &Path,
+    socket_dir: &Path,
+    db: &str,
+) -> Result<Command, ProvisionError> {
     let mut cmd = embedded_client(bin, lib, "psql", socket_dir)?;
     cmd.env("PGOPTIONS", PG_QUERY_OPTIONS);
-    cmd.args(["-X", "-v", "ON_ERROR_STOP=1", "-d", db, "-tAX", "-c", sql]);
+    cmd.args(["-X", "-v", "ON_ERROR_STOP=1", "-d", db, "-tAX"]);
+    Ok(cmd)
+}
+
+fn psql_output(mut cmd: Command) -> Result<String, BoxError> {
     let out = cmd.cleanup_output()?;
     if !out.status.success() {
         return Err(format!(
@@ -1948,25 +2398,24 @@ async fn tcp_connect(host: &str, port: u16) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::executable_file::write_executable;
+
     #[test]
     fn cleanup_inventory_uses_configured_docker_cluster() {
-        use std::os::unix::fs::PermissionsExt;
         if std::env::var_os("CLEANUP_CONTAINER_TEST_CHILD").is_some() {
-            let rows =
-                super::cleanup_observations(&super::PgBackend::Docker, std::path::Path::new("."))
-                    .unwrap();
+            let backend = super::PgBackend::from_env().unwrap();
+            let rows = super::cleanup_observations(&backend, std::path::Path::new(".")).unwrap();
             assert!(rows.is_empty());
             return;
         }
         let temp = tempfile::tempdir().unwrap();
         let docker = temp.path().join("docker");
         let log = temp.path().join("arguments");
-        std::fs::write(
+        write_executable(
             &docker,
-            "#!/bin/sh\nprintf '%s\n' \"$@\" > \"$CLEANUP_CONTAINER_TEST_LOG\"\nprintf '[]'\n",
+            b"#!/bin/sh\nprintf '%s\n' \"$@\" > \"$CLEANUP_CONTAINER_TEST_LOG\"\nprintf '[]'\n",
         )
         .unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1975,6 +2424,7 @@ mod tests {
             .env("CLEANUP_CONTAINER_TEST_CHILD", "1")
             .env("CLEANUP_CONTAINER_TEST_LOG", &log)
             .env("PATH", temp.path())
+            .env("LUCIDOS_GATEWAY_PG_BACKEND", "docker")
             .env("LUCIDOS_GATEWAY_PG_CONTAINER", "configured-cleanup-cluster")
             .status()
             .unwrap();
@@ -1986,6 +2436,18 @@ mod tests {
         assert!(!arguments
             .lines()
             .any(|arg| arg == super::SHARED_DOCKER_CONTAINER));
+    }
+
+    #[test]
+    fn the_test_fixture_container_is_a_name_docker_rejects() {
+        let super::PgBackend::Docker { container } = super::PgBackend::unreachable_for_tests()
+        else {
+            panic!("the fixture backend is Docker");
+        };
+        let mut chars = container.chars();
+        let valid_docker_name = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+        assert!(!valid_docker_name, "{container}");
     }
 
     #[test]
@@ -2023,14 +2485,12 @@ mod tests {
 
     #[test]
     fn embedded_teardown_does_not_repair_or_start_foreign_major_cluster() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("pgdata");
         std::fs::create_dir(&data).unwrap();
         std::fs::write(data.join("PG_VERSION"), "1\n").unwrap();
         let psql = root.path().join("psql");
-        std::fs::write(&psql, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$0.calls\"\n").unwrap();
-        std::fs::set_permissions(&psql, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable(&psql, b"#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$0.calls\"\n").unwrap();
         super::teardown_embedded_workspace_with(
             root.path(),
             root.path(),
@@ -2467,8 +2927,9 @@ mod tests {
     #[tokio::test]
     async fn invalid_workspace_id_is_terminal() {
         let Err(err) = ensure(
-            &PgBackend::Docker,
+            &PgBackend::unreachable_for_tests(),
             "../bad",
+            Path::new("/tmp"),
             Path::new("/tmp"),
             DatabaseStartup::Restore,
         )
@@ -2588,18 +3049,66 @@ mod tests {
         std::fs::create_dir(&bin).unwrap();
         for tool in ["postgres", "initdb", "pg_ctl", "psql"] {
             let path = bin.join(tool);
-            std::fs::write(
-                &path,
-                format!(
+            write_executable(&path, format!(
                     "#!/bin/sh\necho \"{tool} $*\" >> \"$(dirname \"$0\")/calls\"\n\
                      [ \"{tool} $1\" = \"postgres --version\" ] && echo 'postgres (PostgreSQL) 18.4'\n\
                      exit 0\n"
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+                ).as_bytes()).unwrap();
         }
         bin
+    }
+
+    /// Stub tools that record their arguments, environment and, for `psql`,
+    /// standard input. `psql` exits with `psql_exit`.
+    fn recording_pg_bin(dir: &Path, psql_exit: i32) -> PathBuf {
+        let bin = dir.join("recording-bin");
+        std::fs::create_dir(&bin).unwrap();
+        for (tool, tail) in [
+            ("pg_ctl", "exit 0".to_string()),
+            ("psql", format!("cat >> \"$here/stdin\"\nexit {psql_exit}")),
+        ] {
+            let path = bin.join(tool);
+            write_executable(
+                &path,
+                format!(
+                    "#!/bin/sh\nhere=\"$(dirname \"$0\")\"\n\
+                     echo \"{tool} $*\" >> \"$here/calls\"\nenv >> \"$here/env\"\n{tail}\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        }
+        bin
+    }
+
+    #[test]
+    fn converging_a_running_cluster_keeps_the_password_out_of_arguments_and_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = recording_pg_bin(root.path(), 0);
+        let password = embedded_password(root.path()).unwrap();
+
+        converge_running_auth(&bin, &bin, root.path(), root.path()).unwrap();
+
+        let recorded = |name: &str| std::fs::read_to_string(bin.join(name)).unwrap();
+        let calls = recorded("calls");
+        assert!(calls.contains("psql ") && calls.contains("reload"));
+        for place in ["calls", "env"] {
+            assert!(
+                !recorded(place).contains(&password),
+                "the password reached a child's {place}"
+            );
+        }
+        assert_eq!(recorded("stdin"), alter_role_password_sql(&password));
+    }
+
+    #[test]
+    fn a_refused_password_statement_is_an_error_and_leaves_the_auth_files_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = recording_pg_bin(root.path(), 3);
+        let err = converge_running_auth(&bin, &bin, root.path(), root.path())
+            .expect_err("psql refused the statement");
+        assert_eq!(err.kind, ProvisionErrorKind::Transient);
+        assert!(!root.path().join("pg_hba.conf").exists());
     }
 
     #[test]
@@ -2612,7 +3121,7 @@ mod tests {
             std::fs::write(data.join("PG_VERSION"), format!("{data_major}\n")).unwrap();
             std::fs::write(data.join("postmaster.pid"), "4242\n").unwrap();
 
-            let err = ensure_embedded_cluster(&bin, &bin, &data, &root.path().join("socket"))
+            let err = ensure_embedded_cluster(&bin, &bin, root.path(), &root.path().join("socket"))
                 .expect_err("a foreign-major data dir must be refused");
 
             assert_eq!(err.kind, ProvisionErrorKind::Terminal, "{data_major}");
@@ -2850,7 +3359,7 @@ mod tests {
             return;
         };
         let c = gated_cluster();
-        ensure_embedded_cluster(&bin, &lib, &c.data, &c.socket_dir).unwrap();
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), &c.socket_dir).unwrap();
 
         let show = |setting: &str| {
             psql_query_embedded(
@@ -2966,13 +3475,15 @@ mod tests {
 
         converge_running_auth(&bin, &lib, &c.data, &c.socket_dir).unwrap();
 
+        assert_refuses_the_passwordless(&bin, &lib, &c.socket_dir);
+        psql_query_embedded(&bin, &lib, &c.socket_dir, PG_ADMIN_DATABASE, "SELECT 1")
+            .expect("the password in the file signs in");
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), &c.socket_dir).unwrap();
         assert_eq!(
             read_postmaster_pid(&c.data),
             Some(pid_before),
             "adopted, not restarted"
         );
-        assert_refuses_the_passwordless(&bin, &lib, &c.socket_dir);
-        ensure_embedded_cluster(&bin, &lib, &c.data, &c.socket_dir).unwrap();
         assert_refuses_the_passwordless(&bin, &lib, &c.socket_dir);
         assert!(database_exists_embedded(&bin, &lib, &c.socket_dir, "lucidos_gated").unwrap());
 
@@ -3036,7 +3547,7 @@ mod tests {
             "CREATE TABLE t(x int); INSERT INTO t VALUES (7)",
         );
 
-        ensure_embedded_cluster(&bin, &lib, &c.data, &c.socket_dir).unwrap();
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), &c.socket_dir).unwrap();
 
         let got = psql_query_embedded(
             &bin,
@@ -3073,7 +3584,7 @@ mod tests {
         let c = gated_cluster();
         let socket = &c.socket_dir;
 
-        ensure_embedded_cluster(&bin, &lib, &c.data, socket).unwrap();
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), socket).unwrap();
         create_database_embedded(&bin, &lib, socket, "lucidos_gated").unwrap();
         psql_query_embedded(
             &bin,
@@ -3091,7 +3602,7 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(300));
 
-        ensure_embedded_cluster(&bin, &lib, &c.data, socket).unwrap();
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), socket).unwrap();
         let got =
             psql_query_embedded(&bin, &lib, socket, "lucidos_gated", "SELECT x FROM t").unwrap();
         assert_eq!(got.trim(), "7", "data must survive a stale-lock recovery");
@@ -3110,7 +3621,7 @@ mod tests {
             return;
         };
         let c = gated_cluster();
-        ensure_embedded_cluster(&bin, &lib, &c.data, &c.socket_dir).unwrap();
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), &c.socket_dir).unwrap();
         let pid = read_postmaster_pid(&c.data).expect("postmaster.pid");
         // SAFETY: SIGKILL to this test cluster's own recorded postmaster pid.
         unsafe {
@@ -3129,11 +3640,152 @@ mod tests {
             std::fs::write(&lock, format!("{reused}\n{}\n", rest.join("\n"))).unwrap();
         }
 
-        ensure_embedded_cluster(&bin, &lib, &c.data, &c.socket_dir).unwrap();
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), &c.socket_dir).unwrap();
         let got = psql_query_embedded(&bin, &lib, &c.socket_dir, PG_ADMIN_DATABASE, "SELECT 1");
         let _ = app.kill();
         let _ = app.wait();
         assert_eq!(got.unwrap(), "1");
+
+        stop_cluster_robustly(&bin, &lib, &c.data);
+    }
+
+    /// Stub tools for a stopped cluster. `postgres --single` records the statement it
+    /// reads, and fails while the file `refuse` exists beside it.
+    fn stopped_cluster_pg_bin(dir: &Path) -> PathBuf {
+        let bin = dir.join("stopped-bin");
+        std::fs::create_dir(&bin).unwrap();
+        for (tool, body) in [
+            (
+                "postgres",
+                "if [ \"$1\" = --version ]; then echo 'postgres (PostgreSQL) 18.4'; exit 0; fi\n\
+                 cat > \"$here/statement\"\n[ ! -e \"$here/refuse\" ]",
+            ),
+            ("pg_ctl", "case \"$*\" in *status) exit 3;; esac"),
+            ("psql", "exit 0"),
+        ] {
+            let path = bin.join(tool);
+            write_executable(
+                &path,
+                format!("#!/bin/sh\nhere=\"$(dirname \"$0\")\"\n{body}\n").as_bytes(),
+            )
+            .unwrap();
+        }
+        bin
+    }
+
+    fn save_empty_registry(app_data: &Path) {
+        use lucidos_gateway_base::registry::{registry_path, Registry};
+        Registry::default().save(&registry_path(app_data)).unwrap();
+    }
+
+    #[test]
+    fn a_cold_start_replaces_the_password_and_repairs_an_interrupted_one() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = stopped_cluster_pg_bin(root.path());
+        save_empty_registry(root.path());
+        let socket = tempfile::tempdir().unwrap();
+        let data = embedded_data_dir(root.path());
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
+        let caught = embedded_password(socket.path()).unwrap();
+
+        std::fs::write(bin.join("refuse"), "").unwrap();
+        ensure_embedded_cluster(&bin, &bin, root.path(), socket.path())
+            .expect_err("the role step failed");
+        std::fs::remove_file(bin.join("refuse")).unwrap();
+        ensure_embedded_cluster(&bin, &bin, root.path(), socket.path()).unwrap();
+
+        let now = embedded_password(socket.path()).unwrap();
+        assert_ne!(now, caught);
+        let statement = std::fs::read_to_string(bin.join("statement")).unwrap();
+        assert_eq!(statement.trim(), alter_role_password_sql(&now).trim());
+        assert_eq!(
+            lucidos_pg_url::password_from_passfile(&socket.path().join(EMBEDDED_PASSFILE), PG_USER)
+                .unwrap(),
+            Some(now),
+            "the passfile follows"
+        );
+    }
+
+    #[test]
+    fn a_possibly_running_engine_keeps_the_password() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = tempfile::tempdir().unwrap();
+        let password = embedded_password(socket.path()).unwrap();
+        let workspace = root.path().join("workspaces/myws");
+        std::fs::create_dir_all(workspace.join(".lucidos")).unwrap();
+        save_empty_registry(root.path());
+
+        let engine = lucidos_owner_lock::OwnerLock::acquire(
+            &lucidos_owner_lock::engine::lock_path(&workspace),
+        )
+        .unwrap();
+        replace_password_if_idle(root.path(), socket.path());
+        assert_eq!(embedded_password(socket.path()).unwrap(), password);
+
+        drop(engine);
+        let registry = lucidos_gateway_base::registry::registry_path(root.path());
+        std::fs::write(&registry, "not json").unwrap();
+        replace_password_if_idle(root.path(), socket.path());
+        assert_eq!(embedded_password(socket.path()).unwrap(), password);
+
+        std::fs::remove_file(&registry).unwrap();
+        replace_password_if_idle(root.path(), socket.path());
+        assert_eq!(embedded_password(socket.path()).unwrap(), password);
+
+        save_empty_registry(root.path());
+        replace_password_if_idle(root.path(), socket.path());
+        assert_ne!(embedded_password(socket.path()).unwrap(), password);
+    }
+
+    #[test]
+    fn gated_a_cold_start_cancels_the_old_password_and_keeps_data_and_roles() {
+        let Some((bin, lib)) = gated_pg_dirs() else {
+            lucidos_gateway_base::diagnostic_log::test_notice(format_args!("SKIP gated_a_cold_start_cancels_the_old_password_and_keeps_data_and_roles: no LUCIDOS_PG_BIN_DIR/LIB"));
+            return;
+        };
+        let c = gated_cluster();
+        save_empty_registry(c.parent.path());
+        let sign_in = |user: &str, password: &str| {
+            let mut psql = Command::new(bin.join("psql"));
+            with_pg_libpath(&mut psql, &lib);
+            psql.env("PGPASSWORD", password)
+                .stdin(std::process::Stdio::null())
+                .arg("-h")
+                .arg(&c.socket_dir)
+                .args(["-p", &EMBEDDED_PORT.to_string(), "-U", user])
+                .args(["-w", "-d", PG_ADMIN_DATABASE, "-tAXc", "SELECT 1"]);
+            psql.output().unwrap().status.success()
+        };
+        let query =
+            |sql: &str| psql_query_embedded(&bin, &lib, &c.socket_dir, PG_ADMIN_DATABASE, sql);
+
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), &c.socket_dir).unwrap();
+        let old = embedded_password(&c.socket_dir).unwrap();
+        assert!(sign_in(PG_USER, &old));
+        let group = lucidos_pg_url::AGENT_ROLE_GROUP;
+        query("CREATE TABLE kept AS SELECT 7 AS x").unwrap();
+        query(&format!("CREATE ROLE {group}")).unwrap();
+        query(&format!(
+            "CREATE ROLE helper LOGIN PASSWORD 'helper-pw' IN ROLE {group}"
+        ))
+        .unwrap();
+        assert!(sign_in("helper", "helper-pw"));
+
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), &c.socket_dir).unwrap();
+        assert_eq!(
+            embedded_password(&c.socket_dir).unwrap(),
+            old,
+            "a running cluster keeps its password"
+        );
+
+        stop_cluster_robustly(&bin, &lib, &c.data);
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), &c.socket_dir).unwrap();
+
+        assert!(!sign_in(PG_USER, &old), "the old password still signs in");
+        assert!(sign_in(PG_USER, &embedded_password(&c.socket_dir).unwrap()));
+        assert_eq!(query("SELECT x FROM kept").unwrap(), "7");
+        assert!(sign_in("helper", "helper-pw"));
 
         stop_cluster_robustly(&bin, &lib, &c.data);
     }
@@ -3146,7 +3798,7 @@ mod tests {
         };
         let c = gated_cluster();
 
-        ensure_embedded_cluster(&bin, &lib, &c.data, &c.socket_dir).unwrap();
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), &c.socket_dir).unwrap();
         psql_query_embedded(
             &bin,
             &lib,
@@ -3159,7 +3811,7 @@ mod tests {
         let bundled = bundled_major(&bin, &lib).unwrap();
         std::fs::write(c.data.join("PG_VERSION"), format!("{}\n", bundled - 1)).unwrap();
 
-        let err = ensure_embedded_cluster(&bin, &lib, &c.data, &c.socket_dir).unwrap_err();
+        let err = ensure_embedded_cluster(&bin, &lib, c.parent.path(), &c.socket_dir).unwrap_err();
         assert_eq!(err.kind, ProvisionErrorKind::Terminal);
         assert!(
             !sibling_foreign_dir_exists(c.parent.path()),
@@ -3168,7 +3820,7 @@ mod tests {
         assert!(!pg_ctl_status(&bin, &lib, &c.data), "nothing started");
 
         std::fs::write(c.data.join("PG_VERSION"), format!("{bundled}\n")).unwrap();
-        ensure_embedded_cluster(&bin, &lib, &c.data, &c.socket_dir).unwrap();
+        ensure_embedded_cluster(&bin, &lib, c.parent.path(), &c.socket_dir).unwrap();
         let kept = psql_query_embedded(
             &bin,
             &lib,

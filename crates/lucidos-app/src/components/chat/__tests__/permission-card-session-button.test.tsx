@@ -219,4 +219,24 @@ describe('the coding-agent card', () => {
     expect(answers()).toEqual(['Deny', 'Allow once']);
     expect(note()).toContain('deletes a Lucidos workspace');
   });
+
+  it('names what the workspace floor matched when the card carries it', () => {
+    render(card({
+      withheld: 'unproven-workspace-destruction',
+      floor_concern: 'it mentions `lucidos_` together with `pg_ctl`',
+    }), host);
+    expect(answers()).toEqual(['Deny', 'Allow once']);
+    expect(note()).toBe(
+      'The command guard can’t rule out that this deletes a Lucidos workspace or its database, '
+        + 'because it mentions `lucidos_` together with `pg_ctl`. Review it before allowing it once.',
+    );
+  });
+
+  it('shows a floor concern holding replacement patterns verbatim', () => {
+    render(card({
+      withheld: 'unproven-workspace-destruction',
+      floor_concern: "it may remove `/tmp/$&$'`, which holds a Lucidos workspace",
+    }), host);
+    expect(note()).toContain("because it may remove `/tmp/$&$'`, which holds");
+  });
 });

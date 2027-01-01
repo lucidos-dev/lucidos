@@ -442,6 +442,7 @@ mod tests {
             thread,
             ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "show my habits".into(),
@@ -495,6 +496,7 @@ mod tests {
                 id,
                 ThreadEvent::MessageReceived {
                     provider: None,
+                    reaction_event_id: None,
                     voice_session_id: None,
                     wake_mode: None,
                     text: "show fares".into(),
@@ -631,6 +633,7 @@ mod tests {
             living,
             ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "compare the fares".into(),
@@ -701,6 +704,7 @@ mod tests {
                 (
                     "clip".to_string(),
                     crate::core::apps::AppParam {
+                        media: None,
                         description: "What to play".into(),
                         required: true,
                     },
@@ -708,6 +712,7 @@ mod tests {
                 (
                     "loop".to_string(),
                     crate::core::apps::AppParam {
+                        media: None,
                         description: String::new(),
                         required: false,
                     },

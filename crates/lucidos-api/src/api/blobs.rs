@@ -12,6 +12,7 @@
 //!
 //! See `docs/plans/2026-05-07-image-blob-store-design.md`.
 
+use crate::core::pinned_path::PinnedPath;
 use axum::{
     body::Body,
     extract::{Multipart, Path, State},
@@ -135,8 +136,8 @@ pub(super) async fn post_blob(
     ))
 }
 
-async fn stream_immutable(path: std::path::PathBuf, mime: String) -> Result<Response, ApiError> {
-    let file = tokio::fs::File::open(&path)
+async fn stream_immutable(path: PinnedPath, mime: String) -> Result<Response, ApiError> {
+    let file = super::file_response::open(&path)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let stream = tokio_util::io::ReaderStream::new(file);
@@ -276,9 +277,10 @@ mod tests {
         let path = dir.path().join("blob");
         std::fs::write(&path, png()).unwrap();
 
-        let response = stream_immutable(path, "image/png".to_string())
-            .await
-            .expect("the file streams");
+        let response =
+            stream_immutable(PinnedPath::resolve(path).unwrap(), "image/png".to_string())
+                .await
+                .expect("the file streams");
 
         assert_eq!(
             response.headers()[header::CACHE_CONTROL],

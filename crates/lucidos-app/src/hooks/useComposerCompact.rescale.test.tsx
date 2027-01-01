@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { useRef } from 'preact/hooks';
-import { COMPOSER_COMPACT_MAX_REM, useComposerCompact } from './useComposerCompact';
+import { PICKER_COMPACT_MAX_REM, useComposerCompact, type ComposerCompact } from './useComposerCompact';
 
 let remPx = 16;
 vi.mock('../utils/dom', async (importOriginal) => ({
@@ -11,10 +11,10 @@ vi.mock('../utils/dom', async (importOriginal) => ({
   getRemPx: () => remPx,
 }));
 
-const ROW_WIDTH = COMPOSER_COMPACT_MAX_REM * 18;
+const ROW_WIDTH = PICKER_COMPACT_MAX_REM * 18;
 
 let host: HTMLDivElement;
-let compact: boolean | null = null;
+let compact: ComposerCompact | undefined;
 
 function Row() {
   const ref = useRef<HTMLDivElement>(null);
@@ -46,7 +46,7 @@ afterEach(() => {
 describe('the composer row face set follows the UI scale', () => {
   it('turns compact when a larger scale lifts the threshold over the row', async () => {
     act(() => render(<Row />, host));
-    expect(compact).toBe(false);
+    expect(compact).toBeNull();
 
     remPx = 20;
     await act(async () => {
@@ -54,6 +54,6 @@ describe('the composer row face set follows the UI scale', () => {
       await new Promise((resolve) => requestAnimationFrame(resolve));
       await new Promise((resolve) => requestAnimationFrame(resolve));
     });
-    expect(compact).toBe(true);
+    expect(compact).toBe('picker');
   });
 });

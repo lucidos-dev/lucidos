@@ -17,7 +17,6 @@ use lucidos_events::engine::cache_ttl::CacheTtl;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::engine::event_bus::EventBus;
 use crate::engine::memory::MemoryRuntime;
 use crate::engine::summary_tree::fold::built_cover;
 use crate::engine::summary_tree::view::ViewSnapshots;
@@ -60,10 +59,10 @@ impl MemoryService for MemoryServiceImpl {
         &self,
         force: bool,
         re_extract_stale: bool,
-        event_bus: Option<EventBus>,
+        actor: Option<MessageOrigin>,
     ) {
         self.runtime
-            .rebuild_memory(force, re_extract_stale, event_bus)
+            .rebuild_memory(force, re_extract_stale, actor)
             .await
     }
 
@@ -88,7 +87,7 @@ impl MemoryService for MemoryServiceImpl {
         content: &str,
         src_created_at: DateTime<Utc>,
         context: Option<&str>,
-    ) -> bool {
+    ) {
         self.runtime
             .index_memory(source, content, src_created_at, context)
             .await
@@ -268,8 +267,11 @@ impl SummaryTreeService for SummaryTreeServiceImpl {
 
     async fn recall_zoom(&self, id: NodeId, levels: u32) -> Result<Vec<RecallLine>, BoxError> {
         let host = &self.host;
-        let read =
-            |path: &str, commit: &str| host.read_artifact_at_commit_string(path, commit).ok();
+        let read = |path: &str, commit: &str| {
+            host.read_artifact_text_at_commit(path, commit)
+                .ok()
+                .flatten()
+        };
         recall::zoom(self.host.pool(), id, levels, &read).await
     }
 

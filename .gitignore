@@ -1,5 +1,7 @@
 # Build artifacts
 /target/
+# Older landing builds copied internal codegen files into the checkout.
+/.codegen/
 # Tauri emits platform schemas during builds; existing tracked schemas stay checked.
 /crates/lucidos-app/gen/schemas/
 # Published launch binaries (ADR 0022 + ADR 0063): the

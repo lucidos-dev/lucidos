@@ -102,13 +102,13 @@ async fn app_grants_cover_only_the_named_app_and_provider_until_revoked() {
         device_id: "phone".into(),
     };
     assert!(
-        RawCredentialGrantStore::grant(&pool, &bus, &target, &subject, Some(actor))
+        RawCredentialGrantStore::grant(&pool, &bus, &target, &subject, None, Some(actor))
             .await
             .unwrap()
             .is_some()
     );
     assert!(
-        RawCredentialGrantStore::grant(&pool, &bus, &target, &subject, None)
+        RawCredentialGrantStore::grant(&pool, &bus, &target, &subject, None, None)
             .await
             .unwrap()
             .is_none()
@@ -171,6 +171,7 @@ async fn credential_targets_cannot_be_granted_even_by_the_owner() {
         &bus,
         &target,
         &subject,
+        None,
         Some(MessageOrigin::Device {
             device_id: "phone".into(),
         }),
@@ -269,6 +270,7 @@ async fn has_ungranted_raw_use_spots_ungranted_app_calls_and_clears_once_granted
         &GrantSubject::App {
             app_id: "music-player".into(),
         },
+        None,
         None,
     )
     .await

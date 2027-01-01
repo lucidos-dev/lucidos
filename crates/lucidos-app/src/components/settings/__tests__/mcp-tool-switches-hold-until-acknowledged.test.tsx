@@ -69,7 +69,8 @@ describe('MCP tool switches', () => {
     });
   }
   const switched = () => (client.setMcpToolDisabled as Mock).mock.calls
-    .map(([, wire, disabled]) => `${String(wire).replace('mcp__slack__', '')}:${disabled ? 'off' : 'on'}`);
+    .map(([, toolName, wireName, disabled]) =>
+      `${String(toolName)}@${String(wireName)}:${disabled ? 'off' : 'on'}`);
 
   beforeEach(async () => {
     vi.clearAllMocks();
@@ -104,7 +105,7 @@ describe('MCP tool switches', () => {
     const first = deferred<{ disabled_tools: string[] }>();
     (client.setMcpToolDisabled as Mock)
       .mockReturnValueOnce(first.promise)
-      .mockResolvedValueOnce({ disabled_tools: ['mcp__slack__a', 'mcp__slack__b'] });
+      .mockResolvedValueOnce({ disabled_tools: ['a', 'b'] });
     const reload = deferred<McpServersResponse>();
     (client.fetchMcpServers as Mock).mockReturnValueOnce(reload.promise).mockResolvedValue(served(['a', 'b']));
 
@@ -115,10 +116,10 @@ describe('MCP tool switches', () => {
     await settled();
     expect([toggle('a').checked, toggle('b').checked]).toEqual([false, false]);
 
-    first.resolve({ disabled_tools: ['mcp__slack__a'] });
+    first.resolve({ disabled_tools: ['a'] });
     await settled();
 
-    expect(switched()).toEqual(['a:off', 'b:off']);
+    expect(switched()).toEqual(['a@mcp__slack__a:off', 'b@mcp__slack__b:off']);
   });
 
   it('sends one tool a switch at a time, and its latest once the first lands', async () => {
@@ -129,12 +130,12 @@ describe('MCP tool switches', () => {
 
     await flip('a', false);
     await flip('a', true);
-    expect(switched()).toEqual(['a:off']);
+    expect(switched()).toEqual(['a@mcp__slack__a:off']);
 
-    first.resolve({ disabled_tools: ['mcp__slack__a'] });
+    first.resolve({ disabled_tools: ['a'] });
     await settled();
 
-    expect(switched()).toEqual(['a:off', 'a:on']);
+    expect(switched()).toEqual(['a@mcp__slack__a:off', 'a@mcp__slack__a:on']);
   });
 
   it('a refused switch shows the engine set again and says why', async () => {

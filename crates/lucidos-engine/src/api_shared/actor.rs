@@ -401,13 +401,7 @@ pub enum OwnerAttestation {
 /// Read a caller's credentials as [`OwnerAttestation`].
 pub fn owner_attestation(headers: &axum::http::HeaderMap) -> OwnerAttestation {
     match user_actor(headers, None) {
-        Some(MessageOrigin::Device { .. })
-        | Some(MessageOrigin::Api {
-            mode: ActorMode::Engine,
-            source_thread_id: None,
-            emitting_trigger_id: None,
-            ..
-        }) => OwnerAttestation::Owner,
+        Some(actor) if actor.is_proven_owner() => OwnerAttestation::Owner,
         Some(MessageOrigin::Api {
             mode: ActorMode::Agent,
             ..
@@ -624,8 +618,8 @@ pub async fn answering_actor_with_mode(
 ) -> Result<Option<MessageOrigin>, super::error::ApiError> {
     use lucidos_gateway_stamp::owner_approval::{OwnerApprovalBinding, OwnerApprovalCardKind};
 
-    let engine_card =
-        crate::engine::ports::event_wait::is_engine_card(pool, thread_id, tool_use_id)
+    let strict =
+        crate::engine::ports::event_wait::engine_card_strict_approval(pool, thread_id, tool_use_id)
             .await
             .map_err(|e| {
                 super::error::ApiError::new(
@@ -633,9 +627,14 @@ pub async fn answering_actor_with_mode(
                     format!("Could not read the question card: {e}"),
                 )
             })?;
-    if !engine_card {
+    let Some(strict) = strict else {
         return Ok(user_actor(headers, None));
-    }
+    };
+    let mode = if strict {
+        OwnerApprovalMode::Enforcing
+    } else {
+        mode
+    };
     let thread_str = thread_id.to_string();
     let decision = answer.canonical_approval_decision();
     let binding = OwnerApprovalBinding {

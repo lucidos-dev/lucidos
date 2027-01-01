@@ -54,6 +54,7 @@ A rename changes no fact the events record, so the property events exist for
     apps call it.
   - Gateway and engine HTTP adapters preserve user identity and pairing
     selections while either side still runs the previous wire contract.
+  The first two have since been removed. The registry rows hold the dates.
 - ADRs 0623 and 0649 keep their wording. They are history.
 - *Operator* in other senses stays: shell and query operators, and the TLS
   "operator certificate" a box's administrator supplies.

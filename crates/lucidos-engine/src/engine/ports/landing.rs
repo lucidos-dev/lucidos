@@ -18,7 +18,7 @@ use crate::engine::git_ops::{
     any_iframe_bundled_file_changed, bounded_fix_refusal_for, branch_head_sha, canonical_repo_root,
     lands_plan_files_only, lane_branch, needs_hardening, plan_marker_snapshot, worktrees_dir,
     BoundedFixInputs, HardenCertificate, HardenTier, LandingOrder, PlanMarkerKind,
-    PlanMarkerSnapshot, PlanMarkerState,
+    PlanMarkerSnapshot, PlanMarkerState, ReviewCoverage,
 };
 use crate::engine::thread_events::landing_lane::lane_batch_of_thread;
 use crate::engine::thread_events::{
@@ -47,6 +47,9 @@ pub const MERGE_OWNED_BY_RESOLVER_MESSAGE: &str =
      when it does.";
 pub const DISARMED_BY_OWNER: &str = "Canceled.";
 pub const LANE_THREAD_CLOSED: &str = "The lane thread was archived, deleted or discarded.";
+pub const LANDED_BATCH_REFUSAL: &str =
+    "This landing batch landed. Start a new coding-agent thread for follow-up work.";
+pub const FAILED_BATCH_REFUSAL_PREFIX: &str = "This landing batch failed: ";
 
 pub const NOTHING_PROPOSED: &str = "The thread settled without proposing a change.";
 pub const CHANGE_RESOLVED: &str = "The change was already applied or discarded.";
@@ -629,7 +632,10 @@ pub async fn withhold_handed_off_work(
         .get_open_by_branch(branch_name)
         .await
         .map_err(|e| format!("get_open_by_branch({branch_name}): {e}"))?;
-    let Some(open) = open else {
+    let Some(open) = open.filter(|change| {
+        change.thread_id == Some(thread_id)
+            && canonical_repo_root(Path::new(&change.repo_root)) == canonical_repo_root(repo_root)
+    }) else {
         return Ok(false);
     };
     let queued = queued_snapshot(pool, thread_id, open.id)
@@ -709,6 +715,114 @@ pub fn classify_turn_settle(terminal_is_newest: bool, session_live: bool) -> Tur
         (false, _) => TurnSettle::Settled,
         (true, true) => TurnSettle::InFlight,
         (true, false) => TurnSettle::CutOff,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleProbe {
+    Settled,
+    Pending,
+    Busy,
+}
+
+pub const HARDEN_TURN_SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+pub const SETTLE_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// INVARIANT: Hardening spans every turn, event wait, question card and review
+/// it starts. The thread is busy until none of them runs, waits on the owner or
+/// owes the parent a report. Other sub-threads never hold Apply (ADR 0249).
+async fn hardening_busy(pool: &sqlx::PgPool, thread_id: Uuid) -> Result<bool, sqlx::Error> {
+    hardening_holds(pool, thread_id, true, true).await
+}
+
+/// Parked on the owner or an event wait. With no live turn, an owed review
+/// report parks the thread too. A live turn that went silent is not parked.
+pub async fn hardening_parked(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    turn_live: bool,
+) -> Result<bool, sqlx::Error> {
+    hardening_holds(pool, thread_id, false, !turn_live).await
+}
+
+async fn hardening_holds(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    count_turn: bool,
+    count_owed: bool,
+) -> Result<bool, sqlx::Error> {
+    use crate::engine::thread_lifecycle::ThreadStatus;
+    sqlx::query_scalar::<_, bool>(&format!(
+        "SELECT EXISTS (SELECT 1 FROM thread_summaries t WHERE t.thread_id = $1 \
+           AND (($2 AND {settling}) OR t.status = {asking} \
+             OR (t.live_event_wait_count > 0 AND t.status <> {failed}) OR ($3 AND {owed})))",
+        settling = &*crate::core::changes::SETTLING_THREAD_SQL,
+        asking = ThreadStatus::WaitingForUserAnswer.sql_literal(),
+        failed = ThreadStatus::Failed.sql_literal(),
+        owed = crate::engine::event_bus::parent_callback::awaits_review_report_sql("t"),
+    ))
+    .bind(thread_id)
+    .bind(count_turn)
+    .bind(count_owed)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn read_hardening_settle(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    sessions: &AgentSessions,
+) -> SettleProbe {
+    match hardening_busy(pool, thread_id).await {
+        Ok(true) => SettleProbe::Busy,
+        Ok(false) => match read_turn_settle(pool, thread_id, sessions).await {
+            Some(TurnSettle::Settled | TurnSettle::CutOff) => SettleProbe::Settled,
+            Some(TurnSettle::InFlight) | None => SettleProbe::Pending,
+        },
+        Err(e) => {
+            log_legacy!("[Hardening] activity read for {thread_id} failed: {e}");
+            SettleProbe::Pending
+        }
+    }
+}
+
+/// INVARIANT: The limit counts only time the thread is neither busy nor settled.
+pub async fn wait_until_settled<T, F, Fut>(
+    mut probe: F,
+    wakes: &mut tokio::sync::broadcast::Receiver<T>,
+    is_wake: impl Fn(&T) -> bool,
+    limit: std::time::Duration,
+) -> bool
+where
+    T: Clone,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = SettleProbe>,
+{
+    let mut deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match probe().await {
+            SettleProbe::Settled => return true,
+            SettleProbe::Busy => deadline = tokio::time::Instant::now() + limit,
+            SettleProbe::Pending => {}
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let next_wake = async {
+            loop {
+                match wakes.recv().await {
+                    Ok(event) if is_wake(&event) => return,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        std::future::pending::<()>().await
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout(left.min(SETTLE_RECHECK), next_wake).await;
     }
 }
 
@@ -882,7 +996,32 @@ pub struct LaneDuty {
 pub enum LaneThreadEnd {
     Completed,
     Stopped,
+    /// INVARIANT: Carries the agent's own error. The batch stays open and retries.
+    ModelUnreachable(String),
     Failed(String),
+}
+
+impl LaneThreadEnd {
+    /// INVARIANT: Only an unreachable model warrants an automatic retry.
+    pub fn of_failure(
+        error: &str,
+        provider_error: Option<&crate::engine::thread_events::ProviderError>,
+    ) -> Self {
+        if crate::engine::model_reachability::model_is_unreachable(error, provider_error) {
+            Self::ModelUnreachable(error.to_string())
+        } else {
+            Self::Stopped
+        }
+    }
+
+    pub fn of_unstarted_turn(error: &str) -> Self {
+        match Self::of_failure(error, None) {
+            Self::Stopped => {
+                Self::Failed(format!("The lane thread's turn could not start: {error}"))
+            }
+            end => end,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -974,9 +1113,7 @@ pub fn unanswered_run_end(outcome: Result<(), &str>, shutting_down: bool) -> Opt
     match outcome {
         Ok(()) => Some(LaneThreadEnd::Stopped),
         Err(e) if e == crate::engine::continuation_reason::STALE_RESUME_ERROR => None,
-        Err(e) => Some(LaneThreadEnd::Failed(format!(
-            "The lane thread could not start: {e}"
-        ))),
+        Err(e) => Some(LaneThreadEnd::of_failure(e, None)),
     }
 }
 
@@ -1063,6 +1200,7 @@ pub trait LandingPort: Send + Sync {
     ) -> Result<BuildRequest, String>;
     async fn emit_entity_events_for_change_apply(
         &self,
+        repo_root: &std::path::Path,
         files: &[String],
         pre_merge_sha: Option<&str>,
         post_merge_sha: Option<&str>,
@@ -1227,6 +1365,7 @@ pub trait LandingPort: Send + Sync {
         actor: Option<MessageOrigin>,
     ) -> Result<usize, sqlx::Error>;
     fn landing_lane_snapshot(&self) -> LaneSnapshot;
+    fn report_lane_run_started(&self, batch_id: Uuid, thread_id: Uuid);
     fn report_lane_thread_end(&self, batch_id: Uuid, thread_id: Uuid, end: LaneThreadEnd);
     async fn cancel_lane_batch(
         &self,
@@ -1250,11 +1389,38 @@ pub trait LandingPort: Send + Sync {
         &self,
     ) -> Result<crate::engine::thread_events::landing_lane::LandingSetting, String>;
     async fn landing_order(&self) -> LandingOrder;
+    /// Settle the source store of this engine's own checkout.
+    async fn settle_source_main(&self);
+    fn origin_guide(
+        &self,
+        main: &str,
+        address: &str,
+    ) -> Option<lucidos_core::engine::boot_types::OriginGuide>;
+    async fn save_origin_access(
+        &self,
+        address: &str,
+        value: &str,
+        actor: MessageOrigin,
+    ) -> Result<bool, String>;
+    /// Trust `commit` as `main` of that checkout. Only the owner may ask.
+    async fn confirm_source_main(&self, commit: &str) -> Result<(), String>;
     fn landing_setting_gate(&self) -> Arc<tokio::sync::Mutex<()>>;
     async fn apply_estimates(
         &self,
     ) -> sqlx::Result<crate::engine::thread_events::apply::ApplyEstimates>;
-    async fn reviewed_heads(&self, branch_name: &str) -> Result<Vec<String>, sqlx::Error>;
+    async fn reviewed_heads(
+        &self,
+        repo_root: &Path,
+        branch_name: &str,
+    ) -> Result<Vec<String>, sqlx::Error>;
+    async fn review_coverage(
+        &self,
+        repo_root: &Path,
+        branch_name: &str,
+        head: &str,
+        cycle: Option<&str>,
+        fast_fork: Option<&str>,
+    ) -> ReviewCoverage;
     async fn send_approved_plan_reentry(
         &self,
         thread_id: Uuid,
@@ -1457,6 +1623,7 @@ impl LucidosEngine {
 
     pub async fn emit_entity_events_for_change_apply(
         &self,
+        repo_root: &std::path::Path,
         files: &[String],
         pre_merge_sha: Option<&str>,
         post_merge_sha: Option<&str>,
@@ -1465,6 +1632,7 @@ impl LucidosEngine {
     ) {
         if let Some(s) = self.landing_service() {
             s.emit_entity_events_for_change_apply(
+                repo_root,
                 files,
                 pre_merge_sha,
                 post_merge_sha,
@@ -1850,6 +2018,14 @@ impl LucidosEngine {
         }
     }
 
+    /// INVARIANT: The run itself calls this before it can end, on the channel its end
+    /// takes. So the lane driver never reads the two out of order.
+    pub fn report_lane_run_started(&self, batch_id: Uuid, thread_id: Uuid) {
+        if let Some(s) = self.landing_service() {
+            s.report_lane_run_started(batch_id, thread_id);
+        }
+    }
+
     pub fn report_lane_thread_end(&self, batch_id: Uuid, thread_id: Uuid, end: LaneThreadEnd) {
         if let Some(s) = self.landing_service() {
             s.report_lane_thread_end(batch_id, thread_id, end);
@@ -1926,6 +2102,19 @@ impl LucidosEngine {
         }
     }
 
+    pub async fn settle_source_main(&self) {
+        if let Some(s) = self.landing_service() {
+            s.settle_source_main().await;
+        }
+    }
+
+    pub async fn confirm_source_main(&self, commit: &str) -> Result<(), String> {
+        match self.landing_service() {
+            Some(s) => s.confirm_source_main(commit).await,
+            None => Err("LandingPort is not registered".into()),
+        }
+    }
+
     pub async fn landing_order(&self) -> LandingOrder {
         match self.landing_service() {
             Some(s) => s.landing_order().await,
@@ -1942,10 +2131,31 @@ impl LucidosEngine {
         }
     }
 
-    pub async fn reviewed_heads(&self, branch_name: &str) -> Result<Vec<String>, sqlx::Error> {
+    pub async fn reviewed_heads(
+        &self,
+        repo_root: &Path,
+        branch_name: &str,
+    ) -> Result<Vec<String>, sqlx::Error> {
         match self.landing_service() {
-            Some(s) => s.reviewed_heads(branch_name).await,
+            Some(s) => s.reviewed_heads(repo_root, branch_name).await,
             None => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn review_coverage(
+        &self,
+        repo_root: &Path,
+        branch_name: &str,
+        head: &str,
+        cycle: Option<&str>,
+        fast_fork: Option<&str>,
+    ) -> ReviewCoverage {
+        match self.landing_service() {
+            Some(s) => {
+                s.review_coverage(repo_root, branch_name, head, cycle, fast_fork)
+                    .await
+            }
+            None => ReviewCoverage::unknown(head, "Landing is not running"),
         }
     }
 
@@ -1983,6 +2193,370 @@ mod tests {
     use crate::engine::thread_events::{main_check::MainRepairStartedBy, ActorMode};
     use crate::test_support::{setup_test_db, start_cc_session, teardown_test_db};
     use lucidos_build_slot::SlotClass;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    fn probe(settled: bool) -> SettleProbe {
+        if settled {
+            SettleProbe::Settled
+        } else {
+            SettleProbe::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_thread_holds_the_settle_wait_past_its_limit() {
+        let (_tx, mut wakes) = tokio::sync::broadcast::channel::<u32>(8);
+        let limit = Duration::from_secs(60);
+        let started = tokio::time::Instant::now();
+        let review = limit * 10;
+        let settled = wait_until_settled(
+            || async move {
+                match started.elapsed() {
+                    e if e < review => SettleProbe::Busy,
+                    e if e < review + limit / 2 => SettleProbe::Pending,
+                    _ => SettleProbe::Settled,
+                }
+            },
+            &mut wakes,
+            |_| false,
+            limit,
+        )
+        .await;
+        assert!(settled, "a long review is not an unsettled thread");
+        let (_tx, mut wakes) = tokio::sync::broadcast::channel::<u32>(8);
+        let started = tokio::time::Instant::now();
+        let settled = wait_until_settled(
+            || async move {
+                if started.elapsed() < review {
+                    SettleProbe::Busy
+                } else {
+                    SettleProbe::Pending
+                }
+            },
+            &mut wakes,
+            |_| false,
+            limit,
+        )
+        .await;
+        assert!(!settled);
+        assert!(started.elapsed() >= review + limit - SETTLE_RECHECK);
+        assert!(started.elapsed() < review + limit + SETTLE_RECHECK);
+    }
+
+    #[tokio::test]
+    async fn hardening_stays_busy_until_no_child_owes_a_report() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _callbacks) = EventBus::new(pool.clone());
+        let sessions = AgentSessions::default();
+        let parent = Uuid::new_v4();
+        start_cc_session(&bus, parent, "claude-code/harden-settle", None).await;
+        sqlx::query("UPDATE thread_summaries SET status = 'running' WHERE thread_id = $1")
+            .bind(parent)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_hardening_settle(&pool, parent, &sessions).await,
+            SettleProbe::Busy
+        );
+        sqlx::query("UPDATE thread_summaries SET status = 'idle' WHERE thread_id = $1")
+            .bind(parent)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let queue = |id: Uuid, request: Value| {
+            sqlx::query(
+                "INSERT INTO thread_queue (id, kind, request) VALUES ($1, 'coding-agent', $2)",
+            )
+            .bind(id)
+            .bind(request)
+            .execute(&pool)
+        };
+        let waking = json!({"parent_thread_id": parent, "wake_mode": "wake-when-all-done"});
+        queue(Uuid::new_v4(), waking.clone()).await.unwrap();
+        let child = Uuid::new_v4();
+        start_cc_session(&bus, child, "claude-code/harden-settle-helper", None).await;
+        sqlx::query(
+            "UPDATE thread_summaries SET parent_thread_id = $1, awaited_by_parent = TRUE \
+             WHERE thread_id = $2",
+        )
+        .bind(parent)
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            read_hardening_settle(&pool, parent, &sessions).await,
+            SettleProbe::Settled,
+            "a sub-thread outside the review never holds Apply (ADR 0249)"
+        );
+        let reviewer = Uuid::new_v4();
+        let mut review = waking;
+        review["review"] = json!({"base_sha": "a".repeat(40)});
+        queue(reviewer, review).await.unwrap();
+        assert_eq!(
+            read_hardening_settle(&pool, parent, &sessions).await,
+            SettleProbe::Busy,
+            "a parent idle on its queued review has not finished hardening"
+        );
+        sqlx::query("DELETE FROM thread_queue WHERE id = $1")
+            .bind(reviewer)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE thread_summaries SET coding_agent_review = TRUE, \
+               review_base_sha = $2, review_head_sha = $2 WHERE thread_id = $1",
+        )
+        .bind(child)
+        .bind("a".repeat(40))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            read_hardening_settle(&pool, parent, &sessions).await,
+            SettleProbe::Busy,
+            "a parent idle on its running review has not finished hardening"
+        );
+        sqlx::query("UPDATE thread_summaries SET awaited_by_parent = FALSE WHERE thread_id = $1")
+            .bind(child)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_hardening_settle(&pool, parent, &sessions).await,
+            SettleProbe::Settled,
+            "a detached reviewer leaves nothing to wait for"
+        );
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_filed_review_report_keeps_hardening_busy_until_a_turn_reads_it() {
+        use crate::engine::thread_events::{ChildCompletionStatus, EventMeta, ThreadEvent};
+        let (pool, db) = setup_test_db().await;
+        let (bus, _callbacks) = EventBus::new(pool.clone());
+        let sessions = AgentSessions::default();
+        let parent = Uuid::new_v4();
+        let reviewer = Uuid::new_v4();
+        start_cc_session(&bus, parent, "claude-code/harden-filed", None).await;
+        start_cc_session(&bus, reviewer, "claude-code/harden-filed-review", None).await;
+        sqlx::query(
+            "UPDATE thread_summaries SET parent_thread_id = $1, coding_agent_review = TRUE, \
+               review_base_sha = $3, review_head_sha = $3 WHERE thread_id = $2",
+        )
+        .bind(parent)
+        .bind(reviewer)
+        .bind("a".repeat(40))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let idle = || {
+            sqlx::query("UPDATE thread_summaries SET status = 'idle' WHERE thread_id = $1")
+                .bind(parent)
+                .execute(&pool)
+        };
+        let working_siblings = |count: i32| {
+            sqlx::query(
+                "UPDATE thread_summaries SET awaited_children_count = $2 WHERE thread_id = $1",
+            )
+            .bind(parent)
+            .bind(count)
+            .execute(&pool)
+        };
+        let emit = |event: ThreadEvent| {
+            bus.emit(BusEvent::Thread {
+                thread_id: parent,
+                event,
+                meta: EventMeta::NONE,
+            })
+        };
+        emit(ThreadEvent::ChildReportFiled {
+            never_started: false,
+            child_thread_id: reviewer,
+            child_thread_title: Some("Harden review".into()),
+            status: ChildCompletionStatus::Success,
+            summary: "One blocking finding.".into(),
+            pending_change_ids: vec![],
+            sub_thread_pending_changes: vec![],
+            integrated_branch: None,
+        })
+        .await
+        .unwrap();
+        idle().await.unwrap();
+        working_siblings(1).await.unwrap();
+        assert_eq!(
+            read_hardening_settle(&pool, parent, &sessions).await,
+            SettleProbe::Busy,
+            "a review filed behind a working sibling has not reached the parent yet"
+        );
+        working_siblings(0).await.unwrap();
+        assert_eq!(
+            read_hardening_settle(&pool, parent, &sessions).await,
+            SettleProbe::Settled,
+            "with no sibling left to wake the parent, a filed review holds nothing"
+        );
+        working_siblings(1).await.unwrap();
+        emit(ThreadEvent::MessageReceived {
+            provider: None,
+            reaction_event_id: None,
+            voice_session_id: None,
+            wake_mode: None,
+            text: "the sibling's wake".into(),
+            user_image_hashes: vec![],
+            device_id: None,
+            image_description: None,
+            parent_thread_id: None,
+            spawning_event_id: None,
+            mode: ActorMode::Agent,
+            model: None,
+            reasoning_effort: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+        idle().await.unwrap();
+        working_siblings(1).await.unwrap();
+        assert_eq!(
+            read_hardening_settle(&pool, parent, &sessions).await,
+            SettleProbe::Settled,
+            "the next turn carried the filed review"
+        );
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_question_card_keeps_hardening_busy_until_the_owner_answers() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _callbacks) = EventBus::new(pool.clone());
+        let sessions = AgentSessions::default();
+        let parent = Uuid::new_v4();
+        start_cc_session(&bus, parent, "claude-code/harden-card", None).await;
+        sqlx::query(
+            "UPDATE thread_summaries SET status = 'waiting_for_user_answer' WHERE thread_id = $1",
+        )
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            read_hardening_settle(&pool, parent, &sessions).await,
+            SettleProbe::Busy,
+            "a budget or permission card on a review wake has not finished hardening"
+        );
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_settle_wait_re_asks_on_its_threads_event() {
+        let (tx, mut wakes) = tokio::sync::broadcast::channel::<u32>(8);
+        let done = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let flip = done.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send(9).unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            flip.store(true, Ordering::SeqCst);
+            tx.send(7).unwrap();
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        });
+        let started = tokio::time::Instant::now();
+        let settled = wait_until_settled(
+            || {
+                let done = done.clone();
+                let asked = asked.clone();
+                async move {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    probe(done.load(Ordering::SeqCst))
+                }
+            },
+            &mut wakes,
+            |event| *event == 7,
+            Duration::from_secs(600),
+        )
+        .await;
+        assert!(settled);
+        assert!(
+            started.elapsed() < SETTLE_RECHECK,
+            "the event on the thread wakes the wait, not the recheck tick"
+        );
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            2,
+            "another thread's event never re-asks"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_settle_wait_that_never_settles_gives_up_at_its_limit() {
+        let (tx, mut wakes) = tokio::sync::broadcast::channel::<u32>(8);
+        let limit = Duration::from_secs(60);
+        let started = tokio::time::Instant::now();
+        let settled = wait_until_settled(
+            || async { SettleProbe::Pending },
+            &mut wakes,
+            |_| true,
+            limit,
+        )
+        .await;
+        drop(tx);
+        assert!(!settled);
+        assert!(started.elapsed() >= limit);
+        assert!(started.elapsed() < limit + SETTLE_RECHECK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_bus_still_re_asks_on_the_tick() {
+        let (tx, mut wakes) = tokio::sync::broadcast::channel::<u32>(8);
+        drop(tx);
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = asked.clone();
+        let settled = wait_until_settled(
+            || {
+                let count = count.clone();
+                async move { probe(count.fetch_add(1, Ordering::SeqCst) >= 2) }
+            },
+            &mut wakes,
+            |_| true,
+            Duration::from_secs(60),
+        )
+        .await;
+        assert!(settled);
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "one ask per tick, no spin");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lagged_bus_re_asks_at_once_instead_of_waiting_out_the_tick() {
+        let (tx, mut wakes) = tokio::sync::broadcast::channel::<u32>(2);
+        let done = Arc::new(AtomicBool::new(false));
+        let flip = done.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            flip.store(true, Ordering::SeqCst);
+            for n in 0..5 {
+                tx.send(n).unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        });
+        let started = tokio::time::Instant::now();
+        let settled = wait_until_settled(
+            || {
+                let done = done.clone();
+                async move { probe(done.load(Ordering::SeqCst)) }
+            },
+            &mut wakes,
+            |_| false,
+            Duration::from_secs(600),
+        )
+        .await;
+        assert!(settled);
+        assert!(
+            started.elapsed() < SETTLE_RECHECK,
+            "skipped events may hold the settle, so the wait re-asks without the tick"
+        );
+    }
 
     #[tokio::test]
     async fn repair_build_class_uses_durable_provenance_before_spawn_and_through_lineage() {

@@ -9,6 +9,7 @@ import {
   markSplashQuiet,
   clearSplashQuiet,
   rawStorageKey,
+  removeScopedKeysMatching,
   scopedKeys,
   storageUsage,
 } from './workspaceStorage';
@@ -408,5 +409,31 @@ describe('preview storage', () => {
   it('does not enumerate preview keys in the ordinary picker', () => {
     expect(scopedKeys(makeStorage({ 'preview:lucidos-last-workspace': 'demo', 'lucidos-last-workspace': 'ordinary' }), null, null))
       .toEqual(['lucidos-last-workspace']);
+  });
+});
+
+describe('removeScopedKeysMatching', () => {
+  it('removes matching keys across workspaces, peers and preview scopes while preserving unrelated entries', () => {
+    const storage = makeStorage({
+      'lucidos-restore-guard': 'raw',
+      'ws:alpha:lucidos-restore-guard@window:w1': 'a1',
+      'ws:beta:lucidos-restore-guard@window:w2': 'b1',
+      'peer:cloud:ws:gamma:lucidos-restore-guard@window:w3': 'c1',
+      'preview:ws:alpha:lucidos-restore-guard@window:w4': 'p1',
+      'ws:beta:lucidos-focused-thread@window:w2': 'thread-b',
+      'ws:beta:appbridge:demo:app:lucidos-restore-guard': 'app-data',
+    });
+    installWorkspaceStorage(storage, 'alpha');
+
+    removeScopedKeysMatching(
+      storage,
+      (key) => key === 'lucidos-restore-guard' || key.startsWith('lucidos-restore-guard@window:'),
+    );
+
+    expect(rawKeys(storage)).toEqual([
+      'ws:beta:lucidos-focused-thread@window:w2',
+      'ws:beta:appbridge:demo:app:lucidos-restore-guard',
+      'ws:alpha:__migrated',
+    ]);
   });
 });

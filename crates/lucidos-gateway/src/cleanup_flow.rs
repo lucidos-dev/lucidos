@@ -10,7 +10,7 @@ use lucidos_gateway_storage::cleanup_actions::{
     WorkspaceDeletionBatch,
 };
 use lucidos_gateway_storage::postgres;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 impl GatewayState {
     pub(crate) fn resource_publication_lock(&self) -> Result<ResourcePublicationLock, ApiError> {
@@ -19,16 +19,6 @@ impl GatewayState {
                 "workspace resources are busy or unavailable; retry: {e}"
             ))
         })
-    }
-
-    pub(crate) fn cleanup_peer_paths(&self) -> Vec<PathBuf> {
-        self.install_inventory()
-            .installs
-            .into_iter()
-            .filter_map(|install| install.data_dir)
-            .filter(|dir| dir != self.app_data())
-            .map(|dir| dir.join("config/workspaces.json"))
-            .collect()
     }
 
     pub(crate) async fn reconcile_cleanup_entry<F, Fut>(
@@ -82,9 +72,14 @@ impl GatewayState {
         let resources = lucidos_gateway_storage::cleanup::registered_resources(
             &others,
             self.app_data(),
-            &self.cleanup_peer_paths(),
+            &self.storage_peer_paths()?,
         )?;
         resources.require_unowned_destination(&entry.original_dir)?;
+        let mut recorded = postgres::RecordedDatabase::Unrecorded;
+        if let Some(ws) = workspace {
+            let folder = entry.removal_location(journal_root)?;
+            recorded = self.require_resumable_removal(ws, entry, &folder).await?;
+        }
         entry.reconcile_moved(journal_root)?;
         let _owner = lucidos_owner_lock::OwnerLock::try_acquire(
             &lucidos_owner_lock::engine::lock_path(&journal_root.join("workspace")),
@@ -93,7 +88,14 @@ impl GatewayState {
         if let Some(ws) = workspace {
             let database = postgres::database_name(&ws.id)?;
             resources.require_unowned_database(&database)?;
-            if database_exists(database).await? {
+            // A recorded answer came with its cluster. Asking again could reach
+            // another Docker.
+            let exists = match recorded {
+                postgres::RecordedDatabase::Here => true,
+                postgres::RecordedDatabase::Missing => false,
+                _ => database_exists(database).await?,
+            };
+            if exists {
                 return Err("database still exists; explicit Trash recovery required".into());
             }
             self.trash_snapshots(&ws.id, journal_root)?;
@@ -147,7 +149,9 @@ impl GatewayState {
             .operation(OperationKey::database(&entry.database))
             .await;
         let _publication = self.resource_publication_lock()?;
-        let peers = self.cleanup_peer_paths();
+        let peers = self
+            .storage_peer_paths()
+            .map_err(|e| ApiError::conflict(e.to_string()))?;
         let state = self.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -168,7 +172,9 @@ impl GatewayState {
         let key = OperationKey::resource(&lucidos_gateway_storage::cleanup::folder_id(directory));
         let operation = self.operation(key).await;
         let _publication = self.resource_publication_lock()?;
-        let peers = self.cleanup_peer_paths();
+        let peers = self
+            .storage_peer_paths()
+            .map_err(|e| ApiError::conflict(e.to_string()))?;
         let state = self.clone();
         let (id, directory) = (id.to_owned(), directory.to_owned());
         tokio::task::spawn_blocking(move || {
@@ -194,8 +200,11 @@ impl GatewayState {
         &self,
         ids: Vec<String>,
     ) -> Result<WorkspaceDeletionBatch, ApiError> {
+        let peers = self
+            .storage_peer_paths()
+            .map_err(|e| ApiError::conflict(e.to_string()))?;
         self.storage()
-            .freeze_workspace_deletion(&self.storage_context(), &self.cleanup_peer_paths(), ids)
+            .freeze_workspace_deletion(&self.storage_context(), &peers, ids)
             .await
     }
 
@@ -227,10 +236,12 @@ impl GatewayState {
         let _batch_lock = self.batch_operation(BatchKey::cleanup(id)).await;
         let (mut batch, root) = actions::load_batch(self.app_data(), id, phrase, device_id)?;
         let _publication = self.resource_publication_lock()?;
+        let registries = self.peer_registries().map_err(conflict)?;
+        let peers = registries.present.clone();
+        let all_peers = registries.require_all().map_err(|e| e.to_string());
         actions::begin_audits(self.app_data(), &mut batch, &root)?;
         lucidos_gateway_storage::trash::list(self.app_data()).map_err(conflict)?;
         let context = self.storage_context();
-        let peers = self.cleanup_peer_paths();
         let deleted = self.app_data().join("deleted");
         let pending: Vec<_> = batch.pending().collect();
         for index in pending {
@@ -278,7 +289,8 @@ impl GatewayState {
                         actions::record_recovered(&mut batch, &root, index)?;
                         continue;
                     }
-                    actions::database_ownership(&context, &peers, database).map_err(conflict)?;
+                    let peers = all_peers.as_ref().map_err(ApiError::conflict)?;
+                    actions::database_ownership(&context, peers, database).map_err(conflict)?;
                     let exists = database_exists(database.clone()).await.map_err(conflict)?;
                     entry
                         .finish_dropped(&journal_root, !exists)
@@ -287,22 +299,26 @@ impl GatewayState {
                     continue;
                 }
             }
-            let outcome = match &member.resource {
-                FrozenResource::Folder { directory } => actions::delete_frozen_folder(
+            let outcome = match (&member.resource, &all_peers) {
+                (
+                    FrozenResource::Folder { .. } | FrozenResource::Database { .. },
+                    Err(unknown_peer),
+                ) => Err(unknown_peer.clone()),
+                (FrozenResource::Folder { directory }, Ok(peers)) => actions::delete_frozen_folder(
                     &context,
-                    &peers,
+                    peers,
                     directory,
                     &member.fingerprint,
                     Some(audit.clone()),
                 )
                 .await
                 .map_err(|e| e.to_string()),
-                FrozenResource::Database { database } => self
+                (FrozenResource::Database { database }, Ok(peers)) => self
                     .storage()
-                    .delete_frozen_database(&context, &peers, database, &member.fingerprint, &audit)
+                    .delete_frozen_database(&context, peers, database, &member.fingerprint, &audit)
                     .await
                     .map_err(|e| e.to_string()),
-                FrozenResource::Registered { workspace } => {
+                (FrozenResource::Registered { workspace }, _) => {
                     let ws = self
                         .registry_mutex()
                         .lock()
@@ -332,7 +348,7 @@ impl GatewayState {
                                 .await
                                 .map_err(|e| e.to_string()),
                             Ok(_) => Err("workspace changed since selection; skipped".into()),
-                            Err(e) => Err(format!("observation unavailable; skipped: {e}")),
+                            Err(e) => Err(format!("skipped: {e}")),
                         },
                     }
                 }
@@ -361,4 +377,4 @@ impl GatewayState {
 
 #[cfg(test)]
 #[path = "cleanup_flow_wiring_tests.rs"]
-mod wiring_tests;
+pub(crate) mod wiring_tests;

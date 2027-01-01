@@ -31,6 +31,10 @@ pub mod runtime {
     #[path = "kernel_api_runtime/agent_sandbox_boundary_tests.rs"]
     mod agent_sandbox_boundary_tests;
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[path = "kernel_api_runtime/agent_sandbox_startup_tests.rs"]
+    mod agent_sandbox_startup_tests;
+
     #[path = "kernel_api_runtime/runtime_mod_tests.rs"]
     mod runtime_mod_tests;
 

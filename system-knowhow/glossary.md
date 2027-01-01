@@ -108,6 +108,7 @@ Core terms (continued).
 - Derived proxy entry
 - Engine
 - Environment variable
+- Held variable
 - Event
 - File preview modal
 
@@ -308,6 +309,7 @@ Core terms (continued).
 - Agent mention
 - Agent pause
 - User-only message
+- Reaction
 - Notification audience
 - Read state
 - Config change

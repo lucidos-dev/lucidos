@@ -39,7 +39,7 @@ use crate::engine::thread_events::agent_tool_actor;
 use crate::engine::thread_lifecycle::ThreadStatus;
 use crate::engine::thread_liveness::ThreadLiveness;
 use crate::engine::thread_queue::{CapacityPolicy, OverflowPolicy};
-use crate::engine::tool_arguments::dispatch_name;
+use crate::engine::tool_arguments::{dispatch_name, grouped_legacy_name};
 use crate::engine::tools::apps::AppsExt;
 use crate::engine::tools::bash::BashExt;
 use crate::engine::tools::browser::BrowserExt;
@@ -77,6 +77,9 @@ use crate::llm::tool_names as tn;
 pub(crate) use crate::engine::ports::tools::ToolExecutionOutcome;
 
 type ToolTextResult = Result<String, String>;
+
+/// Ends the reply of a tool whose save took the place of an existing file.
+const REPLACED_NOTE: &str = "Replaced the file that was there.";
 
 /// Keep a familiar error diagnostic for the model without reinterpreting success data.
 fn to_outcome(r: Result<String, Box<dyn std::error::Error + Send + Sync>>) -> ToolTextResult {
@@ -172,7 +175,7 @@ pub(crate) impl LucidosEngine {
         ) {
             crate::runtime::agent_sandbox::Sandbox::resolve(self.pool(), self.workspace_path())
                 .await
-                .map(Some)
+                .map(|sandbox| Some(sandbox.placing_folders()))
                 .map_err(|e| e.to_string())
         } else {
             Ok(None)
@@ -331,7 +334,9 @@ pub(crate) impl LucidosEngine {
             tn::GET_BACKUP_STATUS => to_outcome(self.execute_get_backup_status().await),
             // Grouped env-var tool (list/set/delete). `set_environment_variable`
             // stays wired as a back-compat alias → dispatched as action "set".
-            tn::ENV_VARS | tn::SET_ENVIRONMENT_VARIABLE => self.execute_env_vars(name, args).await,
+            tn::ENV_VARS | tn::SET_ENVIRONMENT_VARIABLE => {
+                self.execute_env_vars(name, args, thread_id).await
+            }
             tn::WIDGETS => to_outcome(self.execute_widgets(args, thread_id, device_id).await),
             tn::REQUEST_CREDENTIAL | tn::CONNECT_OAUTH_ACCOUNT => to_outcome(
                 self.execute_credential_tool(name, args, thread_id, device_id)
@@ -557,7 +562,14 @@ pub(crate) impl LucidosEngine {
         args: &serde_json::Value,
         thread_id: uuid::Uuid,
     ) -> ToolTextResult {
-        repositories::manage_repositories_impl(&self.pool, &self.event_bus, args, thread_id).await
+        repositories::manage_repositories_impl(
+            &self.pool,
+            &self.event_bus,
+            self.workspace_path(),
+            args,
+            thread_id,
+        )
+        .await
     }
 
     async fn execute_query_events(
@@ -1294,16 +1306,22 @@ pub(crate) fn merge_thread_queue_policy_patch(
     let obj = args
         .as_object()
         .ok_or_else(|| "Error: update_thread_queue_policy expects an object".to_string())?;
-    if obj.is_empty() {
+    // INVARIANT: The grouped tool passes its whole envelope. Only the `action`
+    // that selects this handler is exempt; any other value is an unknown field.
+    let selects_this_handler =
+        grouped_legacy_name(tn::THREAD_QUEUE, args) == Ok(tn::UPDATE_THREAD_QUEUE_POLICY);
+    let mut fields = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|field| !(selects_this_handler && *field == "action"))
+        .peekable();
+    if fields.peek().is_none() {
         return Err("Error: at least one Thread Queue policy field is required".to_string());
     }
-    for field in obj.keys() {
-        if !is_thread_queue_policy_field(field) {
-            return Err(format!(
-                "Error: unknown Thread Queue policy field `{}`",
-                field
-            ));
-        }
+    if let Some(field) = fields.find(|field| !is_thread_queue_policy_field(field)) {
+        return Err(format!(
+            "Error: unknown Thread Queue policy field `{field}`"
+        ));
     }
 
     apply_usize_policy_field(
@@ -1550,7 +1568,7 @@ impl<T: Ord + Copy> ClampBounds<T> {
 /// chains 8 sweep calls in one turn accumulates ~1 MB of tool-result
 /// content. The MAX (512 KB) is the rare-case ceiling — the LLM may
 /// override via `byte_limit` within these bounds, but should narrow the
-/// query (aggregate_id, tighter `since/until`) before bumping the cap.
+/// query (`event_type`, tighter `since/until`) before bumping the cap.
 ///
 /// History: bounds tightened from {DEFAULT=256K, MAX=1M} after a weekly
 /// workspace-learning trigger sent 1.54M tokens to a 1M-cap Opus API
@@ -1577,18 +1595,22 @@ pub(crate) const QUERY_EVENTS_LIMIT: ClampBounds<i64> = ClampBounds {
 
 /// Serialise events to compact JSON, stopping when the next event would
 /// push the cumulative size over `byte_limit`. Always returns a wrapper
-/// `{events, total_matching, returned, byte_size, truncated, hint?}` so
+/// `{events, total_matching?, returned, byte_size, truncated, hint?}` so
 /// the LLM can see whether it got the full result and how to narrow if
 /// not.
 ///
+/// `more_matched` says the row limit left matches unread. The total is then
+/// unknown, so `total_matching` is left out rather than understated.
+///
 /// Guarantee: even on `Vec` size > 0 with `byte_limit < first_event_size`
-/// the response is still valid — `events` will be empty and `truncated`
+/// the response is still valid. `events` will be empty and `truncated`
 /// will be true, telling the LLM to bump `byte_limit` or narrow the
 /// query.
 ///
 /// `liveness` leads the wrapper and costs nothing from `byte_limit`.
 pub(crate) fn build_query_events_response(
     events: &[crate::core::EventRow],
+    more_matched: bool,
     byte_limit: i64,
     liveness: Option<&ThreadLiveness>,
 ) -> String {
@@ -1610,23 +1632,26 @@ pub(crate) fn build_query_events_response(
         running = next;
     }
 
-    let total_matching = events.len();
     let returned = included.len();
-    let truncated = returned < total_matching;
+    let over_bytes = returned < events.len();
     let mut wrapper = serde_json::json!({
         "events": included,
-        "total_matching": total_matching,
         "returned": returned,
         "byte_size": running,
-        "truncated": truncated,
+        "truncated": more_matched || over_bytes,
     });
-    if truncated {
-        if let Some(obj) = wrapper.as_object_mut() {
-            obj.insert(
-                "hint".into(),
-                serde_json::Value::String(QUERY_EVENTS_TRUNCATION_HINT.into()),
-            );
-        }
+    if !more_matched {
+        wrapper["total_matching"] = events.len().into();
+    }
+    let hints: Vec<&str> = [
+        (more_matched, QUERY_EVENTS_LIMIT_HINT),
+        (over_bytes, QUERY_EVENTS_TRUNCATION_HINT),
+    ]
+    .into_iter()
+    .filter_map(|(applies, hint)| applies.then_some(hint))
+    .collect();
+    if !hints.is_empty() {
+        wrapper["hint"] = hints.join(" ").into();
     }
     thread_scoped_read(wrapper, liveness)
 }
@@ -1646,6 +1671,19 @@ fn thread_scoped_read(body: serde_json::Value, liveness: Option<&ThreadLiveness>
         .expect("a JSON object and a plain struct serialize")
 }
 
+/// The text of a `data/` file one commit before HEAD.
+#[cfg(test)]
+fn previous_version(workspace: &std::path::Path, data_path: &str) -> String {
+    let repo = git2::Repository::open(workspace).unwrap();
+    let before = repo.revparse_single("HEAD~1").unwrap();
+    let tree = before.peel_to_tree().unwrap();
+    let entry = tree
+        .get_path(&std::path::Path::new("data").join(data_path))
+        .unwrap();
+    let blob = repo.find_blob(entry.id()).unwrap();
+    String::from_utf8(blob.content().to_vec()).unwrap()
+}
+
 /// The narrowing arguments [`QUERY_EVENTS_TRUNCATION_HINT`] tells the model to
 /// reach for. Test-only: it is the claim
 /// `truncation_hint_names_only_real_query_arguments` checks in both directions,
@@ -1663,9 +1701,15 @@ const QUERY_EVENTS_HINT_FILTERS: &[&str] = &["event_type", "since", "until"];
 /// result.
 const QUERY_EVENTS_TRUNCATION_HINT: &str =
     "result truncated to fit byte_limit. Narrow with event_type, shorten the \
-     time window with since/until, or call count_events first to size the sweep \
-     before drilling. Do not retry with a larger byte_limit unless you have \
+     time window with since/until, or call events(action=\"count\") first to size \
+     the sweep before drilling. Do not retry with a larger byte_limit unless you have \
      already narrowed the query.";
+
+/// What `query_events` says when more rows matched than `limit` let it read.
+const QUERY_EVENTS_LIMIT_HINT: &str =
+    "more events match than `limit` returned, so the total is not known here. \
+     events(action=\"count\") gives it. Raise `limit`, or narrow with event_type \
+     or since/until.";
 
 fn bool_arg(args: &serde_json::Value, name: &str) -> Result<Option<bool>, String> {
     match args.get(name) {
@@ -2138,10 +2182,16 @@ pub(crate) async fn query_events_impl(
                 event_id,
                 ..Default::default()
             },
-            limit,
+            limit + 1,
         )
         .await
         .map_err(|e| format!("Error: failed to query events: {}", e))?;
+    // INVARIANT: The row past `limit` only proves that more match. Drop it
+    // before a tool call's result row can join the list.
+    let more_matched = events.len() as i64 > limit;
+    if more_matched {
+        events.truncate(limit as usize);
+    }
 
     // A dereference that resolves to nothing is a failure, not an empty
     // window. Said plainly, so a mistyped or hallucinated address never
@@ -2183,10 +2233,14 @@ pub(crate) async fn query_events_impl(
     let liveness = crate::engine::thread_liveness::header(pool, thread_id).await;
     Ok(build_query_events_response(
         &events,
+        more_matched,
         byte_limit,
         liveness.as_ref(),
     ))
 }
+
+#[cfg(test)]
+mod proxy_port_fixture;
 
 #[cfg(test)]
 #[path = "tools_tests.rs"]

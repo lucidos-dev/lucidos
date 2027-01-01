@@ -72,6 +72,22 @@ impl ApplyClaims {
         })
     }
 
+    /// INVARIANT: Every change whose claim would refuse a concurrent Apply with
+    /// `APPLY_IN_PROGRESS_MESSAGE`. Clients read this on `/api/v1/changes` so
+    /// thread Apply buttons and change rows match the engine's claim state.
+    pub fn applying_change_ids(&self) -> Vec<Uuid> {
+        self.held()
+            .iter()
+            .filter_map(|(&change_id, holder)| {
+                let handed_off = holder
+                    .handed_off
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+                (!handed_off && holder.kind == ApplyClaimKind::Apply).then_some(change_id)
+            })
+            .collect()
+    }
+
     pub fn on_lane_wait_release(&self, release: impl Fn(Uuid) + Send + Sync + 'static) {
         if self.lane_wait_release.set(Box::new(release)).is_err() {
             log_legacy!("[ApplyClaim] the lane's release callback was already set");

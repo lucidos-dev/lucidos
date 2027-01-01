@@ -25,6 +25,26 @@ pub fn repo_root_above(exe: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Whether the gateway may start `program` to learn its build id. Agents can
+/// replace every file of a checkout, so a source build answers only from its
+/// store.
+pub fn may_start(program: &Path, packaged: bool) -> bool {
+    packaged || lucidos_home::source_builds::store_holding(program).is_some()
+}
+
+/// The checkout above `program`, when a store builds that checkout and
+/// `program` is not in it. Nothing long-lived may run such a program.
+pub fn bypassed_checkout(program: &Path) -> std::io::Result<Option<PathBuf>> {
+    let Some(checkout) = repo_root_above(program) else {
+        return Ok(None);
+    };
+    let in_store = lucidos_home::source_builds::store_holding(program).is_some();
+    Ok(
+        (!in_store && lucidos_home::source_builds::store_of(&checkout)?.is_some())
+            .then_some(checkout),
+    )
+}
+
 pub async fn commit_is_strict_ancestor(
     root: &Path,
     ancestor: &str,
@@ -33,7 +53,7 @@ pub async fn commit_is_strict_ancestor(
     if ancestor.starts_with(descendant) || descendant.starts_with(ancestor) {
         return Some(false);
     }
-    let out = tokio::process::Command::new("git")
+    let out = tokio::process::Command::from(crate::offline_git::offline_git("git"))
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .current_dir(root)
         .output()
@@ -134,6 +154,43 @@ mod tests {
             repo_root_above(Path::new("/tmp/nowhere/lucidos-gateway")),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ancestry_read_starts_no_program_the_repository_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let ran = tmp.path().join("ran");
+        let planted = tmp.path().join("planted.sh");
+        std::fs::write(&planted, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = tmp.path().join("repo");
+        let url = format!("ext::{}", planted.display());
+        for args in [
+            &["init", "-q", repo.to_str().unwrap()][..],
+            &["-C", repo.to_str().unwrap(), "config", "remote.o.url", &url],
+            &[
+                "-C",
+                repo.to_str().unwrap(),
+                "config",
+                "remote.o.promisor",
+                "true",
+            ],
+            &[
+                "-C",
+                repo.to_str().unwrap(),
+                "config",
+                "protocol.ext.allow",
+                "always",
+            ],
+        ] {
+            let git = std::process::Command::new("git").args(args).status();
+            assert!(git.unwrap().success());
+        }
+        let (one, two) = ("1".repeat(40), "2".repeat(40));
+        assert_eq!(commit_is_strict_ancestor(&repo, &one, &two).await, None);
+        assert!(!ran.exists(), "git started the planted remote");
     }
 
     #[tokio::test]

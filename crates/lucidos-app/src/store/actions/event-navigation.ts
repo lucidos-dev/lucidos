@@ -6,11 +6,9 @@ import { fetchEventLocation } from '../../api/threads';
 import { EVENT_RESOLVE_DEADLINE_MS } from '../../components/chat/deepLinkBudget';
 import { UNANCHORABLE_ASYNC_EVENTS, landingTarget, computeExchanges, deepLinkAnchorInThread, unreadReadRequestTurns } from '../thread-events';
 import type { LandingGroup, LandingTarget } from '../thread-events';
-import { showToast, threadMap, focusedThreadId, effectiveThreadStatus, changeAwaitsApply, readRequestedForMe, readerDevices, drawerGrouping, selectedOngoingGroup, threadSearchQuery, mobileView } from '../store';
+import { showToast, threadMap, focusedThreadId, effectiveThreadStatus, changeAwaitsApply, readRequestedForMe, readerDevices, drawerGrouping, selectedOngoingGroup, threadSearchQuery } from '../store';
 import type { DrawerGrouping, OngoingGroup } from '../store';
-import { drawnSplitRatio } from '../../components/layout/drawnLayout';
-import { viewportIsMobile } from '../../utils/viewport';
-import { holdReadSeenWhileLanding, threadPaneOnScreen } from './seen-target';
+import { conversationPaneOnScreen, holdReadSeenWhileLanding } from './seen-target';
 import { errorDetail } from '../../utils/errorDetail';
 import { ensureThreadByIdInMap, ensureWholeThreadLoaded, loadThreadEvents, threadEventsStillArriving } from './thread-loading';
 import { currentCacheCards } from './preferences';
@@ -172,14 +170,6 @@ export function openOngoingThread(threadId: string, group: LandingGroup): void {
 function landOrSay(threadId: string, group: LandingGroup): void {
   landOnTarget(threadId, group).catch(err => {
     showToast(`Could not open what needs your attention: ${errorDetail(err)}`, 'error');
-  });
-}
-
-function conversationPaneOnScreen(): boolean {
-  return threadPaneOnScreen({
-    mobile: viewportIsMobile.value,
-    mobileView: mobileView.value,
-    drawnSplitRatio: drawnSplitRatio.value,
   });
 }
 

@@ -48,6 +48,12 @@ mod answer_tests;
 #[path = "git_ops_suite/app_worktree.rs"]
 mod app_worktree_tests;
 
+#[path = "git_ops_suite/auto_commit.rs"]
+mod auto_commit_tests;
+
+#[path = "git_ops_suite/branch_name.rs"]
+mod branch_name_tests;
+
 #[path = "git_ops_tests/branch_queries.rs"]
 mod branch_queries_tests;
 
@@ -59,6 +65,9 @@ mod commits_tests;
 
 #[path = "git_ops_suite/git_index.rs"]
 mod git_index_tests;
+
+#[path = "git_ops_suite/git_sandbox.rs"]
+mod git_sandbox_tests;
 
 #[path = "git_ops_suite/harden_marker.rs"]
 mod harden_marker_tests;

@@ -111,10 +111,10 @@ $ lucidos background-task stop 5f0c2e1a-…
 
 ### `lucidos confinement-tests run [--hold-secs <N>]`
 
-Ask the engine to run the *confinement tests* outside the agent sandbox. A
-seatbelt never nests on macOS, so a sandboxed coding-agent session cannot run
-them in place. `./scripts/confinement-tests.sh` calls this for you when its
-seatbelt trial fails. See `system-knowhow/agent-sandbox.md` § Confinement tests.
+Ask the engine to run the *confinement tests* outside the agent sandbox. They
+need a sandbox of their own, which a sandboxed coding-agent session cannot give
+them. `./scripts/confinement-tests.sh` calls this for you inside such a
+session. See `system-knowhow/agent-sandbox.md` § Confinement tests.
 
 The engine runs a fixed script in this thread's worktree, as a background
 task. The command takes no command text. Only this thread's own agent can call

@@ -30,10 +30,11 @@ pub struct HookArgument {
 }
 
 pub use lucidos_events::core::event_hooks::{
-    hook_card_creation_key, hook_creation_key, hook_reply_key, HookAction, HookArgs, HookArmMode,
-    HookChoice, HookInputCard, ObservationOutcome, ProposalHookRefusal, RefusalCause,
-    HOOK_AGGREGATE, HOOK_CANCEL_OPTION, HOOK_CHOICE_LIMIT, HOOK_CHOICE_QUERY_LIMIT,
-    HOOK_CREATE_OPTION, HOOK_CREATION_VALUE_LIMIT, REFUSAL_AGGREGATE,
+    hook_card_creation_key, hook_creation_key, hook_reply_key, EvidenceRole, HookAction, HookArgs,
+    HookArmMode, HookChoice, HookEvidence, HookFailure, HookInputCard, HookTrace,
+    ObservationOutcome, ObservedSubject, ProposalHookRefusal, RefusalCause, HOOK_AGGREGATE,
+    HOOK_CANCEL_OPTION, HOOK_CHOICE_LIMIT, HOOK_CHOICE_QUERY_LIMIT, HOOK_CREATE_OPTION,
+    HOOK_CREATION_VALUE_LIMIT, HOOK_TRACE_EVIDENCE_LIMIT, REFUSAL_AGGREGATE,
 };
 
 #[derive(Serialize)]
@@ -199,6 +200,7 @@ pub struct Refusal {
     pub detail: Option<String>,
     pub reenter_prompt: Option<String>,
     pub action: Option<Box<HookAction>>,
+    pub trace: Option<HookTrace>,
 }
 
 impl Refusal {
@@ -209,6 +211,7 @@ impl Refusal {
             detail,
             reenter_prompt: None,
             action: None,
+            trace: None,
         }
     }
 
@@ -220,6 +223,7 @@ impl Refusal {
             action.label = mask(&action.label);
             action.prompt = mask(&action.prompt);
         }
+        self.trace = self.trace.take().filter(|trace| trace.survives_mask(&mask));
     }
 }
 
@@ -237,6 +241,7 @@ pub enum HookVerdict {
     Allowed {
         events: Vec<ReturnedEvent>,
         knowhow: Option<String>,
+        trace: Option<HookTrace>,
     },
     Refused(Refusal),
     NeedsInput {
@@ -253,6 +258,7 @@ impl HookVerdict {
         Self::Allowed {
             events,
             knowhow: None,
+            trace: None,
         }
     }
 }
@@ -361,152 +367,5 @@ impl ArmState {
             }
             Some(_) => Self::Changed,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_arming_event_names_are_the_variants_names() {
-        let events = [
-            SystemEvent::EventHookArmed {
-                slug: "gate".into(),
-                event_type: "MessageReceived".into(),
-                content_hash: "abc".into(),
-                mode: HookArmMode::Enforcing,
-                actor: None,
-            },
-            SystemEvent::EventHookDisarmed {
-                slug: "gate".into(),
-                actor: None,
-            },
-            SystemEvent::EventHookRemoved {
-                slug: "gate".into(),
-                actor: None,
-            },
-        ];
-        for (event, name) in events.iter().zip(ARMING_EVENT_TYPES) {
-            assert_eq!(event.event_type(), name);
-            assert_eq!(event.aggregate(), HOOK_AGGREGATE);
-            assert_eq!(event.aggregate_id(), "gate");
-            assert!(event.is_persisted(), "{name}");
-        }
-    }
-
-    #[test]
-    fn historical_event_hook_armed_without_mode_defaults_to_enforcing() {
-        let payload = serde_json::json!({
-            "type": "EventHookArmed",
-            "data": {
-                "slug": "gate",
-                "event_type": "MessageReceived",
-                "content_hash": "abc"
-            }
-        });
-        let parsed = SystemEvent::from_stored(payload).expect("historical EventHookArmed parses");
-        match parsed {
-            SystemEvent::EventHookArmed {
-                slug,
-                event_type,
-                content_hash,
-                mode,
-                actor,
-            } => {
-                assert_eq!(slug, "gate");
-                assert_eq!(event_type, "MessageReceived");
-                assert_eq!(content_hash, "abc");
-                assert_eq!(mode, HookArmMode::Enforcing);
-                assert_eq!(actor, None);
-            }
-            other => panic!("unexpected variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn event_hook_observed_is_persisted_reserved_and_not_an_arming_event() {
-        let event = SystemEvent::EventHookObserved {
-            slug: "gate".into(),
-            content_hash: "abc".into(),
-            event_type: "MessageReceived".into(),
-            thread_id: None,
-            duration_ms: 12,
-            returned_event_count: 0,
-            outcome: ObservationOutcome::Allowed,
-            argument: None,
-            reason: None,
-        };
-        assert_eq!(event.event_type(), "EventHookObserved");
-        assert_eq!(event.aggregate(), HOOK_AGGREGATE);
-        assert_eq!(event.aggregate_id(), "gate");
-        assert!(event.is_persisted());
-        assert!(SystemEvent::is_reserved_type_name("EventHookObserved"));
-        assert!(!ARMING_EVENT_TYPES.contains(&event.event_type()));
-    }
-
-    fn armed(hash: &str, mode: HookArmMode) -> ArmedHook {
-        ArmedHook {
-            slug: "gate".into(),
-            event_type: "MessageReceived".into(),
-            content_hash: hash.into(),
-            mode,
-            armed_at: Utc::now(),
-            actor: None,
-        }
-    }
-
-    fn valid(hash: &str) -> HookListing {
-        HookListing::Valid {
-            slug: "gate".into(),
-            event_kind: HookedEventKind::Thread,
-            definition: HookDefinition {
-                arguments: Default::default(),
-                name: "Gate".into(),
-                event_type: "MessageReceived".into(),
-                condition: None,
-                script: "check.py".into(),
-                timeout_secs: None,
-            },
-            content_hash: hash.into(),
-        }
-    }
-
-    #[test]
-    fn a_hook_stays_armed_or_observing_only_while_it_hashes_as_armed() {
-        let enforcing = armed("abc", HookArmMode::Enforcing);
-        let observing = armed("abc", HookArmMode::Observing);
-        assert_eq!(ArmState::of(None, Some(&valid("abc"))), ArmState::Disarmed);
-        assert_eq!(
-            ArmState::of(Some(&enforcing), Some(&valid("abc"))),
-            ArmState::Armed
-        );
-        assert_eq!(
-            ArmState::of(Some(&observing), Some(&valid("abc"))),
-            ArmState::Observing
-        );
-        assert_eq!(
-            ArmState::of(Some(&enforcing), Some(&valid("def"))),
-            ArmState::Changed
-        );
-        assert_eq!(
-            ArmState::of(Some(&observing), Some(&valid("def"))),
-            ArmState::Changed
-        );
-        assert_eq!(ArmState::of(Some(&enforcing), None), ArmState::Changed);
-        assert_eq!(ArmState::of(Some(&observing), None), ArmState::Changed);
-        let invalid = HookListing::Invalid {
-            slug: "gate".into(),
-            definition: None,
-            problems: vec!["broken".into()],
-        };
-        assert_eq!(
-            ArmState::of(Some(&enforcing), Some(&invalid)),
-            ArmState::Changed
-        );
-        assert_eq!(
-            ArmState::of(Some(&observing), Some(&invalid)),
-            ArmState::Changed
-        );
     }
 }

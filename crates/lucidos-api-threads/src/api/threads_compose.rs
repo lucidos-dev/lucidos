@@ -717,12 +717,11 @@ mod tests {
         restore_compose_images(workspace.path(), std::slice::from_ref(&hash), vec![image()])
             .unwrap();
         assert_eq!(
-            std::fs::read(
-                crate::core::blobs::resolve_blob(workspace.path(), &hash)
-                    .unwrap()
-                    .path
-            )
-            .unwrap(),
+            crate::core::blobs::resolve_blob(workspace.path(), &hash)
+                .unwrap()
+                .path
+                .read()
+                .unwrap(),
             bytes
         );
         restore_compose_images(workspace.path(), std::slice::from_ref(&hash), vec![image()])

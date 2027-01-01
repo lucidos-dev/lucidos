@@ -36,6 +36,8 @@ Used by the MCP permission-prompt subprocess (the `mcp__permission-prompt` tool 
 }
 ```
 
+`unsaved_scope` replaces `persist_scope` when the grant could not be saved. The call still ran once, and Lucidos will ask again.
+
 `persist_scope` is `"narrow"` / `"broad"` / `"session"` when the user clicked an "Always allow"-style button. It is `null` for Allow-once, Deny, orphan-recovery, supersession and the session-ended clear. The frontend uses it to check the chosen button on the answered card and strike through the rest.
 
 If a command reaches the permission handler while standing denies are unavailable, the request stamps `grant_offer.withheld` as `standing-deny-unavailable`. For a private-file read it stamps `standing-deny-unavailable-secret-read`. The card explains the failed check and offers Deny and Allow once. The engine checks the rules again before an Allow once takes effect.
@@ -158,7 +160,7 @@ Lucidos imports the legacy `cc-allowed-tools` file at boot and deletes it after 
 
 It honours a stored pattern only where `derive_allow_pattern` would have produced it, which is the codebase's own record of what CC respects. A line means the same whichever agent asks (ADR 0571).
 
-A bare `Edit` / `Write` / `NotebookEdit` / `ExitPlanMode` line covers nothing. Only the bare `Bash` line covers a `Bash` or Codex command that may write under `.claude/` or `.git/`. A `Bash(<head>:*)` line never does, so its card offers "Always allow" alone.
+A bare `Edit` / `Write` / `MultiEdit` / `NotebookEdit` / `ExitPlanMode` line covers nothing. Only the bare `Bash` line covers a `Bash` or Codex command that may write under `.claude/` or `.git/`. A `Bash(<head>:*)` line never does, so its card offers "Always allow" alone.
 
 Every `file_change` still cards. A command that names those paths is covered when every segment only reads, such as `grep -n x .claude/rules/a.md | head` (ADR 0634). A catastrophic command is still denied, whatever the file says. See `agent_permission::persisted_allow_covers` and ADR 0125.
 

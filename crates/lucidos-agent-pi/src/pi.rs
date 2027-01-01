@@ -119,8 +119,9 @@ impl AgentRuntime for PiRuntime {
         args: SpawnArgs<'_>,
         cancel: CancellationToken,
     ) -> Result<RunningAgent, Box<dyn std::error::Error + Send + Sync>> {
-        // INVARIANT: Every error before pi runs is a start failure. A plain error
-        // reads as a failed resume, and the retry drops the session.
+        // INVARIANT: Every error before pi runs is a start failure, which goes back
+        // at once. The engine tries a plain error a second time. An exact-write
+        // refusal keeps its own type for the review result.
         // INVARIANT: The gate is the Lucidos CLI. A pi without it would run ungated.
         let cli_dir = lucidos_cli_dir().ok_or_else(|| {
             AgentStartFailure::startup(
@@ -132,6 +133,7 @@ impl AgentRuntime for PiRuntime {
         let binary = managed::resolve_for_turn(&root, args.binary_override)
             .map_err(|e| AgentStartFailure::startup(e.describe("Pi")))?;
         place_lucidos_cli_skill(
+            args.workspace_path,
             args.worktree_path,
             args.coding_agent_kind,
             LUCIDOS_CLI_SKILL,
@@ -156,11 +158,7 @@ impl AgentRuntime for PiRuntime {
             )
             .await
             .map_err(AgentStartFailure::startup)?;
-            let sandbox = args
-                .sandbox
-                .for_review(&private)
-                .await
-                .map_err(AgentStartFailure::startup)?;
+            let sandbox = args.sandbox.for_review(&private).await?;
             (Some(private), sandbox)
         } else {
             (None, args.sandbox.clone())

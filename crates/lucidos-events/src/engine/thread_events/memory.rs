@@ -50,6 +50,16 @@ pub struct CorrectedMemory {
     pub source: MemorySource,
 }
 
+/// INVARIANT: How a memory rebuild ended. A `Completed` run can still have lost
+/// items, which its counts name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryRebuildOutcome {
+    Completed,
+    Canceled,
+    Failed,
+}
+
 impl From<&MemoryEntry> for CorrectedMemory {
     fn from(entry: &MemoryEntry) -> Self {
         Self {

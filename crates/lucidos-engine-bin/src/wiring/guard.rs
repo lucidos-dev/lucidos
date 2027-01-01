@@ -17,11 +17,11 @@ use lucidos_engine::scheduler::notifications::Tap;
 use lucidos_engine::scheduler::user_tasks::{self, BlockedRunAllow};
 use lucidos_engine::triggers::TriggerConfig;
 use lucidos_guard::async_trait;
-use lucidos_guard::mcp::McpManager;
 use lucidos_guard::ports::guard::{
     GuardAnswerResult, GuardHost, GuardToolRegistry, PermissionState, WorkspaceClassifyStop,
 };
 use lucidos_guard::service::LiveGuardService;
+use lucidos_mcp::mcp::McpManager;
 use sqlx::PgPool;
 use uuid::Uuid;
 

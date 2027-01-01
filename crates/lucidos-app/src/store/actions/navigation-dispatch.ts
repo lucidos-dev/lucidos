@@ -16,7 +16,7 @@ export const handleNavigationRequest: Navigate = (nav, options) => {
     if (options?.notificationSignal?.aborted) return;
     if (loaded) return router.get().handleNavigationRequest(nav, options);
     showToast('Navigation code could not load. Your destination is still waiting.', 'error', {
-      key: 'navigation-code-load', action: { label: 'Retry', onClick: () => { void handleNavigationRequest(nav, options); } },
+      key: 'navigation-code-load', action: { label: 'Retry', pending: 'Opening…', onClick: async () => { await handleNavigationRequest(nav, options); } },
     });
   });
 };

@@ -311,15 +311,17 @@ async fn a_parent_lists_its_integrated_childrens_hardened_heads() {
     }
 
     assert_eq!(
-        integrated_child_heads(&pool, "claude-code/parent")
+        integrated_child_heads(&pool, repo.path(), "claude-code/parent")
             .await
             .expect("heads"),
         vec!["aaa1".to_string(), "bbb2".to_string()]
     );
-    assert!(integrated_child_heads(&pool, "claude-code/nobody")
-        .await
-        .expect("heads")
-        .is_empty());
+    assert!(
+        integrated_child_heads(&pool, repo.path(), "claude-code/nobody")
+            .await
+            .expect("heads")
+            .is_empty()
+    );
 
     pool.close().await;
     teardown_test_db(&db).await;
@@ -497,13 +499,13 @@ async fn fork_sha_is_monotone_across_resumes_and_emits_ranged_reviewed_heads() {
     .expect("record main-based marker");
 
     assert_eq!(
-        integrated_child_heads(&pool, "claude-code/parent")
+        integrated_child_heads(&pool, repo.path(), "claude-code/parent")
             .await
             .expect("heads"),
         vec!["head888".to_string(), "fork111..head999".to_string()]
     );
     assert_eq!(
-        crate::engine::reviewed_heads::reviewed_heads(&pool, "claude-code/parent")
+        crate::engine::reviewed_heads::reviewed_heads(&pool, repo.path(), "claude-code/parent")
             .await
             .expect("reviewed heads"),
         vec!["fork111..head999".to_string(), "head888".to_string()]

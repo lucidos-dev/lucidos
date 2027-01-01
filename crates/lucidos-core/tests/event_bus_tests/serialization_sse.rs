@@ -7,6 +7,7 @@ fn bus_event_variants_are_constructable() {
         thread_id: Uuid::new_v4(),
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "hello".into(),
@@ -152,6 +153,7 @@ fn thread_event_sse_json_has_seq_and_event_id() {
             thread_id: tid,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "hello".into(),
@@ -197,6 +199,7 @@ fn thread_event_sse_json_includes_meta_channel() {
             thread_id: tid,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "fix bug".into(),
@@ -238,6 +241,7 @@ fn thread_event_sse_json_omits_channel_when_none() {
             thread_id: tid,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "hello".into(),
@@ -705,6 +709,13 @@ fn reserved_type_names_match_event_type() {
             processed: 0,
             total: 0,
             percent: 0,
+        },
+        MemoryRebuildEnded {
+            outcome: crate::engine::thread_events::MemoryRebuildOutcome::Completed,
+            reason: None,
+            partly_stored: 0,
+            not_stored: 0,
+            actor: None,
         },
         EmbeddingModelStatusChanged {
             model_id: "m".into(),

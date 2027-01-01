@@ -77,7 +77,7 @@ pub(crate) fn usage_from_image(
 #[derive(Clone)]
 pub struct AuxCapture {
     sink: Sink,
-    thread_id: Option<Uuid>,
+    pub(super) thread_id: Option<Uuid>,
     purpose: ContextPurpose,
     deadline: Option<tokio::time::Instant>,
     emitting_trigger_id: Option<String>,

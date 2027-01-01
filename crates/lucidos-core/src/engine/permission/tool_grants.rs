@@ -8,7 +8,7 @@ use super::{action_wire, Holder, Lifetime, PickedBy};
 use crate::core::grants::{self, GrantFile, GrantSource};
 use crate::core::{prefs, PreferenceStore};
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
-use crate::engine::thread_events::AllowScope;
+use crate::engine::thread_events::{AllowScope, CardGrant};
 use crate::engine::thread_events::{
     AnswerKind, EventChannel, EventMeta, MessageOrigin, ThreadEvent,
 };
@@ -315,6 +315,32 @@ pub async fn record_card_allow(
             change_standing(bus, file, StandingChange::Add(&[pattern]), changed_by)
                 .await
                 .map(|_| ())
+        }
+    }
+}
+
+/// Save the lasting permission a card was answered with, and say whether it holds.
+/// A failed save never changes the answer, so it is logged and returned.
+pub async fn save_card_grant(
+    bus: &EventBus,
+    file: GrantFile,
+    thread_id: Uuid,
+    request_id: &str,
+    pattern: Option<String>,
+    scope: AllowScope,
+    by: AnsweredBy,
+) -> CardGrant {
+    let saved = match pattern {
+        Some(pattern) => {
+            record_card_allow(bus, file, thread_id, request_id, pattern, scope, by).await
+        }
+        None => Err("the card names no pattern to save".into()),
+    };
+    match saved {
+        Ok(()) => CardGrant::Saved(scope),
+        Err(e) => {
+            crate::log_legacy!("[ToolGrants] Could not save the grant of card {request_id}: {e}");
+            CardGrant::Unsaved(scope)
         }
     }
 }

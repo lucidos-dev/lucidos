@@ -102,6 +102,13 @@ impl UserSnapshot {
             .map_or(relayed.user_id.as_str(), |o| o.id.as_str())
     }
 
+    pub fn canonical_user_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.relayed
+            .iter()
+            .find(|r| r.user_id == id)
+            .map_or(id, |r| self.relayed_user_id(r))
+    }
+
     pub fn user_ids(&self) -> std::collections::BTreeSet<&str> {
         self.users
             .iter()

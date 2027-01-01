@@ -8,21 +8,22 @@ pub(crate) mod backup;
 mod blobs;
 pub(crate) mod bootstrap;
 mod bootstrap_slice;
+mod browser_context;
 pub(crate) use lucidos_engine::api_shared::browser_origin;
 mod chatgpt_plan;
 mod claude_gateway;
 pub mod coding_agent;
 mod coding_agent_updates;
-mod command_checkpoint;
 mod command_judge;
 mod command_permission;
 pub(crate) mod credential_reveal;
 mod data_api;
 mod diagnostic_send;
-pub(crate) mod diff;
+pub mod diff;
 mod disk_usage;
 pub mod engine_socket;
 mod github_copilot;
+mod media_shape;
 pub use gateway_signals::announce_users_if_changed;
 pub(crate) use lucidos_engine::api_shared::error;
 mod file_response;
@@ -70,6 +71,7 @@ mod users;
 
 mod gateway_requests;
 mod host_log_transfer;
+mod oauth_history_repair;
 pub(crate) mod owner_door;
 pub(crate) mod permission_requests;
 #[cfg(feature = "test-support")]
@@ -112,7 +114,7 @@ mod ws_echo;
 
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -367,6 +369,19 @@ pub struct CreateCredentialRequest {
     pub env_var_name: Option<String>,
     #[serde(default)]
     pub form_request_id: Option<uuid::Uuid>,
+    /// INVARIANT: Required for `email_password`: the servers the owner was shown.
+    #[serde(default)]
+    pub mail_destination: Option<ShownMailDestination>,
+}
+
+#[derive(Deserialize)]
+pub struct ShownMailDestination {
+    pub imap_host: String,
+    pub imap_port: i32,
+    pub smtp_host: String,
+    pub smtp_port: i32,
+    pub username: String,
+    pub use_tls: bool,
 }
 
 #[derive(Deserialize)]
@@ -849,7 +864,6 @@ fn api_routes_with_extra(state: &AppState, extra_api_routes: Router<AppState>) -
         .merge(apps::router())
         .merge(widgets::router())
         .merge(command_permission::router())
-        .merge(command_checkpoint::router())
         .merge(mcp::router())
         .merge(mcp_permission::router())
         .merge(form_requests::router())
@@ -888,6 +902,7 @@ fn api_routes_with_extra(state: &AppState, extra_api_routes: Router<AppState>) -
         .merge(workspace_list::router())
         .merge(workspace_broker::router())
         .merge(host_log_transfer::router())
+        .merge(oauth_history_repair::router())
         .merge(gateway_requests::router())
         .merge(workspace_prompt_footprint::router())
         .merge(handshake_scripts::router())
@@ -917,9 +932,7 @@ fn api_routes_with_extra(state: &AppState, extra_api_routes: Router<AppState>) -
             state.engine.agent_registry().clone(),
             app_reach::enforce_app_reach,
         ))
-        .layer(axum::middleware::from_fn(
-            crate::core::oauth_callback::note_browser_context,
-        ))
+        .layer(axum::middleware::from_fn(browser_context::note))
         // INVARIANT: Refuse a request that named a DIFFERENT workspace than this engine
         // serves (409). Layered here rather than per-handler because a
         // mis-aimed write is a hazard on every mutating endpoint, and a
@@ -1044,7 +1057,7 @@ pub fn create_router_with_api_surface(
     // INVARIANT: Serve static files from the data/ tree. One mount covers every
     // subdirectory, gated by the same read allowlist `GET /api/v1/data/*path`
     // applies. See `data_api::serve_workspace_data`.
-    let serve_data = data_api::static_mount(workspace_path.join(crate::core::DATA_DIR));
+    let serve_data = data_api::static_mount(workspace_path.clone());
 
     let app_ui_state = state.clone();
 

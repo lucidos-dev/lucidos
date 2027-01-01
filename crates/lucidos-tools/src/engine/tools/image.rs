@@ -2,6 +2,7 @@ use super::super::LucidosEngine;
 use crate::core::WriteAnnouncement;
 use crate::engine::types::ChatImage;
 use crate::llm::ImageSize;
+use crate::runtime::agent_sandbox::FileAccessCheck;
 use base64::Engine as _;
 
 fn looks_like_description_prompt(prompt: &str) -> bool {
@@ -165,8 +166,10 @@ pub(crate) impl LucidosEngine {
         .await?
         .map_err(|error| format!("The generated image could not be read: {error}"))?;
 
+        let mut not_kept = crate::core::keep_before_change::NotKept::default();
         if let Some(artifact_path) = save_as_artifact {
-            self.artifact_manager
+            let saved = self
+                .artifact_manager
                 .write_and_commit(
                     &self.lock_workspace_repo().await,
                     &self.event_bus,
@@ -182,11 +185,12 @@ pub(crate) impl LucidosEngine {
                     },
                 )
                 .await?;
+            not_kept = saved.not_kept;
             crate::log_legacy!("[Image] Saved to artifact: {}", artifact_path);
         }
 
         let result_text = if let Some(path) = save_as_artifact {
-            format!("Image generated and saved to artifacts/{}.", path)
+            not_kept.note_after(format!("Image generated and saved to artifacts/{}.", path))
         } else {
             "Image generated successfully.".to_string()
         };
@@ -224,7 +228,8 @@ pub(crate) impl LucidosEngine {
 
         let raw_bytes = self.resolve_image_reference(reference, thread_id).await?;
 
-        self.artifact_manager
+        let saved = self
+            .artifact_manager
             .write_and_commit(
                 &self.lock_workspace_repo().await,
                 &self.event_bus,
@@ -241,7 +246,8 @@ pub(crate) impl LucidosEngine {
 
         crate::log_legacy!("[Image] Saved thread image to artifact: {}", artifact_path);
 
-        Ok(format!("Image saved to artifacts/{}.", artifact_path))
+        let reply = format!("Image saved to artifacts/{}.", artifact_path);
+        Ok(saved.not_kept.note_after(reply))
     }
 
     /// INVARIANT: Re-load an image posted earlier in the thread back into the model's
@@ -307,10 +313,11 @@ pub(crate) impl LucidosEngine {
             Ok(base64::engine::general_purpose::STANDARD.decode(&img.base64)?)
         } else {
             let (_, full_path) = self.resolve_data_path(reference)?;
-            if !full_path.exists() {
+            FileAccessCheck::for_workspace(self.workspace_path()).check_pinned_read(&full_path)?;
+            if !full_path.real().exists() {
                 return Err(format!("Image file not found: {}", reference).into());
             }
-            Ok(std::fs::read(&full_path)?)
+            Ok(full_path.read()?)
         }
     }
 }

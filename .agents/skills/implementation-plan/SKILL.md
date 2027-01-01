@@ -114,7 +114,7 @@ records no approval and grants no source edit permission.
    phases and choose their rungs.
 
 5. **Carry the plan through implementation.**
-   Before starting each major phase, re-read the invariant checklist. When changing topology, routing, storage, security, migrations, public APIs, or process behavior, explicitly keep the touched invariants in view. If a new invariant emerges, update the plan and mark the revised version before continuing. Ask for approval if the new marker is proposed. Follow the phase checkpoint below at each serial commit or wave integration.
+   Before starting each major phase, re-read the invariant checklist. When changing topology, routing, storage, security, migrations, public APIs, or process behavior, explicitly keep the touched invariants in view. If a new invariant emerges, update the plan and mark the revised version before continuing. Ask for approval if the new marker is proposed, with a card from `§ Option-bound approval in the Lucidos repository`. Follow the phase checkpoint below at each serial commit or wave integration.
 
    A change that adds, removes or reorders a user step is a journey change, even in the backend. Update the User Journey and re-mark the plan the same way.
 
@@ -134,6 +134,13 @@ When approval carries forward, start implementation. When the marker is proposed
 Follow the review step and then the plan-approval checkpoint below.
 `./scripts/check-default-flows.sh` keeps the default flow and this copy identical.
 Lucidos records an approval with `lucidos planned approve`.
+
+**In this repository, prepare every approval card with
+`§ Option-bound approval in the Lucidos repository` below.** That holds for the
+first ask and every re-ask. A re-ask is a new proposal: a hold, typed feedback,
+a review revision or a changed invariant each needs a fresh `plan-card`. An
+ordinary card records only the legacy marker, so the Factory observer still
+reads the plan as awaiting approval.
 
 **This repository's backend policy:** For straightforward implementation with
 settled decisions, consider the live Pi and Codex ladders regardless of the
@@ -306,9 +313,11 @@ never as clean. Continue to the approval checkpoint below.
 
 #### Handoff checkpoints
 
-**Plan approval.** Before you ask for approval, run
+**Plan approval.** After the plan review, just before you ask for approval, run
 `lucidos successor offer --at plan-approval --ask --progress 0/<phases>`, where
-`<phases>` counts the plan's phases. Use your normal user question tool with
+`<phases>` counts the plan's phases. A reading from before the review is stale:
+the review itself grows this session. When the output names a reason to stay,
+say it on the card. Use your normal user question tool with
 relevant choices from the shape it prints. Follow-up questions may choose the
 backend and then the rung.
 
@@ -334,7 +343,7 @@ Intelligence fit takes priority over backend preference.
 
 Merge an alternative into the recommendation
 when both name it. A typed reply requests changes; it needs no option. A real
-fork that has no slot is named in the question as a typed reply. A re-plan runs this checkpoint again before it asks again.
+fork that has no slot is named in the question as a typed reply. A re-plan runs this checkpoint again before it asks again, and prepares the card with the repository's option-bound approval recipe when it has one.
 
 **A fresh-session pick.** It approves implementation: record the approval as
 this repository does. Write the handoff narrative to `.lucidos/handoff.md` in
@@ -434,11 +443,12 @@ When the user approves implementation, run `lucidos planned approve`. This flips
 
 Lucidos checks that the user approved: `lucidos planned approve` is refused unless the user tapped an approving option, or typed a plain approval such as `approve` or `lgtm`, after you proposed the plan. **A tapped fork is an approval too**: revise the plan file to the chosen variant, re-commit, then run `lucidos planned approve`. A fork pick does not re-mark.
 
-**A typed reply that asks, suggests or questions is a request for changes, never an approval.** Revise the plan file, re-commit, run `lucidos planned mark --plan <path>` again, and ask again (the marker stays `proposed` until approved). When an invariant changes mid-implementation, update the file (per Workflow step 5).
+**A typed reply that asks, suggests or questions is a request for changes, never an approval.** Revise the plan file, re-commit, run `lucidos planned mark --plan <path>` again, and ask again with a card from `§ Option-bound approval in the Lucidos repository` (the marker stays `proposed` until approved). When an invariant changes mid-implementation, update the file (per Workflow step 5).
 
 A re-plan after approval re-runs `lucidos planned mark --plan <path>`.
 If it reports that approval carried forward, continue implementation.
-Otherwise, ask for approval of the revised plan.
+Otherwise, ask for approval of the revised plan with a card from
+`§ Option-bound approval in the Lucidos repository`.
 
 **The card carries the plan.** A message that also calls a tool never reaches the user, so the summary goes on the card. Write the card's question as a short markdown summary of the plan: what changes, the phases, the invariants that matter. Put the ask on its last line, such as "Approve the plan?". When the second option is a fork, name that trade-off in a few words.
 

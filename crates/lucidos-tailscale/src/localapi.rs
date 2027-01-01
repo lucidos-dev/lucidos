@@ -219,13 +219,9 @@ mod tests {
 
     #[test]
     fn a_closed_port_is_no_answer() {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // A freed port can go to another test. The system never hands out port 1.
         let answer = query(&Endpoint::Tcp {
-            port,
+            port: 1,
             token: "t".into(),
         });
         assert!(matches!(answer, Answer::Silent));

@@ -136,9 +136,9 @@ pub async fn run_asked_ahead_program_card(
         .unwrap();
         last_id = result["request_id"].as_str().unwrap().to_owned();
         let ask = json!([{ "question": last_id }]);
-        assert!(prepared_ask(pool, run_thread, &ask).await.is_err());
+        assert!(prepared_ask(pool, run_thread, "ask", &ask).await.is_err());
         let PreparedAsk::Request { request, questions } =
-            prepared_ask(pool, caller, &ask).await.unwrap()
+            prepared_ask(pool, caller, "ask", &ask).await.unwrap()
         else {
             panic!("the request belongs to the asking thread");
         };
@@ -647,6 +647,100 @@ pub async fn run_trigger_grant_requested_at_creation_commits_with_its_answer(
         .folder_grants
         .iter()
         .any(|grant| grant.folder == drafts));
+}
+
+pub async fn run_a_grant_only_trigger_update_asks_the_owner(engine: SharedEngine, pool: &PgPool) {
+    use crate::engine::ports::tools::ToolExecutionOutcome;
+
+    let outside = tempfile::tempdir().unwrap();
+    let folder = outside.path().canonicalize().unwrap();
+    let update = |thread, args: serde_json::Value| {
+        let engine = engine.clone();
+        async move {
+            let tools = engine.tool_registry_port().unwrap();
+            let name = crate::llm::tool_names::UPDATE_TRIGGER;
+            match tools
+                .execute_tool(&engine, name, &args, "", Uuid::new_v4(), None, thread)
+                .await
+            {
+                ToolExecutionOutcome::Success(text) => Ok(text),
+                ToolExecutionOutcome::Error { text, .. } => Err(text),
+                other => panic!("unexpected trigger tool outcome: {other:?}"),
+            }
+        }
+    };
+    let config = |id: &str| engine.trigger_configs.read().unwrap()[id].clone();
+
+    for (id, key, value) in [
+        ("by-program", "program_grants", json!(["curl"])),
+        ("by-folder", "folder_grants", json!([&folder])),
+    ] {
+        engine
+            .emit_trigger_write(
+                TriggerWrite::Created,
+                id,
+                json!({
+                    "trigger_id": id, "name": id, "schedule": ["0 0 2 1 1 *"],
+                    "timezone": "UTC", "run": {"type": "intent", "intent": "Review test"},
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let caller = agent_thread(&engine.event_bus).await;
+        end_chat_turn(&engine.event_bus, caller).await;
+
+        for empty in [
+            json!({"trigger_id": id}),
+            json!({"trigger_id": id, "wake_on_grant_answer": true}),
+            json!({"trigger_id": id, key: []}),
+        ] {
+            let refusal = update(caller, empty).await.unwrap_err();
+            assert!(refusal.contains("At least one field"), "{refusal}");
+        }
+
+        let ask = json!({"trigger_id": id, key: value});
+        let reply = update(caller, ask.clone()).await.unwrap();
+        assert!(!reply.contains("Changed:"), "{reply}");
+        assert!(reply.contains("await the owner's answer"), "{reply}");
+        let cards: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM events
+              WHERE event_type = 'UserQuestionAsked' AND thread_id = $1",
+        )
+        .bind(caller)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(cards.len(), 1, "one card asks for the grant");
+        let before = config(id);
+        assert!(before.program_grants.is_empty() && before.folder_grants.is_empty());
+
+        let option_id = cards[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["label"] == ALWAYS_ALLOW_LABEL)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        let answered = answer_pending_question(
+            &engine,
+            caller,
+            cards[0]["tool_use_id"].as_str().unwrap().into(),
+            AnswerKind::Selected {
+                option_id: option_id.into(),
+            },
+            Some(owner_device()),
+        )
+        .await;
+        assert!(matches!(answered, AnswerResult::Resumed), "{answered:?}");
+        let after = config(id);
+        assert_eq!(after.program_grants.len() + after.folder_grants.len(), 1);
+
+        let reply = update(caller, ask).await.unwrap();
+        assert!(!reply.contains("Changed:"), "{reply}");
+        assert!(reply.contains("already has"), "{reply}");
+    }
 }
 
 pub async fn run_allow_once_on_an_older_trigger_grant_card_saves_nothing(

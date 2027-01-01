@@ -1,5 +1,44 @@
 # Changelog
 
+## v0.71.0 — 2026-12-31
+
+### Added
+
+- **Emoji reactions (experimental).** React to messages and replies, toggle reactions on tap, search emoji by shortcode or keyword, and optionally play reaction sounds. Agents can answer with reactions. Enable under Settings > Appearance and Behavior.
+- **Copy button on messages and replies.** Copy any message or reply from the button beside the reaction control, preserving code block indentation.
+- **Single-attempt proxy calls.** Use `lucidos proxy --single-attempt` or single-attempt proxy routes when a POST must reach upstream at most once.
+- **Protected source builds.** Source builds run from a protected store outside agent reach, ask the owner before building unproven `main` commits, and guide owners through checking private HTTPS origin access with Lucidos credentials.
+
+### Changed
+
+- **Command safety copies.** Before an in-workspace delete or overwrite, the guard saves a safety copy (including for background commands) and reports its restore ref in the tool result.
+- **Uncommitted edits preserved.** File tools, shell commands, downloads, apps and plugins commit your existing uncommitted workspace edits before overwriting or deleting a file.
+- **Phone touch areas.** Shared controls, buttons, dropdowns, lists, header actions, composer icons and settings rows use uniform 44 px touch targets on phones.
+- **Inline video and Tall widgets.** Inline video cards read workspace clip dimensions and rotation so they render at the right aspect ratio on first paint. Tall widgets span two columns and three rows across all surfaces.
+- **Landing batch recovery.** Landing batches wait and retry when the AI model is unreachable, pause cleanly on agent failure or missing merges, and show why a batch is waiting.
+- **Agent sandboxing and start-up protection.** Agents cannot modify shell start-up files, macOS launchers, or installed Lucidos binaries. On Linux, agents run through a connection-checking helper and build sandbox rules faster below large folders.
+- **Permissions and command guard.** Permission cards show full commands in batches and all MCP arguments with secrets masked. The deletion guard covers more shell loops, brace expansions, variable indirections, `rsync` forms and Python paths.
+- **MCP servers.** Tool disable switches key on each tool's own name so colliding siblings do not re-enable a disabled tool. Server lists hide secret arguments, error output masks stored credentials, and paginated tool lists load completely.
+- **Workspace environment variables.** Agent-saved environment variables apply only to agent commands and cannot overwrite or delete owner-saved variables.
+
+### Fixed
+
+- **Desktop stability.** A native page probe detects hung desktop windows and reloads them automatically.
+- **Terminal.** Pastes over 64 KiB arrive whole, Ctrl-C cancels a waiting paste immediately, and session cleanup sweeps only sessions owned by Lucidos.
+- **Diff view and search.** Diffs mark new and deleted images and empty files and show exact paths for renamed files or names with spaces. File search skips build folders, reads non-UTF-8 text and lists skipped files; change search finds older and set-aside changes.
+- **Trash, restore and uninstall.** Restoring large repositories completes without timing out, damaged or half-emptied Trash entries do not block other workspaces, workspaces with missing or `git-crypt` repositories delete and restore cleanly, and interrupted uninstalls can be retried.
+- **Docker safety.** Workspaces refuse to open or delete against a different Docker database than the one they belong to.
+- **Access revocation.** Revoking a device or gateway immediately closes its open streams and responses.
+- **OAuth and credentials.** Comma-joined GitHub OAuth scopes parse cleanly, rotating sign-in tokens survive cancelled renewals, brief Claude gateway discovery outages recover automatically, and removing an app revokes its token grants.
+- **Email.** Replies include standard `In-Reply-To` and `References` headers, and failed sign-ins record as send failures.
+- **iOS and scroll.** Back-swiping on iOS loads the open app normally, the composer stays above the keyboard after rotation, and deep-link scroll landings hold their position.
+- **Linux AppArmor.** Sandbox settings identify AppArmor blocks and show the repair steps for the required profile.
+- **Toast actions and Apply state.** Async toast actions give immediate feedback, and in-flight Apply state reconciles across reconnects.
+
+### Removed
+
+- **Command Undo card.** The interactive Undo card and its diff modal are removed; file recovery uses the guard's safety copy.
+- **Retired SDK and CLI names.** Removed the retired `threads.people` SDK namespace and the retired `ask-user-question` and `ask-owner-approval` CLI command names.
 ## v0.70.1 — 2026-12-22
 
 ### Changed

@@ -148,9 +148,10 @@ pub(crate) impl LucidosEngine {
         let sandbox =
             crate::runtime::agent_sandbox::Sandbox::resolve(self.pool(), self.workspace_path())
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+                .placing_folders();
         let env_vars = self
-            .build_agent_task_env_vars(thread_id, &cwd, sandbox.compile_cache())
+            .build_agent_task_env_vars(thread_id, &cwd, &sandbox)
             .await?;
         let spec = TaskSpec {
             timeout_secs,

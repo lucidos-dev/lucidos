@@ -19,11 +19,12 @@ See [`system-knowhow/glossary.md`](../system-knowhow/glossary.md) for the canoni
 <!--concepts-intent-knowhow-start-->
 ### Intent vs Knowhow
 
-The intent describes **what the user wants** — written in user terms, like what you'd tell a competent assistant. The knowhow describes **how to do it well** — technical details that Lucidos accumulates over time.
+The intent describes **what the user wants** — written in user terms, like what you'd tell a competent assistant. The knowhow holds **what the agent needs to know to do it well**: facts, procedures and quirks that Lucidos collects over time.
 
-**Test: "Would a non-technical person understand this file?"**
-- Yes → it's an intent
-- No → it's knowhow
+**Ask two questions:**
+
+- What outcome does the user want? → that's the **intent**
+- What facts, procedures or quirks help the agent achieve it? → that's **knowhow**
 
 Example: A product-watch intent says "find relevant listings for me, store them, notify me if there are new ones or upcoming deadlines." The knowhow explains how vendor logos are extracted, how prices are normalized, what CORS workarounds are needed. When Lucidos discovers a new quirk, it updates the knowhow — the intent stays the same.
 <!--concepts-intent-knowhow-end-->
@@ -162,7 +163,8 @@ root. A file in a folder there is a reference its doc names by id (ADR 0413).
   - `postgres/`: the event store.
   - `blobs/`: the binary cache.
   - `plugin-media/`: installed *plugin media*, which outlives its marketplace.
-  - `.env`: per-workspace env overrides, secret-bearing and loaded on startup.
+  - `.env`: retired. The engine moves its variables into the environment-variables store at startup, then removes it.
+- **An edit nobody committed is kept before Lucidos replaces it** (ADR 0964). The engine commits the old content before it replaces or deletes a file under `data/`. If that commit fails, the file stays as it was. A file Git ignores is replaced without a copy, and the reply says so. Before a command or a coding-agent turn the commit is best effort.
 - **The workspace root is a storage root** (mode 0700, ADR 0456). Another local user cannot traverse into it, so nothing under `data/` or `.lucidos/` is reachable to them whatever its own mode.
 - **`.lucidos/`** sits beside `data/` and holds runtime files, worktrees and protected workspace records. Do not delete it as a unit: the gateway uses its provisioning and relocation records to verify ownership and preserve path references (ADR 0874). The embedding model is cached once per user or install, not per workspace (ADR 0061).
 - **Manifest vs knowhow:** `manifest.json` is for the user (UI display). Knowhow and intents are for the engine (LLM context). Don't put operational knowledge in manifests.

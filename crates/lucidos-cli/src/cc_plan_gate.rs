@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::io::Read;
 use std::path::Path;
 
-use crate::planned::{query_state, PlannedState};
+use crate::planned::{query_state, PlannedState, OPTION_BOUND_RECIPE};
 use crate::workspace::{resolve_from_env, BoxError};
 
 #[derive(Debug, Deserialize)]
@@ -81,10 +81,13 @@ pub(crate) fn is_handoff_narrative(file_path: &str, cwd: &Path) -> bool {
 
 const CC_QUESTION_TOOL: &str = "AskUserQuestion";
 
-const CHANGED_REASON: &str =
-    "Edit blocked: the plan changed after approval. Restore and commit the \
-     approved plan text to reuse the approval. If the plan needs to change, \
-     mark the revision and ask for approval.";
+fn changed_reason() -> String {
+    format!(
+        "Edit blocked: the plan changed after approval. Restore and commit the approved plan \
+         text to reuse the approval. If the plan needs to change, mark the revision and ask for \
+         approval. {OPTION_BOUND_RECIPE}"
+    )
+}
 
 const UNREADABLE_REASON: &str = "Edit blocked: Lucidos could not verify the implementation plan. \
      Check the branch and committed plan file, then retry `lucidos planned state`.";
@@ -106,7 +109,7 @@ pub(crate) fn state_refusal(
         PlannedState::Satisfied => None,
         PlannedState::Proposed => Some(awaiting_approval_reason(file_path, question_tool)),
         PlannedState::Missing => Some(missing_marker_reason(file_path)),
-        PlannedState::Changed => Some(CHANGED_REASON.to_string()),
+        PlannedState::Changed => Some(changed_reason()),
         PlannedState::Unreadable => Some(UNREADABLE_REASON.to_string()),
     }
 }
@@ -137,7 +140,7 @@ fn awaiting_approval_reason(file_path: &str, question_tool: &str) -> String {
          APPROVAL WITH THE `{question_tool}` TOOL. Put the plan summary on the card's question \
          itself, in short markdown with the ask on its last line: the user never sees a message \
          that also calls a tool. Run the approval checkpoint in the `implementation-plan` skill \
-         (§ Asking for approval) and offer the options it prints. With no fresh session to offer, \
+         (§ Asking for approval) and offer the options it prints. {OPTION_BOUND_RECIPE} With no fresh session to offer, \
          that is `Approve` / `Request changes`, a floor: if the plan offers a real fork, that \
          fork takes the second slot and `Request changes` is dropped rather than carried as a \
          third. Approval is a DECISION question, not a post-work confirmation: \
@@ -316,6 +319,17 @@ mod tests {
         let out = cc_refusal(&PlannedState::Proposed);
         assert!(out.contains("approval checkpoint in the `implementation-plan` skill"));
         assert!(!out.contains("lucidos successor"), "{out}");
+    }
+
+    #[test]
+    fn both_approval_reasons_name_the_option_bound_recipe() {
+        for state in [PlannedState::Proposed, PlannedState::Changed] {
+            let reason = cc_refusal(&state);
+            assert!(
+                reason.contains("option-bound approval recipe"),
+                "{state:?}: {reason}"
+            );
+        }
     }
 
     #[test]

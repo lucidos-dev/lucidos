@@ -81,6 +81,12 @@ pub trait CostSink: Send + Sync {
 
 tokio::task_local! {
     static SPEND_POLICY: (Arc<dyn SpendCapPolicy>, bool, std::sync::Mutex<Option<crate::llm::ProviderKind>>);
+    static CALL_DEADLINE: tokio::time::Instant;
+}
+
+/// The enclosing metered call's deadline, if any. Provider setup can use it to skip recovery.
+pub fn call_deadline() -> Option<tokio::time::Instant> {
+    CALL_DEADLINE.try_with(|deadline| *deadline).ok()
 }
 
 /// INVARIANT: Every actual route checks here, including a fallback inside one call.
@@ -114,9 +120,13 @@ async fn within<T>(
 ) -> Result<T, BoxError> {
     let bounded = async {
         match sink.deadline() {
-            Some(deadline) => tokio::time::timeout_at(deadline, call)
-                .await
-                .map_err(|elapsed| Box::new(elapsed) as BoxError)?,
+            Some(deadline) => {
+                let earliest = call_deadline().map_or(deadline, |outer| outer.min(deadline));
+                CALL_DEADLINE
+                    .scope(earliest, tokio::time::timeout_at(deadline, call))
+                    .await
+                    .map_err(|elapsed| Box::new(elapsed) as BoxError)?
+            }
             None => call.await,
         }
     };

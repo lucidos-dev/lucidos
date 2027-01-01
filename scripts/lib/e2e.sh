@@ -123,6 +123,9 @@ SCRIPT_NAME="e2e"
 
 source "$_E2E_LIB_DIR/ports.sh"
 source "$_E2E_LIB_DIR/workspace.sh"
+# The harness's stack ends with the run, so it builds and runs in place.
+# shellcheck disable=SC2034 # read by assert_stack_is_protected
+STACK_RUNS_IN_PLACE=1
 source "$_E2E_LIB_DIR/e2e_lock.sh"
 source "$_E2E_LIB_DIR/webkit_reaper.sh"
 source "$_E2E_LIB_DIR/host_load_guard.sh"
@@ -195,6 +198,9 @@ e2e_workspace_env() {
     # The e2e cluster has one fixed port, not the workspace's offset.
     PG_PORT="$(e2e_pg_port)"
     export PG_PORT
+    # Isolate e2e engines from real origin without changing LUCIDOS_WORKSPACE_ORIGIN,
+    # so script-run e2e tests keep exercising the read-only human agent DB role.
+    export LUCIDOS_E2E_ISOLATE_ORIGIN=1
     serve_plain_loopback
 }
 

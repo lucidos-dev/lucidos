@@ -100,18 +100,23 @@ async fn a_request_sets_the_flag_and_a_sighting_clears_it() {
     let thread_id = requested_chat_thread(&bus).await;
     assert!(read_requested(&pool, thread_id).await);
 
-    let seen_version: i64 =
-        sqlx::query_scalar("SELECT summary_version FROM thread_summaries WHERE thread_id = $1")
-            .bind(thread_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let (seen_version, generation): (i64, i64) = sqlx::query_as(
+        "SELECT summary_version, read_request_generation FROM thread_summaries \
+         WHERE thread_id = $1",
+    )
+    .bind(thread_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(generation, 1);
     emit(
         &bus,
         thread_id,
         ThreadEvent::ThreadReplySeen {
-            seen_version,
+            seen_version: seen_version - 1,
+            read_request_generation: Some(generation),
             personal: false,
+            reader_devices: Vec::new(),
         },
     )
     .await;
@@ -450,6 +455,53 @@ async fn work_held_for_a_harden_drops_the_request() {
     )
     .await;
     assert!(!read_requested(&pool, child).await);
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn auto_commit_failure_allows_a_read_request_after_a_hardening_hold() {
+    use crate::engine::thread_events::UnproposedReason;
+
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+
+    for hold in [
+        UnproposedReason::HardeningMissing,
+        UnproposedReason::PlanMissing,
+    ] {
+        let child = requested_coding_agent_thread(&bus, &pool).await;
+        emit(&bus, child, withheld(hold)).await;
+        emit(
+            &bus,
+            child,
+            ThreadEvent::CodingAgentAutoCommitFailed {
+                reason: "hook rejected the commit".into(),
+            },
+        )
+        .await;
+        emit(
+            &bus,
+            child,
+            ThreadEvent::ThreadReadRequested {
+                parent_report: false,
+            },
+        )
+        .await;
+        assert!(read_requested(&pool, child).await);
+        let remaining: Option<String> = sqlx::query_scalar(
+            "SELECT coding_agent_unproposed_reason FROM thread_summaries WHERE thread_id = $1",
+        )
+        .bind(child)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            remaining.as_deref(),
+            (hold != UnproposedReason::HardeningMissing).then(|| hold.as_str())
+        );
+    }
 
     pool.close().await;
     teardown_test_db(&db_name).await;

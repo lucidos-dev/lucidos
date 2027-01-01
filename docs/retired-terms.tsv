@@ -61,3 +61,5 @@ Settings\s*(?:→|->|>|,)\s*People\b	Settings → Users	docs/adr/0655-user-renam
 \bSettings\s*(?:→|->|>)\s*System\s*(?:→|->|>)\s*(?-i:Environment\s+variables)\b	Settings → System → Environment Variables	docs/adr/0900-canonical-ui-vocabulary-and-settings-paths.md
 \bSettings\s*(?:→|->|>)\s*Appearance\b(?!\s*&)	Settings → Appearance & Behavior	docs/adr/0900-canonical-ui-vocabulary-and-settings-paths.md
 \bSettings\s*(?:→|->|>)\s*Models\s*(?:→|->|>)\s*Command\s+judge\b	Settings → Models → Background tasks → Command judge	docs/adr/0900-canonical-ui-vocabulary-and-settings-paths.md
+\bCommandCheckpoint(?:ed|Reverted)\b	nothing: the guard's note in the tool result names the safety copy	docs/adr/0948-safety-copy-replaces-command-undo.md
+\bcommand-checkpoint/(?:undo|diff)\b	nothing: ask the agent to restore from the safety copy	docs/adr/0948-safety-copy-replaces-command-undo.md

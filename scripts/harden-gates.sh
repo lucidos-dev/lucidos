@@ -65,6 +65,7 @@ harden-gate-fixtures ./scripts/lib/harden_gates_test.sh
 review-budget-fixtures ./scripts/lib/review_budget_test.sh
 review-roster-fixtures ./scripts/lib/review_roster_test.sh
 review-rounds-fixtures ./scripts/lib/review_rounds_test.sh
+harden-project-chunks-fixtures ./scripts/lib/harden_project_chunks_test.sh
 non-rust-guards ./scripts/check-non-rust-guards.sh
 non-rust-guards-fixtures ./scripts/lib/check_non_rust_guards_test.sh
 workspace-client-contract ./scripts/check-workspace-client-contract.sh
@@ -76,6 +77,9 @@ comment-strip ./scripts/comment-strip/run-tests.sh
 eval-comments-harness ./scripts/eval-comments/run-tests.sh'
 
 reset_rounds() {
+    if [ -s "$ROUNDS_DIR/triaged" ]; then
+        cat "$ROUNDS_DIR/triaged" >> "$ROOT/.lucidos/harden-triage" || return 1
+    fi
     rm -rf "$ROUNDS_DIR"
 }
 
@@ -328,13 +332,15 @@ if base=$(git -C "$ROOT" merge-base main HEAD 2> "$LOGS/change-discovery-input.l
         GATES="$GATES
 recover-billing python3 scripts/recover-billing_test.py"
     fi
-    if printf '%s\n' "$changed" "$untracked" | grep -E '^scripts/(main-check-shadow/|lib/main-check-read-run\.sh)' > /dev/null; then
-        GATES="$GATES
-main-check-shadow env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/main-check-shadow"
-    fi
     if printf '%s\n' "$changed" "$untracked" | grep -E '^scripts/(main-check-factory/|lib/main-check-read-run\.sh)' > /dev/null; then
         GATES="$GATES
 main-check-factory env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/main-check-factory"
+    fi
+    # The three files outside ios/ hold names that ShellCore's tests compare.
+    if printf '%s\n' "$changed" "$untracked" | grep -E '^(ios/|scripts/(ios-check|lib/ios_source_scan)|packages/lucidos-sdk/src/externalLinks\.ts|crates/lucidos-app/src/generated/gateway-constants\.ts|crates/lucidos-gateway/src/proxy\.rs)' > /dev/null; then
+        GATES="$GATES
+ios-check ./scripts/ios-check.sh
+ios-source-scan-fixtures ./scripts/lib/ios_source_scan_test.sh"
     fi
 else
     GATES="$GATES

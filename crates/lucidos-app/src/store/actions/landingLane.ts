@@ -66,7 +66,7 @@ export function handleLaneFrame(
   landingLane.value = laneWithBatchEnded(landingLane.value, batchId);
   if (landingLaneCanceling.value === batchId) landingLaneCanceling.value = null;
   if (type === 'LaneBatchFailed' && !data.actor) {
-    showToast(`${String(data.reason ?? 'The lane batch failed.')} Its changes are still pending.`, 'error', {
+    showToast(`${String(data.reason ?? 'The lane batch failed.')} Its changes are pending again where they were applied.`, 'error', {
       title: 'Lane batch failed',
       onClick: laneThreadId ? () => focusThreadOrBootstrap(laneThreadId) : undefined,
     });

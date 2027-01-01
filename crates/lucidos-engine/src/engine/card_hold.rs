@@ -3,7 +3,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::question_park_sql::{open_posted_card_before_sql, open_posted_card_sql};
-use super::thread_events::{AnswerKind, ThreadEvent};
+use super::thread_events::{AnswerKind, MessageOrigin, ThreadEvent};
 use super::LucidosEngine;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -54,12 +54,30 @@ fn answer_starts_own_resume(event: &ThreadEvent) -> bool {
     )
 }
 
+/// INVARIANT: The owner dismissing a card is a Stop (the Stop endpoint closes the open
+/// card first), so it hands over nothing. Read from the closing event itself:
+/// the Stop's own `ResponseCanceled` may land after this runs. Held wakes stay
+/// owed and reach the next turn the owner starts.
+fn owner_dismissed_card(event: &ThreadEvent, actor: Option<&MessageOrigin>) -> bool {
+    matches!(
+        event,
+        ThreadEvent::UserQuestionAnswered {
+            answer: AnswerKind::Canceled,
+            ..
+        }
+    ) && matches!(actor, Some(MessageOrigin::Device { .. }))
+}
+
 pub async fn release_held_wakes(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
     event: &ThreadEvent,
+    actor: Option<&MessageOrigin>,
     closing: i64,
 ) -> Result<(), BoxError> {
+    if owner_dismissed_card(event, actor) {
+        return Ok(());
+    }
     let Some(posted) = closed_card_posted_at(engine.pool(), thread_id, event, closing).await?
     else {
         return Ok(());

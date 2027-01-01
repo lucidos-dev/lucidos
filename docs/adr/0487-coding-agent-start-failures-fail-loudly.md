@@ -1,6 +1,6 @@
 # 0487: A coding agent that exits on its own fails the turn with its own stderr, and a start failure is never retried automatically
 
-- **Status**: Accepted
+- **Status**: Accepted, amended by [0953](0953-lane-waits-for-an-unreachable-model.md) for lane threads
 - **Date**: 2026-10-15
 
 ## Context

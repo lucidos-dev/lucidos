@@ -71,8 +71,8 @@ pub mod mcp {
         describe_dropped_mcp_tools, dropped_notice, mcp_tool_char_ceiling,
         mcp_tool_char_ceiling_for, parse_mcp_tool_name, McpBudget, McpContentPart, McpCostTotals,
         McpDroppedTools, McpManagerHandle, McpServerStatus, McpStartFailure, McpStartOutcome,
-        McpStopOutcome, McpToolOutput, McpToolSurface, McpToolsSource, NoopMcpManager,
-        CALLABLE_NOW,
+        McpStopOutcome, McpToolOutput, McpToolStatus, McpToolSurface, McpToolsSource,
+        NoopMcpManager, CALLABLE_NOW,
     };
 }
 pub mod memory {
@@ -96,8 +96,8 @@ pub mod scheduler;
 pub mod test_support {
     pub mod context_ceiling_fixture;
     pub use crate::engine_test_support::{
-        boot_mock_engine, boot_mock_engine_with_host, spawn_self_signed_ok_upstream,
-        test_coding_agent_registry,
+        boot_mock_engine, boot_mock_engine_with_context, boot_mock_engine_with_drivers,
+        boot_mock_engine_with_host, spawn_self_signed_ok_upstream, test_coding_agent_registry,
     };
     pub use lucidos_content::test_support::{
         seed_oauth_account, seed_oauth_account_with_desired, seed_oauth_connection,

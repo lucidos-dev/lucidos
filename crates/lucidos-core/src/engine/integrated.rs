@@ -18,7 +18,7 @@ pub const REPORT_DECISION_TO_PARENT: &str =
     In a waking mode, run `lucidos wake-parent yes --decision`, then end your turn with the \
     decision and options, not a checked commit. Your parent can answer by messaging this thread.";
 
-const BRANCH_THREAD: &str = "SELECT p.* FROM events e \
+pub const BRANCH_THREAD: &str = "SELECT p.* FROM events e \
      JOIN thread_summaries p ON p.thread_id = e.thread_id \
      WHERE e.event_type = 'SessionStarted' AND e.payload->>'branch' = $1 \
      ORDER BY e.sequence DESC LIMIT 1";
@@ -147,6 +147,7 @@ pub async fn parent_branch_head(
 
 pub async fn integrated_child_heads(
     pool: &sqlx::PgPool,
+    repo_root: &Path,
     branch_name: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
     let rows: Vec<(Option<String>, String)> = sqlx::query_as(&format!(
@@ -154,11 +155,12 @@ pub async fn integrated_child_heads(
          FROM ({BRANCH_THREAD}) p \
          JOIN thread_summaries t ON t.parent_thread_id = p.thread_id \
          {SESSION_BRANCH_JOIN} \
-         JOIN hardened_branches h ON h.branch_name = s.branch \
+         JOIN hardened_branches h ON h.repo_root = $2 AND h.branch_name = s.branch \
          WHERE t.coding_agent_integrated \
          ORDER BY h.head_sha"
     ))
     .bind(branch_name)
+    .bind(crate::core::git::canonical_repo_root(repo_root))
     .fetch_all(pool)
     .await?;
     Ok(rows

@@ -336,8 +336,8 @@ export function PluginInstallReceiptPanel({ form }: { form: PluginInstallForm })
             )}
             {local.saved_paths.length > 0 && (
               <p class="plugin-install-note">
-                Your versions are saved under <code>data/artifacts/</code>, each
-                with a patch you can re-apply.
+                Your versions are saved under <code>data/artifacts/</code>. The
+                README.md there explains how to re-apply them.
               </p>
             )}
             {local.merged.length > 0 && (

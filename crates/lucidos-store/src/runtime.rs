@@ -3,7 +3,7 @@
 
 pub mod capabilities;
 pub mod notes_visibility;
-pub mod process_group;
+pub use lucidos_events::core::process_group;
 #[cfg(any(test, feature = "test-support"))]
 pub mod stub_executable;
 
@@ -14,6 +14,7 @@ pub use capabilities::{
     AgentCapabilities, AgentCatalogEntry, McpSignInTrigger, PermissionModel, SignInKind,
     SkillInvocation,
 };
+pub use lucidos_events::core::executable_file;
 pub use notes_visibility::NotesVisibility;
 
 /// Grace a cancelled coding-agent process group gets to tear itself down

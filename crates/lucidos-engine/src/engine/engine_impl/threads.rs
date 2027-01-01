@@ -58,13 +58,13 @@ impl LucidosEngine {
         &self,
         force: bool,
         re_extract_stale: bool,
-        event_bus: Option<crate::engine::event_bus::EventBus>,
+        actor: Option<crate::engine::thread_events::MessageOrigin>,
     ) {
         let Some(svc) = self.memory_service() else {
             log_legacy!(@Memory, "Memory service not registered, skipping rebuild");
             return;
         };
-        svc.rebuild_memory(force, re_extract_stale, event_bus).await;
+        svc.rebuild_memory(force, re_extract_stale, actor).await;
     }
 
     pub async fn summarize_artifact(
@@ -100,9 +100,9 @@ impl LucidosEngine {
         content: &str,
         src_created_at: chrono::DateTime<chrono::Utc>,
         context: Option<&str>,
-    ) -> bool {
+    ) {
         let Some(svc) = self.memory_service() else {
-            return false;
+            return;
         };
         svc.index_memory(source, content, src_created_at, context)
             .await

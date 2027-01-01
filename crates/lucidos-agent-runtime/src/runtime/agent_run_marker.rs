@@ -214,6 +214,13 @@ fn groups_to_signal(found: &[(i32, i32)], own_group: i32) -> BTreeSet<i32> {
         .collect()
 }
 
+/// Whether `pid` started with `entry`, a `NAME=value`, in its environment. An
+/// environment the system hides counts as no.
+pub(crate) fn started_with(pid: u32, entry: &[u8]) -> bool {
+    i32::try_from(pid)
+        .is_ok_and(|pid| platform::environment_passes(pid, |entries| entries.contains(&entry)))
+}
+
 fn reapable(entries: &[&[u8]], marker_entry: &[u8]) -> bool {
     entries.contains(&marker_entry) && !entries.contains(&SHARED_DAEMON_ENTRY)
 }
@@ -248,14 +255,14 @@ mod platform {
         all_pids()
             .into_iter()
             .filter(|&pid| pid > 1 && pid != own)
-            .filter(|&pid| {
-                raw_procargs(pid).is_some_and(|buf| {
-                    super::procargs2_environment(&buf)
-                        .is_some_and(|env| super::reapable(&env, marker_entry))
-                })
-            })
+            .filter(|&pid| environment_passes(pid, |env| super::reapable(env, marker_entry)))
             .filter_map(|pid| group_of(pid).map(|group| (pid, group)))
             .collect()
+    }
+
+    pub(super) fn environment_passes(pid: i32, test: impl Fn(&[&[u8]]) -> bool) -> bool {
+        raw_procargs(pid)
+            .is_some_and(|buf| super::procargs2_environment(&buf).is_some_and(|env| test(&env)))
     }
 
     fn group_of(pid: i32) -> Option<i32> {
@@ -335,16 +342,18 @@ mod platform {
         };
         dir.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
             .filter(|&pid| pid > 1 && pid != own)
-            .filter(|&pid| {
-                std::fs::read(format!("/proc/{pid}/environ"))
-                    .is_ok_and(|buf| super::reapable(&super::environ_entries(&buf), marker_entry))
-            })
+            .filter(|&pid| environment_passes(pid, |env| super::reapable(env, marker_entry)))
             .filter_map(|pid| {
                 // SAFETY: getpgid takes a plain pid and reports failure as -1.
                 let group = unsafe { libc::getpgid(pid) };
                 (group > 0).then_some((pid, group))
             })
             .collect()
+    }
+
+    pub(super) fn environment_passes(pid: i32, test: impl Fn(&[&[u8]]) -> bool) -> bool {
+        std::fs::read(format!("/proc/{pid}/environ"))
+            .is_ok_and(|buf| test(&super::environ_entries(&buf)))
     }
 }
 
@@ -356,6 +365,10 @@ mod platform {
 
     pub(super) fn marked_processes(_marker_entry: &[u8]) -> Vec<(i32, i32)> {
         Vec::new()
+    }
+
+    pub(super) fn environment_passes(_pid: i32, _test: impl Fn(&[&[u8]]) -> bool) -> bool {
+        false
     }
 }
 

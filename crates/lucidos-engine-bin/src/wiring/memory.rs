@@ -55,14 +55,14 @@ impl MemoryHost for EngineMemoryHost {
         self.engine.event_store()
     }
 
-    fn read_artifact_at_commit_string(
+    fn read_artifact_text_at_commit(
         &self,
         path: &str,
         commit: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
         self.engine
             .artifact_manager
-            .read_artifact_at_commit_string(path, commit)
+            .read_artifact_text_at_commit(path, commit)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
     }
 

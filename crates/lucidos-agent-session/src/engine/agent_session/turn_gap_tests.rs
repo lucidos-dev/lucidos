@@ -33,6 +33,7 @@ async fn emit_message_received(bus: &EventBus, thread_id: Uuid, text: &str) -> U
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: text.into(),

@@ -33,7 +33,20 @@
 
 @media (--phone-layout) {
     .rung-control {
-        --rung-height: 2rem;
+        --rung-height: 2.25rem;
+    }
+
+    .rung-pill .rung-trigger,
+    .rung-pill .rung-step {
+        position: relative;
+    }
+
+    .rung-pill .rung-trigger::before,
+    .rung-pill .rung-step::before {
+        content: '';
+        position: absolute;
+        inset-inline: 0;
+        inset-block: calc((100% - var(--icon-tap-target)) / 2);
     }
 }
 

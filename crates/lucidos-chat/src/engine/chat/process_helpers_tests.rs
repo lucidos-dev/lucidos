@@ -538,7 +538,11 @@ fn a_trigger_knowhow_description_is_capped_like_the_workspace_list() {
     )
     .unwrap();
 
-    let section = super::build_trigger_knowhow_section(tmp.path(), "nightly-build");
+    let section = super::build_trigger_knowhow_section(
+        &crate::core::agent_sandbox::FileAccessCheck::for_workspace(tmp.path()),
+        tmp.path(),
+        "nightly-build",
+    );
 
     let line = section
         .lines()

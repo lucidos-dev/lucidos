@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{setup_test_db, teardown_test_db};
+use crate::test_support::{setup_test_db, start_cc_session, teardown_test_db};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -58,6 +58,7 @@ async fn persisted_saved_draft(f: &Fixture, admitted: bool, recorded: bool) -> (
                 thread_id: thread,
                 event: ThreadEvent::MessageReceived {
                     provider: None,
+                    reaction_event_id: None,
                     voice_session_id: None,
                     wake_mode: None,
                     text: "saved work".into(),
@@ -145,6 +146,7 @@ async fn routing_an_input_wakes_its_queued_successor_without_another_event() {
             thread_id: thread,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "first".into(),
@@ -516,11 +518,11 @@ async fn recovered_ordinary_input_uses_user_gate_without_background_reservation(
 }
 
 #[tokio::test]
-async fn held_input_frees_its_user_slot_while_it_waits_for_the_receipt() {
+async fn held_input_frees_its_slot_then_a_late_failure_settles_its_receipt() {
     use crate::engine::event_bus::OrdinarySubmissionIntent;
     let f = fixture(1).await;
     let thread = Uuid::new_v4();
-    emit_message_received(&f.bus, thread).await;
+    start_cc_session(&f.bus, thread, "claude-code/held", None).await;
     let id = Uuid::new_v4();
     let actor = MessageOrigin::Device {
         device_id: "test-device".into(),
@@ -569,6 +571,22 @@ async fn held_input_frees_its_user_slot_while_it_waits_for_the_receipt() {
         Some("admitted"),
         "the row waits for the receipt after the slot is free"
     );
+    bus.emit(BusEvent::Thread {
+        thread_id: thread,
+        event: crate::engine::thread_events::ThreadEvent::SupersededRunFailed {
+            error: "the agent did not start".into(),
+            spend_cap: None,
+            agent_exit: None,
+            provider_error: None,
+        },
+        meta: crate::engine::thread_events::EventMeta {
+            request_event_id: Some(id),
+            ..crate::engine::thread_events::EventMeta::NONE
+        },
+    })
+    .await
+    .unwrap();
+    wait_until(|| async { row_status(&f.pool, entry).await.is_none() }).await;
     f.pool.close().await;
     teardown_test_db(&f.db).await;
 }
@@ -1436,6 +1454,64 @@ async fn drop_entry_deletes_row_and_resolves_completion() {
     teardown_test_db(&f.db).await;
 }
 
+#[tokio::test]
+async fn a_withheld_entry_starts_only_if_its_row_survives() {
+    let f = fixture(1).await;
+    let running = f
+        .queue
+        .submit(sub_thread_request(Uuid::new_v4()), None)
+        .await;
+    let removed = f
+        .queue
+        .submit(sub_thread_request(Uuid::new_v4()), None)
+        .await;
+    let kept = f
+        .queue
+        .submit(sub_thread_request(Uuid::new_v4()), None)
+        .await;
+    assert!(running.admitted && !removed.admitted && !kept.admitted);
+
+    let hold = f.queue.withhold(&[removed.entry_id, kept.entry_id]);
+    sqlx::query("DELETE FROM thread_queue WHERE id = $1")
+        .bind(removed.entry_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.queue.complete(running.entry_id).await;
+    f.queue.drain().await;
+    assert!(f.queue.run_now(removed.entry_id, None).await.is_err());
+    for entry in [removed.entry_id, kept.entry_id] {
+        assert_eq!(
+            entry_event_count(&f.pool, entry, "ThreadQueueAdmitted").await,
+            0,
+            "a withheld entry started in a free slot"
+        );
+    }
+
+    drop(hold);
+    removed
+        .completion
+        .await
+        .expect("a discarded entry answers its waiter");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while entry_event_count(&f.pool, kept.entry_id, "ThreadQueueAdmitted").await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("releasing the hold starts what still has its row");
+    for (event_type, expected) in [("ThreadQueueAdmitted", 0), ("ThreadQueueDropped", 1)] {
+        assert_eq!(
+            entry_event_count(&f.pool, removed.entry_id, event_type).await,
+            expected,
+            "{event_type}"
+        );
+    }
+
+    f.pool.close().await;
+    teardown_test_db(&f.db).await;
+}
+
 fn queued_review(thread: Uuid, parent: Uuid) -> ThreadQueueRequest {
     serde_json::from_value(serde_json::json!({
         "type": "agent-chat", "message": "Review the slice", "thread_id": thread,
@@ -2041,6 +2117,16 @@ async fn set_policy_persists_and_reloads() {
     assert_eq!(f.queue.policy().await, policy);
     assert_eq!(ThreadQueue::load_policy(&f.pool).await, policy);
 
+    for cap in [20, DEFAULT_MAX_CONCURRENT_CHILDREN_PER_THREAD] {
+        policy.max_concurrent_children_per_thread = cap;
+        f.queue
+            .set_policy(policy.clone(), None)
+            .await
+            .expect("set_policy stores the child cap");
+        assert_eq!(f.queue.policy().await, policy);
+        assert_eq!(ThreadQueue::load_policy(&f.pool).await, policy);
+    }
+
     f.pool.close().await;
     teardown_test_db(&f.db).await;
 }
@@ -2483,6 +2569,7 @@ async fn emit_message_received(bus: &EventBus, thread_id: Uuid) {
         thread_id,
         event: crate::engine::thread_events::ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "hello".into(),
@@ -2694,6 +2781,7 @@ async fn a_follow_up_into_an_agent_started_thread_counts_while_it_runs() {
 
     let message = |mode| ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: "hi".into(),
@@ -2773,6 +2861,47 @@ async fn occupancy_follows_thread_status() {
 }
 
 #[tokio::test]
+async fn a_late_run_failure_keeps_the_newer_runs_slot() {
+    use crate::engine::event_bus::late_failure::FailedRun;
+    use crate::engine::thread_events::ThreadEvent;
+    let f = fixture(2).await;
+    let tid = crate::test_support::seed_coding_thread(&f.bus, None).await;
+    let continued = || ThreadEvent::ContinuationRequested {
+        reason: "user clicked continue".into(),
+    };
+    emit_on(&f.bus, tid, continued()).await;
+    let old: Uuid = sqlx::query_scalar(
+        "SELECT id FROM events WHERE thread_id = $1 AND event_type = 'ContinuationRequested'",
+    )
+    .bind(tid)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    emit_on(&f.bus, tid, continued()).await;
+    let failed = || ThreadEvent::ResponseFailed {
+        error: "the old run failed".into(),
+        spend_cap: None,
+        agent_exit: None,
+        provider_error: None,
+    };
+    f.bus
+        .emit_run_failure(
+            tid,
+            failed(),
+            crate::engine::thread_events::EventMeta::NONE,
+            FailedRun::answering(old),
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_status(&f.queue, tid).await, Some("admitted"));
+
+    emit_on(&f.bus, tid, failed()).await;
+    assert_eq!(user_status(&f.queue, tid).await, None);
+    f.pool.close().await;
+    teardown_test_db(&f.db).await;
+}
+
+#[tokio::test]
 async fn occupancy_ignores_a_background_thread() {
     let f = fixture(2).await;
     let tid = Uuid::new_v4();
@@ -2781,6 +2910,7 @@ async fn occupancy_ignores_a_background_thread() {
             thread_id: tid,
             event: crate::engine::thread_events::ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "spawned".into(),
@@ -2864,6 +2994,7 @@ fn moves_user_occupancy_selects_status_transitions() {
     }));
     assert!(moves_user_occupancy(&ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: "hi".into(),
@@ -3713,6 +3844,7 @@ impl ThreadQueueExecutor for FailedTurnExecutor {
             (
                 ThreadEvent::MessageReceived {
                     provider: None,
+                    reaction_event_id: None,
                     voice_session_id: None,
                     wake_mode: None,
                     text: "ordinary follow-up".into(),

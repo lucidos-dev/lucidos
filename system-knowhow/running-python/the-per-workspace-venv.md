@@ -13,6 +13,9 @@ See `agent-sandbox` for the boundary and workspace-scoped opt-out.
 
 Lucidos provisions one Python venv per workspace at `.lucidos/runtime/python/venv/`. The `run_python*` tools run scripts inside it automatically. Don't activate it, reference it, or reach for `subprocess.run(["python", ...])`. Pass plain Python as the `code` arg.
 
+Lucidos creates the venv inside the agent sandbox. That step can write only under
+`.lucidos/runtime`, and it receives no provider keys.
+
 If setup reports that ensurepip is unavailable on Debian or Ubuntu, have the
 workspace operator install `python3-venv` for the host interpreter. Lucidos
 repairs the environment in place on the next call, keeping installed packages.

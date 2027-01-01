@@ -20,6 +20,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub mod repository;
+
 pub const DIR_NAME: &str = "private";
 
 pub const LOCAL_TOKEN: &str = "local-token";
@@ -224,14 +226,23 @@ pub fn built_in_paths(home: Option<&Path>) -> Vec<PathBuf> {
     paths
 }
 
+/// The private paths of every workspace on this machine.
+pub fn machine_paths() -> io::Result<EffectivePaths> {
+    effective_with(Vec::new())
+}
+
 pub fn effective_paths(workspace: &Path) -> io::Result<EffectivePaths> {
+    effective_with(read_paths(&workspace_paths_file(workspace))?)
+}
+
+fn effective_with(of_workspace: Vec<PathBuf>) -> io::Result<EffectivePaths> {
     let mut built_in = built_in_paths(crate::path().as_deref());
     built_in.extend(relocated());
     let mut configured = match machine_paths_file() {
         Some(file) => read_paths(&file)?,
         None => Vec::new(),
     };
-    configured.extend(read_paths(&workspace_paths_file(workspace))?);
+    configured.extend(of_workspace);
     let aliases: Vec<_> = configured.iter().map(|path| resolve_path(path)).collect();
     configured.extend(aliases);
     configured.sort();

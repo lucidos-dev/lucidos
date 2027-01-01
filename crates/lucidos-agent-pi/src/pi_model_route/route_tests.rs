@@ -4,16 +4,24 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::Value;
 
-use super::dispatch::{copilot_body_signals, forward_copilot, prepare_call as prepare_pinned_call};
+use super::dispatch::{
+    copilot_body_signals, forward_chatgpt_plan_to, forward_copilot, forward_openai,
+    prepare_call as prepare_pinned_call,
+};
 use super::vertex::{forward, upstream_url, VertexTarget};
 use super::*;
 use crate::engine::{ApiUsage, ContextPurpose};
 use crate::llm::github_copilot::{CopilotSessionToken, CopilotTokenError};
 use crate::llm::model_registry::{ModelRegistry, ModelRouting, ProviderKind, RouteEntry};
 use crate::llm::model_registry_db::migrated_test_registry;
-use crate::llm::provider_factory::CopilotSessionAccess;
+use crate::llm::openai_wire::{
+    prompt_cache_key_of, thread_affinity_key, CLIENT_REQUEST_ID_HEADER, PROMPT_CACHE_KEY_FIELD,
+    SESSION_ID_HEADER,
+};
+use crate::llm::provider_factory::{ChatGptPlanAccess, ChatGptPlanTokens, CopilotSessionAccess};
 use crate::models::pi_model_options;
 use crate::pi_session_keys::PiWireFamily;
+use uuid::Uuid;
 
 fn prepare_call(
     registry: &ModelRegistry,
@@ -21,7 +29,7 @@ fn prepare_call(
     family: PiWireFamily,
     body: Bytes,
 ) -> Result<super::dispatch::PreparedCall, Refusal> {
-    prepare_pinned_call(registry, configured, family, body, None, None)
+    prepare_pinned_call(registry, configured, family, body, None, None, Uuid::nil())
 }
 
 #[test]
@@ -45,6 +53,7 @@ fn workspace_override_cannot_redirect_a_pinned_pi_call() {
         Bytes::from(json!({"model":id}).to_string()),
         Some(id),
         Some(ProviderKind::OpenAi),
+        Uuid::nil(),
     );
     assert_eq!(status_of(call), StatusCode::FORBIDDEN);
 }
@@ -72,6 +81,7 @@ fn approved_route_survives_a_new_chat_preference() {
         Bytes::from(json!({"model":id}).to_string()),
         Some(id),
         Some(ProviderKind::GitHubCopilot),
+        Uuid::nil(),
     )
     .unwrap();
     assert_eq!(call.route.provider, ProviderKind::GitHubCopilot);
@@ -90,6 +100,7 @@ fn retired_model_requires_the_matching_session_pin() {
             body.clone(),
             pin,
             None,
+            Uuid::nil(),
         )
     };
     assert_eq!(status_of(call(None)), StatusCode::FORBIDDEN);
@@ -829,6 +840,131 @@ impl CopilotSessionAccess for CopilotTestSession {
     }
 }
 
+struct PlanTestTokens;
+
+#[async_trait::async_trait]
+impl ChatGptPlanTokens for PlanTestTokens {
+    async fn access_token(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok("fixture-plan-token".into())
+    }
+
+    async fn after_rejection(
+        &self,
+        _: &str,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        panic!("the loopback server accepts the fixture plan token")
+    }
+}
+
+#[tokio::test]
+async fn pi_responses_affinity_follows_the_admitted_thread_only_on_direct_openai() {
+    let model = "gpt-6.2-sol";
+    let providers = [
+        ProviderKind::ChatGptPlan,
+        ProviderKind::OpenAi,
+        ProviderKind::GitHubCopilot,
+    ];
+    let registry = registry_with(vec![(
+        model,
+        providers.into_iter().map(|p| (p, model)).collect(),
+    )]);
+    let family = PiWireFamily::OpenAiResponses;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new().route(
+        "/responses",
+        axum::routing::post({
+            let seen = seen.clone();
+            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                seen.lock().unwrap().push((headers, body));
+                async { StatusCode::OK }
+            }
+        }),
+    );
+    let address = serve_on_loopback(app).await;
+    let base = format!("http://{address}");
+    let plan = ChatGptPlanAccess {
+        tokens: Arc::new(PlanTestTokens),
+        pause: Arc::new(crate::llm::chatgpt_plan_pause::LimitPause::unannounced()),
+    };
+    let copilot = CopilotTestSession {
+        base_url: base.clone(),
+        refreshes: AtomicUsize::new(0),
+    };
+    let keys = PiSessionKeys::default();
+    let thread = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    for provider in providers {
+        for (thread_id, has_client_key) in [(thread, true), (thread, false), (other, true)] {
+            // A new process may hold a new key for the same thread.
+            let (session, _calls) = keys.mint(thread_id);
+            let mut headers = HeaderMap::new();
+            headers.insert(KEY_HEADER, session.value().parse().unwrap());
+            for header in [SESSION_ID_HEADER, CLIENT_REQUEST_ID_HEADER] {
+                headers.insert(header, HeaderValue::from_static("client-supplied"));
+            }
+            let admitted = authorize(&keys, &headers).unwrap();
+            let content = thread_id.to_string();
+            let mut body = json!({"model": model, "input": [{"role":"user", "content":content}]});
+            if has_client_key {
+                body[PROMPT_CACHE_KEY_FIELD] = json!("client-supplied");
+            }
+            let prepared = prepare_pinned_call(
+                &registry,
+                &[provider],
+                family,
+                Bytes::from(body.to_string()),
+                admitted.pinned_model(),
+                admitted.approved_route_provider(),
+                admitted.thread_id(),
+            )
+            .unwrap();
+            let response = match provider {
+                ProviderKind::ChatGptPlan => {
+                    forward_chatgpt_plan_to(&client, &base, &plan, &prepared, None).await
+                }
+                ProviderKind::OpenAi => {
+                    forward_openai(&client, &base, "fixture-api-key", family, &prepared, None).await
+                }
+                ProviderKind::GitHubCopilot => {
+                    forward_copilot(
+                        &client,
+                        &pool,
+                        Some(&copilot),
+                        family,
+                        &headers,
+                        &prepared,
+                        None,
+                    )
+                    .await
+                }
+                _ => unreachable!(),
+            }
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let (sent_headers, sent_body) = seen.lock().unwrap().pop().unwrap();
+            assert!(!sent_headers.contains_key(KEY_HEADER));
+            if provider == ProviderKind::GitHubCopilot {
+                assert!(!sent_headers.contains_key(SESSION_ID_HEADER));
+                assert!(!sent_headers.contains_key(CLIENT_REQUEST_ID_HEADER));
+                assert_eq!(sent_body, body);
+            } else {
+                let key = prompt_cache_key_of(&sent_body).expect("direct Responses cache key");
+                assert_eq!(key, thread_affinity_key(thread_id));
+                assert!(!key.contains(&thread_id.to_string()));
+                assert!(!key.contains(&thread_id.simple().to_string()));
+                assert_eq!(sent_headers[SESSION_ID_HEADER], key);
+                assert_eq!(sent_headers[CLIENT_REQUEST_ID_HEADER], key);
+                body[PROMPT_CACHE_KEY_FIELD] = json!(key);
+                assert_eq!(sent_body, body);
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn copilot_refreshes_once_on_unauthorized_and_preserves_the_final_status() {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1285,4 +1421,46 @@ fn admitted_call_verify_approved_billing_enforces_pinned_model_and_provider_fail
             .is_err(),
         "subscription-to-API-key drift must fail closed on side questions too"
     );
+}
+
+#[tokio::test]
+async fn a_request_that_cannot_be_built_is_not_an_unreachable_model() {
+    use crate::engine::model_reachability::{model_is_unreachable, PI_ROUTE_UNREACHABLE};
+    let request = reqwest::Client::new()
+        .get("http://127.0.0.1:9/")
+        .header("bad header", "value");
+    let Err(refused) = super::dispatch::send_upstream(ProviderKind::OpenAi, request).await else {
+        panic!("a request with an invalid header name was sent");
+    };
+    assert!(
+        !refused.message.contains(PI_ROUTE_UNREACHABLE),
+        "{}",
+        refused.message
+    );
+    assert!(
+        !model_is_unreachable(&refused.message, None),
+        "{}",
+        refused.message
+    );
+}
+
+#[tokio::test]
+async fn a_url_that_says_certificate_does_not_make_a_refusal_a_certificate_failure() {
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let refused = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!(
+            "http://127.0.0.1:{closed_port}/certificate-test/v1"
+        ))
+        .send()
+        .await
+        .expect_err("nothing listens on the released port");
+    assert!(refused.is_connect(), "{refused}");
+    assert!(!super::dispatch::names_a_certificate(&refused), "{refused}");
 }

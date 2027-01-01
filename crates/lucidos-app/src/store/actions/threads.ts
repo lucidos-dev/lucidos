@@ -1,5 +1,5 @@
 import { batch, effect } from '@preact/signals';
-import { showToast, showConfirm, threadMap, applyingNowThreadIds, discardingCCThreadIds, revealOnFocus, setFocusedThread, focusedThreadId, awaitedThreadId } from '../store';
+import { showToast, showConfirm, threadMap, applyingNowThreadIds, applyingChangeThreadIds, discardingCCThreadIds, revealOnFocus, setFocusedThread, focusedThreadId, awaitedThreadId } from '../store';
 import { closeDashboardPanel } from '../dashboards';
 import { revealThreadPane } from './pane';
 import type { ThreadMeta } from '../thread-events';
@@ -509,7 +509,7 @@ export const ARCHIVE_PINNED_CONFIRM ='Archiving unpins this thread. Move it to t
 export async function handleArchiveThread(threadId: string): Promise<void> {
   if (archiveRequestInFlight(threadId)) return;
   if (discardingCCThreadIds.value.has(threadId)) return;
-  if (applyingNowThreadIds.value.has(threadId)) {
+  if (applyingNowThreadIds.value.has(threadId) || applyingChangeThreadIds.value.has(threadId)) {
     showToast('This thread is applying its change. Archive it once the apply ends.', 'info');
     return;
   }

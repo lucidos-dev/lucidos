@@ -7,6 +7,15 @@ description: 'Reference for every Lucidos environment variable: LUCIDOS_WORKSPAC
 
 See `AGENTS.md` for the always-loaded rule on keeping database credentials out of command arguments.
 
+**Which stored variables reach the engine.** Rows in Settings → System →
+Environment Variables load by who saved them (ADR 0949). The engine process and
+the thread terminal get only what the owner saved, plus the names in
+`AGENT_LUCIDOS_NAMES` and `AGENT_ENGINE_NAMES`. An agent's other values stay in
+agent commands, and one under a name that is the user's is held. The rules live
+in `crates/lucidos-store/src/core/environment_variables/loading.rs`. When the
+engine starts reading a new variable, add it to `ENGINE_READ_NAMES` in
+`crates/lucidos-engine-boot/src/stored_variables/notices.rs`, or its test fails.
+
 **Where a shipped install gets these from.** A service that launchd or systemd
 starts inherits the service manager's environment, not the user's.
 `~/.zprofile` and `~/.zshrc` never ran, so anything exported there is absent and
@@ -25,6 +34,10 @@ the headless install.
   `LUCIDOS_XAI_API_KEY`, `LUCIDOS_LOCAL_BASE_URL`, `LUCIDOS_LOCAL_API_KEY`,
   `VERTEX_PROJECT_ID`, `VERTEX_REGION`, `GOOGLE_APPLICATION_CREDENTIALS`,
   `CLOUDSDK_CONFIG`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`.
+- **Guarded folders:** `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `ZDOTDIR`,
+  `TMUX_TMPDIR` and `SCREENDIR` are passed on as `LUCIDOS_LOGIN_SHELL_<name>`.
+  Only the agent sandbox reads those, to guard the owner's start-up files there.
+  A child shell that got `ZDOTDIR` itself would skip `~/.zshenv`.
 - **Never override:** a variable **already set in the process always wins**. So
   the provider variables `install.sh` bakes into the plist or unit outrank the
   profile. `PATH` is the exception: it is merged shell-first over the inherited
@@ -42,9 +55,13 @@ tool unreachable.
   generation for each coding-agent run. The value is a restore UUID or
   `none`. The CLI sends it to the session's own engine. Stored environment
   variables cannot set it.
+- `LUCIDOS_GATEWAY_DATA`: the gateway's private data folder: registry, embedded
+  Postgres and logs. `install.sh` writes it into the service unit, by default
+  `<prefix>/<name>`. A re-run without it keeps the unit's value. `uninstall.sh`
+  needs it to purge a folder outside the prefix (ADR 0959).
 - `LUCIDOS_DESKTOP_GATEWAY_DATA`: the packaged macOS desktop service passes its
-  app-data directory to its gateway. The gateway reads this value before
-  dotenv. It serves client lifecycle records only if the value matches its
+  app-data directory to its gateway. The gateway
+  serves client lifecycle records only if the value matches its
   resolved private data directory. Unset for headless, disposable and source
   gateways.
 - `LUCIDOS_AGENT_SANDBOXED`: Lucidos sets `1` on sandboxed children. A nested engine whose native probe cannot nest uses its existing inherited-sandbox mode when this marker is present. Disposable package launchers preserve a supplied `1` through environment clearing; they never invent it or pass through other values. See `system-knowhow/agent-sandbox.md`.
@@ -65,12 +82,16 @@ tool unreachable.
 - `LUCIDOS_RELOAD_RESTART_SPANS`: workspace-keyed restart timestamps carried across a gateway re-exec. The gateway forwards only the matching workspace's span.
 - `LUCIDOS_GATEWAY_RELOAD_METADATA` carries drain PIDs, signal times and the observed gateway build ID and mtime across a gateway re-exec. The successor resumes scoped reaping and seeds the build check only if the ID and mtime match. The gateway removes this variable from engine launches.
 - `LUCIDOS_MANAGED_DATABASE`: gateway-only provenance for a database provisioned by the bundled password-only backend. The gateway sets `1` only for embedded provisioning and removes inherited values otherwise. The engine pins it with `DATABASE_URL` before user overlays and scrubs it before children spawn. Stored user variables cannot set it. An unmarked Unix database refuses sandboxed spawns; TCP databases and explicit owner sandbox opt-out retain their behavior (ADR 0720).
-  - Boot preserves the launcher's marker across dotenv loading; a workspace or parent `.env` cannot grant provenance.
+  - No program loads a `.env` file (ADR 0969), so only the launcher can grant provenance.
 - `LUCIDOS_WORKSPACE_ORIGIN`: the gateway's registered origin, passed to each
   spawned engine. `agent`, `demo`, `eval` and `e2e` are machine-made and keep
   agent-role table writes. Every other value, including missing or unreadable,
   gives the agent role no table write (ADR 0760). Read at boot and reserved
   against stored environment rows.
+- `LUCIDOS_E2E_ISOLATE_ORIGIN`: set to `1` by `scripts/lib/e2e.sh` so script-run
+  e2e engines stay isolated from `origin`, `follow_main`, and the lander lock.
+  `LUCIDOS_WORKSPACE_ORIGIN` stays unchanged so e2e tests keep exercising the
+  read-only human agent database role.
 - `LUCIDOS_DATABASE_URL` — the engine's handle on the workspace database for agent surfaces: CC and Codex sessions, chat `run_bash` / `run_python`, scheduled scripts, triggers and background tasks. Nothing else gets it. It carries `options=-c default_transaction_read_only=on`, so DDL and DML fail unless a transaction says `BEGIN READ WRITE`. It signs in as the workspace's *agent role* (`<database>_agent`), never the engine's role: it cannot select a secret column or connect to another database (ADR 0509). That role writes no table, even inside `BEGIN READ WRITE`, unless the workspace is machine-made (ADR 0760). Built by `core::lucidos_database_url_env` from the URL `core::set_agent_database_url` records at boot, reserved, and masked in tool output.
   - **Never put the URL or password in argv.** Run `psql "$LUCIDOS_DATABASE_URL" -c '…'`: the persisted `Bash` tool-call payload then names the variable only.
   - The engine sets no `PG*` variables. So an empty or unset connection string, such as `psql "$UNSET_VAR"`, reaches no database.

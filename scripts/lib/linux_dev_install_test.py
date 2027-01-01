@@ -110,7 +110,7 @@ class LinuxDevInstall(unittest.TestCase):
             script = function("install.sh", "launch")
             for mode in ("mock", "real"):
                 result = shell('step() { :; }; die() { exit 1; }; '
-                               'C_DIM=""; C_BOLD=""; C_RESET=""; '
+                               'C_DIM=""; C_BOLD=""; C_RESET=""; FRESH_CLONE=""; '
                                f'LUCIDOS_HOME="{directory}"; LUCIDOS_WORKSPACE=fake; '
                                f'PROVIDER_MODE={mode}; ' + script + '\nlaunch')
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -121,11 +121,65 @@ class LinuxDevInstall(unittest.TestCase):
             self.assertIn("UNEXPECTED_WAIT", ordinary.stdout)
             launcher.write_text("#!/bin/bash\nexit 7\n")
             failed = shell('step() { :; }; die() { echo "$*"; exit 1; }; '
-                           'C_DIM=""; C_BOLD=""; C_RESET=""; '
+                           'C_DIM=""; C_BOLD=""; C_RESET=""; FRESH_CLONE=""; '
                            f'LUCIDOS_HOME="{directory}"; LUCIDOS_WORKSPACE=fake; '
                            'PROVIDER_MODE=real; ' + script + '\nlaunch')
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("scripts/run.sh failed", failed.stdout)
+
+    def test_source_launch_consent(self):
+        workflow = (ROOT / ".github/workflows/install-smoke.yml").read_text()
+        smoke = re.search(r"nohup bash \./install\.sh (.+?) >", workflow)
+        self.assertIsNotNone(smoke)
+        installer, main, _ = (ROOT / "install.sh").read_text().rpartition('\nmain "$@"')
+        self.assertTrue(main)
+        for args, fresh, knows_yes, expected in (
+            (["--dev"], "", True, False),
+            (smoke[1].split(), "", True, True),
+            (["--source", "--yes"], "", True, True),
+            (["--dev"], "1", True, True),
+            (["--dev"], "1", False, False),
+            (["--dev", "--yes"], "", False, False),
+        ):
+            with self.subTest(args=args, fresh=fresh, knows_yes=knows_yes), \
+                    tempfile.TemporaryDirectory() as directory:
+                launcher = Path(directory) / "scripts/run.sh"
+                launcher.parent.mkdir()
+                options = "  --yes  Trust it" if knows_yes else ""
+                launcher.write_text(f'#!/bin/bash\n[ "$1" != --help ] || {{ echo "{options}"; exit 0; }}\n'
+                                    'echo "args: $*"\n')
+                launcher.chmod(0o755)
+                script = installer + f"""
+SOURCE_YES=1
+parse_args "$@"
+[ "$LUCIDOS_FROM_SOURCE" = 1 ]
+FRESH_CLONE="{fresh}"
+PROVIDER_MODE=mock
+LUCIDOS_HOME="$PWD"
+LUCIDOS_WORKSPACE=fake
+launch
+"""
+                result = subprocess.run(["/bin/bash", "-s", "--", *args], input=script,
+                                        cwd=directory, text=True, capture_output=True,
+                                        start_new_session=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("args: -w fake --exit-after-ready", result.stdout)
+                self.assertEqual("--yes" in result.stdout.split(), expected, result.stdout)
+
+    def test_only_a_clone_made_now_counts_as_fresh(self):
+        script = 'FRESH_CLONE=""\n' + function("install.sh", "fetch_repo")
+        for existing in (True, False):
+            with self.subTest(existing=existing), \
+                    tempfile.TemporaryDirectory() as directory:
+                home = Path(directory) / "lucidos"
+                if existing:
+                    (home / ".git").mkdir(parents=True)
+                result = shell('step() { :; }; ok() { :; }; warn() { :; }; '
+                               'die() { echo "$*"; exit 1; }; git() { :; }; '
+                               f'LUCIDOS_HOME="{home}"; LUCIDOS_REF=""; LUCIDOS_REPO_URL=u; '
+                               + script + '\nfetch_repo\necho "fresh=$FRESH_CLONE"')
+                self.assertIn("fresh=" + ("" if existing else "1") + "\n", result.stdout,
+                              result.stderr)
 
     def test_noninteractive_gateway_lifetime(self):
         completion = (ROOT / "scripts/web-dev.sh").read_text().split(

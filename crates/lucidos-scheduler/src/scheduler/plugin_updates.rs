@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use chrono::Utc;
 
-use crate::core::git_auth::GitCredentials;
+use crate::core::git_auth::CloneAccess;
 use crate::core::plugin_catalog_cache::{self, SCAN_STALL_CUTOFF_SECS};
 use crate::core::plugin_marketplaces::{
     clone_urls, load_registry, scan_catalog, update_candidates, MarketplaceCatalog,
@@ -159,9 +159,9 @@ async fn scan_into_cache(
 
     let scan_workspace = workspace.to_path_buf();
     let scan_registry = registry.clone();
-    let credentials = GitCredentials::resolve_many(pool, &clone_urls(&registry)).await;
+    let access = CloneAccess::resolve(pool, &clone_urls(&registry)).await;
     let catalog = match tokio::task::spawn_blocking(move || {
-        scan_catalog(&scan_workspace, &scan_registry, &installed, &credentials)
+        scan_catalog(&scan_workspace, &scan_registry, &installed, &access)
     })
     .await
     {

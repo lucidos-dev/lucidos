@@ -1,9 +1,12 @@
+use crate::engine::build_source::BuildSource;
 use crate::engine::engine_version::{
-    classify_build_failure, published_engine_exe, published_launch_dir, unrecognized_build_failure,
-    BuildFailure, BuildFailureKind, EngineBuildOutcome, EngineBuildRun, EngineBuildRunner,
-    ENGINE_BUILD_LOG_PATH,
+    classify_build_failure, unrecognized_build_failure, BuildFailure, BuildFailureKind,
+    EngineBuildOutcome, EngineBuildRun, EngineBuildRunner, ENGINE_BUILD_LOG_PATH,
 };
+use crate::paths::published_engine_exe;
+use crate::paths::published_launch_dir;
 use lucidos_engine::runtime::spawn_env::BUILD_SLOT_CLASS_ENV;
+use lucidos_source_store::{SourceStore, StoreError};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -96,18 +99,18 @@ async fn acquire_engine_build_lock_waiting(
 /// the publish copies and signs a temp and reaches the launch path solely
 /// through `mv -f`. `prune_dead_launch_temps` (`scripts/lib/workspace.sh`)
 /// collects the residue on the next publish.
-struct BuildProcessGroupGuard<'a> {
+pub(crate) struct BuildProcessGroupGuard<'a> {
     pid: Option<u32>,
     published: &'a AtomicU32,
 }
 
 impl<'a> BuildProcessGroupGuard<'a> {
-    fn arm(pid: Option<u32>, published: &'a AtomicU32) -> Self {
+    pub(crate) fn arm(pid: Option<u32>, published: &'a AtomicU32) -> Self {
         published.store(pid.unwrap_or(0), Ordering::SeqCst);
         BuildProcessGroupGuard { pid, published }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.pid = None;
         self.published.store(0, Ordering::SeqCst);
     }
@@ -122,7 +125,7 @@ impl Drop for BuildProcessGroupGuard<'_> {
     }
 }
 
-/// Path of the checkout-shared engine-build lock, or `None` when `repo_root` is
+/// Path of the shared engine-build lock, or `None` when the build tree is
 /// unresolvable. Split out so `run_engine_build` can tell "no checkout to
 /// coordinate on", which proceeds uncoordinated, from "a peer holds the lock",
 /// which skips. The two must not be conflated.
@@ -136,9 +139,9 @@ impl Drop for BuildProcessGroupGuard<'_> {
 /// reach, so the inode is stable for the life of the checkout.
 fn engine_build_lock_path() -> Option<std::path::PathBuf> {
     Some(
-        lucidos_engine::paths::repo_root()
+        lucidos_engine::paths::build_tree()
             .ok()?
-            .join(".launch")
+            .join(lucidos_home::source_builds::LAUNCH_DIR)
             .join(".lucidos-engine-build.lock"),
     )
 }
@@ -235,6 +238,21 @@ async fn run_engine_build(
     published_group: &AtomicU32,
     fresh: bool,
 ) -> EngineBuildRun {
+    let failed = |reason| EngineBuildRun {
+        outcome: EngineBuildOutcome::Failed(reason),
+        started_at: None,
+    };
+    let store = match BuildSource::current() {
+        Ok(BuildSource::Store(store)) => store,
+        Ok(BuildSource::Checkout(checkout)) => {
+            return failed(relaunch_needed(
+                &checkout,
+                workspace,
+                published_engine_exe(),
+            ));
+        }
+        Err(why) => return failed(BuildFailure::plain(why)),
+    };
     // Elect a single builder across co-located engines. With no resolvable
     // checkout there is no shared `target/` to coordinate on, so proceed
     // uncoordinated rather than never building. Only a genuinely held lock
@@ -257,27 +275,27 @@ async fn run_engine_build(
         },
         None => None,
     };
+    // The script comes from the commit it builds, so advance first. It takes the
+    // tree lock again for the build, and advances once more under it.
+    if let Err(e) = advance_build_tree(&store).await {
+        lucidos_engine::log_legacy!("[Rebuild] could not advance the build tree: {e}");
+        return failed(BuildFailure::plain(e.to_string()));
+    }
     let script = match lucidos_engine::paths::script("web-dev.sh") {
         Ok(s) => s,
         Err(e) => {
             lucidos_engine::log_legacy!("[Rebuild] cannot locate web-dev.sh: {e}");
-            return EngineBuildRun {
-                outcome: EngineBuildOutcome::Failed(BuildFailure::plain(format!(
-                    "cannot locate web-dev.sh: {e}"
-                ))),
-                started_at: None,
-            };
+            return failed(BuildFailure::plain(format!(
+                "cannot locate web-dev.sh: {e}"
+            )));
         }
     };
     let publish_to = match published_engine_exe().as_deref().and_then(published_launch_dir) {
         Some(path) => path,
-        _ => return EngineBuildRun {
-            outcome: EngineBuildOutcome::Failed(BuildFailure::delivery(
-                BuildFailureKind::UnsupportedLaunch,
-                "Launch the engine from the checkout's published .launch/<profile>/<variant>/ path to enable background builds.",
-            )),
-            started_at: None,
-        },
+        _ => return failed(BuildFailure::delivery(
+            BuildFailureKind::UnsupportedLaunch,
+            "Launch the engine from the checkout's published .launch/<profile>/<variant>/ path to enable background builds.",
+        )),
     };
     let cmd = engine_build_command(&script, workspace, &publish_to, fresh);
     let log_path = workspace.join(ENGINE_BUILD_LOG_PATH);
@@ -312,6 +330,45 @@ async fn run_engine_build(
     }
 }
 
+async fn advance_build_tree(store: &SourceStore) -> Result<String, StoreError> {
+    let _held = store.lock_tree().await?;
+    store.advance_build_tree().await
+}
+
+/// An engine that runs from the checkout builds nothing: the relaunch moves the
+/// owner's stack into a source store.
+pub(crate) fn relaunch_needed(
+    checkout: &std::path::Path,
+    workspace: &std::path::Path,
+    exe: Option<std::path::PathBuf>,
+) -> BuildFailure {
+    let release = exe
+        .as_deref()
+        .and_then(published_launch_dir)
+        .is_some_and(|dir| {
+            dir.parent()
+                .is_some_and(|profile| profile.ends_with("release"))
+        });
+    let (script, build) = if release {
+        ("run.sh", "")
+    } else {
+        ("web-dev.sh", " -b")
+    };
+    let quoted =
+        |path: &std::path::Path| format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"));
+    BuildFailure {
+        remedy: Some(format!(
+            "cd {} && ./scripts/{script} -w {}{build}",
+            quoted(checkout),
+            quoted(workspace)
+        )),
+        ..BuildFailure::delivery(
+            BuildFailureKind::RelaunchNeeded,
+            "Relaunch Lucidos to finish a security update.",
+        )
+    }
+}
+
 /// The `web-dev.sh --engine-build` command, before its output is wired.
 ///
 /// It waits for a build slot as a priority waiter, because the user is
@@ -332,6 +389,11 @@ fn engine_build_command(
         .kill_on_drop(true);
     if fresh {
         cmd.arg("--fresh");
+    }
+    // INVARIANT: Never the engine's own folder. That is the workspace, where
+    // agents can plant modules for the build's interpreters.
+    if let Some(tree) = script.parent().and_then(std::path::Path::parent) {
+        cmd.current_dir(tree);
     }
     // Own process group, so a restart can reach the `cargo` grandchild
     // and not just this script. See `BuildProcessGroupGuard`.

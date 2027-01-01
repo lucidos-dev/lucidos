@@ -1,3 +1,4 @@
+use crate::live_connections::{Access, LiveConnections};
 use std::borrow::Cow;
 
 use axum::body::Body;
@@ -83,6 +84,8 @@ pub(crate) fn gateway_owns_header(name: &HeaderName, keep_handover: bool) -> boo
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_CLAIM)
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_SIGNATURE)
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_LOCAL_BROWSER)
+        || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_BROWSER_ORIGIN)
+        || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_BROWSER_ORIGIN_SIGNATURE)
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_DIAGNOSTIC_OWNER)
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_DIAGNOSTIC_APPROVAL)
         || n.eq_ignore_ascii_case(crate::relay::HEADER_RELAY_DIAGNOSTIC_APPROVAL_NONCE)
@@ -95,6 +98,8 @@ pub(crate) fn gateway_owns_header(name: &HeaderName, keep_handover: bool) -> boo
             .iter()
             .any(|h| n.eq_ignore_ascii_case(h))
         || n.eq_ignore_ascii_case(crate::oauth_callback::HEADER_LOCAL_BROWSER)
+        || n.eq_ignore_ascii_case(lucidos_gateway_constants::HEADER_BROWSER_ORIGIN)
+        || n.eq_ignore_ascii_case(lucidos_gateway_constants::HEADER_BROWSER_ORIGIN_STAMP)
     {
         return true;
     }
@@ -488,7 +493,7 @@ pub(crate) async fn verify_client_owner_approval(
             Err(crate::approval_keys::ApprovalVerifyError::AttestationRequired(_))
                 if is_answer_question =>
             {
-                // Forward unstamped so the engine's is_engine_card check admits
+                // Forward unstamped so the engine's card check admits
                 // ordinary questions without forcing re-attestation after restart.
                 return Ok((Body::from(bytes), VerifiedOwnerApproval::None));
             }
@@ -635,11 +640,11 @@ async fn maybe_verify_owner_approval(
 }
 
 /// What the gateway brings to one engine hop: its credentials, and where an
-/// upgrade registers its splice under the authenticated device.
+/// upgrade registers its socket under the authenticated device.
 pub struct Hop<'a> {
     pub local_token: &'a str,
     pub stamp_key: Option<&'a StampKey>,
-    pub splices: &'a std::sync::Arc<crate::device_splices::DeviceSplices>,
+    pub connections: &'a std::sync::Arc<LiveConnections>,
     pub still_paired: &'a (dyn Fn(&str) -> bool + Sync),
     pub approval_keys: Option<&'a std::sync::Arc<crate::approval_keys::ApprovalKeyRegistry>>,
 }
@@ -713,12 +718,9 @@ pub async fn proxy(
         }
     }
     upstream = upstream.header("x-forwarded-prefix", prefix);
-    if parts
-        .extensions
-        .get::<crate::oauth_callback::LocalBrowser>()
-        .is_some()
+    for (name, value) in crate::oauth_callback::browser_headers(&parts.extensions, slug, stamp_key)
     {
-        upstream = upstream.header(crate::oauth_callback::HEADER_LOCAL_BROWSER, "1");
+        upstream = upstream.header(name, value);
     }
     if let Some(device) = parts
         .extensions
@@ -840,12 +842,8 @@ async fn proxy_upgrade(
         }
     }
     upstream = upstream.header("x-forwarded-prefix", prefix);
-    if req
-        .extensions()
-        .get::<crate::oauth_callback::LocalBrowser>()
-        .is_some()
-    {
-        upstream = upstream.header(crate::oauth_callback::HEADER_LOCAL_BROWSER, "1");
+    for (name, value) in crate::oauth_callback::browser_headers(req.extensions(), slug, stamp_key) {
+        upstream = upstream.header(name, value);
     }
     let device = req
         .extensions()
@@ -920,7 +918,10 @@ async fn proxy_upgrade(
         .await;
     });
     if let Some(device) = device {
-        track_websocket(splice, hop.splices, &device.id, None, hop.still_paired);
+        let access = vec![Access::Device(device.id.clone())];
+        track_websocket(splice, hop.connections, access, || {
+            (hop.still_paired)(&device.id)
+        });
     }
 
     out.body(Body::empty())
@@ -941,21 +942,17 @@ pub(crate) async fn splice_websocket(
 }
 
 pub(crate) fn track_websocket(
-    splice: tokio::task::JoinHandle<()>,
-    splices: &std::sync::Arc<crate::device_splices::DeviceSplices>,
-    device_id: &str,
-    remote_pairing: Option<(&str, &str)>,
-    still_paired: impl FnOnce(&str) -> bool,
+    mut splice: tokio::task::JoinHandle<()>,
+    connections: &std::sync::Arc<LiveConnections>,
+    access: Vec<Access>,
+    still_held: impl FnOnce() -> bool,
 ) {
-    let registration = splices.register(
-        device_id,
-        remote_pairing,
-        splice.abort_handle(),
-        still_paired,
-    );
+    let mut registration = connections.register(access, still_held);
     tokio::spawn(async move {
-        let _ended = splice.await;
-        drop(registration);
+        tokio::select! {
+            _ = &mut splice => {}
+            () = registration.ended() => splice.abort(),
+        }
     });
 }
 
@@ -1276,12 +1273,12 @@ fn always_paired(_: &str) -> bool {
 
 #[cfg(test)]
 fn test_hop(stamp_key: Option<&StampKey>) -> Hop<'_> {
-    static SPLICES: std::sync::LazyLock<std::sync::Arc<crate::device_splices::DeviceSplices>> =
+    static CONNECTIONS: std::sync::LazyLock<std::sync::Arc<LiveConnections>> =
         std::sync::LazyLock::new(Default::default);
     Hop {
         local_token: TEST_LOCAL_TOKEN,
         stamp_key,
-        splices: &SPLICES,
+        connections: &CONNECTIONS,
         still_paired: &always_paired,
         approval_keys: None,
     }
@@ -2423,14 +2420,14 @@ mod upgrade_tests {
 
     async fn watched_gateway(
         target: EngineAddress,
-        splices: Arc<crate::device_splices::DeviceSplices>,
+        connections: Arc<LiveConnections>,
         paired: Arc<std::sync::atomic::AtomicBool>,
     ) -> u16 {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let app = axum::Router::new().fallback(move |mut req: axum::extract::Request| {
             let target = target.clone();
-            let splices = splices.clone();
+            let connections = connections.clone();
             let paired = paired.clone();
             async move {
                 req.extensions_mut().insert(test_device("device-1"));
@@ -2438,7 +2435,7 @@ mod upgrade_tests {
                 let hop = Hop {
                     local_token: TEST_LOCAL_TOKEN,
                     stamp_key: None,
-                    splices: &splices,
+                    connections: &connections,
                     still_paired: &still_paired,
                     approval_keys: None,
                 };
@@ -2462,17 +2459,17 @@ mod upgrade_tests {
     #[tokio::test]
     async fn revoking_the_device_closes_its_open_splice() {
         let (_dir, upstream, _captured) = upgrading_upstream().await;
-        let splices = Arc::new(crate::device_splices::DeviceSplices::default());
+        let connections = Arc::new(LiveConnections::default());
         let paired = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let gw = watched_gateway(upstream, splices.clone(), paired).await;
+        let gw = watched_gateway(upstream, connections.clone(), paired).await;
         let (head, mut client) = upgrade_through(gw, "").await;
         assert!(head.starts_with("HTTP/1.1 101"), "{head}");
         client.write_all(b"\x82\x03abc").await.unwrap();
         let mut back = [0u8; 5];
         client.read_exact(&mut back).await.unwrap();
-        assert_eq!(splices.count("device-1"), 1);
+        assert_eq!(connections.count("device-1"), 1);
 
-        assert_eq!(splices.abort_device("device-1"), 1);
+        assert_eq!(connections.abort_device("device-1"), 1);
         assert!(
             closes_soon(&mut client).await,
             "the revoked device's socket closes"
@@ -2482,9 +2479,9 @@ mod upgrade_tests {
     #[tokio::test]
     async fn a_revoke_inside_the_auth_to_registration_window_still_closes_the_splice() {
         let (_dir, upstream, _captured) = upgrading_upstream().await;
-        let splices = Arc::new(crate::device_splices::DeviceSplices::default());
+        let connections = Arc::new(LiveConnections::default());
         let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let gw = watched_gateway(upstream, splices.clone(), revoked).await;
+        let gw = watched_gateway(upstream, connections.clone(), revoked).await;
         let (head, mut client) = upgrade_through(gw, "").await;
         assert!(head.starts_with("HTTP/1.1 101"), "{head}");
         assert!(
@@ -2493,7 +2490,7 @@ mod upgrade_tests {
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(
-            splices.count("device-1"),
+            connections.count("device-1"),
             0,
             "the ended splice leaves the map"
         );
@@ -2703,6 +2700,10 @@ mod upgrade_tests {
             lucidos_gateway_stamp::HEADER_GATEWAY_STAMP,
             lucidos_gateway_stamp::HEADER_DEVICE_SESSION,
             crate::relay_navigation::WAIT_HEADER,
+            lucidos_gateway_constants::HEADER_BROWSER_ORIGIN,
+            lucidos_gateway_constants::HEADER_BROWSER_ORIGIN_STAMP,
+            crate::relay::HEADER_RELAY_BROWSER_ORIGIN,
+            crate::relay::HEADER_RELAY_BROWSER_ORIGIN_SIGNATURE,
             "transfer-encoding",
             "te",
         ] {

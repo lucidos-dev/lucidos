@@ -115,7 +115,9 @@ async fn a_suppressed_event_drops_the_whole_atomic_emit() {
     let stale_sighting = (
         ThreadEvent::ThreadReplySeen {
             seen_version: 999,
+            read_request_generation: None,
             personal: false,
+            reader_devices: Vec::new(),
         },
         EventMeta::NONE,
     );

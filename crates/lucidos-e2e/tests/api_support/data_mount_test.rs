@@ -1,5 +1,40 @@
 use crate::support::{base_url, http_client, unique_marker, workspace_path};
 
+#[tokio::test]
+async fn media_shape_reads_workspace_video_only() {
+    let client = crate::support::user_client().await;
+    let dir = format!("artifacts/{}", unique_marker("shape"));
+    let path = format!("{dir}/clip.mov");
+    let mut clip = b"\0\0\0\x6cmoov\0\0\0\x64trak\0\0\0\x5ctkhd".to_vec();
+    clip.resize(100, 0);
+    clip[65] = 1;
+    clip[81] = 1;
+    clip.extend_from_slice(&[0, 48, 0, 0, 0, 96, 0, 0]);
+    crate::support::write_data_fixture(&client, &path, std::str::from_utf8(&clip).unwrap())
+        .await
+        .unwrap();
+    let url = format!("{}/api/v1/media/shape", base_url());
+    let response = client
+        .get(&url)
+        .query(&[("path", &path)])
+        .send()
+        .await
+        .unwrap();
+    crate::support::remove_data_fixtures(&client, &dir, &[path]).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"width":48,"height":96})
+    );
+    let refused = client
+        .get(url)
+        .query(&[("path", "../clip.mov")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 404);
+}
+
 fn write_data_file(rel: &str, body: &str) -> std::path::PathBuf {
     let path = workspace_path().join("data").join(rel);
     if let Some(parent) = path.parent() {

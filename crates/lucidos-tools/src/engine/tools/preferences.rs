@@ -20,6 +20,25 @@ fn summarize_pref_value(value: &str) -> String {
     )
 }
 
+/// The text a preference write stores. A value that has no one text form is
+/// refused, so it can never read as "" and clear what is stored.
+fn preference_text(args: &serde_json::Value) -> Result<String, String> {
+    match args.get("value") {
+        Some(serde_json::Value::String(text)) => Ok(text.clone()),
+        Some(value @ (serde_json::Value::Number(_) | serde_json::Value::Bool(_))) => {
+            Ok(value.to_string())
+        }
+        None | Some(serde_json::Value::Null) => {
+            Err("value is required. Nothing was changed. Pass \"\" to clear a setting.".into())
+        }
+        Some(_) => Err(
+            "value must be a string, not an object or a list. Nothing was changed. \
+             Call get_preferences for the form this setting takes."
+                .into(),
+        ),
+    }
+}
+
 fn backup_duration_suffix(
     started_at: Option<chrono::DateTime<chrono::Utc>>,
     finished_at: chrono::DateTime<chrono::Utc>,
@@ -225,10 +244,11 @@ pub(crate) impl LucidosEngine {
         device_id: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let key = args["key"].as_str().unwrap_or("").trim();
-        let value = args["value"].as_str().unwrap_or("");
         if key.is_empty() {
             return Err("key is required. Call get_preferences to see settable keys.".into());
         }
+        let value = preference_text(args)?;
+        let value = value.as_str();
 
         // INVARIANT: Catalog gate: only agent-settable keys, with validated values. Internal
         // keys (command_guard, backup config, keybindings, …) are rejected here —
@@ -460,5 +480,59 @@ mod push_marker_tests {
             run_loop.contains("requests_push_notification("),
             "the agentic loop no longer checks requests_push_notification"
         );
+    }
+}
+
+#[cfg(test)]
+mod set_preference_tests {
+    use super::PreferencesExt;
+    use crate::core::prefs;
+    use crate::core::PreferenceStore;
+    use crate::test_support::{boot_mock_engine, setup_test_db, teardown_test_db};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn a_value_that_is_not_text_never_erases_the_stored_one() {
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let efforts = prefs::CHAT_REASONING_EFFORTS.key();
+        let set = |args: serde_json::Value| {
+            let engine = engine.clone();
+            async move { engine.execute_set_preference(&args, None).await }
+        };
+        let stored = |key: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let all = PreferenceStore::get_all(&pool).await.unwrap();
+                all.get(key).cloned()
+            }
+        };
+
+        let list = "claude-opus-5-5=high";
+        set(json!({"key": efforts, "value": list})).await.unwrap();
+        for args in [
+            json!({"key": efforts, "value": {"claude-opus-5-5": "low"}}),
+            json!({"key": efforts, "value": ["claude-opus-5-5=low"]}),
+            json!({"key": efforts, "value": null}),
+            json!({"key": efforts}),
+        ] {
+            let refusal = set(args.clone()).await.expect_err(&args.to_string());
+            assert!(refusal.to_string().contains("value"), "{args}: {refusal}");
+            assert_eq!(stored(efforts).await.as_deref(), Some(list), "{args}");
+        }
+
+        set(json!({"key": efforts, "value": ""})).await.unwrap();
+        assert_eq!(stored(efforts).await.unwrap_or_default(), "");
+
+        let retention = prefs::BACKUP_RETENTION.key();
+        set(json!({"key": retention, "value": 5})).await.unwrap();
+        assert_eq!(stored(retention).await.as_deref(), Some("5"));
+        let voice = prefs::VOICE_ENABLED.key();
+        set(json!({"key": voice, "value": true})).await.unwrap();
+        assert_eq!(stored(voice).await.as_deref(), Some("true"));
+
+        engine.pool().close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
     }
 }

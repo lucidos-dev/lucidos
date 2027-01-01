@@ -1,6 +1,6 @@
 # 0804: The workspace floor refuses proven destruction and asks once when only conservative evidence matches
 
-- **Status**: Accepted
+- **Status**: Accepted (amended by [ADR 0929](0929-judge-clears-unproven-workspace-floor.md): the floor judge may clear an `Unproven` match)
 - **Date**: 2026-11-23
 
 ## Context

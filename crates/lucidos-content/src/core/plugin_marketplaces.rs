@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::core::git_auth::GitCredentials;
+use crate::core::git_auth::CloneAccess;
 use crate::core::plugin_media::{self, MediaProblem, MediaSource, PluginMedia};
 use crate::core::plugins::{self, compare_versions, validate_tree, UpdateDecision};
 use crate::core::DATA_DIR;
@@ -179,7 +179,7 @@ pub fn scan_catalog(
     workspace_path: &Path,
     registry: &PluginMarketplaceRegistry,
     installed: &[InstalledPluginSummary],
-    credentials: &GitCredentials,
+    access: &CloneAccess,
 ) -> MarketplaceCatalog {
     let installed_by_id: BTreeMap<String, InstalledPluginSummary> = installed
         .iter()
@@ -191,7 +191,7 @@ pub fn scan_catalog(
     let mut errors = Vec::new();
 
     for marketplace in &registry.marketplaces {
-        match scan_one_marketplace(workspace_path, marketplace, &installed_by_id, credentials) {
+        match scan_one_marketplace(workspace_path, marketplace, &installed_by_id, access) {
             Ok((mut found, mut warns)) => {
                 plugins.append(&mut found);
                 errors.append(&mut warns);
@@ -334,10 +334,10 @@ fn scan_one_marketplace(
     workspace_path: &Path,
     marketplace: &PluginMarketplace,
     installed_by_id: &BTreeMap<String, InstalledPluginSummary>,
-    credentials: &GitCredentials,
+    access: &CloneAccess,
 ) -> Result<(Vec<MarketplacePlugin>, Vec<MarketplaceScanError>), String> {
     let parsed = parse_marketplace_source(&marketplace.source)?;
-    let (scratch, root, actual_branch) = clone_marketplace(workspace_path, &parsed, credentials)?;
+    let (scratch, root, actual_branch) = clone_marketplace(workspace_path, &parsed, access)?;
     let manifest_roots = find_manifest_roots(&root)?;
     if manifest_roots.is_empty() {
         drop(scratch);
@@ -613,7 +613,7 @@ fn parse_github_path(path: &str) -> Option<(String, String)> {
 fn clone_marketplace(
     workspace_path: &Path,
     source: &MarketplaceSource,
-    credentials: &GitCredentials,
+    access: &CloneAccess,
 ) -> Result<(tempfile::TempDir, PathBuf, Option<String>), String> {
     let parent = workspace_path
         .join(crate::core::TMP_DIR)
@@ -624,10 +624,11 @@ fn clone_marketplace(
     let clone_target = scratch.path().join("repo");
 
     let repo = crate::core::git_auth::shallow_clone(
+        workspace_path,
         &source.clone_url,
         source.branch.as_deref(),
         &clone_target,
-        credentials,
+        access,
     )?;
 
     let actual_branch = source.branch.clone().or_else(|| {

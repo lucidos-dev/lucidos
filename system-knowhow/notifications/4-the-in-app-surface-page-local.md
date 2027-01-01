@@ -41,7 +41,7 @@ Reading is deliberately unguarded. `Tap`'s decode still accepts a non-uuid id, b
 
 So write the body as *content only*: `"• "` lines for a list, a bare sentence for a single item. The toast, the detail pane's `<h2>` and the OS push banner each show the title already, so a body that repeats it shows it twice.
 
-**The body may be markdown, and only the detail pane renders it.** The toast, the macOS banner and the web push show text as written. So the engine sends them a plain-text copy (`plain_text_body` in `scheduler/notification_plain_text.rs`). Markup goes, a list item starts with `"• "`, and a link keeps its label. The notification row keeps the markdown. A body that forwards a question card therefore reads cleanly on every surface.
+**The body may be markdown, and only the detail pane renders it.** The toast, the macOS banner and the web push show text as written. So the engine sends them a plain-text copy (`plain_text_body` in `core/plain_text.rs`). Markup goes, a tag named in a sentence stays, a list item starts with `"• "`, and a link keeps its label. The notification row keeps the markdown. A body that forwards a question card therefore reads cleanly on every surface.
 
 **A body that names a Settings page links it as `settings:<view>`**, with the same view id as `navigate_ui settings_view`: `[Settings → System → Backup](settings:backup)`. Add `#<row>` to land on a row of the page, as `settings:providers#xai` does, matching `navigate_ui`'s `fragment`. The label is the breadcrumb route, so every plain-text surface still reads the route. The engine's backup and disk-space notifications build theirs from one `SettingsPage` value (`scheduler/notifications.rs`). That value also builds the tap, so the link and the tap open the same page.
 

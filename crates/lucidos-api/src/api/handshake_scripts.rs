@@ -73,11 +73,9 @@ pub(super) async fn list_handshake_scripts(State(state): State<AppState>) -> Res
             let abs = state.workspace_path.join(&path);
             let bytes = std::fs::read(&abs).ok();
             HandshakeScriptState {
-                approved: bytes.as_ref().is_some_and(|b| {
-                    recorded
-                        .get(&path)
-                        .is_some_and(|a| a.hash == handshake_approvals::content_hash(b))
-                }),
+                approved: bytes
+                    .as_ref()
+                    .is_some_and(|b| recorded.get(&path).is_some_and(|a| a.approves(b))),
                 exists: bytes.is_some(),
                 path,
             }
@@ -192,8 +190,14 @@ pub(super) async fn approve_handshake_script(
                     )
                     .await;
             }
-            Json(serde_json::json!({ "approved": true, "path": key, "changed": changed }))
-                .into_response()
+            Json(serde_json::json!({
+                "approved": true,
+                "path": key,
+                "changed": changed,
+                "base_url": handshake_approvals::scope_for(&state.workspace_path, &key),
+                "injects": handshake_approvals::injects_for(&state.workspace_path, &key),
+            }))
+            .into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

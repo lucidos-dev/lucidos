@@ -15,7 +15,7 @@ import {
   refreshActiveNotificationsTab,
 } from '../../store/actions/notifications';
 import { dispatchDeepLink } from '../../store/actions/in-app-notification-toast';
-import { parseDeepLinkFromInboxRow } from '../../store/actions/notification-deeplink';
+import { parseDeepLinkFromInboxRow, resolveDeepLink } from '../../store/actions/notification-deeplink';
 import { stripHtml } from '../../utils/escapeHtml';
 import { formatTimeAgo, formatNotificationDate } from '../../utils/formatTime';
 import { loadedOr, type Loadable, type Notification } from '../../store/types';
@@ -33,6 +33,10 @@ export function notificationsTabSource(
   all: Loadable<Notification[]>,
 ): Loadable<Notification[]> {
   return filter === 'unread' ? unread : all;
+}
+
+export function rowTapBypassesDetail(n: Pick<Notification, 'id' | 'thread_id' | 'event_id' | 'tap'>): boolean {
+  return resolveDeepLink(parseDeepLinkFromInboxRow(n)).type !== 'view-notification';
 }
 
 export function notificationsTabIsLoading(loadable: Loadable<Notification[]>): boolean {
@@ -129,7 +133,7 @@ export function NotificationRow({ n }: { n?: Notification }) {
   const date = n ? new Date(n.created_at) : null;
   const timeAgo = date ? formatTimeAgo(date) : '';
   const dateStr = date ? formatNotificationDate(date) : '';
-  const jumps = !sk && n?.tap?.kind === 'navigate';
+  const jumps = !sk && !!n && rowTapBypassesDetail(n);
   const rowClass = `notification-row ${sk || n?.read ? '' : 'unread'}`;
   const body = (
     <>

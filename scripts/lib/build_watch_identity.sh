@@ -85,31 +85,14 @@ build_watch_matching_children() {
     done <"$1/children"
 }
 
-# _bw_runs_watcher <pid>: whether <pid> runs the wrapper or the watcher script,
-# by the script argument that follows the interpreter.
-_bw_runs_watcher() {
-    local cmd script
-    cmd="$(ps_tools_env && ps -o command= -p "$1" 2>/dev/null)" || return 1
-    script="${cmd#* }"
-    script="${script%% *}"
-    case "${script##*/}" in
-        build_watch_exec.pl | dev-build-watch.mjs) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
 # build_watch_leader_state <dir>: one of
 #   alive         the pid file's process matches pid.start;
 #   orphaned      the leader is gone, and a recorded child still matches;
-#   legacy        no pid.start, the lock is held, and the pid file's process
-#                 runs the wrapper or watcher: one started before this file.
-#                 Temporary measure, docs/temporary-measures.md § "Legacy
-#                 build-watch without a start token";
 #   held_outside  none of the above, but watch.lock is held;
 #   gone          nothing matches, and the lock is free;
 #   unknown       the lock probe failed.
 build_watch_leader_state() { # <dir>
-    local dir="$1" held=0 pid
+    local dir="$1" held=0
     if [ -n "$(build_watch_leader_pid "$dir")" ]; then
         echo alive
         return 0
@@ -120,16 +103,10 @@ build_watch_leader_state() { # <dir>
     fi
     lock_is_held "$dir/watch.lock" || held=$?
     case "$held" in
-        0) ;;
-        1) echo gone; return 0 ;;
-        *) echo unknown; return 0 ;;
+        0) echo held_outside ;;
+        1) echo gone ;;
+        *) echo unknown ;;
     esac
-    pid="$(_bw_pid "$dir/pid")"
-    if [ ! -f "$dir/pid.start" ] && [ -n "$pid" ] && _bw_runs_watcher "$pid"; then
-        echo legacy
-    else
-        echo held_outside
-    fi
 }
 
 # build_watch_readiness <dir>: whether the live watcher has built, one of
@@ -139,30 +116,23 @@ build_watch_leader_state() { # <dir>
 #                 dist/index.html to serve.
 #
 # A build is the live watcher's when its build_id starts with the leader's
-# pid. A legacy watcher writes no build_id, so for it alone a status newer than
-# its pid file counts.
+# pid. In a source store dist/ is a link to a folder that never changes, so the
+# id of the newest publish is in <dir>/published.
 build_watch_readiness() { # <dir>
-    local dir="$1" app pid legacy=0
+    local dir="$1" app pid published
     app="$(dirname "$dir")"
-    case "$(build_watch_leader_state "$dir")" in
-        alive) ;;
-        legacy) legacy=1 ;;
-        *) echo waiting; return 0 ;;
-    esac
-    pid="$(_bw_pid "$dir/pid")"
+    published="$app/dist/.published"
+    [ ! -L "$app/dist" ] || published="$dir/published"
+    pid="$(build_watch_leader_pid "$dir")"
     if [ -z "$pid" ] || [ ! -f "$app/dist/index.html" ]; then
         echo waiting
         return 0
     fi
     perl -MJSON::PP -e '
-        my ($status, $published, $pidfile, $pid, $legacy) = @ARGV;
+        my ($status, $published, $pid) = @ARGV;
         sub done { print "$_[0]\n"; exit 0 }
         open(my $f, "<", $status) or done("waiting");
         my $doc = eval { local $/; decode_json(<$f>) } or done("waiting");
-        if ($legacy) {
-            done("waiting") unless (stat $status)[9] > (stat $pidfile)[9];
-            done($doc->{ok} ? "ready" : "ready_failed");
-        }
         my $id = $doc->{build_id} // "";
         done("waiting") unless index($id, "$pid-") == 0;
         done("ready_failed") unless $doc->{ok};
@@ -170,7 +140,7 @@ build_watch_readiness() { # <dir>
         my $mark = <$p> // "";
         $mark =~ s/\s+\z//;
         done($mark eq $id ? "ready" : "waiting");
-    ' "$dir/status.json" "$app/dist/.published" "$dir/pid" "$pid" "$legacy"
+    ' "$dir/status.json" "$published" "$pid"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

@@ -37,11 +37,6 @@ pub fn record(label: &'static str, msg: String) {
     lucidos_diagnostic_log::record_legacy(label, msg);
 }
 
-/// INVARIANT: Max entries one batched `/internal/client-logs` request may carry, so a
-/// misbehaving client can't flood the engine.log tail in a single POST. The
-/// frontend perf queue flushes well under this.
-pub const CLIENT_LOG_MAX_BATCH: usize = 100;
-
 #[cfg(test)]
 mod tests {
     use super::*;

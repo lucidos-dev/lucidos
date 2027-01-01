@@ -16,6 +16,27 @@ const SELECT_CHANGE: &str =
 const MERGE_PAIRING_EVENT_TYPES: &str = "'MergeConflictDetected','MergeResolutionCleared',\
      'ChangeApplyFailed','ChangeApplied','ChangeDiscarded'";
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SearchableChange {
+    pub id: Uuid,
+    pub description: String,
+    pub branch_name: String,
+    pub status: ChangeStatus,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<Change> for SearchableChange {
+    fn from(change: Change) -> Self {
+        Self {
+            id: change.id,
+            status: change.status(),
+            description: change.description,
+            branch_name: change.branch_name,
+            created_at: change.created_at,
+        }
+    }
+}
+
 pub async fn open_conflict_pairings(
     pool: &PgPool,
     pairs: &[(Uuid, Uuid)],
@@ -361,6 +382,21 @@ impl ChangesProjection {
         .await
     }
 
+    // INVARIANT: no row limit. Search filters by text after this read, so a
+    // limit here makes an older change impossible to find.
+    pub async fn list_searchable(&self) -> sqlx::Result<Vec<SearchableChange>> {
+        sqlx::query_as(
+            "SELECT id, description, branch_name, status, created_at FROM changes \
+             WHERE status IN ($1, $2, $3, $4) ORDER BY created_at DESC",
+        )
+        .bind(ChangeStatus::Pending)
+        .bind(ChangeStatus::SetAside)
+        .bind(ChangeStatus::Applied)
+        .bind(ChangeStatus::Reverted)
+        .fetch_all(&self.pool)
+        .await
+    }
+
     pub async fn get_pending_by_branch(&self, branch_name: &str) -> sqlx::Result<Option<Change>> {
         sqlx::query_as(&format!(
             "{SELECT_CHANGE} WHERE branch_name = $1 AND status = $2 LIMIT 1"
@@ -368,6 +404,23 @@ impl ChangesProjection {
         .bind(branch_name)
         .bind(ChangeStatus::Pending)
         .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// INVARIANT: A turn that moves a branch withdraws its proposal and later
+    /// proposes it again under a new id. Apply asked for the branch's work, so
+    /// a withdrawn request resolves to the pending proposal on the same branch.
+    pub async fn change_to_apply(&self, requested: Uuid) -> sqlx::Result<Uuid> {
+        sqlx::query_scalar(
+            "SELECT COALESCE((SELECT pending.id FROM changes asked \
+                 JOIN changes pending ON pending.branch_name = asked.branch_name \
+                  AND pending.status = $3 \
+                WHERE asked.id = $1 AND asked.status = $2 LIMIT 1), $1)",
+        )
+        .bind(requested)
+        .bind(ChangeStatus::Withdrawn)
+        .bind(ChangeStatus::Pending)
+        .fetch_one(&self.pool)
         .await
     }
 

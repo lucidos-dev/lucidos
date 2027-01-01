@@ -11,6 +11,10 @@ pub fn build_widgets_section(widgets: &[App], audience: WidgetAudience) -> Strin
     format!("{}{}", widgets_rules(audience), widgets_list(widgets))
 }
 
+pub fn coding_agent_widgets_pointer() -> &'static str {
+    "\n\nEmbed widgets: `![label](app:<id>?params={...})`; list/fit via `lucidos widgets --help`.\n"
+}
+
 pub fn widgets_rules(audience: WidgetAudience) -> String {
     match audience {
         WidgetAudience::Chat { automatic } => format!(
@@ -148,6 +152,7 @@ mod tests {
             params: std::collections::BTreeMap::from([(
                 "clip".to_string(),
                 AppParam {
+                    media: None,
                     description: "A workspace path or an https URL".into(),
                     required: true,
                 },
@@ -155,6 +160,21 @@ mod tests {
             built_in: true,
             sizes: WidgetSize::UNDECLARED.to_vec(),
             transparent: false,
+        }
+    }
+
+    #[test]
+    fn the_compact_widget_pointer_sends_the_coding_agent_to_help() {
+        let pointer = coding_agent_widgets_pointer();
+        assert!(pointer.len() <= 95, "{pointer}");
+        assert_eq!(pointer.trim().lines().count(), 1);
+        for word in [
+            "`lucidos widgets --help`",
+            "list",
+            "`![label](app:<id>?params={...})`",
+            "fit",
+        ] {
+            assert!(pointer.contains(word), "{pointer}");
         }
     }
 

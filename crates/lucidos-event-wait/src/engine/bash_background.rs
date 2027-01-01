@@ -114,6 +114,32 @@ impl Stream {
         (text, std::mem::take(&mut self.dropped_unread))
     }
 
+    fn finish(&mut self, secrets: &[String]) {
+        let full =
+            crate::core::redact_subprocess_output(&String::from_utf8_lossy(&self.bytes), secrets);
+        self.cursor = if self.cursor == 0 {
+            0
+        } else if self.cursor == self.bytes.len() {
+            full.len()
+        } else {
+            let unread = crate::core::redact_subprocess_output(
+                &String::from_utf8_lossy(&self.bytes[self.cursor..]),
+                secrets,
+            );
+            // INVARIANT: Only return a suffix of the fully masked stream. If a
+            // previous drain cut through a credential, independently masking
+            // the unread window would leave its suffix behind.
+            let shared = full
+                .bytes()
+                .rev()
+                .zip(unread.bytes().rev())
+                .take_while(|(all, unread)| all == unread)
+                .count();
+            full.ceil_char_boundary(full.len() - shared)
+        };
+        self.bytes = full.into_bytes();
+    }
+
     #[cfg(test)]
     fn peek_unread(&self) -> std::borrow::Cow<'_, str> {
         String::from_utf8_lossy(&self.bytes[self.cursor.min(self.bytes.len())..])
@@ -135,14 +161,9 @@ struct BackgroundTask {
     started_at: DateTime<Utc>,
     command: String,
     description: Option<String>,
-    /// INVARIANT: The secret VALUES this task's environment carries, from
-    /// [`crate::core::subprocess_secret_values`]. Both exits redact against it.
-    /// So a child that echoes its own environment cannot put a credential in
-    /// the model's context or in the persisted `BackgroundBashCompleted`.
-    ///
-    /// Captured at spawn rather than passed to each reader, for the reason
-    /// stated on the command above. A reader handed both the raw bytes and the
-    /// secrets to hide is one transposition away from storing them.
+    /// INVARIANT: Operation-local masks captured at spawn for running drains
+    /// and the finish transition. Finishing replaces both raw streams with
+    /// sanitized content and drops these values before notifying any waiter.
     secrets: Vec<String>,
     stdout: Stream,
     stderr: Stream,
@@ -208,7 +229,7 @@ struct BuildSlotQueue {
 }
 
 impl BuildSlotQueue {
-    fn bind(command: &mut tokio::process::Command) -> Option<Self> {
+    fn bind(command: &mut impl crate::runtime::agent_sandbox::CommandSetup) -> Option<Self> {
         command.env_remove(crate::engine::ports::event_wait::ENV_WAIT_SOCKET);
         // INVARIANT: Unix socket paths have a short platform limit.
         let directory = tempfile::Builder::new()
@@ -496,10 +517,14 @@ impl BackgroundBashRegistry {
         let cut_grace = Arc::new(Notify::new());
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let safe_prefix = command_prefix(&crate::core::redact_postgres_secrets(command));
         let mut secrets =
             crate::core::subprocess_secret_values(env, crate::core::inherited_secret_env());
         secrets.extend(extra_secrets);
+        let safe_prefix = command_prefix(&crate::core::redact_subprocess_output(command, &secrets));
+        let description = description
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(|d| crate::core::redact_subprocess_output(d, &secrets));
 
         {
             let mut tasks = self.locked().await;
@@ -508,10 +533,7 @@ impl BackgroundBashRegistry {
                 BackgroundTask {
                     started_at,
                     command: safe_prefix,
-                    description: description
-                        .map(str::trim)
-                        .filter(|d| !d.is_empty())
-                        .map(String::from),
+                    description,
                     secrets,
                     stdout: Stream::default(),
                     stderr: Stream::default(),
@@ -531,13 +553,13 @@ impl BackgroundBashRegistry {
             );
         }
 
-        let stdout_drain = tokio::spawn(drain_pipe(
+        let mut stdout_drain = tokio::spawn(drain_pipe(
             self.tasks.clone(),
             task_id.clone(),
             stdout,
             false,
         ));
-        let stderr_drain = tokio::spawn(drain_pipe(
+        let mut stderr_drain = tokio::spawn(drain_pipe(
             self.tasks.clone(),
             task_id.clone(),
             stderr,
@@ -584,11 +606,18 @@ impl BackgroundBashRegistry {
             // but we don't want that assumption to deadlock production).
             let drain_deadline = tokio::time::sleep(Duration::from_secs(2));
             tokio::select! {
-                _ = async { let _ = tokio::join!(stdout_drain, stderr_drain); } => {}
-                _ = drain_deadline => {}
+                _ = async { let _ = tokio::join!(&mut stdout_drain, &mut stderr_drain); } => {}
+                _ = drain_deadline => {
+                    stdout_drain.abort();
+                    stderr_drain.abort();
+                }
             }
             let mut t = tasks.lock().await;
             if let Some(task) = t.get_mut(&id) {
+                let secrets = std::mem::take(&mut task.secrets);
+                task.stdout.finish(&secrets);
+                task.stderr.finish(&secrets);
+                drop(secrets);
                 task.outcome = Some(outcome);
                 task.timed_out = timed_out;
                 task.killed = killed;
@@ -939,13 +968,6 @@ impl BackgroundBashRegistry {
         let (abandoned, killed) = ending(&*task);
         let (stdout, stdout_dropped) = task.stdout.all();
         let (stderr, stderr_dropped) = task.stderr.all();
-        // INVARIANT: The caller writes this straight into `BackgroundBashCompleted`, which
-        // is permanent. Redact over the whole retained buffer, so no drain
-        // boundary can split a token here. `Stream::push` can still have
-        // trimmed the front mid-token on a chatty task, which no call site can
-        // undo. `core::subprocess_secret_values` records both gaps.
-        let stdout = crate::core::redact_subprocess_output(&stdout, &task.secrets);
-        let stderr = crate::core::redact_subprocess_output(&stderr, &task.secrets);
         Some(CompletionRecord {
             started_at: task.started_at,
             finished_at,
@@ -1145,8 +1167,14 @@ fn sweep_finished(tasks: &mut HashMap<String, BackgroundTask>) {
 fn drain_snapshot(task: &mut BackgroundTask) -> OutputSnapshot {
     let (stdout, stdout_dropped) = task.stdout.drain();
     let (stderr, stderr_dropped) = task.stderr.drain();
-    let stdout = crate::core::redact_subprocess_output(&stdout, &task.secrets);
-    let stderr = crate::core::redact_subprocess_output(&stderr, &task.secrets);
+    let (stdout, stderr) = if task.is_finished() {
+        (stdout, stderr)
+    } else {
+        (
+            crate::core::redact_subprocess_output(&stdout, &task.secrets),
+            crate::core::redact_subprocess_output(&stderr, &task.secrets),
+        )
+    };
     let until = task.finished_at.unwrap_or_else(Utc::now);
     let (abandoned, killed) = ending(task);
     OutputSnapshot {
@@ -1178,6 +1206,9 @@ async fn drain_pipe<R: AsyncRead + Unpin + Send + 'static>(
                 let Some(task) = t.get_mut(&task_id) else {
                     return;
                 };
+                if task.is_finished() {
+                    return;
+                }
                 if is_stderr {
                     &mut task.stderr
                 } else {
@@ -1351,6 +1382,57 @@ mod tests {
         );
         assert!(record.stdout.contains("[REDACTED]"));
         assert!(record.stderr.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn finished_stream_does_not_return_the_unread_half_of_a_masked_value() {
+        let mut stream = Stream::default();
+        stream.push(b"start fixture-opaque");
+        stream.drain();
+        stream.push("-secret-value slutt 🎉".as_bytes());
+        stream.finish(&["fixture-opaque-secret-value".into()]);
+        assert_eq!(stream.all().0, "start [REDACTED] slutt 🎉");
+        assert_eq!(stream.drain().0, " slutt 🎉");
+        assert!(stream.drain().0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn finished_task_discards_raw_output_and_masks_before_completion_retry() {
+        const OPAQUE: &str = "fixture-opaque-secret-value";
+        let reg = BackgroundBashRegistry::new();
+        let (task_id, finished) = reg
+            .spawn(
+                &format!("printf '%s\\n' \"$CRED_DEMO_TOKEN\"; printf '%s\\n' \"$CRED_DEMO_TOKEN\" >&2; # {OPAQUE}"),
+                5,
+                std::path::Path::new("/tmp"),
+                &[("CRED_DEMO_TOKEN".into(), OPAQUE.into())],
+                None,
+                Some(&format!("fixture {OPAQUE}")),
+            )
+            .await
+            .expect("spawn");
+        finished.await.expect("task completed");
+        {
+            let tasks = reg.tasks.lock().await;
+            let task = &tasks[&task_id];
+            assert!(task.secrets.is_empty(), "finished task retains masks");
+            assert_eq!(task.description.as_deref(), Some("fixture [REDACTED]"));
+            assert!(task.command.ends_with("# [REDACTED]"));
+            assert_eq!(task.stdout.all().0, "[REDACTED]\n");
+            assert_eq!(task.stderr.all().0, "[REDACTED]\n");
+        }
+
+        let first = reg.completion_record(&task_id).await.expect("claim");
+        let late = reg
+            .read_output_in_memory_wait(&task_id, Duration::ZERO)
+            .await
+            .expect("late drain");
+        reg.release_completion_claim(&task_id).await;
+        let retry = reg.completion_record(&task_id).await.expect("retry");
+        assert_eq!(late.stdout, "[REDACTED]\n");
+        assert_eq!(late.stderr, "[REDACTED]\n");
+        assert_eq!(retry.stdout, first.stdout);
+        assert_eq!(retry.stderr, first.stderr);
     }
 
     #[tokio::test]
@@ -3334,20 +3416,29 @@ mod tests {
         );
     }
 
-    mod guard_tests {
-        #[test]
-        fn both_background_exits_leave_through_the_secret_redaction() {
-            let src = crate::test_support::source_scan::read_production_source(
-                &crate::test_support::source_scan::engine_source("engine/bash_background.rs"),
-            );
-            assert!(src.contains("subprocess_secret_values(env,"));
-            assert_eq!(
-                src.matches("crate::core::redact_subprocess_output(")
-                    .count(),
-                5,
-                "stdout and stderr at the drain and at the completion record, plus the progress tail"
-            );
-            assert!(!src.contains("redact_secret_values("));
-        }
+    #[tokio::test]
+    async fn running_progress_and_drain_use_the_task_masks() {
+        let registry = BackgroundBashRegistry::new();
+        let task_id = "fixture";
+        let thread_id = Uuid::new_v4();
+        let secret = "fixture-opaque-secret-value";
+        let mut task = BackgroundTask::for_test();
+        let (kill, _receiver) = tokio::sync::oneshot::channel();
+        task.kill_signal = Some(kill);
+        task.thread_id = Some(thread_id);
+        task.secrets = vec![secret.into()];
+        task.stdout.push(secret.as_bytes());
+        task.stderr.push(secret.as_bytes());
+        registry.tasks.lock().await.insert(task_id.into(), task);
+
+        let progress = registry.progress_for_thread(thread_id).await;
+        assert_eq!(progress[0].latest_output, "[REDACTED]\n[REDACTED]");
+        let snapshot = registry
+            .read_output_in_memory_wait(task_id, Duration::ZERO)
+            .await
+            .expect("running task");
+        assert!(!snapshot.finished);
+        assert_eq!(snapshot.stdout, "[REDACTED]");
+        assert_eq!(snapshot.stderr, "[REDACTED]");
     }
 }

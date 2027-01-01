@@ -158,13 +158,15 @@ const EXPIRED: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::claude_gateway::discovery::discover;
+    use crate::llm::claude_gateway::discovery::{discover, DiscoveryAttempts};
     use crate::llm::claude_gateway::mock_gateway::MockGateway;
     use axum::http::StatusCode;
 
     async fn started() -> (MockGateway, GatewayEndpoints, DeviceAuthorization) {
         let gateway = MockGateway::start().await;
-        let endpoints = discover(&gateway.origin).await.unwrap();
+        let endpoints = discover(&gateway.origin, DiscoveryAttempts::Once)
+            .await
+            .unwrap();
         let authorization = start(&endpoints).await.unwrap();
         (gateway, endpoints, authorization)
     }
@@ -211,7 +213,9 @@ mod tests {
         let gateway = MockGateway::start().await;
         gateway.set_device_field("expires_in", u64::MAX.into());
         gateway.set_device_field("interval", u64::MAX.into());
-        let endpoints = discover(&gateway.origin).await.unwrap();
+        let endpoints = discover(&gateway.origin, DiscoveryAttempts::Once)
+            .await
+            .unwrap();
         let authorization = start(&endpoints).await.unwrap();
         assert_eq!(authorization.expires_in, MAX_CODE_LIFETIME);
         assert_eq!(authorization.interval, MAX_CODE_LIFETIME);
@@ -221,7 +225,9 @@ mod tests {
     async fn a_verification_page_that_is_not_a_web_link_is_refused() {
         let gateway = MockGateway::start().await;
         gateway.set_device_field("verification_uri", "javascript:alert(1)".into());
-        let endpoints = discover(&gateway.origin).await.unwrap();
+        let endpoints = discover(&gateway.origin, DiscoveryAttempts::Once)
+            .await
+            .unwrap();
         let err = start(&endpoints).await.unwrap_err().to_string();
         assert!(err.contains("not a web link"), "{err}");
     }
@@ -285,7 +291,9 @@ mod tests {
     async fn the_code_expires_on_the_engine_clock_too() {
         let gateway = MockGateway::start().await;
         gateway.set_device_field("expires_in", 0.into());
-        let endpoints = discover(&gateway.origin).await.unwrap();
+        let endpoints = discover(&gateway.origin, DiscoveryAttempts::Once)
+            .await
+            .unwrap();
         let authorization = start(&endpoints).await.unwrap();
         let err = poll(&endpoints, &authorization, Duration::ZERO)
             .await

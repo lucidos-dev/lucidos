@@ -11,7 +11,7 @@ mod resolve_tmp_path_tests {
         std::fs::write(tmp.join("readme.md"), "hi").unwrap();
 
         let got = resolve_tmp_path(ws.path(), ".lucidos/tmp/readme.md").unwrap();
-        assert_eq!(std::fs::read_to_string(got).unwrap(), "hi");
+        assert_eq!(got.read_to_string().unwrap(), "hi");
     }
 
     #[test]
@@ -50,7 +50,7 @@ mod resolve_tmp_path_tests {
         std::os::unix::fs::symlink(tmp.join("repo/real.md"), tmp.join("link.md")).unwrap();
 
         let got = resolve_tmp_path(ws.path(), ".lucidos/tmp/link.md").unwrap();
-        assert_eq!(std::fs::read_to_string(got).unwrap(), "inside");
+        assert_eq!(got.read_to_string().unwrap(), "inside");
     }
 
     #[test]
@@ -59,14 +59,14 @@ mod resolve_tmp_path_tests {
         std::fs::create_dir_all(ws.path().join(crate::core::TMP_DIR)).unwrap();
 
         let got = resolve_tmp_path(ws.path(), ".lucidos/tmp/nope.md").unwrap();
-        assert!(!got.exists());
+        assert!(!got.real().exists());
     }
 
     #[test]
     fn an_absent_scratch_dir_is_not_reported_as_a_symlink_escape() {
         let ws = tempfile::tempdir().unwrap();
         let got = resolve_tmp_path(ws.path(), ".lucidos/tmp/nope.md").unwrap();
-        assert!(!got.exists());
+        assert!(!got.real().exists());
     }
 }
 

@@ -20,6 +20,7 @@ MAIN_CHECK_VERDICT_PREFIX="main-check verdict "
 # How much failure output the verdict carries. The full log stays on disk.
 MAIN_CHECK_TAIL_LINES_PER_PHASE=25
 MAIN_CHECK_TAIL_MAX_CHARS=4000
+MAIN_CHECK_SUMMARY_MAX_CHARS=2000
 # What the verdict says of each failed test. Names are never cut. The error
 # heads share one budget, so a red with many failures still fits a prompt.
 MAIN_CHECK_NAME_MAX_CHARS=200
@@ -28,11 +29,7 @@ MAIN_CHECK_DETAIL_BUDGET_CHARS=8000
 
 # main_check_verdict <driver-exit>: pass, fail or no-verdict.
 main_check_verdict() {
-    case "$1" in
-        0) echo pass ;;
-        "$E2E_GITHUB_NO_VERDICT_EXIT") echo no-verdict ;;
-        *) echo fail ;;
-    esac
+    e2e_github_rc_outcome "$1"
 }
 
 # main_check_exit <verdict>: the exit code main-check.sh ends with.
@@ -67,11 +64,13 @@ main_check_verdict_line() {
     python3 - "$1" "$2" "$3" "$E2E_GITHUB_LINKED_MARK" \
         "$MAIN_CHECK_TAIL_LINES_PER_PHASE" "$MAIN_CHECK_TAIL_MAX_CHARS" "$MAIN_CHECK_VERDICT_PREFIX" \
         "$MAIN_CHECK_NAME_MAX_CHARS" "$MAIN_CHECK_DETAIL_LINES" "$MAIN_CHECK_DETAIL_BUDGET_CHARS" \
-        "$E2E_FLAKY_ENGINE_MARK" "$E2E_FLAKY_END_MARK" <<'PY'
+        "$E2E_FLAKY_ENGINE_MARK" "$E2E_FLAKY_END_MARK" "$E2E_GITHUB_NO_VERDICT_EXIT" \
+        "$E2E_GITHUB_SHARD_VERDICTS_MARK" "$MAIN_CHECK_SUMMARY_MAX_CHARS" <<'PY'
 import json, re, sys
 
-verdict, rc, log_path, linked, per_phase, max_chars, prefix, name_max, detail_lines, detail_budget, flaky_mark, flaky_end = sys.argv[1:13]
-per_phase, max_chars = int(per_phase), int(max_chars)
+(verdict, rc, log_path, linked, per_phase, max_chars, prefix, name_max, detail_lines,
+ detail_budget, flaky_mark, flaky_end, no_verdict_rc, shard_mark, summary_max) = sys.argv[1:]
+per_phase, max_chars, summary_max = int(per_phase), int(max_chars), int(summary_max)
 name_max, detail_lines, detail_budget = int(name_max), int(detail_lines), int(detail_budget)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 try:
@@ -79,37 +78,64 @@ try:
 except OSError:
     lines = []
 
-run_url = None
+def shard_reason(slug):
+    reason, sep, task = slug.partition(":")
+    if reason == "-":
+        return "not recorded"
+    return reason.replace("-", " ") + (f": {task}" if sep else "")
+
+run_url = error = settlement_error = None
+sections, phase_rcs, report_rows, no_verdict = {}, {}, [], []
+phase = table = None
+has_shards = False
 for line in lines:
+    text = line.strip()
     if line.startswith(linked):
         run_url = (line[len(linked):].split() or [None])[0]
+    if text.startswith("ERROR:"):
+        error = text[len("ERROR:"):].strip()
+        if has_shards:
+            settlement_error = error
 
-# Each phase of the report opens with "══ <title> ══".
-sections, title = [], None
-for line in lines:
-    m = re.fullmatch(r"══ (.+) ══", line.strip())
-    if m:
-        title = m.group(1).replace(" (GitHub)", "")
-        sections.append((title, []))
-    elif title is not None:
-        sections[-1][1].append(line)
-
-failed = []
-for line in lines:
-    m = re.fullmatch(r"── (.+) exit code: (\d+) ──", line.strip())
-    if m and m.group(2) != "0":
-        failed.append(m.group(1))
-in_projects = False
-for line in lines:
-    if line.strip() == "── Per-project exit codes ──":
-        in_projects = True
+    if text in ("── Per-project exit codes ──", shard_mark):
+        phase, table = None, text
+        has_shards = has_shards or text == shard_mark
         continue
-    if in_projects:
-        m = re.fullmatch(r"\s+(\S+): (\d+|UNKNOWN.*)", line)
-        if not m:
-            in_projects = False
-        elif m.group(2) != "0":
-            failed.append("browser " + m.group(1))
+    if table == shard_mark:
+        row = re.fullmatch(r"  (\S+) (\S+) (\S+) \S+ (\d+) (\S+)", line)
+        if row:
+            shard, suite, project, shard_rc, reason = row.groups()
+            if shard_rc == no_verdict_rc:
+                shard_phase = f"browser {project}" if suite == "browser" else shard
+                no_verdict.append(dict(phase=shard_phase, shard=shard, reason=shard_reason(reason)))
+            continue
+    elif table is not None:
+        row = re.fullmatch(r"  (\S+): (\d+|UNKNOWN.*)", line)
+        if row:
+            project, project_rc = row.groups()
+            if project_rc.isdecimal():
+                phase_rcs[f"browser {project}"] = project_rc
+            continue
+    if text:
+        table = None
+
+    header = re.fullmatch(r"══ (.+) ══", text)
+    if header:
+        title = header[1].removesuffix(" (GitHub)")
+        phase = title.replace("browser: ", "browser ", 1)
+        sections[phase] = (title, [])
+    elif phase is not None:
+        sections[phase][1].append(line)
+    report_rows.append((phase, line))
+    exit_line = re.fullmatch(r"── (.+) exit code: (\d+) ──", text)
+    if exit_line and exit_line[1] == phase:
+        phase_rcs[phase] = exit_line[2]
+
+failed_phases = {phase: code for phase, code in phase_rcs.items() if code not in ("0", no_verdict_rc)}
+missing_phases = {phase for phase, code in phase_rcs.items() if code == no_verdict_rc}
+if not has_shards:
+    no_verdict = [dict(phase=phase, shard=None, reason="not recorded")
+                  for phase in phase_rcs if phase in missing_phases]
 
 def last(n, rows):
     return rows[-n:] if n else []
@@ -136,20 +162,40 @@ def cargo_blocks(body, first):
     return blocks
 
 def cargo_failures(body):
-    """Failed tests of a `cargo test` section, with each one's panic head."""
-    names = []
-    for i, line in enumerate(body):
-        if line.strip() == "failures:":
-            names = []
-            for row in body[i + 1:]:
-                m = re.fullmatch(r"    (\S+)", row)
-                if not m:
-                    if names or row.strip():
-                        break
+    """Fold appended retries per Cargo binary, then report each failed name once."""
+    binaries = {}
+    binary = None
+    for line in body:
+        header = re.fullmatch(r"\s*Running ((?:unittests |tests/).+)", line)
+        if header:
+            binary = header[1]
+        binaries.setdefault(binary, []).append(line)
+
+    failures = {}
+    for rows in binaries.values():
+        names = {}
+        listing = False
+        for line in rows:
+            if line.strip() == "failures:":
+                listing = True
+                continue
+            if listing:
+                entry = re.fullmatch(r"    (\S+)", line)
+                if entry:
+                    names[entry[1]] = None
                     continue
-                names.append(m.group(1))
-    blocks = cargo_blocks(body, first=False)
-    return [(name, block_head(blocks.get(name, []))) for name in names]
+                if not line.strip():
+                    continue
+                listing = False
+            # An exact retry can pass while another test keeps the shard red.
+            passed = re.fullmatch(r"test (\S+) \.\.\. ok", line)
+            if passed:
+                names.pop(passed[1], None)
+        if names:
+            blocks = cargo_blocks(rows, first=False)
+            for name in names:
+                failures[name] = block_head(blocks.get(name, []))
+    return list(failures.items())
 
 def engine_flaky(body):
     """Tests a shard's rerun passed, each with its first run's panic head."""
@@ -213,55 +259,74 @@ def shrink(found):
         for phase, test, detail in found
     ]
 
-def phase_of(title):
-    return title.replace("browser: ", "browser ")
+def detail_tail(rows):
+    kept = [ANSI.sub("", row).strip() for row in rows if row.strip() and not row.startswith(linked)]
+    return "\n".join(last(detail_lines, kept))
 
-def failed_tests(sections, failed_phases):
+def failed_tests():
     found = []
-    for name, body in sections:
-        phase = phase_of(name)
-        if phase not in failed_phases:
-            continue
-        body = [ANSI.sub("", row) for row in body]
-        parse = (lambda b: playwright_tests(b, "failed", True)) if phase.startswith("browser ") else cargo_failures
-        found += [(phase, test, detail) for test, detail in parse(body)]
+    for phase, code in failed_phases.items():
+        body = [ANSI.sub("", row) for row in sections.get(phase, (phase, []))[1]]
+        parsed = playwright_tests(body, "failed", True) if phase.startswith("browser ") else cargo_failures(body)
+        if not parsed:
+            parsed = [(f"{phase} exited {code} without naming a failed test", detail_tail(body))]
+        found += [(phase, test, detail) for test, detail in parsed]
+    if not found:
+        found.append(("run", f"run exited {rc} without a report", detail_tail(tail_rows)))
     return shrink(found)
 
-def flaky_tests(sections):
+def flaky_tests():
     found = []
-    for name, body in sections:
-        phase = phase_of(name)
+    for phase, (_, body) in sections.items():
         body = [ANSI.sub("", row) for row in body]
         parse = (lambda b: playwright_tests(b, "flaky", False)) if phase.startswith("browser ") else engine_flaky
         found += [(phase, test, detail) for test, detail in parse(body)]
     return shrink(found)
 
+def bounded_tail(rows, notes):
+    # Reserve room for whole note lines before trimming the diagnostic output.
+    parts, remaining = [], max_chars
+    for note in notes:
+        if len(note) > remaining:
+            break
+        parts.append(note)
+        remaining -= len(note) + 1
+    output = "\n".join(rows)
+    if output and remaining > 0:
+        parts.insert(0, output[-remaining:])
+    return "\n".join(parts)
+
+missing = [f"{row['shard'] or row['phase']} ({row['reason']})" for row in no_verdict]
+missing_summary = "No verdict: " + ", ".join(missing) + "." if missing else ""
 if verdict == "pass":
     summary, tail_rows = "Every suite passed.", []
 elif verdict == "fail":
-    summary = ("Failed: " + ", ".join(failed) + ".") if failed else f"The run failed (exit {rc})."
+    summary = ("Failed: " + ", ".join(failed_phases) + ".") if failed_phases else f"The run failed (exit {rc})."
+    if missing_summary:
+        summary += " " + missing_summary
     tail_rows = []
-    for name, body in sections:
-        phase = name.replace("browser: ", "browser ")
-        if phase in failed:
-            tail_rows += [f"══ {name} ══"] + last(per_phase, body)
+    for phase, (title, body) in sections.items():
+        if phase in failed_phases:
+            tail_rows += [f"══ {title} ══"] + last(per_phase, body)
     if not tail_rows:
-        tail_rows = last(2 * per_phase, lines)
+        tail_rows = last(2 * per_phase, [row for phase, row in report_rows if phase not in missing_phases])
 else:
-    errors = [l.strip()[len("ERROR:"):].strip() for l in lines if l.strip().startswith("ERROR:")]
-    summary = errors[-1] if errors else f"The run produced no verdict (exit {rc})."
-    tail_rows = last(per_phase, lines)
+    summary = " ".join(filter(None, (settlement_error, missing_summary if has_shards else "")))
+    summary = summary or error or f"The run produced no verdict (exit {rc})."
+    tail_rows = last(per_phase, [row for _, row in report_rows])
 
-failures = failed_tests(sections, failed) if verdict == "fail" else []
-flaky = flaky_tests(sections) if verdict != "no-verdict" else []
-tail = "\n".join(tail_rows)
-if len(tail) > max_chars:
-    tail = tail[-max_chars:]
+if len(summary) > summary_max:
+    summary = summary[:summary_max - 1] + "…"
+failures = failed_tests() if verdict == "fail" else []
+flaky = flaky_tests() if verdict != "no-verdict" else []
+tail = bounded_tail(tail_rows, [f"No verdict: {note}" for note in missing] if verdict != "pass" else [])
 print(prefix + json.dumps({
     "verdict": verdict,
     "run_url": run_url,
     "summary": summary,
     "tail": tail,
+    "failed_phases": list(failed_phases),
+    "no_verdict": no_verdict,
     "failures": failures,
     "flaky": flaky,
     "log": log_path,

@@ -33,6 +33,12 @@ pub trait FollowHost: Send + Sync + 'static {
     /// INVARIANT: Record that `main` followed `origin`, which the main check reads as a
     /// landing.
     async fn main_followed(&self, from: String, to: String);
+    /// INVARIANT: Runs before a build starts, which compiles trusted `main` only.
+    async fn settle_main(&self);
+    /// INVARIANT: An origin-isolated e2e engine never runs `follow_main`.
+    fn is_origin_isolated(&self) -> bool {
+        false
+    }
 }
 
 /// INVARIANT: Under Another host every waiting change counts, since origin can fail before
@@ -126,6 +132,14 @@ impl FollowHost for LucidosEngine {
                 "[FollowMain] MainFollowed",
             )
             .await;
+    }
+
+    async fn settle_main(&self) {
+        self.settle_source_main().await;
+    }
+
+    fn is_origin_isolated(&self) -> bool {
+        self.origin_isolated
     }
 }
 

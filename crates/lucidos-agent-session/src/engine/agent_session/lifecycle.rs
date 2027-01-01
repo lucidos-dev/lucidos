@@ -205,7 +205,22 @@ pub(crate) enum TerminalKind {
     /// partial response renders as a complete answer.
     Failed {
         error: String,
+        provider_error: Option<crate::engine::thread_events::ProviderError>,
     },
+}
+
+impl TerminalKind {
+    /// A failed turn keeps the backend's typed error beside its text. Every
+    /// other terminal has none.
+    pub(super) fn with_provider_error(
+        mut self,
+        typed: Option<crate::engine::thread_events::ProviderError>,
+    ) -> Self {
+        if let Self::Failed { provider_error, .. } = &mut self {
+            *provider_error = typed;
+        }
+        self
+    }
 }
 
 /// Why a coding-agent spawn with nothing to send is refused.
@@ -251,10 +266,14 @@ pub(super) fn classify_result(
         // cancel, but it is NOT a user Stop, so it carries its own cause.
         TerminalKind::Canceled(redirect_cause.unwrap_or(CancelCause::UserStop))
     } else if let Some(error) = cc_error {
-        TerminalKind::Failed { error }
+        TerminalKind::Failed {
+            error,
+            provider_error: None,
+        }
     } else if text_is_empty {
         TerminalKind::Failed {
             error: EMPTY_RESPONSE_ERROR.to_string(),
+            provider_error: None,
         }
     } else {
         TerminalKind::Generated
@@ -461,7 +480,8 @@ pub(super) fn conflict_resolution_cleanup_action(
 /// Otherwise it is the decision [`conflict_resolution_cleanup_action`] makes:
 /// only a clean `Generated` turn with nothing unmerged completes, and a
 /// pending continuation or starting successor hands the batch on (`None`).
-/// Anything else fails the batch whole.
+/// A turn that could not reach the model reports that, and the lane waits.
+/// Other agent failures pause like Stop. A clean finish with unmerged paths fails the batch.
 pub(super) fn lane_thread_end(
     has_unmerged: bool,
     last_terminal: &Option<TerminalKind>,
@@ -489,11 +509,32 @@ pub(super) fn lane_thread_end(
             Some(TerminalKind::Canceled(CancelCause::UserAction)) => {
                 LaneThreadEnd::Failed(LANE_THREAD_CLOSED.to_string())
             }
-            Some(TerminalKind::Canceled(_)) => LaneThreadEnd::Stopped,
-            _ => LaneThreadEnd::Failed(
+            Some(TerminalKind::Canceled(_) | TerminalKind::Aborted(_)) | None => {
+                LaneThreadEnd::Stopped
+            }
+            Some(TerminalKind::Failed {
+                error,
+                provider_error,
+            }) => LaneThreadEnd::of_failure(error, provider_error.as_ref()),
+            Some(TerminalKind::Generated) => LaneThreadEnd::Failed(
                 "The lane thread ended without finishing its merges.".to_string(),
             ),
         }),
+    }
+}
+
+/// The terminal a lane run answers with. An agent that exited on its own left
+/// no result, so the safety net's words for that exit are the turn's failure.
+pub(super) fn lane_run_terminal(
+    last_terminal: Option<TerminalKind>,
+    net_action: &SafetyNetAction,
+) -> Option<TerminalKind> {
+    match net_action {
+        SafetyNetAction::EmitFailed { error, .. } => Some(TerminalKind::Failed {
+            error: error.clone(),
+            provider_error: None,
+        }),
+        _ => last_terminal,
     }
 }
 
@@ -887,7 +928,7 @@ pub(super) const MAX_API_ERROR_AUTO_RESUMES: i64 = 3;
 /// would just re-run. This tolerance for an unstructured error string is
 /// registered in `docs/temporary-measures.md`.
 pub(super) fn is_transient_api_failure(terminal: &TerminalKind) -> bool {
-    matches!(terminal, TerminalKind::Failed { error } if error.trim_start().starts_with("API Error"))
+    matches!(terminal, TerminalKind::Failed { error, .. } if error.trim_start().starts_with("API Error"))
 }
 
 /// The error text of a terminal [`is_transient_api_failure`] accepts, and `None`
@@ -899,7 +940,7 @@ pub(super) fn is_transient_api_failure(terminal: &TerminalKind) -> bool {
 /// second copy of that rule is how the two sides drift apart.
 pub(super) fn transient_api_failure_error(terminal: &Option<TerminalKind>) -> Option<&str> {
     match terminal {
-        Some(t @ TerminalKind::Failed { error }) if is_transient_api_failure(t) => Some(error),
+        Some(t @ TerminalKind::Failed { error, .. }) if is_transient_api_failure(t) => Some(error),
         _ => None,
     }
 }

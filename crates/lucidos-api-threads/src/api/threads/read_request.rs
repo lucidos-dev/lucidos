@@ -7,7 +7,7 @@ use axum::{
 use crate::api::error::ApiError;
 use crate::api::AppState;
 use crate::engine::read_request::{
-    record_read_decision, record_reply_seen, ReadDecision, ReplySeen, READ_ARG,
+    record_read_decision, record_reply_seen, ReadDecision, ReplySeen, ReplySighting, READ_ARG,
 };
 
 use super::actions::refuse_an_agent_from_another_thread;
@@ -91,7 +91,12 @@ pub(in crate::api) async fn request_thread_read(
 
 #[derive(serde::Deserialize)]
 pub(in crate::api) struct ReplySeenBody {
+    // INVARIANT: Stays required for clients without the generation
+    // (docs/temporary-measures.md, "Read sightings without a read request
+    // generation").
     summary_version: i64,
+    #[serde(default)]
+    read_request_generation: Option<i64>,
 }
 
 pub(in crate::api) async fn mark_thread_reply_seen(
@@ -108,7 +113,10 @@ pub(in crate::api) async fn mark_thread_reply_seen(
         &state.pool,
         &state.engine.event_bus,
         thread_uuid,
-        body.summary_version,
+        ReplySighting {
+            seen_version: body.summary_version,
+            read_request_generation: body.read_request_generation,
+        },
         actor.clone(),
         &crate::gateway_users::Reader::of(Some(&actor), &crate::gateway_users::current()),
     )

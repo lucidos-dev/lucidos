@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use lucidos_frame_capability as frame_capability;
 
+use crate::live_connections::Access;
 use crate::pairing_qr;
 use crate::server::GatewayState;
 use lucidos_gateway_base::auth::{self, Authorization};
@@ -254,6 +255,7 @@ pub async fn enforce(State(state): State<GatewayState>, mut req: Request, next: 
             let refresh = matched
                 .filter(|_| renaming || page_load || due)
                 .and_then(|p| refreshed_credential_cookie(&state, form, p));
+            let access = Access::Device(id.clone());
             req.extensions_mut()
                 .insert(auth::AuthenticatedDevice { id, label });
             let cookie_name = form.name(state.device_cookie_name());
@@ -263,7 +265,7 @@ pub async fn enforce(State(state): State<GatewayState>, mut req: Request, next: 
                     response.headers_mut().append(header::SET_COOKIE, cookie);
                 }
             }
-            return response;
+            return state.while_held(access, response);
         }
         Authorization::LocalProcess => {
             req.extensions_mut().insert(auth::AuthenticatedLocalProcess);

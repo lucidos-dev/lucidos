@@ -63,7 +63,7 @@ describe('Settings → Permissions: the Auto-answer coding-agent cards explainer
   it('says what the switch widens, and what it costs', () => {
     expect(body).toContain('When Claude Code, Codex, Pi, or Copilot sends a command permission request');
     expect(body).toContain('static checks and the LLM judge to approve safe or reversible commands');
-    expect(body).toContain('It does not create an undo checkpoint first');
+    expect(body).toContain('It does not save a copy of your files first');
     expect(body).toContain('Lucidos asks before allowing an irreversible request it has not already cleared');
   });
 

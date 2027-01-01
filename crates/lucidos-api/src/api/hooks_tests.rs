@@ -404,10 +404,21 @@ pub async fn the_owner_arms_disarms_and_removes_a_hook_case(
     assert!(listed(&state).await.is_empty());
 
     write_gate(&workspace_path);
+    std::fs::write(workspace_path.join("data/.gitignore"), "local.env\n").unwrap();
+    std::fs::write(gate_dir(&workspace_path).join("local.env"), "mine").unwrap();
+    std::fs::write(gate_dir(&workspace_path).join("notes.md"), "uncommitted").unwrap();
     let (status, _) = call(&state, "POST", arm, owner(), json!({})).await;
     assert_eq!(status, StatusCode::OK);
     let (status, body) = call(&state, "DELETE", "/hooks/gate", owner(), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["previous_version_kept"], false, "{body}");
+    assert!(
+        body["note"].as_str().unwrap().contains("local.env"),
+        "{body}"
+    );
+    let notes =
+        lucidos_engine::test_support::git_history(&workspace_path, "data/hooks/gate/notes.md");
+    assert_eq!(notes, ["uncommitted"]);
     assert!(!gate_dir(&workspace_path).exists());
     assert!(listed(&state).await.is_empty());
     let (status, body) = call(&state, "DELETE", "/hooks/gate", owner(), json!({})).await;
@@ -591,6 +602,10 @@ pub async fn owner_observes_transitions_modes_and_reads_7d_observation_counts_ca
                 outcome,
                 argument: None,
                 reason: None,
+                request_event_id: None,
+                subject: None,
+                built_in_refused: None,
+                trace: None,
             }))
             .await
             .unwrap();
@@ -606,6 +621,10 @@ pub async fn owner_observes_transitions_modes_and_reads_7d_observation_counts_ca
         outcome: ObservationOutcome::Crashed,
         argument: None,
         reason: None,
+        request_event_id: None,
+        subject: None,
+        built_in_refused: None,
+        trace: None,
     })
     .unwrap();
     sqlx::query(

@@ -15,8 +15,8 @@ test('the model menus offer Claude 5.6 on Claude Code but not Copilot', async ({
   const claude = await menu('claude-code');
   const copilot = await menu('copilot');
   expect(copilot.some(row => row.value === 'fusion')).toBeTruthy();
-  for (const id of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
-    expect(claude.find(row => row.value === id)?.reasoning_efforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+  for (const [id, label] of [['claude-opus-5-6', 'Opus 5.6'], ['claude-sonnet-5-6', 'Sonnet 5.6']]) {
+    expect(claude.find(row => row.value === id || row.label === label)?.reasoning_efforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
     expect(copilot.some(row => row.value.startsWith(id))).toBeFalsy();
   }
   expect(claude.find(row => row.value === 'claude-opus-5-6[1m]')?.label).toBe('Opus 5.6 (1M)');

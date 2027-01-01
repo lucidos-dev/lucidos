@@ -209,6 +209,7 @@ fn app_knowhow_summaries_in(
         return Vec::new();
     }
     crate::core::KnowhowStore::load_summaries(
+        &crate::core::agent_sandbox::FileAccessCheck::for_workspace(workspace),
         &workspace
             .join(crate::core::APPS_DIR)
             .join(app_id)
@@ -260,6 +261,13 @@ const HOME_THREAD_CONTEXT: &str = "[THREAD CONTEXT]\n\
      'no-wake': its clean report is filed for your next turn. Pass 'wake' when \
      you need the result to continue, or 'wake-when-all-done' to combine \
      several. A no-wake child's failure is filed too: the child shows it.\n\
+     NAME THE READER in a child's prompt. wake_mode only sets when you hear. \
+     'Report to me' keeps a routine result, nothing found included, out of the \
+     user's Review. A no-wake report wakes nobody, so an answer the user waits \
+     for needs 'wake', or a prompt that says 'The user reads this thread'. For \
+     a batch, such as overnight checks, say 'Report to me' and pass \
+     'wake-when-all-done', or start one 'wake' child that runs the rest. Then \
+     give the user ONE combined report and ask for that to be read.\n\
      From here follow_up_child_thread reaches ANY thread in this workspace, \
      coding-agent threads included, not only your own children. A thread you did \
      not spawn reports to its own parent, so read its reply later with \
@@ -412,6 +420,7 @@ mod tests {
 
     fn fixture_dirs(ws: &Path) -> KnowhowDirs {
         KnowhowDirs {
+            access: crate::core::agent_sandbox::FileAccessCheck::for_workspace(ws),
             shared: None,
             local: ws.join("data/knowhow"),
             apps: Some(ws.join("data/apps")),
@@ -466,6 +475,21 @@ mod tests {
         assert!(HOME_THREAD_CONTEXT.contains("Pass 'wake' when you need the result"));
         assert!(HOME_THREAD_CONTEXT.contains("'wake-when-all-done' to combine several"));
         assert!(HOME_THREAD_CONTEXT.contains("A no-wake child's failure is filed too"));
+    }
+
+    #[test]
+    fn home_names_the_reader_and_pairs_it_with_a_wake_mode() {
+        for clause in [
+            "NAME THE READER in a child's prompt",
+            "wake_mode only sets when you hear",
+            "A no-wake report wakes nobody",
+            "an answer the user waits for needs 'wake', or a prompt that says 'The user reads this \
+             thread'",
+            "say 'Report to me' and pass 'wake-when-all-done'",
+            "give the user ONE combined report",
+        ] {
+            assert!(HOME_THREAD_CONTEXT.contains(clause), "missing {clause}");
+        }
     }
 
     #[test]
@@ -662,7 +686,10 @@ mod tests {
         let ws = two_doc_workspace();
         let section = render(ws.path(), "habit-tracker", "Habit Tracker");
 
-        let app_summaries = KnowhowStore::load_app_summaries(&ws.path().join("data/apps"));
+        let app_summaries = KnowhowStore::load_app_summaries(
+            &fixture_dirs(ws.path()).access,
+            &ws.path().join("data/apps"),
+        );
         let routing = build_knowhow_section(&[], &app_summaries);
 
         let ids = listed_ids(&section);
@@ -695,19 +722,19 @@ mod tests {
         for duty in [
             WakeDuty::Declared(WakeMode::Wake),
             WakeDuty::Declared(WakeMode::WakeWhenAllDone),
+            WakeDuty::Declared(WakeMode::NoWake),
             WakeDuty::Decide,
         ] {
             let context = child_thread_context(1, duty);
+            assert!(context.contains("SUB-THREAD READ DECISION"), "{duty:?}");
             assert!(context.contains(duty.read_rule()), "{duty:?}: {context}");
             assert!(
                 context.ends_with(&format!("{}\n[END THREAD CONTEXT]", duty.read_rule())),
                 "{duty:?}: {context}"
             );
         }
-        for duty in [WakeDuty::Declared(WakeMode::NoWake), WakeDuty::NoParent] {
-            let context = child_thread_context(1, duty);
-            assert!(!context.contains("SUB-THREAD READ DECISION"), "{context}");
-            assert!(context.contains("You are a child thread at depth 1"));
-        }
+        let context = child_thread_context(1, WakeDuty::NoParent);
+        assert!(!context.contains("SUB-THREAD READ DECISION"), "{context}");
+        assert!(context.contains("You are a child thread at depth 1"));
     }
 }

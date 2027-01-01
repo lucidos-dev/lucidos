@@ -88,7 +88,7 @@ async fn registering_announces_the_entity_event_and_the_file_write() {
     assert!(out.created, "a first registration must report created");
     assert_eq!(out.marketplace.name, "Example plugins");
     assert!(
-        !out.commit.is_empty(),
+        !out.saved.commit.is_empty(),
         "the registry commit must be recorded"
     );
 
@@ -267,4 +267,49 @@ async fn an_invalid_source_is_rejected_without_writing_or_announcing() {
         .expect("reload")
         .marketplaces
         .is_empty());
+}
+
+fn registry_edit() -> String {
+    serde_json::json!({
+        "marketplaces": [],
+        "note": "an edit nobody committed",
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn a_registry_write_keeps_an_uncommitted_edit_or_changes_nothing() {
+    use crate::test_support::git_history;
+    for blocked in [false, true] {
+        let (dir, am) = workspace();
+        let bus = MockEventBus::new();
+        let held = crate::engine::git_ops::lock_workspace_repo().await;
+        let file = dir.path().join("data").join(MARKETPLACES_DATA_PATH);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, registry_edit()).unwrap();
+        if blocked {
+            std::fs::write(dir.path().join(".git/index.lock"), "").unwrap();
+        }
+
+        let added = register_with_bus(&held, dir.path(), &am, &bus, SOURCE, None, None).await;
+
+        if blocked {
+            let refusal = added.err().unwrap().to_string();
+            assert!(refusal.contains("Nothing was "), "{refusal}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), registry_edit());
+            assert!(bus.emitted_events().is_empty());
+            continue;
+        }
+        let id = added.unwrap().marketplace.id;
+        let repo_path = format!("data/{MARKETPLACES_DATA_PATH}");
+        assert!(git_history(dir.path(), &repo_path).contains(&registry_edit()));
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        let spaced = format!("{text}\n\n");
+        std::fs::write(&file, &spaced).unwrap();
+        unregister_with_bus(&held, dir.path(), &am, &bus, &id, None)
+            .await
+            .unwrap();
+        assert!(git_history(dir.path(), &repo_path).contains(&spaced));
+    }
 }

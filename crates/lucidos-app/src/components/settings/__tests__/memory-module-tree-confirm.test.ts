@@ -60,15 +60,20 @@ const ESTIMATE: TreeBackfillEstimate = {
   }],
 };
 
+vi.setConfig({ testTimeout: 30_000 });
+
 beforeAll(async () => {
   await import('../MemoryModuleSection');
 }, 30_000);
 
-async function mount(host: HTMLElement): Promise<() => void> {
+async function mount(
+  host: HTMLElement,
+  data: Record<string, string> = { memory_module: 'classic' },
+): Promise<() => void> {
   const { h, render } = await import('preact');
   const store = await import('../../../store/store');
   const { MemoryModuleSection } = await import('../MemoryModuleSection');
-  store.preferences.value = { status: 'loaded', data: { memory_module: 'classic' } };
+  store.preferences.value = { status: 'loaded', data };
   render(h(MemoryModuleSection, {}), host);
   return () => render(null, host);
 }
@@ -79,8 +84,16 @@ function button(host: HTMLElement, name: string): HTMLButtonElement {
   return found;
 }
 
-async function settle(): Promise<void> {
-  await new Promise((r) => setTimeout(r, 150));
+function eventually(check: () => void): Promise<void> {
+  return vi.waitFor(check, { timeout: 10_000, interval: 10 });
+}
+
+function confirmDialog(host: HTMLElement): Element | null {
+  return host.querySelector('[data-role="tree-confirm"]');
+}
+
+function estimateText(host: HTMLElement): string {
+  return host.querySelector('[data-role="tree-estimate"]')?.textContent ?? '';
 }
 
 describe('choosing Tree', () => {
@@ -126,25 +139,24 @@ describe('choosing Tree', () => {
     unmount = await mount(host);
 
     button(host, 'Tree').click();
-    await settle();
-    expect(host.querySelector('[data-role="tree-confirm"]')).not.toBeNull();
+    await eventually(() => expect(confirmDialog(host)).not.toBeNull());
     expect(setMemoryModule).not.toHaveBeenCalled();
     expect(button(host, 'Start Tree').disabled).toBe(true);
 
     resolve(ESTIMATE);
-    await settle();
-    const estimate = host.querySelector('[data-role="tree-estimate"]')?.textContent ?? '';
-    expect(estimate).toContain('210K to 260K');
-    expect(estimate).toContain('$1,100 to $2,300');
-    expect(estimate).toContain('Pauses at$2,550');
-    expect(estimate).toContain('Usable in30 minutes');
-    expect(estimate).toContain('Complete in2 to 3 hours');
-    expect(button(host, 'Start Tree').disabled).toBe(false);
+    await eventually(() => {
+      const estimate = estimateText(host);
+      expect(estimate).toContain('210K to 260K');
+      expect(estimate).toContain('$1,100 to $2,300');
+      expect(estimate).toContain('Pauses at$2,550');
+      expect(estimate).toContain('Usable in30 minutes');
+      expect(estimate).toContain('Complete in2 to 3 hours');
+      expect(button(host, 'Start Tree').disabled).toBe(false);
+    });
     expect(setMemoryModule).not.toHaveBeenCalled();
 
     button(host, 'Start Tree').click();
-    await settle();
-    expect(setMemoryModule).toHaveBeenCalledExactlyOnceWith('tree');
+    await eventually(() => expect(setMemoryModule).toHaveBeenCalledExactlyOnceWith('tree'));
   });
 
   it('opens as a modal dialog, and its X writes nothing', async () => {
@@ -153,21 +165,22 @@ describe('choosing Tree', () => {
     expect(button(host, 'Tree').getAttribute('aria-haspopup')).toBe('dialog');
 
     button(host, 'Tree').click();
-    await settle();
-    const dialog = host.querySelector('[data-role="tree-confirm"]');
-    expect(dialog?.getAttribute('role')).toBe('dialog');
-    expect(dialog?.getAttribute('aria-modal')).toBe('true');
-    expect(dialog?.closest('.modal-overlay')).not.toBeNull();
+    const modelPicker = () => confirmDialog(host)
+      ?.querySelector<HTMLButtonElement>('.model-selection-field .dropdown-trigger');
+    await eventually(() => expect(modelPicker()).toBeTruthy());
+    const dialog = confirmDialog(host)!;
+    expect(dialog.getAttribute('role')).toBe('dialog');
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    expect(dialog.closest('.modal-overlay')).not.toBeNull();
 
-    dialog!.querySelector<HTMLButtonElement>('.model-selection-field .dropdown-trigger')!.click();
-    await settle();
-    expect(dialog!.querySelector('.dropdown-menu')).not.toBeNull();
+    modelPicker()!.click();
+    await eventually(() => expect(dialog.querySelector('.dropdown-menu')).not.toBeNull());
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    await settle();
+    await eventually(() => expect(dialog.querySelector('.dropdown-menu')).toBeNull());
+    expect(confirmDialog(host)).not.toBeNull();
 
     host.querySelector<HTMLButtonElement>('[data-role="surface-close"]')!.click();
-    await settle();
-    expect(host.querySelector('[data-role="tree-confirm"]')).toBeNull();
+    await eventually(() => expect(confirmDialog(host)).toBeNull());
     expect(setMemoryModule).not.toHaveBeenCalled();
   });
 
@@ -176,17 +189,14 @@ describe('choosing Tree', () => {
     unmount = await mount(host);
 
     button(host, 'Tree').click();
-    await settle();
+    await eventually(() => expect(confirmDialog(host)).not.toBeNull());
     button(host, 'Cancel').click();
-    await settle();
+    await eventually(() => expect(confirmDialog(host)).toBeNull());
     expect(setMemoryModule).not.toHaveBeenCalled();
   });
 
   it('writes Classic on a workspace that never chose', async () => {
-    const store = await import('../../../store/store');
-    unmount = await mount(host);
-    store.preferences.value = { status: 'loaded', data: {} };
-    await settle();
+    unmount = await mount(host, {});
     expect(button(host, 'Classic').getAttribute('aria-pressed')).toBe('true');
 
     button(host, 'Classic').click();
@@ -200,17 +210,18 @@ describe('choosing Tree', () => {
     unmount = await mount(host);
 
     button(host, 'Tree').click();
-    await settle();
+    await eventually(() => expect(host.textContent)
+      .toContain('Could not estimate the cost: Request timed out after 60000ms'));
     expect(host.querySelector('[data-role="tree-estimate"]')).toBeNull();
-    expect(host.textContent).toContain('Could not estimate the cost: Request timed out after 60000ms');
     expect(button(host, 'Start Tree').disabled).toBe(true);
 
     button(host, 'Try again').click();
-    await settle();
+    await eventually(() => {
+      expect(estimateText(host)).toContain('210K to 260K');
+      expect(host.textContent).not.toContain('Could not estimate the cost');
+      expect(button(host, 'Start Tree').disabled).toBe(false);
+    });
     expect(getTreeBackfillEstimate).toHaveBeenCalledTimes(2);
-    expect(host.querySelector('[data-role="tree-estimate"]')?.textContent).toContain('210K to 260K');
-    expect(host.textContent).not.toContain('Could not estimate the cost');
-    expect(button(host, 'Start Tree').disabled).toBe(false);
   });
 
   it('says a model it cannot price has no estimate', async () => {
@@ -218,11 +229,12 @@ describe('choosing Tree', () => {
     unmount = await mount(host);
 
     button(host, 'Tree').click();
-    await settle();
-    const estimate = host.querySelector('[data-role="tree-estimate"]')?.textContent ?? '';
-    expect(estimate).toContain('No estimate for this model');
-    expect(estimate).toContain('No cap for this model');
-    expect(estimate).toContain('Complete in6 to 19 hours');
+    await eventually(() => {
+      const estimate = estimateText(host);
+      expect(estimate).toContain('No estimate for this model');
+      expect(estimate).toContain('No cap for this model');
+      expect(estimate).toContain('Complete in6 to 19 hours');
+    });
   });
 
   it('says when it cannot read the compactor model, and still allows Start', async () => {
@@ -231,12 +243,12 @@ describe('choosing Tree', () => {
     unmount = await mount(host);
 
     button(host, 'Tree').click();
-    await settle();
-    expect(host.querySelector('[data-role="tree-confirm"]')?.textContent)
-      .toContain('Could not read the default model');
-    expect(host.querySelector('[data-role="tree-estimate"]')?.textContent)
-      .not.toContain('No estimate for this model');
-    expect(button(host, 'Start Tree').disabled).toBe(false);
+    await eventually(() => {
+      expect(confirmDialog(host)?.textContent).toContain('Could not read the default model');
+      expect(estimateText(host)).toContain('210K to 260K');
+      expect(button(host, 'Start Tree').disabled).toBe(false);
+    });
+    expect(estimateText(host)).not.toContain('No estimate for this model');
   });
 
   it('prices a stored model over the resolved default', async () => {
@@ -261,33 +273,21 @@ describe('choosing Tree', () => {
         },
       ],
     });
-    const store = await import('../../../store/store');
-    unmount = await mount(host);
-    store.preferences.value = {
-      status: 'loaded',
-      data: { memory_module: 'classic', model_summary_compaction: 'claude-fable-5-1' },
-    };
+    unmount = await mount(host, { memory_module: 'classic', model_summary_compaction: 'claude-fable-5-1' });
 
     button(host, 'Tree').click();
-    await settle();
-    expect(host.querySelector('[data-role="tree-estimate"]')?.textContent)
-      .toContain('$2,200 to $4,600');
+    await eventually(() => expect(estimateText(host)).toContain('$2,200 to $4,600'));
   });
 
   it('prices and times the stored tier, not the model', async () => {
     getTreeBackfillEstimate.mockResolvedValue(ESTIMATE);
-    const store = await import('../../../store/store');
-    unmount = await mount(host);
-    store.preferences.value = {
-      status: 'loaded',
-      data: { memory_module: 'classic', reasoning_summary_compaction: 'medium' },
-    };
+    unmount = await mount(host, { memory_module: 'classic', reasoning_summary_compaction: 'medium' });
 
     button(host, 'Tree').click();
-    await settle();
-    const estimate = host.querySelector('[data-role="tree-estimate"]')?.textContent ?? '';
-    expect(estimate).toContain('$1,200 to $3,100');
-    expect(estimate).toContain('Complete in2 to 5 hours');
+    await eventually(() => {
+      expect(estimateText(host)).toContain('$1,200 to $3,100');
+      expect(estimateText(host)).toContain('Complete in2 to 5 hours');
+    });
   });
 
   it('offers the recommended tier only while another is picked', async () => {
@@ -296,16 +296,15 @@ describe('choosing Tree', () => {
     unmount = await mount(host);
 
     button(host, 'Tree').click();
-    await settle();
+    await eventually(() => expect(estimateText(host)).toContain('$1,100 to $2,300'));
     expect(host.querySelector('[data-role="tree-recommended-tier"]')).toBeNull();
 
     store.preferences.value = {
       status: 'loaded',
       data: { memory_module: 'classic', reasoning_summary_compaction: 'medium' },
     };
-    await settle();
-    const note = host.querySelector('[data-role="tree-recommended-tier"]');
-    expect(note?.textContent).toContain('Low is recommended for');
+    await eventually(() => expect(host.querySelector('[data-role="tree-recommended-tier"]')?.textContent)
+      .toContain('Low is recommended for'));
     button(host, 'Use Low').click();
     expect(saveModelSelection).toHaveBeenCalledExactlyOnceWith(
       'model_summary_compaction',
@@ -316,23 +315,20 @@ describe('choosing Tree', () => {
 
   it('goes straight back to Tree once a backfill has started', async () => {
     getTreeBackfill.mockResolvedValue({ state: 'off', started: true });
+    const { treeBackfillStarted } = await import('../../../store/actions/treeBackfill');
     unmount = await mount(host);
-    await settle();
+    await eventually(() => expect(treeBackfillStarted()).toBe(true));
 
     button(host, 'Tree').click();
-    await settle();
-    expect(host.querySelector('[data-role="tree-confirm"]')).toBeNull();
+    await eventually(() => expect(setMemoryModule).toHaveBeenCalledExactlyOnceWith('tree'));
+    expect(confirmDialog(host)).toBeNull();
     expect(getTreeBackfillEstimate).not.toHaveBeenCalled();
-    expect(setMemoryModule).toHaveBeenCalledExactlyOnceWith('tree');
   });
 
   it('names the compactor model rather than asking for one', async () => {
-    const store = await import('../../../store/store');
-    unmount = await mount(host);
-    store.preferences.value = { status: 'loaded', data: { memory_module: 'tree' } };
-    await settle();
-    const note = host.querySelector('[data-role="memory-compaction-link"]')?.textContent ?? '';
-    expect(note).toContain("GPT-6.1 Sol writes Tree's summaries. Change it under");
-    expect(note).not.toContain('Pick it');
+    unmount = await mount(host, { memory_module: 'tree' });
+    const note = () => host.querySelector('[data-role="memory-compaction-link"]')?.textContent;
+    await eventually(() => expect(note()).toContain("GPT-6.1 Sol writes Tree's summaries. Change it under"));
+    expect(note()).not.toContain('Pick it');
   });
 });

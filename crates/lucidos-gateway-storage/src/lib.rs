@@ -8,6 +8,9 @@
 pub mod cleanup;
 pub mod cleanup_actions;
 pub mod engine_control;
+#[cfg(test)]
+#[path = "../../lucidos-events/src/core/executable_file.rs"]
+mod executable_file;
 pub mod postgres;
 pub mod storage_state;
 pub mod trash;
@@ -16,3 +19,4 @@ pub mod workspace_git_links;
 pub mod workspace_native_resume;
 pub mod workspace_relocation;
 pub mod workspace_storage;
+mod worktree_records;

@@ -3,8 +3,6 @@
 
 use std::path::Path;
 
-use tokio::process::Command;
-
 use crate::core::store::review::CycleReviewOutcome;
 use crate::runtime::agent_runtime::CodingAgent;
 use crate::runtime::review_roster::ReviewTier;
@@ -51,7 +49,7 @@ impl PriorReviewVerdict {
 /// Engine decision for a `scope=delta` (Round 2+) review spawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeltaDecision {
-    /// Review was already clean and the delta is strictly mechanical.
+    /// Review was clean on the base and the delta is empty.
     Skip { reason: String },
     /// Spawn delta reviewers at `tier`, optionally preferring `preferred_family`.
     Run {
@@ -61,31 +59,6 @@ pub(crate) enum DeltaDecision {
     },
 }
 
-/// Returns true only when `base_sha...head_sha` has zero non-whitespace token
-/// changes. Fails closed (`false`) on any git error so substantive code edits
-/// can never be misclassified as formatting-only.
-pub(crate) async fn is_whitespace_only_diff(
-    repo_root: &Path,
-    base_sha: &str,
-    head_sha: &str,
-) -> bool {
-    let range = format!("{base_sha}...{head_sha}");
-    Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args([
-            "diff",
-            "--ignore-all-space",
-            "--ignore-blank-lines",
-            "--quiet",
-            &range,
-            "--",
-        ])
-        .status()
-        .await
-        .is_ok_and(|status| status.success())
-}
-
 /// Collect `--numstat` entries for `base_sha...head_sha` in `repo_root`.
 pub(crate) async fn collect_diff_stats(
     repo_root: &Path,
@@ -93,21 +66,8 @@ pub(crate) async fn collect_diff_stats(
     head_sha: &str,
 ) -> Result<Vec<DiffFileStat>, String> {
     let range = format!("{base_sha}...{head_sha}");
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--no-renames",
-            "--numstat",
-            &range,
-            "--",
-        ])
-        .output()
-        .await
-        .map_err(|e| format!("failed to run git diff --numstat: {e}"))?;
+    let args = ["diff", "--no-renames", "--numstat", &range, "--"];
+    let out = crate::core::git::git_cmd(&args, repo_root).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("git diff --numstat failed: {}", stderr.trim()));
@@ -209,16 +169,6 @@ fn is_core_concurrency_file(path: &str) -> bool {
         "git_ops",
     ];
     TOKENS.iter().any(|tok| lower.contains(tok))
-}
-
-fn is_high_risk_code_file(path: &str) -> bool {
-    if is_migration_file(path) {
-        return true;
-    }
-    if is_doc_file(path) || is_test_file(path) {
-        return false;
-    }
-    is_security_or_gate_file(path) || is_core_concurrency_file(path)
 }
 
 fn is_rust_file(path: &str) -> bool {
@@ -399,12 +349,10 @@ fn hardest_finding_family(
         .map(|p| p.coding_agent)
 }
 
-/// A delta runs one reviewer by default. Skip mechanical edits only when
-/// the base was reviewed cleanly (ADR 0854).
+/// Every nonempty delta needs an independent verdict, regardless of file type.
 pub(crate) fn reassess_delta_round(
     base_sha: &str,
     delta_stats: Option<&[DiffFileStat]>,
-    whitespace_only: bool,
     prior: &[PriorReviewVerdict],
     parent_agent: Option<CodingAgent>,
     explicit_override: bool,
@@ -420,7 +368,6 @@ pub(crate) fn reassess_delta_round(
 
     let delta_files = delta_stats.len();
     let delta_lines: usize = delta_stats.iter().map(DiffFileStat::changed_lines).sum();
-    let delta_has_high_risk = delta_stats.iter().any(|s| is_high_risk_code_file(&s.path));
 
     let prior_covers_base_cleanly = !prior.is_empty()
         && prior
@@ -430,31 +377,10 @@ pub(crate) fn reassess_delta_round(
             .iter()
             .any(|p| p.review_head_sha.as_deref() == Some(base_sha));
 
-    if !explicit_override && prior_covers_base_cleanly {
-        if delta_stats.is_empty() {
-            return DeltaDecision::Skip {
-                reason: "prior review clean on base and fix delta is empty".to_string(),
-            };
-        }
-        if whitespace_only {
-            return DeltaDecision::Skip {
-                reason: format!(
-                    "prior review clean on base and delta is whitespace-only \
-                     ({delta_files} files, {delta_lines} lines)"
-                ),
-            };
-        }
-        let all_mechanical_kinds = delta_stats
-            .iter()
-            .all(|s| is_doc_file(&s.path) || is_css_file(&s.path) || is_test_file(&s.path));
-        if !delta_has_high_risk && all_mechanical_kinds && delta_lines <= 60 {
-            return DeltaDecision::Skip {
-                reason: format!(
-                    "prior review clean on base and delta is a small mechanical edit \
-                     ({delta_files} files, {delta_lines} lines)"
-                ),
-            };
-        }
+    if !explicit_override && prior_covers_base_cleanly && delta_stats.is_empty() {
+        return DeltaDecision::Skip {
+            reason: "prior review clean on base and fix delta is empty".to_string(),
+        };
     }
 
     DeltaDecision::Run {
@@ -467,6 +393,25 @@ pub(crate) fn reassess_delta_round(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+    async fn git_sandbox_confines_a_fetch_during_the_diff_stats() {
+        use crate::core::git::{test_support, with_git_sandbox};
+        let planted = test_support::PlantedRepo::new().await;
+        std::fs::write(planted.repo.join("seed.txt"), "edit\n").unwrap();
+        planted.git(&["commit", "-am", "edit"]).await;
+        planted.lose_to_planted_remote("HEAD^:seed.txt").await;
+        let sandbox = test_support::enforced_for(&planted.workspace);
+        planted.reset();
+        let stats = with_git_sandbox(
+            move |_| Ok(sandbox.clone()),
+            collect_diff_stats(&planted.repo, "HEAD^", "HEAD"),
+        );
+        assert!(stats.await.is_err(), "the planted remote serves nothing");
+        planted.assert_ran_confined("remote");
+    }
 
     fn stat(path: &str, added: usize, deleted: usize) -> DiffFileStat {
         DiffFileStat {
@@ -629,7 +574,6 @@ mod tests {
         let decision = reassess_delta_round(
             "base1",
             Some(&delta),
-            false,
             &prior,
             Some(CodingAgent::ClaudeCode),
             false,
@@ -661,7 +605,6 @@ mod tests {
             reassess_delta_round(
                 "base1",
                 Some(&small_delta),
-                false,
                 &dense,
                 Some(CodingAgent::ClaudeCode),
                 false
@@ -685,7 +628,6 @@ mod tests {
             reassess_delta_round(
                 "base1",
                 Some(&small_delta),
-                false,
                 &missing,
                 Some(CodingAgent::ClaudeCode),
                 false
@@ -706,14 +648,7 @@ mod tests {
             cleanup_findings: 0,
         }];
         assert!(matches!(
-            reassess_delta_round(
-                "base1",
-                None,
-                false,
-                &clean,
-                Some(CodingAgent::ClaudeCode),
-                false
-            ),
+            reassess_delta_round("base1", None, &clean, Some(CodingAgent::ClaudeCode), false),
             DeltaDecision::Run {
                 tier: ReviewTier::Light,
                 ..
@@ -734,7 +669,6 @@ mod tests {
             reassess_delta_round(
                 "base1",
                 Some(&heavy_delta),
-                false,
                 &single_finding,
                 Some(CodingAgent::ClaudeCode),
                 false
@@ -746,38 +680,77 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn reassess_delta_skips_only_when_clean_base_matched_and_strictly_mechanical() {
-        let clean = vec![PriorReviewVerdict {
+    fn clean_base() -> Vec<PriorReviewVerdict> {
+        vec![PriorReviewVerdict {
             coding_agent: CodingAgent::Codex,
             review_head_sha: Some("base1".to_string()),
             no_verdict: false,
             correctness_findings: 0,
             compliance_findings: 0,
             cleanup_findings: 0,
-        }];
+        }]
+    }
 
-        // Doc/test mechanical edit on reviewed base -> Skip.
-        let doc_delta = vec![stat("docs/readme.md", 4, 4)];
-        assert!(matches!(
-            reassess_delta_round(
-                "base1",
-                Some(&doc_delta),
-                false,
-                &clean,
-                Some(CodingAgent::ClaudeCode),
-                false
+    fn review_coverage_delta(path: &str) {
+        let decision = reassess_delta_round(
+            "base1",
+            Some(&[stat(path, 4, 4)]),
+            &clean_base(),
+            Some(CodingAgent::ClaudeCode),
+            false,
+        );
+        assert!(
+            matches!(
+                decision,
+                DeltaDecision::Run {
+                    tier: ReviewTier::Light,
+                    ..
+                }
             ),
-            DeltaDecision::Skip { .. }
-        ));
+            "{decision:?}"
+        );
+    }
 
-        // Whitespace-only formatting edit on reviewed base -> Skip.
-        let fmt_delta = vec![stat("crates/lucidos-app/src/store/chat.ts", 4, 4)];
+    #[test]
+    fn review_coverage_docs() {
+        review_coverage_delta("docs/readme.md");
+    }
+
+    #[test]
+    fn review_coverage_css() {
+        review_coverage_delta("crates/lucidos-app/src/app.css");
+    }
+
+    #[test]
+    fn review_coverage_tests() {
+        review_coverage_delta("crates/lucidos-app/src/app.test.ts");
+    }
+
+    #[tokio::test]
+    async fn review_coverage_whitespace() {
+        use crate::engine::git_ops::common::{git_ok, make_test_repo};
+        let (_tmp, repo) = make_test_repo().await;
+        tokio::fs::write(repo.join("init.txt"), "   initial")
+            .await
+            .unwrap();
+        git_ok(&repo, &["commit", "-am", "indent"]).await;
+        let delta = collect_diff_stats(&repo, "HEAD^", "HEAD").await.unwrap();
+        assert!(matches!(
+            reassess_delta_round("base1", Some(&delta), &clean_base(), None, false),
+            DeltaDecision::Run {
+                tier: ReviewTier::Light,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn review_coverage_skips_only_empty_delta_on_clean_base() {
+        let clean = clean_base();
         assert!(matches!(
             reassess_delta_round(
                 "base1",
-                Some(&fmt_delta),
-                true,
+                Some(&[]),
                 &clean,
                 Some(CodingAgent::ClaudeCode),
                 false
@@ -791,7 +764,6 @@ mod tests {
             reassess_delta_round(
                 "base1",
                 Some(&prod_one_liner),
-                false,
                 &clean,
                 Some(CodingAgent::ClaudeCode),
                 false
@@ -806,8 +778,7 @@ mod tests {
         assert!(matches!(
             reassess_delta_round(
                 "other_base",
-                Some(&doc_delta),
-                false,
+                Some(&[]),
                 &clean,
                 Some(CodingAgent::ClaudeCode),
                 false
@@ -822,8 +793,7 @@ mod tests {
         assert!(matches!(
             reassess_delta_round(
                 "base1",
-                Some(&doc_delta),
-                false,
+                Some(&[]),
                 &clean,
                 Some(CodingAgent::ClaudeCode),
                 true

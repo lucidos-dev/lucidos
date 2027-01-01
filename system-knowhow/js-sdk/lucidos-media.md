@@ -44,6 +44,11 @@ time, `thread_id`, or a paging cursor. There is no second stream. See
 `system-knowhow/thread-events/one-table-two-enums.md` § "One table, two enums" for the
 `ThreadEvent` / `engine::event_bus::SystemEvent` distinction.
 
+Known OAuth values in publishable event content are redacted before storage and
+live delivery. Fresh queries mask active values in older rows and withhold the
+response if masking fails. This does not recognize unknown retired values or
+transformed credentials. Do not store credentials in event payloads.
+
 ```ts
 lucidos.events.emit(type: string, payload: Record<string, unknown>, options?: EmitOptions): Promise<void>
 lucidos.events.query(params?: EventQuery): Promise<LucidosEvent[]>
@@ -180,6 +185,13 @@ interface ProxyClient {
 ```
 
 `fetch` returns the raw `Response`, so you pick how to read the body (`.json()`, `.text()`, `.blob()`, …). The engine adds the auth header, so do not set `Authorization` from the iframe.
+
+**The upstream gets `path` exactly as you encode it.** Run `encodeURIComponent` once on any value that may hold `/`, `?`, `#` or `%`:
+
+```js
+const id = encodeURIComponent('group/repo'); // group%2Frepo
+const res = await lucidos.proxy('gitlab').fetch(`/projects/${id}`);
+```
 
 **A model call through it records its own cost.** When the upstream is a model provider, the engine reads the usage block from the reply and writes a `ContextCaptured` with `purpose: "proxy"`. An app never reports its own model spend, and the Token Cost app counts it. To read that block, the engine asks a model provider for an uncompressed reply, so `Content-Encoding` is absent there.
 

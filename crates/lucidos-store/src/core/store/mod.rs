@@ -3,6 +3,8 @@ mod sequence_page;
 pub use sequence_page::{EventHistoryStamp, SequencePage};
 pub mod integrated;
 pub mod messages;
+pub mod oauth_history_repair;
+pub mod reactions;
 pub mod review;
 pub mod thread_audience;
 pub mod thread_hold;
@@ -24,11 +26,11 @@ pub use threads::pin_legacy_compose_agents;
 pub use threads::restore_compose_slot;
 pub use threads::{
     active_thread_statuses, attach_reader_fields, awaits_children_sql, char_length,
-    consume_compose_slot, fetch_thread_aggregate, has_draft, parse_status_filter_csv,
-    parse_status_filter_values, status_value_list, still_working_sql, text_preview, thread_link,
-    ComposeReport, ComposeReportRow, ComposeRestoration, DraftSummary, EventWaitSummary,
-    FilterFacet, FilterFacets, LegacyInitiator, MessageMatch, StatusFilter, ThreadAggregate,
-    ThreadSearchResult, ThreadSummary, ThreadSummaryFilters, COMPOSE_REPORT_COLS,
+    consume_compose_slot, fetch_public_thread_aggregate, fetch_thread_aggregate, has_draft,
+    parse_status_filter_csv, parse_status_filter_values, status_value_list, still_working_sql,
+    text_preview, thread_link, ComposeReport, ComposeReportRow, ComposeRestoration, DraftSummary,
+    EventWaitSummary, FilterFacet, FilterFacets, LegacyInitiator, MessageMatch, StatusFilter,
+    ThreadAggregate, ThreadSearchResult, ThreadSummary, ThreadSummaryFilters, COMPOSE_REPORT_COLS,
     EXACT_TITLE_BOOST, FALLBACK_TITLE_MAX_CHARS, HAS_DRAFT_SQL, MAX_COMPOSE_IMAGES,
     MAX_COMPOSE_SELECTION_BYTES, MAX_COMPOSE_TEXT_BYTES, PREVIEW_CHARS, RECENCY_DECAY_DAYS,
     RECENCY_FLOOR, TEXT_MATCH_DAMPEN_THRESHOLD, UNTITLED_THREAD,

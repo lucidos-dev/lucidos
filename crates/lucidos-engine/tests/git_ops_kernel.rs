@@ -70,7 +70,7 @@ async fn lucidos_source_spawn_never_blocks_merging_main() {
     commit_skill(&repo, "skill v1\n", "skill v1").await;
     let (_wt_tmp, wt) = add_worktree(&repo, "claude-code/source", "wt-source").await;
 
-    place_lucidos_cli_skill(&wt, CodingAgentKind::Lucidos, "skill v2\n").await;
+    place_lucidos_cli_skill(&repo, &wt, CodingAgentKind::Lucidos, "skill v2\n").await;
     commit_skill(&repo, "skill v2\n", "skill v2").await;
 
     let merge = merge_main(&wt).await;
@@ -92,7 +92,7 @@ async fn lucidos_source_spawn_keeps_the_branch_copy() {
     let (_wt_tmp, wt) = add_worktree(&repo, "claude-code/edit", "wt-edit").await;
     commit_skill(&wt, "skill edited on the branch\n", "edit skill").await;
 
-    place_lucidos_cli_skill(&wt, CodingAgentKind::Lucidos, "skill v1\n").await;
+    place_lucidos_cli_skill(&repo, &wt, CodingAgentKind::Lucidos, "skill v1\n").await;
 
     let on_disk = tokio::fs::read_to_string(wt.join(PHANTOM_SKILL_REL))
         .await
@@ -110,7 +110,7 @@ async fn external_spawn_installs_and_hides_the_engine_copy() {
     commit_skill(&repo, "stale committed skill\n", "auto-committed skill").await;
     let (_wt_tmp, wt) = add_worktree(&repo, "claude-code/external", "wt-external").await;
 
-    place_lucidos_cli_skill(&wt, CodingAgentKind::External, "engine skill\n").await;
+    place_lucidos_cli_skill(&repo, &wt, CodingAgentKind::External, "engine skill\n").await;
 
     let on_disk = tokio::fs::read_to_string(wt.join(PHANTOM_SKILL_REL))
         .await

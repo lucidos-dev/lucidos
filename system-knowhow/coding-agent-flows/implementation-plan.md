@@ -89,9 +89,11 @@ never as clean. Continue to the approval checkpoint below.
 
 #### Handoff checkpoints
 
-**Plan approval.** Before you ask for approval, run
+**Plan approval.** After the plan review, just before you ask for approval, run
 `lucidos successor offer --at plan-approval --ask --progress 0/<phases>`, where
-`<phases>` counts the plan's phases. Use your normal user question tool with
+`<phases>` counts the plan's phases. A reading from before the review is stale:
+the review itself grows this session. When the output names a reason to stay,
+say it on the card. Use your normal user question tool with
 relevant choices from the shape it prints. Follow-up questions may choose the
 backend and then the rung.
 
@@ -117,7 +119,7 @@ Intelligence fit takes priority over backend preference.
 
 Merge an alternative into the recommendation
 when both name it. A typed reply requests changes; it needs no option. A real
-fork that has no slot is named in the question as a typed reply. A re-plan runs this checkpoint again before it asks again.
+fork that has no slot is named in the question as a typed reply. A re-plan runs this checkpoint again before it asks again, and prepares the card with the repository's option-bound approval recipe when it has one.
 
 **A fresh-session pick.** It approves implementation: record the approval as
 this repository does. Write the handoff narrative to `.lucidos/handoff.md` in

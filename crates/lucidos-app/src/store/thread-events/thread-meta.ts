@@ -28,6 +28,7 @@ export type ThreadAggregate = {
   hold?: ThreadHoldSummary;
   readRequested?: boolean;
   replySeenDevices?: string[];
+  readRequestGeneration?: number;
   applyInFlight?: boolean;
   liveEventWaitCount: number;
   liveEventWaits?: EventWaitSummary[];
@@ -125,6 +126,7 @@ export function applyAggregateToMeta(meta: ThreadMeta, agg: ThreadAggregate): bo
   if (!sameHold(meta.hold, agg.hold)) { meta.hold = agg.hold ?? null; changed = true; }
   if (!!meta.readRequested !== !!agg.readRequested) { meta.readRequested = !!agg.readRequested; changed = true; }
   if (!sameDevices(meta.replySeenDevices, agg.replySeenDevices)) { meta.replySeenDevices = agg.replySeenDevices ?? []; changed = true; }
+  if (meta.readRequestGeneration !== agg.readRequestGeneration) { meta.readRequestGeneration = agg.readRequestGeneration; changed = true; }
   if (!!meta.applyInFlight !== !!agg.applyInFlight) { meta.applyInFlight = !!agg.applyInFlight; changed = true; }
   if (meta.liveEventWaitCount !== agg.liveEventWaitCount) { meta.liveEventWaitCount = agg.liveEventWaitCount; changed = true; }
   if (agg.liveEventWaits !== undefined && !sameWaits(meta.liveEventWaits, agg.liveEventWaits)) { meta.liveEventWaits = agg.liveEventWaits; changed = true; }
@@ -220,6 +222,7 @@ export type ThreadMeta = {
   hold?: ThreadHoldSummary | null;
   readRequested?: boolean;
   replySeenDevices?: string[];
+  readRequestGeneration?: number;
   applyInFlight?: boolean;
   liveEventWaitCount: number;
   codingAgentChangeState: CodingAgentChangeState;

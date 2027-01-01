@@ -165,7 +165,7 @@ fn scan_catalog_reports_marketplace_with_only_invalid_manifests() {
     let mut registry = PluginMarketplaceRegistry::default();
     add_local_marketplace(&mut registry, repo_dir.path());
 
-    let catalog = scan_catalog(workspace.path(), &registry, &[], &GitCredentials::none());
+    let catalog = scan_catalog(workspace.path(), &registry, &[], &CloneAccess::unconfined());
 
     assert!(catalog.plugins.is_empty());
     assert_eq!(catalog.errors.len(), 1);
@@ -194,7 +194,7 @@ fn scan_catalog_discovers_root_plugin_from_git_marketplace() {
     let mut registry = PluginMarketplaceRegistry::default();
     let source = add_local_marketplace(&mut registry, repo_dir.path());
 
-    let catalog = scan_catalog(workspace.path(), &registry, &[], &GitCredentials::none());
+    let catalog = scan_catalog(workspace.path(), &registry, &[], &CloneAccess::unconfined());
 
     assert!(catalog.errors.is_empty(), "errors: {:?}", catalog.errors);
     assert_eq!(catalog.plugins.len(), 1);
@@ -282,7 +282,7 @@ fn scan_catalog_skips_a_committed_symlink_that_points_outside_the_repo() {
     let mut registry = PluginMarketplaceRegistry::default();
     add_local_marketplace(&mut registry, repo_dir.path());
 
-    let catalog = scan_catalog(workspace.path(), &registry, &[], &GitCredentials::none());
+    let catalog = scan_catalog(workspace.path(), &registry, &[], &CloneAccess::unconfined());
 
     assert!(catalog.plugins.is_empty(), "{:?}", catalog.plugins);
     assert_eq!(catalog.errors.len(), 1, "{:?}", catalog.errors);
@@ -317,9 +317,60 @@ fn clone_marketplace_refuses_a_subpath_that_resolves_through_a_symlink() {
         subpath: Some("linked-dir/plugin".to_string()),
     };
 
-    let err = clone_marketplace(workspace.path(), &source, &GitCredentials::none())
+    let err = clone_marketplace(workspace.path(), &source, &CloneAccess::unconfined())
         .expect_err("a symlinked subpath must not resolve");
     assert!(err.contains("subpath not found inside repo"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scan_refuses_a_repository_that_reaches_into_a_private_folder() {
+    use lucidos_store::core::git::test_support::PrivateRepos;
+    let workspace = tempfile::tempdir().unwrap();
+    let repos = PrivateRepos::new(workspace.path()).await;
+    let mut registry = PluginMarketplaceRegistry::default();
+    for (shape, repo) in &repos.reaching {
+        let source = format!("file://{}", repo.display());
+        add_marketplace(&mut registry, &source, Some(shape)).unwrap();
+    }
+    add_marketplace(
+        &mut registry,
+        &format!("file://{}", repos.open.display()),
+        Some("open"),
+    )
+    .unwrap();
+
+    let catalog = scan_catalog(workspace.path(), &registry, &[], &CloneAccess::unconfined());
+
+    let found: Vec<&str> = catalog.plugins.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(found, ["open"]);
+    assert_eq!(catalog.errors.len(), repos.reaching.len());
+    for failed in &catalog.errors {
+        assert!(
+            failed.error.contains("in a private folder"),
+            "{}: {}",
+            failed.marketplace_name,
+            failed.error
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn confined_clone_serves_a_marketplace_scan() {
+    use lucidos_store::core::git::test_support::{enforced_for, PrivateRepos};
+    let workspace = tempfile::tempdir().unwrap();
+    let repos = PrivateRepos::new(workspace.path()).await;
+    let mut registry = PluginMarketplaceRegistry::default();
+    let source = format!("file://{}", repos.open.display());
+    add_marketplace(&mut registry, &source, None).unwrap();
+    let access = CloneAccess::under(enforced_for(workspace.path()));
+
+    let catalog = scan_catalog(workspace.path(), &registry, &[], &access);
+
+    assert!(catalog.errors.is_empty(), "{:?}", catalog.errors);
+    assert_eq!(catalog.plugins.len(), 1);
 }
 
 fn catalog_plugin(
@@ -653,7 +704,7 @@ fn a_scan_caches_media_and_rebuilds_it_after_a_wipe() {
     let mut registry = PluginMarketplaceRegistry::default();
     add_local_marketplace(&mut registry, repo_dir.path());
 
-    let scan = || scan_catalog(workspace.path(), &registry, &[], &GitCredentials::none());
+    let scan = || scan_catalog(workspace.path(), &registry, &[], &CloneAccess::unconfined());
     let plugin = scan().plugins.remove(0);
     let copy = plugin_media::cache_dir(
         workspace.path(),

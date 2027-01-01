@@ -37,7 +37,7 @@ export function installDeferredInteractiveDelivery(): () => void {
     publish: () => run((service) => service.publish()),
     reconsider: () => run((service) => service.reconsider()),
   }, failed, recovered);
-  function retry(): void { void start(true); }
+  function retry(): Promise<void> { return start(true); }
   function start(onDemand: boolean): Promise<void> {
     if (stopped || stopDispatcher) return Promise.resolve();
     return loading ??= initialize(onDemand).catch((error) => failed(error, retry, startupError)).finally(() => { loading = null; });

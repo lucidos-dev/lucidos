@@ -131,7 +131,7 @@ describe('a toast is a title that stays over a message that scrolls', () => {
   it('turns a lone neutral action into the card tap and draws no button for it', () => {
     const clicked: string[] = [];
     showToast('Habit Tracker wants to open a page', 'info', {
-      action: { label: 'Open', onClick: () => clicked.push('open') },
+      action: { label: 'Open', onClick: () => { clicked.push('open'); } },
     });
     const tree = ToastList();
 

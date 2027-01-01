@@ -70,7 +70,7 @@ export function networkAccessBody({
         shares it.
       </p>
       <div class="ws-picker-net-controls" data-state={phase} aria-busy={phase === 'loading'}>
-        <div class="ws-picker-net-modes" role="radiogroup" aria-label="Gateway bind">
+        <div class="segmented-control ws-picker-net-modes" role="radiogroup" aria-label="Gateway bind">
           {BIND_MODES.map(([m, label]) => {
             const active = draft?.mode === m;
             return (
@@ -79,7 +79,7 @@ export function networkAccessBody({
                 type="button"
                 role="radio"
                 aria-checked={active}
-                class={`ws-picker-net-mode${active ? ' active' : ''}`}
+                class={`segmented-btn ws-picker-net-mode${active ? ' active' : ''}`}
                 disabled={busy || saving || draft === null}
                 onClick={() => onMode(m)}
               >

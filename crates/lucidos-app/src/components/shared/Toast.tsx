@@ -1,5 +1,5 @@
 import { useRef, useLayoutEffect } from 'preact/hooks';
-import { toasts, dismissToast, focusedPane, scaledDurationMs } from '../../store/store';
+import { activateToast, toasts, dismissToast, focusedPane, scaledDurationMs } from '../../store/store';
 import type { ToastAction, ToastItem } from '../../store/types';
 import { CloseIcon, ToneIcon } from './icons';
 import { linkifyText } from './linkifyText';
@@ -152,15 +152,16 @@ export function ToastList({ containerRef }: { containerRef?: { current: HTMLDivE
 }
 
 function renderToast(t: ToastItem, entryDurationMs: number) {
-  const inline = !t.title && !t.message.includes('\n') && t.progress == null && !t.secondaryAction
+  const inline = !t.title && !t.message.includes('\n') && t.progress == null && !t.secondaryAction && !t.tertiaryAction
     && t.message.length <= INLINE_MESSAGE_MAX_CHARS;
   const actionClass = (action: ToastAction, fallback?: string) => {
     const variant = action.variant ? `action-btn-${action.variant}` : fallback;
     return variant ? `action-btn ${variant}` : 'action-btn';
   };
   const tap = toastTap(t);
-  const tapAction = tap === 'click' ? t.onClick
-    : tap === 'action' ? t.action?.onClick
+  const activate = (action: ToastAction) => () => { return activateToast(t, action); };
+  const tapAction = tap === 'click' && t.onClick ? activate({ label: 'Open', onClick: t.onClick })
+    : tap === 'action' && t.action ? activate(t.action)
     : undefined;
   const onCardClick = tapAction
     ? (e: MouseEvent) => {
@@ -185,13 +186,13 @@ function renderToast(t: ToastItem, entryDurationMs: number) {
         {t.spinning ? <span class="mini-spinner" /> : <ToneIcon tone={t.type} />}
       </span>
       <div class="toast-body">
-        <div class="toast-heading" tabIndex={-1}>
+        <div class="toast-heading" role={t.spinning ? 'status' : undefined} tabIndex={-1}>
           {t.title ? <span class="toast-title">{linkifyText(t.title)}</span> : linkifyText(t.message)}
           {t.count && (
             <span class="label label-neutral toast-count">×{t.count}</span>
           )}
         </div>
-        {t.title && <div class="toast-text" tabIndex={-1}>{linkifyText(t.message)}</div>}
+        {t.title && t.message && <div class="toast-text" tabIndex={-1}>{linkifyText(t.message)}</div>}
       </div>
       {t.progress != null && (
         <div class="progress-bar toast-progress">
@@ -204,18 +205,15 @@ function renderToast(t: ToastItem, entryDurationMs: number) {
           onClick={tapAction}
         >{keyLabel}</button>
       )}
-      {tap !== 'action' && (t.action || t.secondaryAction) && (
+      {tap !== 'action' && (t.action || t.secondaryAction || t.tertiaryAction) && (
         <div class="toast-actions button-group">
-          {t.secondaryAction && (
-            <button
-              class={actionClass(t.secondaryAction, 'action-btn-secondary')}
-              onClick={t.secondaryAction.onClick}
-            >{t.secondaryAction.label}</button>
-          )}
+          {[t.tertiaryAction, t.secondaryAction].map(action => action && (
+            <button key={action.label} class={actionClass(action, 'action-btn-secondary')} onClick={activate(action)}>{action.label}</button>
+          ))}
           {t.action && (
             <button
               class={actionClass(t.action)}
-              onClick={t.action.onClick}
+              onClick={activate(t.action)}
             >{t.action.label}</button>
           )}
         </div>

@@ -1,8 +1,8 @@
 use super::*;
-use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
+use crate::engine::event_bus::BusEvent;
 use crate::engine::thread_events::{ActorMode, EventChannel, EventMeta, ThreadEvent};
 use crate::memory::MemorySource;
-use crate::test_support::{setup_test_db, teardown_test_db};
+use crate::test_support::{refuse_event_type, setup_test_db, teardown_test_db};
 use sqlx::PgPool;
 
 const BODY_MARKER: &str = "zebra-quilt-marker";
@@ -14,6 +14,7 @@ async fn seed_thread(bus: &EventBus, parent: Option<uuid::Uuid>) -> (Uuid, Uuid)
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: format!("please remember {BODY_MARKER}"),
@@ -306,6 +307,348 @@ async fn nothing_survives_a_delete() {
     teardown_test_db(&db_name).await;
 }
 
+async fn emit_sub_thread_queued(bus: &EventBus, thread_id: Uuid, prompt: &str) {
+    use crate::engine::thread_events::queue::{ThreadQueueKind, ThreadQueueRequest};
+
+    let request = ThreadQueueRequest::SubThread {
+        prompt: prompt.into(),
+        hook_args: Default::default(),
+        child_thread_id: thread_id,
+        depth: 0,
+        parent_thread_id: None,
+        spawning_event_id: None,
+        wake_mode: None,
+        title: None,
+        model: None,
+        reasoning_effort: None,
+        provider: None,
+        pre_emitted_origin: None,
+        origin: None,
+    };
+    bus.emit(BusEvent::System(SystemEvent::ThreadQueued {
+        entry_id: Uuid::new_v4(),
+        kind: ThreadQueueKind::SubThread,
+        trigger_id: None,
+        trigger_name: None,
+        thread_id: Some(thread_id),
+        summary: request.summary(None),
+        request: serde_json::to_value(&request).unwrap(),
+        requeued: false,
+        actor: None,
+    }))
+    .await
+    .unwrap();
+}
+
+async fn emit_notification(
+    bus: &EventBus,
+    thread_id: Option<Uuid>,
+    event_id: Option<Uuid>,
+    message: &str,
+) {
+    bus.emit(BusEvent::System(SystemEvent::NotificationCreated {
+        id: Uuid::new_v4().to_string(),
+        title: "Test notification".into(),
+        message: message.into(),
+        task_id: None,
+        app_id: None,
+        thread_id: thread_id.map(|id| id.to_string()),
+        event_id: event_id.map(|id| id.to_string()),
+        tap: Default::default(),
+        actor: None,
+        audience: None,
+        push_group: None,
+    }))
+    .await
+    .unwrap();
+}
+
+async fn events_containing(pool: &PgPool, event_type: &str, marker: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events \
+         WHERE event_type = $1 AND strpos(payload::text, $2) > 0",
+    )
+    .bind(event_type)
+    .bind(marker)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_deleted_threads_queued_prompt_goes_with_it() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (parent, _) = seed_thread(&bus, None).await;
+    let (doomed, _) = seed_thread(&bus, Some(parent)).await;
+    let (kept, _) = seed_thread(&bus, Some(parent)).await;
+    emit_sub_thread_queued(&bus, doomed, "doomed-prompt-marker").await;
+    emit_sub_thread_queued(&bus, kept, "kept-prompt-marker").await;
+    assert_eq!(
+        events_containing(&pool, "ThreadQueued", "doomed-prompt-marker").await,
+        1,
+        "the queue event stores the prompt before the delete"
+    );
+
+    delete_family(&pool, &[doomed]).await;
+    assert_eq!(
+        events_containing(&pool, "ThreadQueued", "doomed-prompt-marker").await,
+        0,
+        "the deleted thread's prompt survived in its queue event"
+    );
+    assert_eq!(
+        events_containing(&pool, "ThreadQueued", "kept-prompt-marker").await,
+        1,
+        "a sibling's queue event must be untouched"
+    );
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_deleted_threads_notification_text_goes_with_it() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (doomed, _) = seed_thread(&bus, None).await;
+    emit_notification(&bus, Some(doomed), None, "doomed-notice-marker").await;
+    assert_eq!(
+        events_containing(&pool, "NotificationCreated", "doomed-notice-marker").await,
+        1,
+        "the notification event stores the message before the delete"
+    );
+
+    delete_family(&pool, &[doomed]).await;
+
+    assert_eq!(
+        events_containing(&pool, "NotificationCreated", "doomed-notice-marker").await,
+        0,
+        "the deleted thread's notification text survived in its event"
+    );
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_notification_linked_only_by_event_goes_with_its_thread() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (doomed, doomed_event) = seed_thread(&bus, None).await;
+    emit_notification(&bus, None, Some(doomed_event), "doomed-link-marker").await;
+
+    delete_family(&pool, &[doomed]).await;
+
+    assert_eq!(
+        events_containing(&pool, "NotificationCreated", "doomed-link-marker").await,
+        0,
+        "the notifications row goes by event id, so its event must go too"
+    );
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_delete_keeps_notifications_of_no_deleted_thread() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (doomed, _) = seed_thread(&bus, None).await;
+    let (kept, kept_event) = seed_thread(&bus, None).await;
+    emit_notification(&bus, Some(kept), None, "kept-thread-marker").await;
+    emit_notification(&bus, None, Some(kept_event), "kept-event-marker").await;
+    emit_notification(&bus, None, None, "unlinked-marker").await;
+
+    delete_family(&pool, &[doomed]).await;
+
+    for marker in ["kept-thread-marker", "kept-event-marker", "unlinked-marker"] {
+        assert_eq!(
+            events_containing(&pool, "NotificationCreated", marker).await,
+            1,
+            "{marker} belongs to no deleted thread"
+        );
+    }
+    teardown_test_db(&db_name).await;
+}
+
+async fn emit_system(bus: &EventBus, event: serde_json::Value) -> Uuid {
+    let event: SystemEvent = serde_json::from_value(event).expect("a real system event");
+    bus.emit(BusEvent::System(event))
+        .await
+        .unwrap()
+        .expect("the event is persisted")
+        .event_id
+}
+
+fn owned_system_events(thread: Uuid) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let owned = |event_type: &str, mut data: serde_json::Value| {
+        data["thread_id"] = json!(thread);
+        json!({"type": event_type, "data": data})
+    };
+    vec![
+        owned(
+            "NotificationCreated",
+            json!({"id": Uuid::new_v4().to_string(), "title": "t", "message": "m"}),
+        ),
+        owned(
+            "ThreadQueued",
+            json!({"entry_id": Uuid::new_v4(), "kind": "sub-thread", "summary": "s", "request": {}}),
+        ),
+        owned("ThreadQueueAdmitted", json!({"entry_id": Uuid::new_v4()})),
+        owned(
+            "EventHookRefused",
+            json!({"slug": "s", "event_type": "e", "cause": "refused", "reason": "r"}),
+        ),
+        owned(
+            "EventHookObserved",
+            json!({"slug": "s", "content_hash": "h", "event_type": "e", "duration_ms": 1,
+                   "returned_event_count": 0, "outcome": "allowed"}),
+        ),
+        owned("StandingApplyArmed", json!({})),
+        owned("StandingApplyFired", json!({"change_id": Uuid::new_v4()})),
+        owned("StandingApplyDropped", json!({"reason": "r"})),
+        owned(
+            "CommandJudgeFailureObserved",
+            json!({"judge": "j", "reason": "r", "permanent": false}),
+        ),
+    ]
+}
+
+fn review_verdict(parent: Uuid, reviewer: Uuid) -> serde_json::Value {
+    serde_json::json!({"type": "ReviewVerdictRecorded", "data": {
+        "parent_thread_id": parent, "review_thread_id": reviewer,
+        "family": crate::engine::thread_events::CodingAgent::ClaudeCode, "model": null, "base_sha": "base", "head_sha": "head",
+        "verdict": {"status": "reviewed", "summary": "s", "changed_files": [], "findings": []}
+    }})
+}
+
+async fn surviving(pool: &PgPool, ids: &[Uuid]) -> Vec<String> {
+    sqlx::query_scalar("SELECT event_type FROM events WHERE id = ANY($1) ORDER BY sequence")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn every_system_event_a_deleted_thread_owns_goes_with_it() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (doomed, _) = seed_thread(&bus, None).await;
+    let (kept, _) = seed_thread(&bus, None).await;
+
+    let mut gone = vec![emit_system(&bus, review_verdict(doomed, kept)).await];
+    for event in owned_system_events(doomed) {
+        gone.push(emit_system(&bus, event).await);
+    }
+    let mut stays = vec![
+        emit_system(&bus, review_verdict(kept, doomed)).await,
+        emit_system(
+            &bus,
+            serde_json::json!({"type": "MemoryCorrected", "data": {
+                "search_query": "q", "wrong_fact": "w", "removed": [],
+                "recorded_at": "2026-01-01T00:00:00Z"}}),
+        )
+        .await,
+    ];
+    for event in owned_system_events(kept) {
+        stays.push(emit_system(&bus, event).await);
+    }
+    let domain: Uuid = sqlx::query_scalar(
+        "INSERT INTO events (id, event_type, aggregate, aggregate_id, payload) \
+         VALUES (gen_random_uuid(), 'ReportFiled', 'domain', 'global', \
+                 jsonb_build_object('data', jsonb_build_object('thread_id', $1::text))) \
+         RETURNING id",
+    )
+    .bind(doomed.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    stays.push(domain);
+
+    delete_family(&pool, &[doomed]).await;
+
+    assert_eq!(surviving(&pool, &gone).await, Vec::<String>::new());
+    assert_eq!(surviving(&pool, &stays).await.len(), stays.len());
+    teardown_test_db(&db_name).await;
+}
+
+/// A trigger's queue record, with its copy of the event that fired it.
+async fn emit_trigger_queued(
+    bus: &EventBus,
+    source: Option<Uuid>,
+    origin: Option<Uuid>,
+    copied: serde_json::Value,
+) -> (Uuid, Uuid) {
+    let entry_id = Uuid::new_v4();
+    let event_id = emit_system(
+        bus,
+        serde_json::json!({"type": "ThreadQueued", "data": {
+            "entry_id": entry_id, "kind": "event-trigger",
+            "trigger_id": "habit-tracker", "trigger_name": "Habit Tracker", "summary": "s",
+            "request": {
+                "type": "event-trigger", "trigger_id": "habit-tracker",
+                "event_type": "ResponseGenerated", "event_payload": copied, "depth": 1,
+                "source_event_id": source, "origin_thread_id": origin,
+            }
+        }}),
+    )
+    .await;
+    (event_id, entry_id)
+}
+
+async fn queue_rows(pool: &PgPool, entry: Uuid) -> i64 {
+    count(
+        pool,
+        "SELECT COUNT(*) FROM thread_queue WHERE id = $1",
+        entry,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_triggers_copy_of_a_deleted_event_goes_at_any_depth() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (doomed, doomed_event) = seed_thread(&bus, None).await;
+    let (kept, kept_event) = seed_thread(&bus, None).await;
+    let text = |marker: &str| serde_json::json!({"text": marker});
+
+    let (first, first_entry) =
+        emit_trigger_queued(&bus, Some(doomed_event), Some(doomed), text("doomed-copy")).await;
+    let (second, second_entry) =
+        emit_trigger_queued(&bus, Some(first), None, text("doomed-copy")).await;
+    let (third, third_entry) =
+        emit_trigger_queued(&bus, Some(second), None, text("doomed-copy")).await;
+    let (sourceless, sourceless_entry) =
+        emit_trigger_queued(&bus, None, Some(doomed), text("doomed-copy")).await;
+
+    let (of_kept, kept_entry) =
+        emit_trigger_queued(&bus, Some(kept_event), Some(kept), text("kept-copy")).await;
+    let unrelated_event = emit_system(
+        &bus,
+        serde_json::json!({"type": "ProxyConfigRejected", "data": {"rejected": []}}),
+    )
+    .await;
+    let (of_unrelated, unrelated_entry) =
+        emit_trigger_queued(&bus, Some(unrelated_event), Some(doomed), text("kept-copy")).await;
+
+    let removed = delete_family(&pool, &[doomed]).await;
+
+    assert_eq!(
+        surviving(&pool, &[first, second, third, sourceless]).await,
+        Vec::<String>::new()
+    );
+    for entry in [first_entry, second_entry, third_entry, sourceless_entry] {
+        assert_eq!(queue_rows(&pool, entry).await, 0);
+    }
+    assert_eq!(
+        events_containing(&pool, "ThreadQueued", "doomed-copy").await,
+        0
+    );
+    assert_eq!(surviving(&pool, &[of_kept, of_unrelated]).await.len(), 2);
+    for entry in [kept_entry, unrelated_entry] {
+        assert_eq!(queue_rows(&pool, entry).await, 1);
+    }
+    assert!(removed.events >= 6);
+    teardown_test_db(&db_name).await;
+}
+
 #[tokio::test]
 async fn a_workspace_with_no_memory_table_still_deletes() {
     let (pool, db_name) = setup_test_db().await;
@@ -360,23 +703,112 @@ async fn a_failed_delete_rolls_everything_back() {
     teardown_test_db(&db_name).await;
 }
 
+fn owner() -> MessageOrigin {
+    MessageOrigin::Device {
+        device_id: "test-device".into(),
+    }
+}
+
+async fn delete_and_record_family(
+    bus: &EventBus,
+    ids: &[Uuid],
+) -> Result<(DeletedCounts, CommittedSystemEvent), Rejection> {
+    let append = begin_delete(bus).await.unwrap();
+    let queue = ThreadQueueHandle::default();
+    delete_and_record(bus, &queue, append, ids, &owner()).await
+}
+
+#[tokio::test]
+async fn a_delete_whose_record_is_refused_keeps_the_thread() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (thread_id, _) = seed_thread(&bus, None).await;
+    emit_sub_thread_queued(&bus, thread_id, "still-here-marker").await;
+    let events_of = "SELECT COUNT(*) FROM events WHERE thread_id = $1";
+    let before = count(&pool, events_of, thread_id).await;
+    refuse_event_type(&pool, "ThreadsDeleted").await;
+
+    let refused = delete_and_record_family(&bus, &[thread_id]).await.err();
+    assert_eq!(
+        refused.expect("the record cannot be written").0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    assert_eq!(count(&pool, events_of, thread_id).await, before);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM thread_summaries WHERE thread_id = $1",
+            thread_id
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        events_containing(&pool, "ThreadQueued", "still-here-marker").await,
+        1
+    );
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_deleted_id_is_refused_before_the_record_is_published() {
+    use crate::api_shared::workspace_operations::reserve_spawn;
+
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (thread_id, _) = seed_thread(&bus, None).await;
+    emit_sub_thread_queued(&bus, thread_id, "queued prompt").await;
+    let mut rx = bus.subscribe();
+
+    let (_, committed) = delete_and_record_family(&bus, &[thread_id]).await.unwrap();
+
+    assert!(rx.try_recv().is_err(), "the commit publishes nothing");
+    assert!(
+        reserve_spawn(&pool, thread_id).await.is_err(),
+        "the id must be taken from the moment its rows are gone"
+    );
+    bus.publish_system_event(committed);
+    let published = rx.try_recv().expect("the record is published on request");
+    assert!(matches!(
+        published.typed,
+        BusEvent::System(SystemEvent::ThreadsDeleted { thread_ids, .. })
+            if thread_ids == [thread_id]
+    ));
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_delete_that_waits_too_long_for_a_lock_says_the_history_is_busy() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::engine::user_only_message_delivery::DELIVERY_LOCK)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(30), begin_delete(&bus))
+        .await
+        .expect("the wait for the lock is bounded");
+    let (status, Json(body)) = refused(waited.err().expect("the lock is held"));
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["reason"], "thread_history_busy");
+
+    holder.rollback().await.unwrap();
+    assert!(begin_delete(&bus).await.is_ok(), "and a retry goes through");
+    teardown_test_db(&db_name).await;
+}
+
 #[tokio::test]
 async fn the_audit_record_carries_no_content() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
 
     let (thread_id, _) = seed_thread(&bus, None).await;
-    let counts = delete_family(&pool, &[thread_id]).await;
-    bus.emit(BusEvent::System(SystemEvent::ThreadsDeleted {
-        thread_ids: vec![thread_id],
-        event_count: counts.events,
-        memory_count: counts.memory,
-        worktrees_removed: 0,
-        widgets_removed: 0,
-        actor: None,
-    }))
-    .await
-    .unwrap();
+    let recorded = delete_and_record_family(&bus, &[thread_id]).await;
+    assert!(recorded.is_ok(), "the delete commits");
 
     let payload: serde_json::Value = sqlx::query_scalar(
         "SELECT payload FROM events WHERE event_type = 'ThreadsDeleted' ORDER BY sequence DESC LIMIT 1",
@@ -408,17 +840,8 @@ async fn a_later_delete_cannot_reach_an_earlier_record() {
     let (first, _) = seed_thread(&bus, None).await;
     let (second, _) = seed_thread(&bus, None).await;
 
-    delete_family(&pool, &[first]).await;
-    bus.emit(BusEvent::System(SystemEvent::ThreadsDeleted {
-        thread_ids: vec![first],
-        event_count: 2,
-        memory_count: 0,
-        worktrees_removed: 0,
-        widgets_removed: 0,
-        actor: None,
-    }))
-    .await
-    .unwrap();
+    let first_delete = delete_and_record_family(&bus, &[first]).await;
+    assert!(first_delete.is_ok(), "the delete commits");
 
     delete_family(&pool, &[second]).await;
 
@@ -476,6 +899,7 @@ async fn a_surviving_parent_stops_counting_the_deleted_subtree() {
         thread_id: child,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "work".into(),
@@ -767,22 +1191,18 @@ async fn a_surviving_parent_stops_counting_children_it_no_longer_has() {
 #[test]
 fn the_audit_frame_is_the_last_thing_the_handler_does() {
     const SRC: &str = include_str!("delete.rs");
-    let emit = SRC
-        .find("SystemEvent::ThreadsDeleted {")
-        .expect("the emit must still be here");
+    let handler = function_body(SRC, "async fn delete_thread_family(");
+    let publish = position(handler, "publish_system_event(committed)");
     for earlier in [
         "drop_live_subscriptions(&state, &ids)",
         "reclaim_worktrees(&state, &coding_agents)",
         "remove_owned_widgets(&state, &ids, &actor)",
         "repair_ancestor_counts(&state, parent)",
     ] {
-        let at = SRC
-            .find(earlier)
-            .unwrap_or_else(|| panic!("{earlier} must still be called"));
         assert!(
-            at < emit,
-            "{earlier} must run before the ThreadsDeleted emit: the frame is \
-             what makes every client re-read"
+            position(handler, earlier) < publish,
+            "{earlier} must run before ThreadsDeleted is published: the frame \
+             is what makes every client re-read"
         );
     }
 }
@@ -907,12 +1327,20 @@ fn position(body: &str, needle: &str) -> usize {
 fn the_delete_handler_orders_its_locks_checks_reads_and_best_effort_steps() {
     const SRC: &str = include_str!("delete.rs");
     let handler = function_body(SRC, "async fn delete_thread_family(");
-    let delete = position(handler, "delete_family_rows(&mut tx, &ids)");
+    let delete = position(handler, "delete_and_record(");
 
     assert!(
-        position(handler, "pg_advisory_xact_lock")
-            < position(handler, "load_family(&mut tx, thread_uuid)"),
-        "the notice lock comes before the family row locks"
+        position(handler, "begin_delete(")
+            < position(handler, "load_family(append.tx(), thread_uuid)"),
+        "the append and notice locks come before the family row locks"
+    );
+    let begin = function_body(SRC, "async fn begin_delete(");
+    assert!(
+        position(begin, "begin_append()") < position(begin, "lock_timeout")
+            && position(begin, "lock_timeout") < position(begin, "pg_advisory_xact_lock")
+            && position(begin, "pg_advisory_xact_lock")
+                < position(begin, "lock_card_topology_for_removal("),
+        "the append lock is the first lock, and every later wait is bounded"
     );
 
     let classify = position(handler, "classify_family(");
@@ -923,8 +1351,8 @@ fn the_delete_handler_orders_its_locks_checks_reads_and_best_effort_steps() {
     );
 
     for read in [
-        "parent_outside_family(&mut tx, thread_uuid)",
-        "recorded_branches(&mut tx, &coding_agent_members(&family))",
+        "parent_outside_family(append.tx(), thread_uuid)",
+        "recorded_branches(append.tx(), &coding_agent_members(&family))",
     ] {
         assert!(
             position(handler, read) < delete,
@@ -932,8 +1360,7 @@ fn the_delete_handler_orders_its_locks_checks_reads_and_best_effort_steps() {
         );
     }
 
-    let commit = handler.rfind("tx.commit()").expect("the handler commits");
-    let after_commit = handler[commit..]
+    let after_commit = handler[delete..]
         .split_once(";\n")
         .expect("the commit is a statement")
         .1;
@@ -951,6 +1378,16 @@ fn the_delete_handler_orders_its_locks_checks_reads_and_best_effort_steps() {
 }
 
 #[test]
+fn waiting_work_is_withheld_before_the_delete_commits() {
+    const SRC: &str = include_str!("delete.rs");
+    let body = function_body(SRC, "async fn delete_and_record(");
+    assert!(
+        position(body, "let _withheld = queue.withhold(") < position(body, "commit_system_event("),
+        "a drain between the commit and the drop would start a run on deleted text"
+    );
+}
+
+#[test]
 fn the_preflight_reads_the_family_once_under_one_lock() {
     const SRC: &str = include_str!("delete.rs");
     let preflight = function_body(SRC, "async fn delete_preflight(");
@@ -961,26 +1398,152 @@ fn the_preflight_reads_the_family_once_under_one_lock() {
 #[test]
 fn the_event_delete_removes_the_same_rows_it_snapshots() {
     const SRC: &str = include_str!("delete.rs");
-    let predicate = super::FAMILY_EVENT_PREDICATE;
-    assert!(predicate.contains("thread_id = ANY($1)"));
-    assert!(predicate.contains("aggregate = 'thread' AND aggregate_id = ANY($2)"));
     let delete = function_body(SRC, "async fn delete_family_rows(");
-    let snapshot = position(
-        delete,
-        "SELECT id, event_type, thread_id, aggregate_id FROM events WHERE {FAMILY_EVENT_PREDICATE}",
-    );
+    let snapshot = position(delete, "family_events(tx, ids)");
     let collect = position(delete, "let event_ids: Vec<_> = history.into_iter()");
     let remove = position(
         delete,
-        concat!(
-            "DELETE FROM events WHERE id = ANY($1)\")",
-            "\n        .bind(&event_ids)"
-        ),
+        "DELETE FROM events WHERE id = ANY($1)\")\n        .bind(&event_ids)",
     );
     let rebuild = position(delete, "turn_state::rebuild_locked(tx, id)");
     assert!(snapshot < collect && collect < remove && remove < rebuild);
-    assert!(function_body(SRC, "async fn family_event_ids(")
-        .contains("SELECT id FROM events WHERE {FAMILY_EVENT_PREDICATE}"));
+    assert!(function_body(SRC, "async fn delete_preflight(").contains("family_events(&mut tx"));
+}
+
+#[tokio::test]
+async fn every_lookup_of_a_deleted_threads_events_uses_an_index() {
+    let (pool, db_name) = setup_test_db().await;
+    sqlx::query(
+        "INSERT INTO events (id, event_type, aggregate, aggregate_id, payload) \
+         SELECT gen_random_uuid(), t.event_type, t.aggregate, gen_random_uuid()::text, \
+                jsonb_build_object('data', jsonb_build_object( \
+                    'thread_id', gen_random_uuid()::text, 'event_id', gen_random_uuid()::text, \
+                    'request', jsonb_build_object('source_event_id', gen_random_uuid()::text))) \
+         FROM generate_series(1, 400), (VALUES \
+             ('NotificationCreated', 'notification'), ('ThreadQueued', 'thread_queue'), \
+             ('SubThreadCardOpened', 'sub_thread_card'), ('ReviewVerdictRecorded', 'review'), \
+             ('ReportFiled', 'domain'), ('ArtifactUpdated', 'artifact')) t(event_type, aggregate)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE events").execute(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let thread = Uuid::new_v4();
+
+    let owned: Vec<String> = sqlx::query_scalar(&format!(
+        "EXPLAIN SELECT id FROM events WHERE {}",
+        family_event_predicate()
+    ))
+    .bind(vec![thread])
+    .bind(vec![thread.to_string()])
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    let linked: Vec<String> = sqlx::query_scalar(&format!(
+        "EXPLAIN SELECT id FROM events WHERE {LINKED_EVENT_PREDICATE}"
+    ))
+    .bind(vec![thread.to_string()])
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+
+    for (plan, indexes) in [
+        (
+            owned.join("\n"),
+            &[
+                "idx_events_system_owner_thread",
+                "idx_events_sub_thread_card_source",
+                "idx_events_sub_thread_card_child",
+                "idx_events_trigger_copy_origin",
+            ][..],
+        ),
+        (
+            linked.join("\n"),
+            &[
+                "idx_events_notification_event",
+                "idx_events_trigger_copy_source",
+            ][..],
+        ),
+    ] {
+        for index in indexes {
+            assert!(plan.contains(index), "{index} is unused:\n{plan}");
+        }
+        assert!(
+            !plan.contains("Seq Scan") && !plan.contains("idx_events_type_"),
+            "a lookup walks more than its own rows:\n{plan}"
+        );
+    }
+    drop(tx);
+    teardown_test_db(&db_name).await;
+}
+
+/// Every thread id field on `SystemEvent`, as `Variant.field`.
+fn thread_id_fields() -> std::collections::BTreeSet<String> {
+    let source = std::fs::read_to_string(crate::test_support::source_scan::engine_source(
+        "engine/event_bus_system_event.rs",
+    ))
+    .unwrap();
+    let body = function_body(&source, "pub enum SystemEvent {");
+    let mut variant = "";
+    let mut fields = std::collections::BTreeSet::new();
+    for line in body.lines() {
+        if let Some(name) = line.strip_prefix("    ").and_then(|l| l.strip_suffix(" {")) {
+            if name.starts_with(char::is_uppercase) {
+                variant = name;
+            }
+        }
+        let Some((field, _)) = line.trim_start().split_once(": ") else {
+            continue;
+        };
+        if field.ends_with("thread_id") || field.ends_with("thread_ids") {
+            fields.insert(format!("{variant}.{field}"));
+        }
+    }
+    fields
+}
+
+#[test]
+fn every_thread_id_on_a_system_event_is_an_owner_or_a_known_mention() {
+    let found = thread_id_fields();
+    assert!(found.contains("NotificationCreated.thread_id"));
+    let named_otherwise: Vec<&str> = found
+        .iter()
+        .map(String::as_str)
+        .filter(|field| !field.ends_with(".thread_id"))
+        .collect();
+    let matched_by_its_own_arm = [
+        "ReviewVerdictRecorded.parent_thread_id",
+        "SubThreadCardOpened.ancestor_thread_id",
+        "SubThreadCardOpened.child_thread_id",
+        "SubThreadCardOpened.source_thread_id",
+    ];
+    let only_mentioned = [
+        "ArtifactCreated.writer_thread_id",
+        "ArtifactImported.writer_thread_id",
+        "ArtifactUpdated.writer_thread_id",
+        "LaneBatchStarted.lane_thread_id",
+        "MainCheckFailed.fix_thread_id",
+        "MainCheckPassed.fix_thread_id",
+        "MainCheckPassed.flaky_fix_thread_id",
+        "MainCheckRedClosed.fix_thread_id",
+        "MainCheckRepairStarted.fix_thread_id",
+        "PermissionGrantsChanged.granted_in_thread_id",
+        "ReviewVerdictRecorded.review_thread_id",
+        "ThreadsDeleted.thread_ids",
+    ];
+    let mut decided = [&matched_by_its_own_arm[..], &only_mentioned[..]].concat();
+    decided.sort_unstable();
+    assert_eq!(
+        named_otherwise, decided,
+        "a system event names a thread in a new field. Name it `thread_id` if the \
+         record belongs to that thread, so a delete removes it. Otherwise list it \
+         here as a mention, and check that it copies none of the thread's text"
+    );
 }
 
 #[test]

@@ -448,10 +448,10 @@ describe('the nav chevrons are pinned to one shared span', () => {
       .find(r => r.props.has('grid-template-columns'));
     expect(group, 'the group rule is gone').toBeDefined();
     expect(group!.props.get('grid-template-columns')).toBe('1fr auto 1fr');
-    const flex = group!.props.get('flex') ?? '';
-    expect(flex, 'it may shrink but never grow').toMatch(/^0 1 calc\(/);
+    expect(group!.props.get('flex'), 'it may shrink but never grow').toBe('0 1 var(--header-mark-group-width)');
+    const basis = decl(block(markCss, ':root {'), '--header-mark-group-width') ?? '';
     for (const term of ['--mobile-header-icon-box', '--header-mark-tap', '--header-mark-group-gap-max']) {
-      expect(flex, `the basis must count ${term}`).toContain(`var(${term})`);
+      expect(basis, `the basis must count ${term}`).toContain(`var(${term})`);
     }
     const fixedGaps = cssRules(markCss)
       .filter(r => r.selector.includes('.header-mark-group') && r.props.has('gap'));

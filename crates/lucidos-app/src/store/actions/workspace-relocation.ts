@@ -17,7 +17,7 @@ function showCard(w: WorkspaceStatus, message: string): void {
   showToast(message, 'warning', {
     key,
     spinning: retrying.has(w.id),
-    action: { label: 'Retry move', onClick: () => { void retryMove(w, message); } },
+    action: { label: 'Retry move', onClick: () => retryMove(w, message) },
   });
   if (onScreen(key)) shownMessages.set(key, message);
 }

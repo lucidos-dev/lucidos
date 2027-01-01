@@ -17,46 +17,60 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The database steps of a delete, separate so tests can observe their order.
+/// `folder` is where the workspace is now. Its marker names the only cluster a
+/// step may act on.
 pub(super) trait DeletionDatabase {
-    async fn exists(&self, ws: &Workspace) -> Result<bool, BoxError>;
-    async fn dump(&self, ws: &Workspace, path: PathBuf) -> Result<(), BoxError>;
-    async fn mark_original(&self, ws: &Workspace, operation: String) -> Result<(), BoxError>;
-    async fn drop_database(&self, ws: &Workspace) -> Result<(), BoxError>;
+    async fn exists(&self, ws: &Workspace, folder: &Path) -> Result<bool, BoxError>;
+    async fn dump(&self, ws: &Workspace, folder: &Path, path: PathBuf) -> Result<(), BoxError>;
+    async fn mark_original(
+        &self,
+        ws: &Workspace,
+        folder: &Path,
+        operation: String,
+    ) -> Result<(), BoxError>;
+    async fn drop_database(&self, ws: &Workspace, folder: &Path) -> Result<(), BoxError>;
 }
 
 pub(super) struct PostgresDeletion<'a>(pub(super) &'a GatewayState);
 
 impl DeletionDatabase for PostgresDeletion<'_> {
-    async fn exists(&self, ws: &Workspace) -> Result<bool, BoxError> {
+    async fn exists(&self, ws: &Workspace, folder: &Path) -> Result<bool, BoxError> {
         let backend = self.0.inner.storage.pg_backend.clone();
-        let app_data = self.0.app_data().to_owned();
-        let database = postgres::database_name(&ws.id)?;
+        let (app_data, folder) = (self.0.app_data().to_owned(), folder.to_owned());
+        let id = ws.id.clone();
         tokio::task::spawn_blocking(move || {
-            postgres::cleanup_database_exists(&backend, &app_data, &database)
+            postgres::removal_database_exists(&backend, &app_data, &id, &folder)
         })
         .await?
     }
 
-    async fn dump(&self, ws: &Workspace, path: PathBuf) -> Result<(), BoxError> {
+    async fn dump(&self, ws: &Workspace, folder: &Path, path: PathBuf) -> Result<(), BoxError> {
         let backend = self.0.inner.storage.pg_backend.clone();
-        let app_data = self.0.app_data().to_owned();
-        let id = ws.id.clone();
-        tokio::task::spawn_blocking(move || postgres::cleanup_dump(&backend, &app_data, &id, &path))
-            .await?
-    }
-
-    async fn mark_original(&self, ws: &Workspace, operation: String) -> Result<(), BoxError> {
-        let backend = self.0.inner.storage.pg_backend.clone();
-        let app_data = self.0.app_data().to_owned();
+        let (app_data, folder) = (self.0.app_data().to_owned(), folder.to_owned());
         let id = ws.id.clone();
         tokio::task::spawn_blocking(move || {
-            postgres::cleanup_mark_original(&backend, &app_data, &id, &operation)
+            postgres::cleanup_dump(&backend, &app_data, &id, &folder, &path)
         })
         .await?
     }
 
-    async fn drop_database(&self, ws: &Workspace) -> Result<(), BoxError> {
-        self.0.teardown_postgres(ws).await
+    async fn mark_original(
+        &self,
+        ws: &Workspace,
+        folder: &Path,
+        operation: String,
+    ) -> Result<(), BoxError> {
+        let backend = self.0.inner.storage.pg_backend.clone();
+        let (app_data, folder) = (self.0.app_data().to_owned(), folder.to_owned());
+        let id = ws.id.clone();
+        tokio::task::spawn_blocking(move || {
+            postgres::cleanup_mark_original(&backend, &app_data, &id, &folder, &operation)
+        })
+        .await?
+    }
+
+    async fn drop_database(&self, ws: &Workspace, folder: &Path) -> Result<(), BoxError> {
+        self.0.drop_removed_postgres(ws, folder).await
     }
 }
 
@@ -81,6 +95,36 @@ impl GatewayState {
             .collect::<Vec<_>>();
         lucidos_gateway_storage::cleanup::registered_resources(&others, self.app_data(), peers)?
             .require_unowned(dir, &postgres::database_name(&ws.id)?)
+    }
+
+    /// A removal never acts on a database in another Docker.
+    pub(super) async fn require_removable(
+        &self,
+        ws: &Workspace,
+        folder: &Path,
+        removal: postgres::Removal,
+    ) -> Result<postgres::RecordedDatabase, BoxError> {
+        let backend = self.inner.storage.pg_backend.clone();
+        let (app_data, folder) = (self.app_data().to_owned(), folder.to_owned());
+        let id = ws.id.clone();
+        tokio::task::spawn_blocking(move || {
+            postgres::require_removable_database(&backend, &app_data, &id, &folder, removal)
+        })
+        .await?
+    }
+
+    /// The same for an interrupted removal, unless its database is gone already.
+    pub(crate) async fn require_resumable_removal(
+        &self,
+        ws: &Workspace,
+        entry: &Entry,
+        folder: &Path,
+    ) -> Result<postgres::RecordedDatabase, BoxError> {
+        if entry.phase == Phase::DatabaseDropped {
+            return Ok(postgres::RecordedDatabase::Unrecorded);
+        }
+        self.require_removable(ws, folder, postgres::Removal::Resumed)
+            .await
     }
 
     /// Stop the workspace's engine and hold its owner lock for the delete.
@@ -126,7 +170,8 @@ impl GatewayState {
                 .deletion_operation
                 .clone()
                 .ok_or("missing deletion identity")?;
-            database.mark_original(ws, operation).await?;
+            let folder = entry.removal_location(root)?;
+            database.mark_original(ws, &folder, operation).await?;
             if entry.original_dir.try_exists()? {
                 entry.move_folder(root)?;
             } else {
@@ -136,7 +181,8 @@ impl GatewayState {
         if entry.phase == Phase::Moved {
             self.trash_snapshots(id, root)?;
             // A failed drop leaves both registry and journal for explicit recovery.
-            database.drop_database(ws).await?;
+            let folder = entry.removal_location(root)?;
+            database.drop_database(ws, &folder).await?;
             entry.phase = Phase::DatabaseDropped;
             entry.save(root)?;
         }
@@ -214,16 +260,12 @@ impl GatewayState {
                 workspace.name
             )));
         }
-        let folder = if entry
-            .original_dir
-            .try_exists()
-            .map_err(|e| conflict(e.into()))?
-        {
-            entry.original_dir.clone()
-        } else {
-            root.join("workspace")
-        };
-        self.require_unowned_by_others(&workspace, &folder, &self.cleanup_peer_paths())
+        let folder = entry.removal_location(&root).map_err(conflict)?;
+        let peers = self.storage_peer_paths().map_err(conflict)?;
+        self.require_unowned_by_others(&workspace, &folder, &peers)
+            .map_err(conflict)?;
+        self.require_resumable_removal(&workspace, &entry, &folder)
+            .await
             .map_err(conflict)?;
         let audit = match entry.audit.clone() {
             Some(audit) => audit,
@@ -249,7 +291,10 @@ impl GatewayState {
         if !entry.dump_ready
             && workspace.cleanup.backs_up_database_on_delete()
             && matches!(entry.phase, Phase::Prepared | Phase::Moved)
-            && database.exists(&workspace).await.map_err(conflict)?
+            && database
+                .exists(&workspace, &folder)
+                .await
+                .map_err(conflict)?
         {
             let fresh = root.join(".database.dump.redo");
             match std::fs::remove_file(&fresh) {
@@ -257,7 +302,7 @@ impl GatewayState {
                 other => other.map_err(|e| conflict(e.into()))?,
             }
             database
-                .dump(&workspace, fresh.clone())
+                .dump(&workspace, &folder, fresh.clone())
                 .await
                 .map_err(|e| {
                     ApiError::conflict(format!(
@@ -277,6 +322,7 @@ impl GatewayState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cleanup_flow::wiring_tests::peer_service;
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -299,10 +345,10 @@ mod tests {
     }
 
     impl DeletionDatabase for FakeDatabase {
-        async fn exists(&self, _: &Workspace) -> Result<bool, BoxError> {
+        async fn exists(&self, _: &Workspace, _: &Path) -> Result<bool, BoxError> {
             Ok(*self.present.lock().unwrap())
         }
-        async fn dump(&self, _: &Workspace, path: PathBuf) -> Result<(), BoxError> {
+        async fn dump(&self, _: &Workspace, _: &Path, path: PathBuf) -> Result<(), BoxError> {
             self.steps.lock().unwrap().push("dump");
             if self.dump_fails {
                 return Err("injected dump failure".into());
@@ -310,11 +356,11 @@ mod tests {
             std::fs::write(path, "fresh copy")?;
             Ok(())
         }
-        async fn mark_original(&self, _: &Workspace, _: String) -> Result<(), BoxError> {
+        async fn mark_original(&self, _: &Workspace, _: &Path, _: String) -> Result<(), BoxError> {
             self.steps.lock().unwrap().push("mark");
             Ok(())
         }
-        async fn drop_database(&self, _: &Workspace) -> Result<(), BoxError> {
+        async fn drop_database(&self, _: &Workspace, _: &Path) -> Result<(), BoxError> {
             self.steps.lock().unwrap().push("drop");
             *self.present.lock().unwrap() = false;
             Ok(())
@@ -401,6 +447,42 @@ mod tests {
         assert!(!finishable(&state));
         let empty = state.freeze_empty_trash().await.unwrap();
         assert!(empty.members.iter().any(|member| member.id == id));
+    }
+
+    #[tokio::test]
+    async fn a_peer_service_without_a_registry_does_not_stop_a_delete() {
+        for folder_exists in [true, false] {
+            let (state, temp, dir, id) = interrupted_delete(Phase::Prepared).await;
+            let peer = temp.path().join("peer data");
+            if folder_exists {
+                std::fs::create_dir(&peer).unwrap();
+            }
+            peer_service(&state, &format!("<string>{}</string>", peer.display()));
+            assert_eq!(state.install_inventory().installs.len(), 1);
+            state
+                .finish_trash_delete_with(&id, "device", &FakeDatabase::present())
+                .await
+                .unwrap();
+            assert!(!dir.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_service_with_an_unreadable_folder_stops_a_delete() {
+        let (state, _temp, dir, id) = interrupted_delete(Phase::Prepared).await;
+        let unit = peer_service(&state, "<string>relative/data</string>");
+        let database = FakeDatabase::present();
+        let error = state
+            .finish_trash_delete_with(&id, "device", &database)
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains(unit.to_str().unwrap()),
+            "{}",
+            error.message()
+        );
+        assert!(database.steps().is_empty());
+        assert!(dir.exists());
     }
 
     #[tokio::test]

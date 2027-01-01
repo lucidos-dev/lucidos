@@ -9,7 +9,7 @@ vi.mock('../../api/client', () => ({
   isTransportError: () => false,
 }));
 
-const { notificationsTabSource, notificationsTabIsLoading } = await import('./NotificationsView');
+const { notificationsTabSource, notificationsTabIsLoading, rowTapBypassesDetail } = await import('./NotificationsView');
 const { unreadNotifications, notifications, unreadCount, servedNotifications, servedUnreadNotifications } = await import('../../store/store');
 
 function n(id: string, read: boolean): Notification {
@@ -37,6 +37,22 @@ describe('notificationsTabSource — single source of truth for the Unread tab',
 
     expect(rendered).toBe(unreadCount.value);
     expect(rendered).toBe(3);
+  });
+});
+
+describe('rowTapBypassesDetail: when a row needs its own way into the detail view', () => {
+  const row = (tap?: unknown) => ({ id: 'n1', thread_id: 't1', tap: tap as Notification['tap'] });
+
+  it('offers the detail for every tap that acts instead of opening it', () => {
+    expect(rowTapBypassesDetail(row({ kind: 'navigate', to: { target: 'thread', id: 't' } }))).toBe(true);
+    expect(rowTapBypassesDetail(row({ kind: 'judge-gate' }))).toBe(true);
+    expect(rowTapBypassesDetail(row({ kind: 'undo-config-change', event_id: '00000000-0000-0000-0000-000000000001' }))).toBe(true);
+  });
+
+  it('adds nothing when the row tap already opens the detail', () => {
+    expect(rowTapBypassesDetail(row())).toBe(false);
+    expect(rowTapBypassesDetail(row({ kind: 'modal' }))).toBe(false);
+    expect(rowTapBypassesDetail(row({ kind: 'undo-config-change', event_id: 'not-a-uuid' }))).toBe(false);
   });
 });
 

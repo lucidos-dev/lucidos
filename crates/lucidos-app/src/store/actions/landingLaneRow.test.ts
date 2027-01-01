@@ -92,6 +92,12 @@ describe('landingLaneView', () => {
     expect(landingLaneView({ ...IDLE, lane: LANE })).not.toHaveProperty('waitingForOrigin');
   });
 
+  it('carries why the open batch waits for the model, and nothing while it does not', () => {
+    const lane: LandingLane = { ...LANE, waiting_for_model: 'API Error: Connection error.' };
+    expect(landingLaneView({ ...IDLE, lane }).waitingForModel).toBe('API Error: Connection error.');
+    expect(landingLaneView({ ...IDLE, lane: LANE })).not.toHaveProperty('waitingForModel');
+  });
+
   it('carries a pressed Cancel for this batch only', () => {
     const canceling = (laneCanceling: string) => landingLaneView({ ...IDLE, lane: LANE, laneCanceling }).canceling;
     expect(canceling('b-1')).toBe(true);

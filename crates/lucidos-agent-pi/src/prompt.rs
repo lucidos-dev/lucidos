@@ -13,11 +13,10 @@ pub fn rules() -> AgentPromptRules {
 }
 
 pub const PI_TOOLS_RULE: &str = "\n\n\
-    PI TOOLS: Your tools are `read`, `bash`, `edit`, `write` and `ask_user_question`. Lucidos \
-    checks every tool call before it runs, and a refused call returns the reason as its \
-    result. Never repeat a refused call unchanged: change the call, or ask the user. You have \
-    no sub-agents and no web search tool. Where a rule here names a Claude Code tool, use \
-    yours: `Read` is `read`, `Bash` is `bash`, `Edit` is `edit` and `Write` is `write`.";
+    PI TOOLS: If refused, change the call or ask; never retry unchanged. \
+    Claude Code Read/Bash/Edit/Write → read/bash/edit/write. \
+    No native sub-agent or web search tool; Lucidos threads and review sub-threads \
+    are separate engine features (normal permissions and workflow apply).";
 
 #[cfg(test)]
 mod tests {
@@ -28,9 +27,20 @@ mod tests {
         let r = rules();
         assert_eq!(r.question_tool, Some(QUESTION_TOOL));
         assert!(r.needs_slash_commands_rule);
-        assert!(r.extra.contains("PI TOOLS"));
+        assert!(r.extra.len() <= 290, "{} bytes", r.extra.len());
+        assert!(r.extra.contains("never retry unchanged"));
+        assert!(r.extra.contains("change the call or ask"));
+        assert!(r
+            .extra
+            .contains("Read/Bash/Edit/Write → read/bash/edit/write"));
+        assert!(r.extra.contains("No native sub-agent or web search tool"));
+        assert!(r.extra.contains("Lucidos threads and review sub-threads"));
+        assert!(r.extra.contains("separate engine features"));
+        assert!(r.extra.contains("normal permissions and workflow"));
+        assert!(!r.extra.contains("No sub-agents or web search"));
         assert!(!r.extra.contains("MCP server"));
         assert!(!r.extra.contains("PERMISSION CONFIG"));
+        assert!(!r.extra.contains("--allowedTools"));
         assert!(!r.extra.contains("LUCIDOS CLI"));
     }
 }

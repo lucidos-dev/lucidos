@@ -136,6 +136,14 @@
       width: 1.5rem;
       height: 1.5rem;
     }
+    /* On touch the SDK raises every button to the tap height. Grow the width
+       with it, or the round controls stretch into pills. */
+    @media (pointer: coarse) {
+      .play, .play:hover, .full, .full:hover {
+        width: var(--icon-tap-target);
+        height: var(--icon-tap-target);
+      }
+    }
     .play, .play:hover, .big-play, .big-play:hover {
       background: var(--accent);
       color: var(--text-on-accent);

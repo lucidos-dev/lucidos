@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/ho
 import type { Token, Tokens } from 'marked';
 import { escapeHtmlAttr } from '../../utils/escapeHtmlAttr';
 import type { MarkdownDocumentLocation } from '../../utils/markdownImageSource';
-import { markdownParser, markdownLibrariesReady, sanitizeHtmlFragments, unwrapPathEmailAutolinks } from '../../utils/markdownEngine';
+import { lexMarkdown, markdownParser, markdownLibrariesReady, sanitizeHtmlFragments, unwrapPathEmailAutolinks } from '../../utils/markdownEngine';
 import type { DiffFile } from '../../store/store';
 import { getChangeFileContent, getRepoFileContent } from '../../api/client';
 import type { Loadable } from '../../store/types';
@@ -141,7 +141,7 @@ export function renderDiffMarked(
 ): string {
   if (!markdownLibrariesReady.value) return sanitizeHtmlFragments(content, doc);
   const marked = markdownParser();
-  const tokens = marked.lexer(content);
+  const tokens = lexMarkdown(content);
   const sortedDels = [...dels].sort((a, b) => a.anchor - b.anchor);
   const parts: string[] = [];
   let line = 1;

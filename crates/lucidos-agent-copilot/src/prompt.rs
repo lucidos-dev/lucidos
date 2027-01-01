@@ -13,10 +13,8 @@ pub fn rules() -> AgentPromptRules {
 }
 
 pub const COPILOT_TOOLS_RULE: &str = "\n\n\
-    COPILOT TOOLS: Lucidos checks every tool call before it runs, and a refused call returns \
-    the reason as its result. Never repeat a refused call unchanged: change the call, or ask \
-    the user with `ask_user`. Where a rule here names a Claude Code tool, use your Copilot \
-    equivalent (`bash`, `view`, `edit`, `create`, `grep`, `glob`, `ask_user`).";
+    COPILOT TOOLS: If refused, revise or ask with `ask_user`; never retry unchanged. \
+    Claude Code Read/Bash/Edit/Write/Grep/Glob → view/bash/edit/create/grep/glob.";
 
 #[cfg(test)]
 mod tests {
@@ -27,9 +25,15 @@ mod tests {
         let r = rules();
         assert_eq!(r.question_tool, Some(QUESTION_TOOL));
         assert!(r.needs_slash_commands_rule);
-        assert!(r.extra.contains("COPILOT TOOLS"));
+        assert!(r.extra.len() <= 170, "{} bytes", r.extra.len());
+        assert!(r.extra.contains("never retry unchanged"));
+        assert!(r.extra.contains("revise or ask with `ask_user`"));
+        assert!(r
+            .extra
+            .contains("Read/Bash/Edit/Write/Grep/Glob → view/bash/edit/create/grep/glob"));
         assert!(!r.extra.contains("MCP server"));
         assert!(!r.extra.contains("PERMISSION CONFIG"));
+        assert!(!r.extra.contains("--allowedTools"));
         assert!(!r.extra.contains("LUCIDOS CLI"));
     }
 }

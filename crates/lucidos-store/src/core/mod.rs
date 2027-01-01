@@ -1,15 +1,18 @@
 pub mod agent_role;
 pub mod agent_sandbox;
 pub mod blobs;
+mod sandboxed_command;
 pub use lucidos_events::core::{
     apps, base_path, codegen, coding_agent, contained_path, data_prefixes, draft_submission,
-    env_var, event_hooks, event_subscription, hex, home_path, host_sleep, keep_awake, mcp_servers,
-    model_types, plan_status, proxy_timeout_bounds, shipped_dir, slug, snapshot,
-    technical_literacy, tool_describe, user_dir, user_path, webhook_ingress, webhook_refusal,
+    env_var, event_hooks, event_subscription, git_metadata, hex, home_path, host_sleep, keep_awake,
+    mcp_servers, model_types, pinned_path, plan_status, proxy_timeout_bounds, shipped_dir, slug,
+    snapshot, technical_literacy, tool_describe, user_path, webhook_ingress, webhook_refusal,
     workspace_origin,
 };
 pub mod changes;
+mod commit_staging;
 pub mod credentials;
+pub mod data_access;
 pub mod db_retry;
 pub mod device_presence;
 pub mod devices;
@@ -18,8 +21,10 @@ pub mod events;
 pub mod git;
 pub mod grants;
 pub mod handshake_approvals;
+pub mod keep_before_change;
 pub mod migration_marker;
 pub mod models;
+pub mod oauth_event_content;
 pub mod pinned_apps;
 pub mod pref_domain;
 pub mod preference_catalog;
@@ -37,7 +42,9 @@ pub mod sweep_schedule;
 pub use lucidos_agent_sandbox::temp_dirs;
 pub mod trigger_folder_grant;
 pub mod url_scope;
+pub mod user_dir;
 pub mod workspace_relocation;
+pub mod worktree_pin;
 
 pub fn database_url() -> String {
     boot_database().url.clone()
@@ -103,17 +110,6 @@ fn boot_database() -> &'static BootDatabase {
     static BOOT: std::sync::LazyLock<BootDatabase> =
         std::sync::LazyLock::new(BootDatabase::from_env);
     &BOOT
-}
-
-/// INVARIANT: Load project settings without letting dotenv grant gateway provenance.
-pub fn load_database_environment() {
-    let managed = std::env::var_os(MANAGED_DATABASE_ENV);
-    let _ = dotenvy::dotenv();
-    match managed {
-        Some(value) => std::env::set_var(MANAGED_DATABASE_ENV, value),
-        None => std::env::remove_var(MANAGED_DATABASE_ENV),
-    }
-    scrub_database_url_from_process_env();
 }
 
 pub fn scrub_database_url_from_process_env() {
@@ -250,7 +246,8 @@ pub fn redact_postgres_secrets_in_json(value: &mut serde_json::Value) {
 }
 
 pub use lucidos_diagnostic_log::redaction::{
-    redact_secret_bytes, redact_secret_values, MIN_REDACTABLE_SECRET_LEN, REDACTED_MARKER,
+    echo_forms, header_echo_forms, redact_secret_bytes, redact_secret_values,
+    MIN_REDACTABLE_SECRET_LEN, REDACTED_MARKER,
 };
 
 pub const DATA_DIR: &str = "data";
@@ -295,6 +292,10 @@ pub fn write_json_atomic(
 }
 
 pub use apps::AppKind;
+use commit_staging::RepoKind;
+pub use commit_staging::{
+    add_data_changes, add_path_unless_ignored, blob_index_entry, data_changes, UnreadableNested,
+};
 pub use credentials::{
     auth_header_value, credential_scope_covers, normalized_base_urls, AuthType, Credential,
     CredentialInfo, CredentialStore,
@@ -315,9 +316,9 @@ pub use store::{
     ThreadEventRow, ThreadSummary,
 };
 pub use subprocess_secrets::{
-    argv_secret_values, inherited_secret_env, is_secret_env_name, redact_argv,
-    redact_subprocess_output, redact_subprocess_output_in_json, subprocess_secret_values,
-    InheritedSecretEnv, InheritedSecrets,
+    argv_secret_values, inherited_secret_env, is_secret_env_name, known_secret_forms, redact_args,
+    redact_argv, redact_subprocess_output, redact_subprocess_output_in_json,
+    subprocess_secret_values, InheritedSecretEnv, InheritedSecrets,
 };
 pub use tool_describe::*;
 
@@ -420,17 +421,16 @@ pub fn migrate_prompts_to_intents(workspace: &std::path::Path) {
 ///
 /// Order matters for diff stability: kept in the same order as historical
 /// values so existing files don't get rewritten on startup — new entries are
-/// appended at the end. `data/.env` is a legacy per-workspace env file: its
-/// contents are migrated into the `environment_variables` table at startup and
-/// the file is removed (see `environment_variables::migrate_env_file_to_db`).
-/// The gitignore entry stays as a safety backstop so any stray `.env` a user
-/// drops can never land in the workspace's git-tracked artifacts repo.
+/// appended at the end. `data/.env` is a legacy file that is imported at startup.
+/// `data/.env.*` covers the file that import moves aside. Both can hold secrets
+/// (see `stored_variables::migrate_env_file_to_db` in `lucidos-engine-boot`).
 pub const WORKSPACE_GITIGNORE_ENTRIES: &[&str] = &[
     ".lucidos/",
     "data/postgres/",
     "data/blobs/",
     "data/.env",
     "data/plugin-media/",
+    "data/.env.*",
 ];
 
 pub fn ensure_workspace_gitignore_entries(workspace: &std::path::Path) -> std::io::Result<bool> {
@@ -500,6 +500,9 @@ pub fn is_transient_repo_contention(e: &git2::Error) -> bool {
     }
 }
 
+const CONTENTION_ATTEMPTS: u32 = 25;
+const CONTENTION_BACKOFF: std::time::Duration = std::time::Duration::from_millis(40);
+
 /// INVARIANT: Run a git2 repository write, retrying briefly while another writer
 /// keeps winning the race. See [`is_transient_repo_contention`].
 ///
@@ -512,13 +515,11 @@ pub fn is_transient_repo_contention(e: &git2::Error) -> bool {
 pub fn retry_while_repo_contended<T>(
     mut op: impl FnMut() -> Result<T, git2::Error>,
 ) -> Result<T, git2::Error> {
-    const ATTEMPTS: u32 = 25;
-    const BACKOFF: std::time::Duration = std::time::Duration::from_millis(40);
     let mut attempt = 1;
     loop {
         match op() {
-            Err(e) if attempt < ATTEMPTS && is_transient_repo_contention(&e) => {
-                std::thread::sleep(BACKOFF);
+            Err(e) if attempt < CONTENTION_ATTEMPTS && is_transient_repo_contention(&e) => {
+                std::thread::sleep(CONTENTION_BACKOFF);
                 attempt += 1;
             }
             settled => return settled,
@@ -604,10 +605,13 @@ pub fn commit_data_paths_with_overrides(
         for p in data_relative_paths {
             let repo_relative = format!("data/{}", p);
             match overrides.iter().find(|(path, _, _)| path == p) {
-                Some((_, bytes, mode)) => index.add_frombuffer(
-                    &blob_index_entry(&repo_relative, git2::Oid::zero(), *mode),
-                    bytes,
-                )?,
+                Some((_, bytes, mode)) => {
+                    commit_staging::forget_folder(&mut index, repo_relative.as_bytes())?;
+                    index.add_frombuffer(
+                        &blob_index_entry(&repo_relative, git2::Oid::zero(), *mode),
+                        bytes,
+                    )?
+                }
                 None => add_path_unless_ignored(&repo, &mut index, &repo_relative)?,
             }
         }
@@ -621,23 +625,6 @@ pub fn commit_data_paths_with_overrides(
         index.write()?;
         commit_index(&repo, message, base)
     })
-}
-
-pub fn blob_index_entry(repo_relative: &str, id: git2::Oid, mode: u32) -> git2::IndexEntry {
-    git2::IndexEntry {
-        ctime: git2::IndexTime::new(0, 0),
-        mtime: git2::IndexTime::new(0, 0),
-        dev: 0,
-        ino: 0,
-        mode,
-        uid: 0,
-        gid: 0,
-        file_size: 0,
-        id,
-        flags: 0,
-        flags_extended: 0,
-        path: repo_relative.as_bytes().to_vec(),
-    }
 }
 
 pub fn commit_data_paths_removed(
@@ -674,11 +661,20 @@ pub fn commit_index(
     message: &str,
     base: IndexBase,
 ) -> Result<String, git2::Error> {
-    let mut index = repo.index()?;
-    let tree_id = index.write_tree()?;
+    let tree_id = repo.index()?.write_tree()?;
+    commit_tree(repo, message, base, tree_id, RepoKind::Workspace)
+}
+
+fn commit_tree(
+    repo: &git2::Repository,
+    message: &str,
+    base: IndexBase,
+    tree_id: git2::Oid,
+    kind: RepoKind,
+) -> Result<String, git2::Error> {
     let tree = repo.find_tree(tree_id)?;
 
-    let sig = git2::Signature::now("Lucidos", "lucidos@local")?;
+    let sig = kind.author(repo)?;
 
     let parent = base.0.map(|id| repo.find_commit(id)).transpose()?;
     let parents: Vec<&git2::Commit> = parent.iter().collect();
@@ -724,22 +720,6 @@ pub fn is_path_traversal(path: &str) -> bool {
 
 pub fn artifact_relative_path(path: &str) -> &str {
     path.strip_prefix("artifacts/").unwrap_or(path)
-}
-
-/// INVARIANT: Stage `repo_path` into `index`, unless git ignores it and it is
-/// currently untracked. Already-tracked ignored paths still stage normally so
-/// explicit updates are not silently dropped.
-pub fn add_path_unless_ignored(
-    repo: &git2::Repository,
-    index: &mut git2::Index,
-    repo_path: &str,
-) -> Result<(), git2::Error> {
-    let path = std::path::Path::new(repo_path);
-    if repo.is_path_ignored(path)? && index.get_path(path, 0).is_none() {
-        crate::log_legacy!("[Git] not committing {repo_path}: git ignores it and it is untracked");
-        return Ok(());
-    }
-    index.add_path(path)
 }
 
 pub fn is_binary_extension(ext: &str) -> bool {
@@ -855,47 +835,6 @@ mod database_url_tests {
     use super::{database_url, scrub_database_url_from_process_env};
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn dotenv_cannot_grant_managed_database_provenance() {
-        const CHILD: &str = "LUCIDOS_TEST_DOTENV_PROVENANCE";
-        if let Ok(expected) = std::env::var(CHILD) {
-            super::load_database_environment();
-            assert_eq!(super::database_is_gateway_managed(), expected == "1");
-            assert!(database_url().contains("dotenv_fixture"));
-            assert!(std::env::var_os(super::MANAGED_DATABASE_ENV).is_none());
-            return;
-        }
-        for managed in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            std::fs::write(
-                root.path().join(".env"),
-                "DATABASE_URL=postgres:///dotenv_fixture?host=/tmp/fixture&user=admin\nLUCIDOS_MANAGED_DATABASE=1\n",
-            )
-            .unwrap();
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args([
-                    "--exact",
-                    "core::database_url_tests::dotenv_cannot_grant_managed_database_provenance",
-                    "--nocapture",
-                ])
-                .current_dir(root.path())
-                .env(CHILD, if managed { "1" } else { "0" })
-                .env_remove("DATABASE_URL")
-                .env_remove(super::MANAGED_DATABASE_ENV);
-            if managed {
-                command.env(super::MANAGED_DATABASE_ENV, "1");
-            }
-            let output = command.output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
 
     #[test]
     fn managed_provenance_is_bound_at_boot_and_never_inherited_by_children() {

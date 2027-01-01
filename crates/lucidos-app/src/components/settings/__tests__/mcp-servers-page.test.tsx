@@ -435,20 +435,20 @@ describe('the tool list', () => {
 });
 
 describe('the optimistic per-tool switch', () => {
-  const a = tool({ name: 'a', wire_name: 'mcp__slack__a' });
+  const a = tool({ name: 'a.b', wire_name: 'mcp__slack__a_b_1ba46871' });
   const b = tool({ name: 'b', wire_name: 'mcp__slack__b', disabled: true });
 
-  it('flips one tool by wire name and leaves the rest alone', () => {
+  it('flips one tool by its own name and leaves the rest alone', () => {
     const before = response({ servers: [server({ tools: [a, b] })] });
-    const off = patchToolDisabled(before, 'slack', 'mcp__slack__a', true);
+    const off = patchToolDisabled(before, 'slack', 'a.b', true);
     expect(off.servers[0].tools.map((t) => t.disabled)).toEqual([true, true]);
-    const on = patchToolDisabled(off, 'slack', 'mcp__slack__b', false);
+    const on = patchToolDisabled(off, 'slack', 'b', false);
     expect(on.servers[0].tools.map((t) => t.disabled)).toEqual([true, false]);
   });
 
   it('moves the switch and no figure, so no ratio is ever derived here', () => {
     const before = response({ servers: [server({ tools: [a, b] })] });
-    const after = patchToolDisabled(before, 'slack', 'mcp__slack__a', true);
+    const after = patchToolDisabled(before, 'slack', 'a.b', true);
     expect(after.servers[0].tools[0].disabled).toBe(true);
     expect(after.servers[0].tokens).toBe(before.servers[0].tokens);
     expect(after.servers[0].disabled_tokens).toBe(before.servers[0].disabled_tokens);
@@ -459,9 +459,9 @@ describe('the optimistic per-tool switch', () => {
 describe('pending tool switches', () => {
   const a = tool({ name: 'a', wire_name: 'mcp__slack__a' });
   const list = response({ servers: [server({ tools: [a] })] });
-  const key = toolIntentKey('slack', 'mcp__slack__a');
+  const key = toolIntentKey('slack', 'a');
   const off = (ackedAt: number | null) =>
-    new Map([[key, { serverId: 'slack', wireName: 'mcp__slack__a', disabled: true, ackedAt }]]);
+    new Map([[key, { serverId: 'slack', toolName: 'a', wireName: 'mcp__slack__a', disabled: true, ackedAt }]]);
 
   it('lays a pending switch over the served list', () => {
     expect(withToolIntents(list, off(null)).servers[0].tools[0].disabled).toBe(true);

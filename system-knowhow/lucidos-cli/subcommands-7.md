@@ -9,6 +9,10 @@ One part of `system-knowhow/lucidos-cli`, which lists every part.
 
 ## Subcommands (continued)
 
+### `lucidos react <emoji> [--remove]`
+
+React with one emoji to the current human message in your coding-agent thread. For example, `lucidos react 👍` can be your whole reply. Do not repeat the acknowledgement in text or request a read. Add `--remove` to remove your own reaction from that message. If a reaction woke you, answer in text instead.
+
 ### `lucidos request-read yes|no`
 
 Record this turn's *read decision*: whether the user should read **this
@@ -40,6 +44,14 @@ read yet, since your parent already has that report. So say `yes` again while
 that earlier item still needs the user. A `yes` from a turn the user opened, resumed or wrote into stays. A child with no declared wake mode decides its own wake,
 and follows the same rule for a turn that wakes its parent. A turn the user
 opens in your thread is answered as usual (ADR 0607).
+
+A `no-wake` child goes by the reader its brief names, or its parent's latest
+message on that (ADR 0942). Say `no` to a routine result for your parent, or for
+a batch it reports on. "Nothing found" is a routine result. When the user waits
+for the answer or reads your thread, or no reader is named, decide as usual.
+
+Whoever reads it, say `yes` for the failures, gaps and owner-only items above. A
+check that could not run is a failure. Your `no` clears no earlier `yes`.
 
 ```bash
 $ lucidos request-read yes

@@ -77,11 +77,10 @@ pub mod agent_question {
         answer_pending_question, answer_pending_question_picked_by, answer_pending_question_placed,
         answer_pending_question_with_event_id, answer_releases_held_messages,
         answered_question_recap, build_hook_answers, card_message, composer_submission,
-        emit_superseding_follow_up, emit_watchdog_continuation, is_engine_card,
-        lookup_active_question_tool_use_id, lookup_pending_question_tool_use_id,
-        lookup_question_channel, parse_answer_images, resolve_pending_question_as_canceled,
-        resolve_pending_question_as_superseded, try_lookup_pending_question_tool_use_id,
-        with_answer_images, AnswerImages, AnswerResult, CardMessage, QuestionAsker,
-        QuestionWalkError, QuestionWalkOutcome, TYPED_REPLY_NOTE,
+        emit_superseding_follow_up, emit_watchdog_continuation, lookup_active_question_tool_use_id,
+        lookup_pending_question_tool_use_id, lookup_question_channel, parse_answer_images,
+        resolve_pending_question_as_canceled, resolve_pending_question_as_superseded,
+        try_lookup_pending_question_tool_use_id, with_answer_images, AnswerImages, AnswerResult,
+        CardMessage, QuestionAsker, QuestionWalkError, QuestionWalkOutcome, TYPED_REPLY_NOTE,
     };
 }

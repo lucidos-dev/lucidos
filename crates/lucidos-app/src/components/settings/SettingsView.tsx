@@ -1,10 +1,11 @@
 import { PREF_EXTERNAL_LINK_TARGET, PREF_IMAGE_MODEL } from '@lucidos/preference-catalog';
 import { useState, useEffect, useRef } from 'preact/hooks';
-import { aliasRetiredSettingsAnchor, preferences, showToast, showConfirm, oauthAccounts, credentials, rawCredentialGrantsVersion, settingsSubview, settingsScrollTarget, settingsLinkedFragment, settingsSubviewLabel, repositories, knownOAuthProviders, oauthConnectPrefill, agentSandboxUnavailable, agentSandboxTruncationUnguarded, agentSandboxMetadataUnguarded, landerEligible } from '../../store/store';
+import { aliasRetiredSettingsAnchor, preferences, showToast, showConfirm, oauthAccounts, credentials, rawCredentialGrantsVersion, settingsSubview, settingsScrollTarget, settingsLinkedFragment, settingsSubviewLabel, repositories, knownOAuthProviders, oauthConnectPrefill, agentSandboxUnavailable, agentSandboxTruncationUnguarded, agentSandboxMetadataUnguarded, agentSandboxAppArmor, agentSandboxDockerReachable, landerEligible } from '../../store/store';
 import { devices, getDeviceId } from '../../store/actions/devices';
-import { currentAgentIconColors, setAgentIconColors, type AgentIconColors, setImageModel, setThemeMode, setFontFamily, setChatModelSelection, setTriggerModelSelection, currentChatModel, currentTriggerModel, accountChatEffort, currentThemeMode, currentFontFamily, currentUiScale, currentImageModel,  currentMemoryModule, currentCommandGuard, setCommandGuard, currentCommandGuardJudge, setCommandGuardJudge, currentCodingAgentAutoAnswer, setCodingAgentAutoAnswer, currentAgentsUnsandboxed, setAgentsUnsandboxed, currentNotificationToasts, setNotificationToasts, currentInAppBrowser, setInAppBrowser, currentExternalLinkTarget, setExternalLinkTarget, externalLinkTargetConfigurable, currentMaxToolCalls, setMaxToolCalls, estimateTurnDuration, MAX_TOOL_CALLS_DEFAULT, MAX_TOOL_CALLS_MIN, MAX_TOOL_CALLS_MAX, currentStyleOverrides, clearStyleOverrides, setMotion, setThemeEffects, type ExternalLinkTarget, type ThemeMode, type FontPreference } from '../../store/actions/preferences';
+import { currentAgentIconColors, setAgentIconColors, type AgentIconColors, setImageModel, setThemeMode, setFontFamily, setChatModelSelection, setTriggerModelSelection, currentChatModel, currentTriggerModel, accountChatEffort, currentThemeMode, currentFontFamily, currentUiScale, currentImageModel,  currentMemoryModule, currentCommandGuard, setCommandGuard, currentCommandGuardJudge, setCommandGuardJudge, currentCodingAgentAutoAnswer, setCodingAgentAutoAnswer, currentAgentsUnsandboxed, setAgentsUnsandboxed, currentNotificationToasts, setNotificationToasts, currentReactionsEnabled, setReactionsEnabled, currentReactionSounds, setReactionSounds, currentInAppBrowser, setInAppBrowser, currentExternalLinkTarget, setExternalLinkTarget, externalLinkTargetConfigurable, currentMaxToolCalls, setMaxToolCalls, estimateTurnDuration, MAX_TOOL_CALLS_DEFAULT, MAX_TOOL_CALLS_MIN, MAX_TOOL_CALLS_MAX, currentStyleOverrides, clearStyleOverrides, setMotion, setThemeEffects, type ExternalLinkTarget, type ThemeMode, type FontPreference } from '../../store/actions/preferences';
 import { DEFAULT_THEME_MODE, THEME_EFFECTS_PREFS, THEME_MODES, MOTION_PREFS, type ThemeEffectsPref, type MotionPref } from '@lucidos/appearance';
 
+import { AgentSandboxAppArmorNote } from './AgentSandboxAppArmorNote';
 import { openScaleModal } from '../shared/scaleModalState';
 import { applyNavFocus } from '../shared/focusMarker';
 import { formatDateTime, formatShortDateWithYear } from '../../utils/formatTime';
@@ -473,19 +474,24 @@ export function SettingsView() {
           );
         })}
         <div class="list-row oauth-connect-row">
-          <div class="oauth-quick-providers">
-            {registryProviders.map(p => (
-              <button
-                key={p.id}
-                class={`oauth-quick-btn${oauthProvider.toLowerCase() === p.label.toLowerCase() ? ' active' : ''}`}
-                disabled={oauthConnecting}
-                onClick={() => {
-                  setOauthPurpose(null);
-                  setOauthProvider(prev =>
-                    prev.toLowerCase() === p.label.toLowerCase() ? '' : p.label);
-                }}
-              >{p.label}</button>
-            ))}
+          <div class="pill-bar oauth-quick-providers">
+            {registryProviders.map(p => {
+              const active = oauthProvider.toLowerCase() === p.label.toLowerCase();
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  class={`pill-bar-btn${active ? ' active' : ''}`}
+                  aria-pressed={active}
+                  disabled={oauthConnecting}
+                  onClick={() => {
+                    setOauthPurpose(null);
+                    setOauthProvider(prev =>
+                      prev.toLowerCase() === p.label.toLowerCase() ? '' : p.label);
+                  }}
+                >{p.label}</button>
+              );
+            })}
           </div>
           <div class="oauth-connect-controls">
             <input
@@ -688,7 +694,7 @@ export function SettingsView() {
             <p>
               When Claude Code, Codex, Pi, or Copilot sends a command permission request,
               Lucidos can answer for you. It uses static checks and the LLM judge to approve
-              safe or reversible commands. It does not create an undo checkpoint first.
+              safe or reversible commands. It does not save a copy of your files first.
             </p>
             <p>
               With auto-answer off, Lucidos still honors the allowlist below. It can also
@@ -727,6 +733,9 @@ export function SettingsView() {
   function agentSandboxSection() {
     const loaded = preferences.value.status === 'loaded';
     const unavailable = agentSandboxUnavailable.value;
+    const sandboxOn = !currentAgentsUnsandboxed();
+    const showMetadataWarning = loaded && sandboxOn;
+    const appArmor = showMetadataWarning ? agentSandboxAppArmor.value : null;
     return (
       <div class="settings-section">
         <div class="settings-section-title" data-search-anchor="agent-sandbox">
@@ -761,12 +770,19 @@ export function SettingsView() {
             </span>
           </div>
         )}
-        {agentSandboxMetadataUnguarded.value && (
+        {appArmor ? <AgentSandboxAppArmorNote advice={appArmor} /> : showMetadataWarning && agentSandboxMetadataUnguarded.value && (
           <div class="settings-row">
             <span class="settings-row-label">
               On this system the sandbox cannot stop a trigger from changing the permissions,
               owner or timestamps of a file outside its folders. It still stops changing the
-              file's contents. Allowing unprivileged user namespaces closes this gap.
+              file's contents. Reviews cannot start because the mount namespace is unavailable.
+            </span>
+          </div>
+        )}
+        {agentSandboxDockerReachable.value && (
+          <div class="settings-row">
+            <span class="settings-row-label">
+              Agents can use Docker here. A container can start programs outside the sandbox.
             </span>
           </div>
         )}
@@ -774,7 +790,7 @@ export function SettingsView() {
           <span class="settings-row-label">Sandbox agents</span>
           <LoadableToggle
             loaded={loaded}
-            checked={!currentAgentsUnsandboxed()}
+            checked={sandboxOn}
             ariaLabel="Sandbox agents"
             disabled={changingAgentSandbox}
             onChange={(c) => {
@@ -1264,6 +1280,48 @@ export function SettingsView() {
           </div>
         )}
         {notificationsSection()}
+        <div class="settings-section">
+          <div class="settings-section-title" data-search-anchor="appearance:threads">Threads</div>
+          <div class="settings-row" data-search-anchor="appearance:reactions">
+            <span class="settings-row-label">
+              Emoji reactions (experimental)
+              <Explainer title="Emoji reactions (experimental)">
+                <p>
+                  Show emoji reaction controls on thread messages and let agents
+                  react to acknowledge a message.
+                </p>
+                <p>
+                  Experimental: human reactions attach to the next turn's context
+                  without waking the agent, and the feature is off by default.
+                </p>
+              </Explainer>
+            </span>
+            <LoadableToggle
+              loaded={preferences.value.status === 'loaded'}
+              checked={currentReactionsEnabled()}
+              onChange={(c) => void setReactionsEnabled(c)}
+            />
+          </div>
+          <Disclosure open={currentReactionsEnabled()}>
+            <div class="settings-row" data-search-anchor="appearance:reaction-sounds">
+              <span class="settings-row-label">
+                Reaction sounds
+                <Explainer title="Reaction sounds">
+                  <p>
+                    Play a short sound when you react, and when a reaction
+                    arrives in the thread you are looking at.
+                  </p>
+                  <p>Nothing plays during a voice call.</p>
+                </Explainer>
+              </span>
+              <LoadableToggle
+                loaded={preferences.value.status === 'loaded'}
+                checked={currentReactionSounds()}
+                onChange={(c) => void setReactionSounds(c)}
+              />
+            </div>
+          </Disclosure>
+        </div>
         {linksSection()}
       </>
     );

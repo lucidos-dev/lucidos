@@ -3,7 +3,8 @@ name: ThreadEvent Reference, Concrete payload shapes (selected) (continued)
 description: Part of ThreadEvent Reference. Its index lists the sections it covers.
 ---
 
-<!-- domain-event: LucidosReleased: Release automation announces a published version. Optional `commits` lists source main-line merges since the previous release. -->
+<!-- domain-event: LucidosReleased: Release automation announces a published version. Optional `commits` lists all source merges since the nearest earlier ancestor release tag. -->
+<!-- domain-event: LucidosReleaseCommitsReconciled: The release reconciler lists omitted source merges without announcing the release again. -->
 
 One part of `system-knowhow/thread-events`, which lists every part.
 
@@ -63,7 +64,7 @@ Use engine facts, matched by `plan_path` on `PlanProposed`, `PlanApproved`, or
 | Implementing | `PlanApproved` with `kind: implementation, scope: implement` |
 | Ready to land | `ChangeProposed` with `content: code` |
 | Landed | `ChangeApplied` with `content: code` |
-| Released | `LucidosReleased` for the code landing |
+| Released | `LucidosReleased` or `LucidosReleaseCommitsReconciled` lists the code landing |
 
 `content` comes from the proposed files or actual landed Git trees through the
 plan-file classifier, never from approval state. A mixed diff is `code`; an empty

@@ -29,6 +29,9 @@ Other appends use the EventBus lock. Restore identity distinguishes restores wit
 same numeric boundary. The engine refuses to open an older generation even if
 the trigger is paused.
 
+[ADR 0927](0927-oauth-refresh-keeps-event-history-generation.md) explains why
+routine OAuth refresh preserves the generation.
+
 ## Consequences
 
 A retained file holds ciphertext. The engine discards its key on restart and

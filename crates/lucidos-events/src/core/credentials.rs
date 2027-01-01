@@ -73,6 +73,15 @@ impl AuthType {
         !matches!(self, Self::OauthClient | Self::OnepasswordServiceAccount)
     }
 
+    /// INVARIANT: The only types a by-URL lookup may attach to a request. A type
+    /// outside this list, one from a newer engine included, is never sent.
+    pub const SENT_BY_URL: &'static [Self] =
+        &[Self::ApiKey, Self::Bearer, Self::Basic, Self::Password];
+
+    pub fn sent_by_url_values() -> Vec<String> {
+        Self::SENT_BY_URL.iter().map(Self::to_string).collect()
+    }
+
     pub fn secret_json_key(self) -> Option<&'static str> {
         match self {
             Self::Password => Some("password"),

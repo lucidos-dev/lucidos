@@ -1,6 +1,6 @@
 use uuid::Uuid;
 
-use crate::engine::event_bus::{BusEvent, EventBus};
+use crate::engine::event_bus::{late_failure::FailedRun, EventBus};
 pub(crate) use crate::engine::ports::agent_session::{
     describe_spawn_refusal, spawn_provenance, SpawnRefusal,
 };
@@ -27,21 +27,20 @@ async fn record_spawn_refusal(
 ) -> Option<TriggerNotification> {
     crate::log_legacy!("[SpawnGate] Refused a coding-agent run on thread {thread_id}: {refusal:?}");
     let failure = refusal.to_string();
-    bus.emit_or_log(
-        BusEvent::Thread {
-            thread_id,
-            event: ThreadEvent::ResponseFailed {
-                error: failure.clone(),
-                spend_cap: None,
-                agent_exit: None,
-                provider_error: None,
-            },
-            meta: EventMeta {
-                request_event_id: Some(origin_id),
-                channel: Some(EventChannel::CODING_AGENT),
-                ..EventMeta::NONE
-            },
+    bus.emit_run_failure_or_log(
+        thread_id,
+        ThreadEvent::ResponseFailed {
+            error: failure.clone(),
+            spend_cap: None,
+            agent_exit: None,
+            provider_error: None,
         },
+        EventMeta {
+            request_event_id: Some(origin_id),
+            channel: Some(EventChannel::CODING_AGENT),
+            ..EventMeta::NONE
+        },
+        FailedRun::answering(origin_id),
         "[SpawnGate] ResponseFailed",
     )
     .await;

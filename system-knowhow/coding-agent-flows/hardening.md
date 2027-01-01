@@ -9,6 +9,15 @@ A reference of `system-knowhow/coding-agent-flows`, which says how to take it.
 Copy the block below to the start of the review flow, markers included.
 
 <!-- default-flow: hardening -->
+#### Independent review
+
+Spawn certifying reviews with `--cycle harden`. Query `lucidos hardened coverage`
+at each new HEAD. Review from `covered_head`, or widen to the full change
+when the answer is unavailable. Only `covered` at this HEAD proves coverage.
+
+A plan review, local file or inline check never substitutes for a verdict.
+Escalate a refused spawn or missing verdict. Do not mark on that basis.
+
 #### Handoff checkpoints
 
 **First entry.** Before any review, run

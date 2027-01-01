@@ -202,6 +202,7 @@ browser library that needs one in the page, such as Spotify Web Playback or
 Google Picker. Inside the shell, the owner must choose **Always for this app**
 on the permission card in the home thread. Until then, the call returns 403
 with reason `raw_credential_not_granted`. Settings lists grants with Revoke.
+A grant ends with its app: a deleted, restored or replaced app asks again.
 
 The per-app gate applies to app popouts too: the shell runs the app in an
 isolated frame and the SDK bridge identifies the calling app (ADR 0882).

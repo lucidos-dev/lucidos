@@ -3353,11 +3353,12 @@ mod tests {
         assert!(state.revoke_device(&waiting).unwrap());
         assert_eq!(frame(&mut stream).await, empty);
         assert!(state.revoke_device(&viewer).unwrap());
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .unwrap();
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-                .await
-                .unwrap()
-                .is_none()
+            matches!(end, Some(Err(_))),
+            "a revoked viewer's stream is cut"
         );
     }
 

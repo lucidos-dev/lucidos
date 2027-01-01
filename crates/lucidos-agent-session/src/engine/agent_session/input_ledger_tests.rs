@@ -393,6 +393,169 @@ fn a_prompt_sent_mid_turn_is_answered_by_the_turn_that_read_it() {
     assert_eq!(answered.try_recv(), Ok(InputAnswered::TurnEnded));
 }
 
+#[tokio::test]
+async fn apply_now_credits_an_idle_parent_awaiting_its_review() {
+    use crate::engine::agent_session::apply_now::{
+        apply_activity_floor, apply_inactivity_limit_ms, apply_inactivity_timeout_minutes,
+    };
+    use crate::test_support::{setup_test_db, start_cc_session, teardown_test_db};
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let parent = Uuid::new_v4();
+    start_cc_session(&bus, parent, "claude-code/live-apply", None).await;
+    let queued = Uuid::new_v4();
+    sqlx::query("INSERT INTO thread_queue (id, kind, request) VALUES ($1, 'coding-agent', $2)")
+        .bind(queued)
+        .bind(serde_json::json!({
+            "parent_thread_id": parent,
+            "wake_mode": "wake-when-all-done",
+            "review": {"base_sha": "a".repeat(40)},
+        }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let limit = apply_inactivity_limit_ms(false);
+    let now = limit + 1;
+    assert_eq!(apply_activity_floor(&pool, parent, false, 0, now).await, 0);
+    let floor = apply_activity_floor(&pool, parent, true, 0, now).await;
+    assert_eq!(
+        apply_inactivity_timeout_minutes(now, 0, floor, limit),
+        None,
+        "a parent idle for a long review is not a stalled Apply Now"
+    );
+    sqlx::query("DELETE FROM thread_queue WHERE id = $1")
+        .bind(queued)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let later = now + limit + 1;
+    let floor = apply_activity_floor(&pool, parent, true, floor, later).await;
+    assert!(apply_inactivity_timeout_minutes(later, 0, floor, limit).is_some());
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn apply_now_credits_a_parent_parked_on_its_owner() {
+    use crate::engine::agent_session::apply_now::{
+        apply_activity_floor, apply_inactivity_limit_ms, apply_inactivity_timeout_minutes,
+    };
+    use crate::test_support::{setup_test_db, start_cc_session, teardown_test_db};
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let parent = Uuid::new_v4();
+    start_cc_session(&bus, parent, "claude-code/apply-now-card", None).await;
+    sqlx::query(
+        "UPDATE thread_summaries SET status = 'waiting_for_user_answer' WHERE thread_id = $1",
+    )
+    .bind(parent)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let limit = apply_inactivity_limit_ms(false);
+    let now = limit + 1;
+    let floor = apply_activity_floor(&pool, parent, true, 0, now).await;
+    assert_eq!(
+        apply_inactivity_timeout_minutes(now, 0, floor, limit),
+        None,
+        "a budget card on a review wake waits for the owner, not the stall clock"
+    );
+    let floor = apply_activity_floor(&pool, parent, false, 0, now).await;
+    assert_eq!(
+        apply_inactivity_timeout_minutes(now, 0, floor, limit),
+        None,
+        "a card raised inside a live tool call waits for the owner too"
+    );
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn apply_now_times_out_a_silent_live_turn_while_its_review_is_owed() {
+    use crate::engine::agent_session::apply_now::{
+        apply_activity_floor, apply_inactivity_limit_ms, apply_inactivity_timeout_minutes,
+    };
+    use crate::test_support::{setup_test_db, start_cc_session, teardown_test_db};
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let parent = Uuid::new_v4();
+    start_cc_session(&bus, parent, "claude-code/apply-now-silent", None).await;
+    sqlx::query("INSERT INTO thread_queue (id, kind, request) VALUES ($1, 'coding-agent', $2)")
+        .bind(Uuid::new_v4())
+        .bind(serde_json::json!({
+            "parent_thread_id": parent,
+            "wake_mode": "wake-when-all-done",
+            "review": {"base_sha": "a".repeat(40)},
+        }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let limit = apply_inactivity_limit_ms(false);
+    let now = limit + 1;
+    let floor = apply_activity_floor(&pool, parent, false, 0, now).await;
+    assert!(
+        apply_inactivity_timeout_minutes(now, 0, floor, limit).is_some(),
+        "an owed review does not excuse a live turn that went silent"
+    );
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn apply_now_credits_review_and_a_replacement_session_after_the_original_exits() {
+    use crate::engine::agent_session::apply_now::{
+        apply_inactivity_limit_ms, apply_stall_minutes, SessionWatch,
+    };
+    use crate::test_support::{setup_test_db, start_cc_session, teardown_test_db};
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let parent = Uuid::new_v4();
+    start_cc_session(&bus, parent, "claude-code/apply-now-review", None).await;
+    let queued = Uuid::new_v4();
+    sqlx::query("INSERT INTO thread_queue (id, kind, request) VALUES ($1, 'coding-agent', $2)")
+        .bind(queued)
+        .bind(serde_json::json!({
+            "parent_thread_id": parent,
+            "wake_mode": "wake-when-all-done",
+            "review": {"base_sha": "a".repeat(40)},
+        }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let limit = apply_inactivity_limit_ms(false);
+    let now = limit + 1;
+    let mut floor = 0;
+    let exited = SessionWatch::read(None, 0);
+    assert_eq!(
+        apply_stall_minutes(&pool, parent, exited, &mut floor, now).await,
+        None,
+        "the original session exited at idle while its review runs"
+    );
+    sqlx::query("DELETE FROM thread_queue WHERE id = $1")
+        .bind(queued)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (mut replacement, _replacement_rx) = crate::engine::AgentSession::for_test();
+    replacement.is_waiting = false;
+    let later = now + limit + 1;
+    replacement
+        .last_event_at
+        .store(later - 1, std::sync::atomic::Ordering::Relaxed);
+    let working = SessionWatch::read(Some(&replacement), 0);
+    assert_eq!(
+        apply_stall_minutes(&pool, parent, working, &mut floor, later).await,
+        None,
+        "the session the review woke is still working on the hardening"
+    );
+    let stalled_at = later + limit + 1;
+    let stalled = SessionWatch::read(Some(&replacement), 0);
+    assert!(
+        apply_stall_minutes(&pool, parent, stalled, &mut floor, stalled_at)
+            .await
+            .is_some(),
+        "a replacement turn that stops reporting still stalls"
+    );
+    teardown_test_db(&db).await;
+}
+
 #[test]
 fn a_rejected_prompt_answers_its_waiter() {
     let (completion, mut answered) = tokio::sync::oneshot::channel();

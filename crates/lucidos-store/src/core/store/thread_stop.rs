@@ -98,7 +98,8 @@ impl<'a> Transitions<'a> {
                 "SELECT e.sequence, e.event_type, jsonb_build_object( \
                    'actor', e.payload->'actor', 'cause', e.payload->'cause', \
                    'origin', e.payload->'origin', 'mode', e.payload->'mode', \
-                   'device_id', e.payload->'device_id') \
+                   'device_id', e.payload->'device_id', \
+                   'answer_kind', e.payload->'answer'->'kind') \
                  FROM events e WHERE e.thread_id = $1 AND e.event_type = ANY($2) \
                    AND e.sequence < $3 \
                    AND NOT (e.event_type = 'MessageReceived' AND EXISTS ( \
@@ -162,9 +163,20 @@ pub async fn latest_stop_run(pool: &PgPool, thread_id: Uuid) -> Result<Option<i6
 
 /// INVARIANT: A transition is deliberately narrower than Human mode: an agent submitting
 /// a saved draft is human content, but cannot lift the owner's Stop.
+///
+/// A card closed without an answer (`Canceled`, `Superseded`) is neither: Stop
+/// closes the open card on its way, so in either write order the Stop holds.
 pub fn transition(event: &str, payload: &serde_json::Value) -> Option<bool> {
     let device_actor = payload["actor"]["kind"] == "device";
     match event {
+        "UserQuestionAnswered"
+            if matches!(
+                payload["answer_kind"].as_str(),
+                Some("Canceled" | "Superseded")
+            ) =>
+        {
+            None
+        }
         "ResponseCanceled" if device_actor && payload["cause"] == "user_stop" => Some(true),
         "MessageReceived"
             if payload["origin"]["kind"] == "device"
@@ -182,5 +194,39 @@ pub fn transition(event: &str, payload: &serde_json::Value) -> Option<bool> {
             Some(false)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transition;
+    use serde_json::json;
+
+    fn answered(kind: &str) -> serde_json::Value {
+        json!({ "actor": { "kind": "device" }, "answer_kind": kind })
+    }
+
+    #[test]
+    fn a_card_closed_without_an_answer_neither_stops_nor_resumes() {
+        assert_eq!(
+            transition("UserQuestionAnswered", &answered("Canceled")),
+            None
+        );
+        assert_eq!(
+            transition("UserQuestionAnswered", &answered("Superseded")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_real_device_answer_still_lifts_a_stop() {
+        assert_eq!(
+            transition("UserQuestionAnswered", &answered("Selected")),
+            Some(false)
+        );
+        assert_eq!(
+            transition("UserQuestionAnswered", &answered("FreeText")),
+            Some(false)
+        );
     }
 }

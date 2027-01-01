@@ -308,6 +308,7 @@ async fn restored_switch_aborts_never_resume_but_new_switches_do() {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "do the thing".into(),
@@ -711,18 +712,27 @@ async fn a_tool_called_row_never_carries_a_hardcoded_postgres_password() {
     let (pool, db) = setup_test_db().await;
     let (engine, _workspace) = boot_chat_engine(&db).await;
     let thread_id = Uuid::new_v4();
+    let retired = "fixture-retired-opaque-access";
     let call = lucidos_engine::llm::provider::ToolCall {
         id: "call-1".to_string(),
         name: lucidos_engine::llm::tool_names::RUN_BASH.to_string(),
         arguments: serde_json::json!({
-            "command": "psql postgres://lucidos:hunter2@localhost:5432/lucidos -c 'select 1'"
+            "command": format!("echo {retired}; psql postgres://lucidos:hunter2@localhost:5432/lucidos -c 'select 1'")
         }),
         thought_signature: None,
     };
 
-    let event_id = emit_tool_called_for_test(&engine, thread_id, &EventMeta::NONE, &call, 1, 5)
-        .await
-        .expect("the ToolCalled row persists");
+    let event_id = emit_tool_called_for_test(
+        &engine,
+        thread_id,
+        &EventMeta::NONE,
+        &call,
+        1,
+        5,
+        &[retired.into()],
+    )
+    .await
+    .expect("the ToolCalled row persists");
 
     let (description, args): (Option<String>, Option<String>) = sqlx::query_as(
         "SELECT payload->>'description', payload->>'args' FROM events WHERE id = $1",
@@ -732,6 +742,8 @@ async fn a_tool_called_row_never_carries_a_hardcoded_postgres_password() {
     .await
     .expect("query");
     let (description, args) = (description.unwrap_or_default(), args.unwrap());
+    assert!(args.contains("echo [REDACTED]"));
+    assert!(!description.contains("fixture-retired"));
     assert!(!args.contains("hunter2"), "args leaked: {args}");
     assert!(args.contains("lucidos:***@localhost"), "args: {args}");
     assert!(

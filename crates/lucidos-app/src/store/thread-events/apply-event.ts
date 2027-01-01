@@ -140,7 +140,7 @@ export function handleEvent(
     }
     const stored: StoredEvent = { ...(event as ThreadEvent), created, ...(eventId ? { _eventId: eventId } : {}) };
     thread.events.set(seq, stored);
-    if (!isSideQuestionEvent(event) && event.type !== 'ScriptTriggerRetryFinished') thread.streamingBuffer = '';
+    if (!isSideQuestionEvent(event) && event.type !== 'ScriptTriggerRetryFinished' && event.type !== 'SupersededRunFailed') thread.streamingBuffer = '';
     if (isCacheKeepAliveAnchor(stored) && eventId) {
       (thread.keepAliveAnchorIds ??= new Set()).add(eventId);
     }

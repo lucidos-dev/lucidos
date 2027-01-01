@@ -4,6 +4,7 @@
 #
 # Expected call order:
 #   parse_dev_args "$@"
+#   launch_from_source_store "$@"
 #   resolve_workspace
 #   allocate_ports "$WORKSPACE"   (from lib/ports.sh)
 #   detect_tls
@@ -53,9 +54,12 @@ source "$WORKSPACE_LIB_DIR/storage_root.sh"
 # Every gateway call goes through loopback_curl, an engine call stays plain.
 # shellcheck source=scripts/lib/loopback_curl.sh
 source "$WORKSPACE_LIB_DIR/loopback_curl.sh"
-# A primary checkout builds its engine in a launch tree (ADR 0668).
+# An engine build compiles a launch tree (ADR 0668).
 # shellcheck source=scripts/lib/launch_tree.sh
 source "$WORKSPACE_LIB_DIR/launch_tree.sh"
+# The owner's stack builds and runs from a source store.
+# shellcheck source=scripts/lib/source_store.sh
+source "$WORKSPACE_LIB_DIR/source_store.sh"
 # shellcheck source=scripts/lib/build_slot_lease.sh
 source "$WORKSPACE_LIB_DIR/build_slot_lease.sh"
 
@@ -212,6 +216,7 @@ parse_dev_args() {
     ENGINE_BUILD_ONLY=""
     ENGINE_BUILD_FRESH=""
     ENGINE_PUBLISH_TO=""
+    ASSUME_YES=""
     # shellcheck disable=SC2034 # read by scripts/web-dev.sh after it calls this parser
     FOLLOW_LOG=""
     # shellcheck disable=SC2034 # read by scripts/web-dev.sh
@@ -227,6 +232,7 @@ parse_dev_args() {
             -r|--release) RELEASE="1"; shift ;;
             -f|--follow) FOLLOW_LOG="1"; shift ;;
             --exit-after-ready) EXIT_AFTER_READY="1"; shift ;;
+            --yes) ASSUME_YES="1"; shift ;;
             --built) shift ;;   # accepted for back-compat: the frontend is always built now
             --engine-only) ENGINE_ONLY="1"; BUILD="1"; shift ;;
             --engine-build) ENGINE_BUILD_ONLY="1"; BUILD="1"; shift ;;
@@ -243,6 +249,7 @@ parse_dev_args() {
                 echo "  -r, --release         Optimised build, cargo profile local-release (slower build, faster runtime)"
                 echo "  -f, --follow          Tail the engine log after startup (default: exit after ready)"
                 echo "  --exit-after-ready    Return after startup even without a terminal"
+                echo "  --yes                 Trust and build the checkout as it is, without asking"
                 echo "  --engine-only         Rebuild and restart only the engine (skip Vite, keep parent scripts)"
                 echo "  -h, --help            Show this help"
                 echo ""
@@ -284,12 +291,13 @@ parse_dev_args() {
     fi
 }
 
-# Only checkout-local launch directories are supported build destinations.
+# Only the launch directories of this script's own source tree are supported
+# build destinations.
 configure_publish_target() {
     local target="$1" suffix profile cargo_profile variant part path
     case "$target" in
         "$PROJECT_DIR/.launch/"*) suffix="${target#"$PROJECT_DIR/.launch/"}" ;;
-        *) echo "ERROR: publish target must be inside this checkout's .launch directory"; return 1 ;;
+        *) echo "ERROR: publish target must be inside $PROJECT_DIR/.launch"; return 1 ;;
     esac
     profile="${suffix%%/*}"
     variant="${suffix#*/}"
@@ -388,8 +396,10 @@ resolve_workspace() {
         mv "$WORKSPACE/.${_old}-workspace" "$WORKSPACE/.lucidos-workspace"
     fi
     # Repo-root marker (default-workspace pointer consumed by start.sh).
-    if [ -n "$PROJECT_DIR" ] && [ -f "$PROJECT_DIR/.${_old}-workspace" ] && [ ! -f "$PROJECT_DIR/.lucidos-workspace" ]; then
-        mv "$PROJECT_DIR/.${_old}-workspace" "$PROJECT_DIR/.lucidos-workspace"
+    local marker_dir=""
+    if [ -n "$PROJECT_DIR" ]; then marker_dir="$(checkout_dir)" || return 1; fi
+    if [ -n "$marker_dir" ] && [ -f "$marker_dir/.${_old}-workspace" ] && [ ! -f "$marker_dir/.lucidos-workspace" ]; then
+        mv "$marker_dir/.${_old}-workspace" "$marker_dir/.lucidos-workspace"
     fi
 
     # Ensure workspace directories exist.
@@ -417,7 +427,8 @@ resolve_workspace() {
 # a first guess: once an engine answers, adopt_engine_scheme or
 # record_engine_scheme replace it with the scheme the engine serves.
 detect_tls() {
-    local cert_dir="$PROJECT_DIR/.certs"
+    local cert_dir
+    cert_dir="$(checkout_dir)/.certs"
     if [ -f "$cert_dir/cert.pem" ] && [ -f "$cert_dir/key.pem" ]; then
         export LUCIDOS_TLS_CERT="$cert_dir/cert.pem"
         export LUCIDOS_TLS_KEY="$cert_dir/key.pem"
@@ -456,6 +467,16 @@ shared_pg_volume()    { echo "${LUCIDOS_SHARED_PG_VOLUME:-$SHARED_DOCKER_VOLUME}
 # A native Postgres already listening on this loopback port replaces the Docker
 # cluster. E2E GitHub mode sets it on macOS runners, which have no Docker.
 external_pg_port() { echo "${LUCIDOS_EXTERNAL_PG_PORT:-}"; }
+
+# The port the shared cluster answers on now. Prints nothing when unknown.
+shared_pg_published_port() {
+    if [ -n "$(external_pg_port)" ]; then
+        external_pg_port
+    else
+        docker inspect --format='{{(index (index .NetworkSettings.Ports "5432/tcp") 0).HostPort}}' \
+            "$(shared_pg_container)" 2>/dev/null || true
+    fi
+}
 
 # shared_pg_psql <db> <psql args...>: psql against the shared cluster, wherever
 # it runs. The one way the e2e path reaches Postgres.
@@ -497,7 +518,42 @@ _shared_pg_literal() {
     printf "'%s'" "$value"
 }
 
+# The migration marker the engine and the gateway write
+# (crates/lucidos-gateway-constants/src/database_marker.rs).
+_database_marker() { echo "$WORKSPACE/.lucidos/database-migrated"; }
+
+# Prints the cluster the migration marker records for database <db>. Prints
+# nothing when there is no marker, or it holds a bare name or another database.
+# Fails when the marker cannot be read, because it can still name a cluster.
+_recorded_cluster() { # <db>
+    local entry
+    [ -f "$(_database_marker)" ] || return 0
+    if ! entry="$(tr -d '[:space:]' < "$(_database_marker)")"; then
+        echo "ERROR: cannot read $(_database_marker)" >&2
+        return 1
+    fi
+    if [ "${entry#*/}" = "$1" ] && [ "$entry" != "$1" ]; then
+        echo "${entry%%/*}"
+    fi
+}
+
+# Records that <db> is in this cluster, as `record_database` does in
+# crates/lucidos-gateway-storage/src/postgres.rs.
+_record_cluster() { # <db>
+    local cluster
+    cluster="$(shared_pg_psql "$1" -tAc \
+        "SELECT CASE WHEN to_regclass('_sqlx_migrations') IS NOT NULL THEN system_identifier::text ELSE '' END FROM pg_control_system()")" || return 1
+    if [ -z "$cluster" ]; then
+        rm -f "$(_database_marker)"
+        return
+    fi
+    mkdir -p "$WORKSPACE/.lucidos" && echo "$cluster/$1" > "$(_database_marker)"
+}
+
+# setup_postgres [gateway]: pass `gateway` when the gateway starts the engine.
+# It then opens the database a marker names, or explains why it did not.
 setup_postgres() {
+    local launcher="${1:-}"
     export LUCIDOS_WORKSPACE="$WORKSPACE"
 
     if [ -n "$(external_pg_port)" ]; then
@@ -521,6 +577,11 @@ setup_postgres() {
     fi
 
     _ensure_shared_postgres_container || return 1
+    if [ "$launcher" = gateway ]; then
+        local recorded
+        recorded="$(_recorded_cluster "$(workspace_database_name)")" || return 1
+        [ -z "$recorded" ] || return 0
+    fi
     _migrate_workspace_postgres_to_shared_if_needed || return 1
     _ensure_shared_workspace_database "$(workspace_database_name)" || return 1
 }
@@ -613,7 +674,7 @@ _ensure_shared_postgres_container() {
     fi
 
     local actual_pg_port
-    actual_pg_port=$(docker inspect --format='{{(index (index .NetworkSettings.Ports "5432/tcp") 0).HostPort}}' "$container" 2>/dev/null || echo "")
+    actual_pg_port="$(shared_pg_published_port)"
     if [ -n "$actual_pg_port" ] && [ "$actual_pg_port" != "$PG_PORT" ]; then
         PG_PORT="$actual_pg_port"
         export PG_PORT
@@ -923,7 +984,11 @@ _migrate_workspace_postgres_to_shared_if_needed() {
         return 1
     fi
     docker exec "$(shared_pg_container)" rm -f /tmp/lucidos-shared-restore.dump >/dev/null 2>&1 || true
-    _verify_shared_pg_database "$db" || { _drop_shared_database "$db"; return 1; }
+    if ! _verify_shared_pg_database "$db" || ! _record_cluster "$db"; then
+        _drop_shared_database "$db"
+        echo "ERROR: could not verify the restored database; old cluster left intact." >&2
+        return 1
+    fi
     _write_shared_pg_migration_marker "$db" "$container"
 
     local archived
@@ -1738,7 +1803,7 @@ write_dev_window_bundle() { # <launch_dir>
     # getUserMedia, and a call refuses to start. Read from the tree the binary
     # was built from, so the two describe the same source.
     local source_dir="${LAUNCH_SOURCE_DIR:-$WORKSPACE_LIB_DIR/../..}"
-    if ! python3 - "$source_dir/crates/lucidos-app/Info.plist" "$plist_tmp" <<'PY'
+    if ! python3 -I - "$source_dir/crates/lucidos-app/Info.plist" "$plist_tmp" <<'PY'
 import plistlib
 import sys
 with open(sys.argv[1], "rb") as f:
@@ -1803,6 +1868,12 @@ build_and_publish_dev_window() { # <launch_dir>
 published_build_state() {
     local bin="$1"
     local head id commit
+    # A store's next commit is its build target, which only the binary asks for.
+    if [ -n "$(source_store_above "$PROJECT_DIR")" ]; then
+        id="$("$bin" --build-id --source-state 2>/dev/null || true)"
+        case "$id" in current | stale) echo "$id" ;; *) echo "unknown" ;; esac
+        return 0
+    fi
     head="$(git -C "$PROJECT_DIR" rev-parse --short HEAD 2>/dev/null || true)"
     [ -n "$head" ] || { echo "unknown"; return 0; }
     id="$("$bin" --build-id 2>/dev/null || true)"
@@ -1840,6 +1911,7 @@ run_engine_cargo_build() {
     if [ -n "${ENGINE_BUILD_FEATURES:-}" ]; then
         feature_args=(--features "$ENGINE_BUILD_FEATURES")
     fi
+    [ -z "${LAUNCH_STORE:-}" ] || feature_args+=(-p lucidos-source-store)
     cargo_build_in_slot "engine build" \
         -p lucidos-engine-bin ${feature_args[@]+"${feature_args[@]}"} -p lucidos-gateway -p lucidos-cli -p lucidos-wire-codegen
 }
@@ -1858,32 +1930,51 @@ cargo_build_in_slot() {
 
 # Run `cargo <args>` in the source dir select_launch_source picked. Reuse
 # an inherited slot or let the wrapper acquire one for this step. The first
-# launch-tree call takes the snapshot after slot admission and forces
+# launch-tree call refreshes the tree after slot admission and forces
 # CARGO_TARGET_DIR to keep the trees' build output separate.
 cargo_in_slot() { # <label> <cargo args...>
     local label="$1" rc=0
     shift
-    local slot="$PROJECT_DIR/scripts/with-build-slot.sh"
+    local slot="$PROJECT_DIR/scripts/with-build-slot.sh" checkout
     if [ -z "${LAUNCH_TREE:-}" ]; then
         "$slot" --label "$label" -- cargo "$@"
         return
     fi
-    # shellcheck disable=SC2016 # expanded by the inner bash
-    CARGO_TARGET_DIR="$LAUNCH_TREE/target" "$slot" --label "$label" -- \
-        bash -c 'source "$0" && launch_tree_exec_in "$@"' "$WORKSPACE_LIB_DIR/launch_tree.sh" \
-        "$PROJECT_DIR" "$LAUNCH_TREE" "${LAUNCH_TREE_SNAPSHOT_DUE:-}" cargo "$@" || rc=$?
-    LAUNCH_TREE_SNAPSHOT_DUE=""
+    checkout="$(checkout_dir)" || return 1
+    (
+        _enter_store_build || exit 1
+        # shellcheck disable=SC2016 # expanded by the inner bash
+        CARGO_TARGET_DIR="$LAUNCH_TREE/target" "$slot" --label "$label" -- \
+            bash -c 'source "$0" && launch_tree_exec_in "$@"' "$WORKSPACE_LIB_DIR/launch_tree.sh" \
+            "$checkout" "$LAUNCH_TREE" "${LAUNCH_TREE_REFRESH:-}" cargo "$@"
+    ) || rc=$?
+    LAUNCH_TREE_REFRESH=""
     return "$rc"
 }
 
-# Pick where a launch build compiles. Sets LAUNCH_TREE (empty for a live
-# build), and exports LAUNCH_SOURCE_DIR and LAUNCH_UPLIFT_DIR for the steps
-# that read the built source and binaries.
+# In a subshell: take the environment of a build in a source store, if this is one.
+_enter_store_build() {
+    [ -n "${LAUNCH_STORE:-}" ] || return 0
+    protected_build_env "$LAUNCH_STORE" "$LAUNCH_TREE" || return 1
+    # protected_cargo.sh names them when it asks for a relaunch.
+    export WORKSPACE ENGINE_PUBLISH_TO
+}
+
+# Pick where a launch build compiles. Sets LAUNCH_TREE and LAUNCH_LOCK (empty
+# for a live build) and LAUNCH_STORE (empty for a build in place). Exports
+# LAUNCH_SOURCE_DIR and LAUNCH_UPLIFT_DIR for the steps that read the built
+# source and binaries.
 select_launch_source() {
     LAUNCH_TREE=""
+    LAUNCH_LOCK=""
     LAUNCH_SOURCE_DIR="$PROJECT_DIR"
-    if launch_tree_wanted "$PROJECT_DIR"; then
+    LAUNCH_STORE="$(source_store_above "$PROJECT_DIR")"
+    if [ -n "$LAUNCH_STORE" ]; then
+        LAUNCH_TREE="$PROJECT_DIR"
+        LAUNCH_LOCK="$LAUNCH_STORE/tree.lock"
+    elif launch_tree_wanted "$PROJECT_DIR"; then
         LAUNCH_TREE="$(launch_tree_dir "$PROJECT_DIR")"
+        LAUNCH_LOCK="$(launch_tree_lock_path "$PROJECT_DIR")"
         LAUNCH_SOURCE_DIR="$LAUNCH_TREE"
     fi
     LAUNCH_UPLIFT_DIR="$LAUNCH_SOURCE_DIR/target/$(engine_build_profile)"
@@ -1901,12 +1992,16 @@ run_launch_build() { # <cmd...>
         build_slot_leased "$label" "$@"
         return
     fi
-    launch_tree_locked "$PROJECT_DIR" _run_in_launch_tree "$label" "$@"
+    launch_tree_locked "$LAUNCH_LOCK" _run_in_launch_tree "$label" "$@"
 }
 
 _run_in_launch_tree() { # <cmd...>
-    launch_tree_ensure "$PROJECT_DIR" "$LAUNCH_TREE" || return 1
-    LAUNCH_TREE_SNAPSHOT_DUE=1
+    if [ -n "$LAUNCH_STORE" ]; then
+        LAUNCH_TREE_REFRESH="$(source_store_program "$LAUNCH_STORE")" || return 1
+    else
+        launch_tree_ensure "$PROJECT_DIR" "$LAUNCH_TREE" || return 1
+        LAUNCH_TREE_REFRESH=snapshot
+    fi
     build_slot_leased "$@"
 }
 
@@ -1932,6 +2027,7 @@ run_launch_cargo_builds() {
 # A failed required publish must stop the build before the window advances.
 publish_all_launch_binaries() {
     local uplift_dir="$1" launch_dir="$2" with_window="$3"
+    publish_source_store_program "$uplift_dir" || return 1
     publish_launch_binaries "$uplift_dir" "$launch_dir" || return 1
     # After the engine: an engine started after the window's publish time must
     # already run this build, or the window would move ahead of it.
@@ -1945,17 +2041,17 @@ publish_all_launch_binaries() {
 # (`lucidos-engine preflight`), so a binary that cannot boot is never published.
 # Every later spawn, including a crash respawn, runs the published binary, so
 # this is the only place a failure is cheap. Skipped when the workspace has no
-# database. Skipped with a WARNING when Postgres does not answer, since the
+# database, or when its marker names another cluster: the database here is then
+# not the workspace's own. Skipped with a WARNING when Postgres does not answer, since the
 # binary is then unchecked.
 preflight_built_engine() {
-    local engine="$1" ports_file="${WORKSPACE:-}/.lucidos/ports" port db found probe=0
+    local engine="$1" ports_file="${WORKSPACE:-}/.lucidos/ports" port db found recorded cluster probe=0
     if [ -z "${WORKSPACE:-}" ] || [ ! -f "$ports_file" ]; then
         echo "Preflight skipped: no database is recorded for this workspace."
         return 0
     fi
-    port="$(sed -n 's/^PG_PORT=//p' "$ports_file" | head -n 1)"
     db="$(sed -n 's/^PG_DATABASE=//p' "$ports_file" | head -n 1)"
-    if [ -z "$port" ] || [ -z "$db" ]; then
+    if [ -z "$db" ]; then
         echo "Preflight skipped: no database is recorded for this workspace."
         return 0
     fi
@@ -1964,6 +2060,28 @@ preflight_built_engine() {
     if [ "$probe" -ne 0 ]; then
         echo "WARNING: Preflight skipped: Postgres did not answer, so this engine is unchecked against $db."
         return 0
+    fi
+    # Not the port in the ports file: that can belong to another Docker.
+    port="$(shared_pg_published_port)"
+    if [ -z "$port" ]; then
+        echo "WARNING: Preflight skipped: Postgres has no published port, so this engine is unchecked against $db."
+        return 0
+    fi
+    if ! recorded="$(_recorded_cluster "$db")"; then
+        echo "WARNING: Preflight skipped: the workspace's database marker is unreadable, so this engine is unchecked against $db."
+        return 0
+    fi
+    if [ -n "$recorded" ]; then
+        cluster="$(shared_pg_psql postgres -tAc \
+            "SELECT system_identifier FROM pg_control_system()" 2>/dev/null)" || probe=$?
+        if [ "$probe" -ne 0 ] || [ -z "$cluster" ]; then
+            echo "WARNING: Preflight skipped: Postgres did not name its cluster, so this engine is unchecked against $db."
+            return 0
+        fi
+        if [ "$cluster" != "$recorded" ]; then
+            echo "Preflight skipped: this workspace's data is in another Docker."
+            return 0
+        fi
     fi
     if [ "$found" != 1 ]; then
         echo "Preflight skipped: the workspace database $db does not exist yet."
@@ -1997,11 +2115,62 @@ publish_after_preflight() {
         echo "ERROR: the built engine changed while the preflight ran, so it was not published. Build again."
         return 1
     fi
-    publish_all_launch_binaries "$uplift_dir" "$launch_dir" "$with_window"
+    if [ -n "${LAUNCH_STORE:-}" ]; then
+        stage_launch_binaries "$uplift_dir" "$launch_dir" "$with_window"
+    else
+        publish_all_launch_binaries "$uplift_dir" "$launch_dir" "$with_window"
+    fi
+}
+
+# Where a build in a source store leaves its binaries, until the frontend that
+# fits them is there (release-staged-build.sh).
+staged_build_dir() { echo "$1/staged"; }
+
+# The caller holds the tree lock. The folder appears in one rename, so a reader
+# never finds half a build.
+stage_launch_binaries() { # <uplift_dir> <launch_dir> <with_window>
+    local staged new binary
+    staged="$(staged_build_dir "$2")"
+    new="$staged.new"
+    rm -rf "$new" || return 1
+    mkdir -p "$new" || return 1
+    for binary in lucidos-engine lucidos-gateway lucidos "$SOURCE_STORE_PROGRAM_NAME" ${3:+lucidos-app}; do
+        publish_launch_binary "$1/$binary" "$new/$binary" || {
+            echo "ERROR: could not stage $binary in $new" >&2
+            return 1
+        }
+    done
+    rm -rf "$staged" && mv "$new" "$staged"
+}
+
+# What build-store-frontend.sh answers when its commit needs a newer engine
+# build. dev-build-watch.mjs and store_frontend.rs name the same status.
+FRONTEND_WAITS_FOR_ENGINE=5
+
+# Build the frontend of the staged engine, then publish both. A failed frontend
+# leaves every published file as it was, and the old version keeps running.
+release_with_frontend() { # <launch_dir>
+    local rc
+    echo "Building the frontend..."
+    for _ in 1 2; do
+        rc=0
+        "$PROJECT_DIR/scripts/build-store-frontend.sh" || rc=$?
+        [ "$rc" -ne "$FRONTEND_WAITS_FOR_ENGINE" ] || break
+        [ "$rc" -eq 0 ] || {
+            echo "ERROR: the frontend build failed, so the running version stays. See $LAUNCH_STORE/frontend-build.log"
+            return 1
+        }
+        "$PROJECT_DIR/scripts/release-staged-build.sh" "$1" || rc=$?
+        # The target moved on while the frontend built, so build it once more.
+        [ "$rc" -eq 3 ] || return "$rc"
+    done
+    echo "ERROR: newer changes arrived during the build. Run the same command again."
+    return 1
 }
 
 # Locate already-built binaries for the no-build path. Prefers the published
-# launch dir; falls back to cargo's shared uplift path with a warning (a fresh
+# launch dir. A source store has nothing else, since cargo's output there passed
+# no preflight and has no fitting frontend. A checkout falls back to cargo's shared uplift path with a warning (a fresh
 # checkout, or a hand-run `cargo build`, has no published dir yet). Profile
 # order mirrors the historical behavior: a release or e2e request falls back to
 # debug, a debug request reaches for nothing else. Sets ENGINE_BIN + GATEWAY_BIN as a
@@ -2019,16 +2188,17 @@ locate_launch_binaries() {
     # that the published dir is `.launch/`, so every published launch would have
     # printed the "no published engine binary yet" warning.
     local -a dirs=() published=()
-    local profile launch_dir
+    local profile launch_dir store
+    store="$(source_store_above "$PROJECT_DIR")"
     profile="$(engine_build_profile)"
-    if [ "$profile" != debug ]; then
+    for profile in "$profile" debug; do
         launch_dir="$(launch_bin_dir "$profile" "$variant")" || return 1
-        dirs+=("$launch_dir" "$PROJECT_DIR/target/$profile")
-        published+=("1" "")
-    fi
-    launch_dir="$(launch_bin_dir debug "$variant")" || return 1
-    dirs+=("$launch_dir" "$PROJECT_DIR/target/debug")
-    published+=("1" "")
+        dirs+=("$launch_dir")
+        published+=("1")
+        [ -z "$store" ] || continue
+        dirs+=("$PROJECT_DIR/target/$profile")
+        published+=("")
+    done
 
     local i dir
     for i in "${!dirs[@]}"; do
@@ -2064,11 +2234,15 @@ build_launch_binaries() { # <launch_dir> <with_window>
 
 # Render the snapshot's generated files into the shared codegen cache, with the
 # codegen binary built from that same snapshot. generate_build_outputs then
-# syncs the live checkout from the cache. A failure costs only that sync.
+# syncs the live checkout from the cache. In a source store the frontend build
+# reads that cache. A failure costs only that sync.
 fill_codegen_cache_from_launch_tree() {
     [ -n "${LAUNCH_TREE:-}" ] || return 0
-    CARGO_TARGET_DIR="$LAUNCH_TREE/target" "$LAUNCH_TREE/scripts/codegen.sh" \
-        --fill-cache --bin "$LAUNCH_UPLIFT_DIR/lucidos-codegen" && return 0
+    (
+        _enter_store_build || exit 1
+        CARGO_TARGET_DIR="$LAUNCH_TREE/target" "$LAUNCH_TREE/scripts/codegen.sh" \
+            --fill-cache --bin "$LAUNCH_UPLIFT_DIR/lucidos-codegen"
+    ) && return 0
     echo "WARNING: codegen could not render the launch tree, so the generated files keep their current content."
 }
 
@@ -2076,7 +2250,11 @@ fill_codegen_cache_from_launch_tree() {
 # that lands mid-build is the next build's work. Say so when it needs a restart.
 note_head_moved_past() { # <published engine>
     [ "$(published_build_state "$1")" = stale ] || return 0
-    echo "WARNING: HEAD moved to $(git -C "$PROJECT_DIR" rev-parse --short HEAD) during the build,"
+    if [ -n "$(source_store_above "$PROJECT_DIR")" ]; then
+        echo "WARNING: a newer commit arrived during the build,"
+    else
+        echo "WARNING: HEAD moved to $(git -C "$PROJECT_DIR" rev-parse --short HEAD) during the build,"
+    fi
     echo "         which compiled $("$1" --build-id 2>/dev/null). The next build covers it."
 }
 
@@ -2107,6 +2285,12 @@ build_or_find_engine() {
     # A caller in an `||` or `if` runs with errexit off, so a failed compile
     # must fail here, or the uplift fallback below serves a stale binary.
     run_launch_build build_launch_binaries "$launch_dir" "$with_window" || return 1
+    if [ -n "$LAUNCH_STORE" ] && [ -n "${ENGINE_BUILD_ONLY:-}" ]; then
+        # The engine that asked for this build waits for the frontend itself.
+        return 0
+    elif [ -n "$LAUNCH_STORE" ]; then
+        release_with_frontend "$launch_dir" || return 1
+    fi
     note_head_moved_past "$launch_dir/lucidos-engine"
 
     # The published pair is already signed with the stable dev identity — that
@@ -2314,6 +2498,7 @@ engine_pid_of_this_launch() {
 # Reuses an existing healthy engine if one is already running for this workspace.
 # Sets ENGINE_PID.
 start_engine() {
+    assert_stack_is_protected "$ENGINE_BIN" || exit 1
     # Direct-front launch (legacy no-gateway dev, e2e): the engine IS the
     # user-facing door on its own port, and it binds loopback (ADR 0826).
 
@@ -2629,7 +2814,7 @@ gateway_engine_port_to_follow() { # <base>
 post_adopt() { # <base> <port>
     local body response
     GATEWAY_WS_ID=""
-    body="$(python3 -c 'import json, sys; print(json.dumps({"dir": sys.argv[1], "port": int(sys.argv[2])}))' \
+    body="$(python3 -I -c 'import json, sys; print(json.dumps({"dir": sys.argv[1], "port": int(sys.argv[2])}))' \
         "$WORKSPACE" "$2")"
     response="$(gateway_curl -s --max-time 10 -w '\n%{http_code}' -X POST \
         -H 'content-type: application/json' --data "$body" \
@@ -2638,7 +2823,7 @@ post_adopt() { # <base> <port>
     ADOPT_RESPONSE="${response%$'\n'*}"
     [ "$ADOPT_CODE" = 200 ] || return 1
     GATEWAY_WS_ID="$(printf '%s' "$ADOPT_RESPONSE" \
-        | python3 -c 'import json, sys; print(json.load(sys.stdin)["workspace"]["id"])' 2>/dev/null)" || true
+        | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["workspace"]["id"])' 2>/dev/null)" || true
     [ -n "$GATEWAY_WS_ID" ]
 }
 
@@ -2646,7 +2831,7 @@ post_adopt() { # <base> <port>
 # when no gateway answers or it does not know the workspace.
 gateway_listed_engine() { # <base>
     gateway_curl -fs --max-time 5 "$1/~/api/v1/control/workspaces" 2>/dev/null \
-        | python3 -c '
+        | python3 -I -c '
 import json, os, sys
 want = os.path.realpath(sys.argv[1])
 try:
@@ -2751,6 +2936,8 @@ ensure_workspace_engine_running() {
 # EMPTY (the detached gateway supervisor is a machine-global daemon web-dev.sh
 # must never `wait` on — its non-tty wait falls back to the pidfile poll).
 start_gateway() {
+    assert_stack_is_protected "$ENGINE_BIN" || exit 1
+    assert_stack_is_protected "$GATEWAY_BIN" || exit 1
     GATEWAY_MODE=1
     # GATEWAY_PORT (fixed, see swap_ports) and ENGINE_PORT (=VITE_PORT) are set by
     # swap_ports. The gateway's data dir / pidfile / log are machine-global.
@@ -2916,9 +3103,12 @@ start_gateway() {
 #                   it itself), and by a launcher while it starts the watch.
 #                   Teardown takes it exclusively without waiting.
 #
+# In a source store all of this is in the store's frontend tree, also for
+# stop.sh and status.sh, which run from the checkout.
+#
 # The paths match lucidos_owner_lock::build_watch, which the engine reads. A
 # gateway test pins them (the_shell_reads_the_pidfiles_the_owners_write).
-build_watch_dir()            { echo "$PROJECT_DIR/crates/lucidos-app/.build-watch"; }
+build_watch_dir()            { echo "$(frontend_source_dir)/.build-watch"; }
 build_watch_log()            { echo "$(build_watch_dir)/log"; }
 build_watch_lock()           { echo "$(build_watch_dir)/watch.lock"; }
 build_watch_pidfile()        { echo "$(build_watch_dir)/pid"; }
@@ -2953,6 +3143,24 @@ stop_pre_lock_build_watch() {
     kill "$pid" 2>/dev/null || true
 }
 
+# Stop the build-watch that ran from the checkout before its store existed, once
+# no engine serves the checkout's dist/ any more. Agents can write its pid file,
+# so the process must also be that watcher.
+stop_checkout_build_watch() {
+    local dir pid cmd rc=0
+    [ -n "$(source_store_above "$PROJECT_DIR")" ] || return 0
+    dir="$(checkout_dir)/crates/lucidos-app/.build-watch"
+    [ -f "$dir/pid" ] || return 0
+    (flock_try 7 "$dir/consumers.lock" ex) || rc=$?
+    [ "$rc" -eq 0 ] || return 0
+    pid="$(live_pid "$dir/watch.lock" "$dir/pid")"
+    [ -n "$pid" ] || return 0
+    cmd="$(ps -o command= -p "$pid" 2>/dev/null)" || return 0
+    [ "$cmd" = "node dev-build-watch.mjs" ] || return 0
+    echo "Stopping the build-watch from before the protected store (PID $pid)"
+    kill -USR2 "$pid" 2>/dev/null || true
+}
+
 # Tear down the shared build-watch when nothing serves this checkout any more.
 #
 # One exclusive, non-blocking try on consumers.lock decides it. Granted means
@@ -2969,7 +3177,7 @@ teardown_shared_build_watch_if_idle() {
     local rc=0
     flock_try "$BUILD_WATCH_CONSUMERS_FD" "$(build_watch_consumers_lock)" ex || rc=$?
     if [ "$rc" -eq 1 ]; then
-        echo "Keeping the shared frontend build-watch: an engine or a launch still uses $PROJECT_DIR"
+        echo "Keeping the shared frontend build-watch: an engine or a launch still uses $(checkout_dir)"
         return 0
     fi
     if [ "$rc" -ne 0 ]; then
@@ -2985,8 +3193,8 @@ teardown_shared_build_watch_if_idle() {
     flock_close "$BUILD_WATCH_CONSUMERS_FD"
 }
 
-# The watcher's state by recorded identity: alive, orphaned, legacy,
-# held_outside, gone or unknown (build_watch_identity.sh).
+# The watcher's state by recorded identity: alive, orphaned, held_outside,
+# gone or unknown (build_watch_identity.sh).
 build_watch_state() {
     bash "$WORKSPACE_LIB_DIR/build_watch_identity.sh" state "$(build_watch_dir)"
 }
@@ -3170,11 +3378,17 @@ ensure_frontend_deps() {
 #
 # REUSED_CODEGEN_BIN names a lucidos-codegen the e2e engine cache matched to
 # this tree, for a caller that reused a build rather than compiling one.
+#
+# A build in a source store writes nothing into the checkout. Its frontend build
+# writes these files there, and the engine refreshes the checkout's copy.
 generate_build_outputs() {
+    [ -z "$(source_store_above "$PROJECT_DIR")" ] || return 0
+    local checkout codegen codegen_bin
+    checkout="$(checkout_dir)" || return 1
     # SDK deps are hoisted to root node_modules by npm workspaces
-    ensure_npm_deps "$PROJECT_DIR" "workspace dependencies"
+    ensure_npm_deps "$checkout" "workspace dependencies"
     echo "Generating build outputs..."
-    local codegen="$PROJECT_DIR/scripts/codegen.sh" codegen_bin
+    codegen="$checkout/scripts/codegen.sh"
     codegen_bin="$PROJECT_DIR/target/$(engine_build_profile)/lucidos-codegen"
     if [ -n "${REUSED_CODEGEN_BIN:-}" ]; then
         "$codegen" --reused-bin "$REUSED_CODEGEN_BIN"
@@ -3194,6 +3408,12 @@ generate_build_outputs() {
 # live dev server. ENGINE_ONLY restarts never reach here (web-dev.sh exits before
 # start_vite), so a CC Apply leaves the running build-watch untouched.
 start_vite() {
+    if [ -n "$(source_store_above "$PROJECT_DIR")" ]; then
+        # The launch built the frontend before it switched, and an engine builds
+        # a later one itself while no watch runs.
+        [ -n "${LUCIDOS_FRONTEND_ONESHOT:-}" ] || start_frontend_built
+        return
+    fi
     ensure_frontend_deps
     # End-user launchers (scripts/run.sh) set LUCIDOS_FRONTEND_ONESHOT=1: an
     # installed user never edits source, so build dist/ ONCE and leave no
@@ -3257,6 +3477,7 @@ start_frontend_built() {
 
     flock_open "$BUILD_WATCH_CONSUMERS_FD" "$(build_watch_consumers_lock)" sh || exit 1
     stop_pre_lock_build_watch
+    stop_checkout_build_watch
 
     # The start script must not inherit this launch's consumer lock, or the
     # watcher would count itself as a consumer for its whole life.
@@ -3283,6 +3504,12 @@ start_frontend_built() {
             exit 1
             ;;
     esac
+
+    if [ -n "$(source_store_above "$PROJECT_DIR")" ]; then
+        # The engine already serves a folder that fits it.
+        flock_close "$BUILD_WATCH_CONSUMERS_FD"
+        return 0
+    fi
 
     echo -n "Waiting for the frontend build (log: $bw_log)"
     local build_deadline=$((SECONDS + BUILD_WATCH_START_SECS)) readiness=waiting
@@ -3346,7 +3573,7 @@ show_banner() {
     # Detect network
     local local_ip ts_hostname
     local_ip=$(ipconfig getifaddr en0 2>/dev/null || echo "unknown")
-    ts_hostname=$(tailscale status --self --json 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin)['Self'].get('DNSName','').rstrip('.'))" 2>/dev/null || echo "")
+    ts_hostname=$(tailscale status --self --json 2>/dev/null | python3 -I -c "import sys,json; print(json.load(sys.stdin)['Self'].get('DNSName','').rstrip('.'))" 2>/dev/null || echo "")
 
     echo ""
     echo "========================================"

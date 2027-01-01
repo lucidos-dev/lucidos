@@ -154,10 +154,17 @@ case "$1" in
         require_account
         log="$(mktemp)"
         trap 'rm -f "$log"' EXIT
-        if ! "$root/scripts/e2e-github.sh" main-check --commit "$2" --dispatch-only --branch "$3" >"$log" 2>&1; then
-            cat "$log" >&2
-            exit 1
-        fi
+        "$root/scripts/e2e-github.sh" main-check --commit "$2" --dispatch-only --branch "$3" >"$log" 2>&1 || {
+            # Never forward scan matches, paths or credential diagnostics.
+            case "$?" in
+                "$E2E_GITHUB_SCAN_EXIT") echo refused:private-data ;;
+                "$E2E_GITHUB_PRE_PUSH_EXIT") echo refused:preflight ;;
+                *)
+                    echo "Dispatch outcome unknown. Factory will look up the reserved run." >&2
+                    exit 1 ;;
+            esac
+            exit 0
+        }
         awk -v mark="$E2E_GITHUB_LINKED_MARK" -v branch="$3" '
             index($0, mark) == 1 && $NF == branch {print $(NF - 1)}
         ' "$log"

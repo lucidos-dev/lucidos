@@ -11,8 +11,9 @@ pub(super) async fn install_from_source_with_bus(
 ) -> Result<String, String> {
     let source = detect_source(source_str)?;
     let (_scratch, plugin_root, source_type) =
-        fetch_source(workspace_path, &source, &GitCredentials::none())?;
+        fetch_source(workspace_path, &source, &CloneAccess::unconfined())?;
     let write = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         workspace_path,
         bus,
         &plugin_root,
@@ -101,4 +102,33 @@ pub(super) async fn read_events(
     .await
     .expect("query events");
     rows.into_iter().map(|(p,)| p).collect()
+}
+
+pub(super) fn recorded_only(
+    entries: &[(&str, &[&str])],
+) -> std::collections::BTreeMap<String, super::registry::PluginBaseline> {
+    entries
+        .iter()
+        .map(|(id, files)| {
+            let baseline = super::registry::PluginBaseline {
+                files: files.iter().map(|f| f.to_string()).collect(),
+                ..Default::default()
+            };
+            (id.to_string(), baseline)
+        })
+        .collect()
+}
+
+pub(super) fn only_removals(paths: &[&str]) -> UpdatePlan {
+    UpdatePlan {
+        removals: paths.iter().map(|p| p.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+pub(super) fn removing(plan: &UpdatePlan) -> Reviewed<'_> {
+    Reviewed {
+        plan,
+        keep_local_changes: true,
+    }
 }

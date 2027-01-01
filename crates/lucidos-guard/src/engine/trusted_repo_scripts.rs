@@ -115,15 +115,15 @@ async fn stdout_of(args: &[&str], dir: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const SCRIPT: &str = "scripts/tool.sh";
-    const HEAD: &str = "./scripts/tool.sh";
+    pub(crate) const SCRIPT: &str = "scripts/tool.sh";
+    pub(crate) const HEAD: &str = "./scripts/tool.sh";
 
-    struct Session {
+    pub(crate) struct Session {
         _tmp: tempfile::TempDir,
-        worktree: PathBuf,
+        pub(crate) worktree: PathBuf,
     }
 
     async fn git(args: &[&str], dir: &Path) {
@@ -133,7 +133,7 @@ mod tests {
         assert!(out.status.success(), "git {args:?}: {out:?}");
     }
 
-    async fn session() -> Session {
+    pub(crate) async fn session() -> Session {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(repo.join("scripts")).unwrap();

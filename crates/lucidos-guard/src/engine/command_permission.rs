@@ -1,10 +1,11 @@
 use serde_json::Value;
+use std::path::Path;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::core::grants::GrantFile;
 use crate::core::LaunchSpecExt as _;
-use crate::engine::agent_permission::{DedupKey, PermissionAnswer, PermissionEntry};
+use crate::engine::agent_permission::{DedupKey, PermissionAnswer};
 use crate::engine::blocking_guard::run_blocking_guard;
 #[cfg(test)]
 use crate::engine::blocking_guard::{
@@ -18,18 +19,18 @@ use crate::engine::command_guard::{
 use crate::engine::command_guard::{BlockedCommand, BlockedGrant};
 use crate::engine::command_judge::JudgeVerdict;
 use crate::engine::event_bus::{BusEvent, EventBus};
-use crate::engine::git_ops::CheckpointEffects;
 use crate::engine::permission::standing_deny::{self, CommandKind};
 use crate::engine::permission::tool_grants::{self, AnsweredBy};
 use crate::engine::thread_events::permission::{JudgeFailureInfo, JudgedCommand};
-use crate::engine::thread_events::{AllowScope, GrantOffer, OfferWithheld};
+use crate::engine::thread_events::{AllowScope, CardGrant, GrantOffer, OfferWithheld};
 use crate::engine::thread_events::{EventChannel, EventMeta, MessageOrigin, ThreadEvent};
+use crate::engine::unposted_card::UnpostedCard;
 use crate::llm::tool_names as tn;
 use crate::ports::guard::GuardHost;
 pub use crate::ports::guard::{
-    command_checkpoint_origin, emit_command_permission_resolved,
-    resolve_pending_command_permissions_as_superseded, CommandCheckpointOrigin, CommandGuardCtx,
-    CANCELED_REASON, DENIAL_REASON, MCP_SETUP_SUMMARY, MCP_START_SUMMARY, SUPERSEDED_REASON,
+    emit_command_permission_resolved, resolve_pending_command_permissions_as_superseded,
+    CommandGuardCtx, CANCELED_REASON, DENIAL_REASON, MCP_SETUP_SUMMARY, MCP_START_SUMMARY,
+    SUPERSEDED_REASON,
 };
 
 const UNPLACEABLE_MCP_LAUNCH: &str = "Refused by the command guard: this MCP server was NOT \
@@ -173,7 +174,9 @@ fn command_is_allowed_with_paths(
         ),
         tn::RUN_PYTHON | tn::RUN_PYTHON_BACKGROUND => {
             !paths.python(command)
-                && command_guard::tool_catastrophe(tool_name, command, site.root()).is_none()
+                && paths
+                    .floor(CommandKind::Python, command, site.root())
+                    .is_none()
                 && allowed("Python")
         }
         _ => false,
@@ -192,9 +195,11 @@ fn command_recheck(
     let site = crate::ports::guard::OwnedCommandSite::of(site);
     let paths = paths.clone();
     std::sync::Arc::new(move |granted, _| {
-        command_is_allowed_with_paths(&tool_name, &command, site.site(), &paths, |p| {
-            granted.contains(p)
-        })
+        let covered =
+            command_is_allowed_with_paths(&tool_name, &command, site.site(), &paths, |p| {
+                granted.contains(p)
+            });
+        Box::pin(std::future::ready(covered))
     })
 }
 
@@ -295,6 +300,18 @@ pub fn command_card_offer(tool_name: &str, command: &str, site: CommandSite<'_>)
     )
 }
 
+/// The Allow-once-only offer of an uncleared floor match, naming what it matched.
+fn unproven_offer(tool_name: &str, command: &str, site: CommandSite<'_>) -> GrantOffer {
+    GrantOffer {
+        floor_concern: Some(command_guard::floor_concern(
+            command_guard::floor_language(tool_name),
+            command,
+            site.root(),
+        )),
+        ..GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
+    }
+}
+
 fn command_card_offer_with_paths(
     tool_name: &str,
     command: &str,
@@ -314,12 +331,16 @@ fn command_card_offer_with_paths(
         };
     }
     if matches!(
-        command_guard::tool_catastrophe(tool_name, command, site.root()),
+        paths.floor(
+            command_guard::floor_language(tool_name),
+            command,
+            site.root()
+        ),
         Some(Catastrophe::Unproven(_))
     ) {
         return GrantOffer {
             deny,
-            ..GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
+            ..unproven_offer(tool_name, command, site)
         };
     }
     let covers = |pattern: &String| {
@@ -345,6 +366,7 @@ fn command_card_offer_with_paths(
         session,
         broad,
         withheld: None,
+        floor_concern: None,
         deny,
     }
 }
@@ -368,30 +390,6 @@ pub(crate) async fn standing_deny_refusal(
     let kind = command_kind(tool_name)?;
     let command = command_guard::command_text(tool_name, input)?;
     standing_deny::refusal_for(pool, kind, command).await
-}
-
-pub async fn record_command_allow_grant(
-    event_bus: &EventBus,
-    entry: &PermissionEntry,
-    scope: AllowScope,
-    answered_by: AnsweredBy,
-) {
-    let Some(pattern) = entry.grant_offer.pattern(scope).map(str::to_string) else {
-        return;
-    };
-    if let Err(e) = tool_grants::record_card_allow(
-        event_bus,
-        GrantFile::AgentCommands,
-        entry.thread_id,
-        &entry.request_id,
-        pattern.clone(),
-        scope,
-        answered_by,
-    )
-    .await
-    {
-        crate::log_legacy!("[CommandGuard] Failed to record allow pattern {pattern:?}: {e}");
-    }
 }
 
 pub fn denial_refusal() -> String {
@@ -522,7 +520,7 @@ pub async fn recover_orphan_command_permission_requests(pool: &sqlx::PgPool, eve
             request_id,
             false,
             Some(crate::engine::agent_permission::RESTART_CLOSED_REASON.to_string()),
-            None,
+            CardGrant::NotAsked,
             None,
             EventMeta::NONE,
             "[Recovery] CommandPermissionResolved (orphan)",
@@ -573,9 +571,21 @@ pub async fn resolve_command_permission(
     let reason = blocked.or_else(|| (!allowed).then(|| DENIAL_REASON.to_string()));
     let persist_scope =
         persist_scope.filter(|scope| allowed && entry.grant_offer.pattern(*scope).is_some());
-    if let Some(scope) = persist_scope {
-        record_command_allow_grant(host.event_bus(), &entry, scope, answered_by.clone()).await;
-    }
+    let grant = match persist_scope {
+        Some(scope) => {
+            tool_grants::save_card_grant(
+                host.event_bus(),
+                GrantFile::AgentCommands,
+                entry.thread_id,
+                &request_id,
+                entry.grant_offer.pattern(scope).map(str::to_string),
+                scope,
+                answered_by.clone(),
+            )
+            .await
+        }
+        None => CardGrant::NotAsked,
+    };
     let covering = crate::engine::thread_events::CoveringGrant {
         thread_id: entry.thread_id,
         card_id: request_id.clone(),
@@ -587,7 +597,7 @@ pub async fn resolve_command_permission(
         request_id,
         allowed,
         reason,
-        persist_scope,
+        grant,
         standing_deny
             .as_ref()
             .and_then(|result| result.as_ref().ok())
@@ -601,7 +611,7 @@ pub async fn resolve_command_permission(
             "The command was denied. Could not save the standing deny: {error}"
         ));
     }
-    if persist_scope.is_some_and(AllowScope::is_standing) {
+    if grant.saved().is_some_and(AllowScope::is_standing) {
         crate::engine::covered_gates::resolve_covered_gates(host, covering, actor).await;
     }
     Ok(true)
@@ -665,6 +675,7 @@ async fn allow_waiting_command_card(
                     allowed: true,
                     reason: Some(reason),
                     persist_scope: None,
+                    unsaved_scope: None,
                     standing_deny: None,
                     covered_by,
                 },
@@ -741,50 +752,6 @@ pub fn action_for_lane(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiscardReason {
-    NothingCaptured,
-    PostImageFailed,
-}
-
-impl DiscardReason {
-    fn explain(self) -> &'static str {
-        match self {
-            Self::NothingCaptured => {
-                "the command changed nothing git-visible (its target is gitignored, \
-                 or it destroyed nothing)"
-            }
-            Self::PostImageFailed => "no post image, so what it changed is unknowable",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CheckpointOutcome {
-    Card { restores: u32, removes: u32 },
-    Discard(DiscardReason),
-    KeepRefsNoCard,
-}
-
-/// INVARIANT: Map the post-image attempt onto what to do about it.
-///
-/// The `Ok(None)` arm is the subtle one. `diff_checkpoint_effects` returns it
-/// for a missing ref, but both refs were written moments ago here, so at this
-/// call site it can only mean a ref probe that could not run. That is a reason
-/// to say nothing, never a reason to delete the one snapshot standing between
-/// the user and an unrecoverable command.
-fn checkpoint_outcome(effects: Result<Option<CheckpointEffects>, String>) -> CheckpointOutcome {
-    match effects {
-        Err(_) => CheckpointOutcome::Discard(DiscardReason::PostImageFailed),
-        Ok(None) => CheckpointOutcome::KeepRefsNoCard,
-        Ok(Some(e)) if e.is_empty() => CheckpointOutcome::Discard(DiscardReason::NothingCaptured),
-        Ok(Some(e)) => CheckpointOutcome::Card {
-            restores: e.restores,
-            removes: e.removes(),
-        },
-    }
-}
-
 fn judged(verdict: JudgeVerdict) -> JudgedClassification {
     JudgedClassification {
         lane: verdict.lane,
@@ -808,6 +775,65 @@ fn decision_trace(layer: &str, input: Option<&JudgeInput>, reason: Option<&str>)
     let reason = crate::core::redact_postgres_secrets(reason.unwrap_or("not-called"))
         .replace(['\n', '\r'], " ");
     format!("layer={layer} {evidence} judge={reason}")
+}
+
+/// [`command_guard::floor_concern`] off the async runtime. A failed scan task
+/// still yields a concern, since the judge and the card only read it.
+pub(crate) async fn floor_concern(kind: CommandKind, command: &str, root: &Path) -> String {
+    let command = command.to_string();
+    let root = root.to_path_buf();
+    run_blocking_guard(move || command_guard::floor_concern(kind, &command, Some(&root)))
+        .await
+        .unwrap_or_else(|_| command_guard::UNRESOLVED_CONCERN.to_string())
+}
+
+async fn static_floor(
+    host: &dyn GuardHost,
+    tool_name: &str,
+    input: &Value,
+    paths: &command_guard::SecretPaths,
+) -> Result<StaticVerdict, tokio::task::JoinError> {
+    let tool_name = tool_name.to_string();
+    let input = input.clone();
+    let workspace_path = host.workspace_path().to_path_buf();
+    let paths = paths.clone();
+    run_blocking_guard(move || {
+        command_guard::static_classify_with_paths(
+            &tool_name,
+            &input,
+            CommandSite::Workspace(&workspace_path),
+            &TrustedHeads::NONE,
+            &paths,
+        )
+    })
+    .await
+}
+
+/// INVARIANT: Ask the floor judge about a chat-lane command whose floor answered
+/// `Unproven`, and return `paths` cleared for it on a confident `no`. Callers check
+/// the guard and judge preferences first.
+pub(crate) async fn clear_unproven_floor(
+    host: &dyn GuardHost,
+    tool_name: &str,
+    input: &Value,
+    paths: &command_guard::SecretPaths,
+    thread_id: Uuid,
+) -> Option<command_guard::SecretPaths> {
+    let command = command_guard::command_text(tool_name, input)?;
+    let kind = command_guard::floor_language(tool_name);
+    let root = host.workspace_path();
+    let concern = floor_concern(kind, command, root).await;
+    crate::engine::command_judge::judge_floor(
+        host,
+        kind,
+        command,
+        command,
+        Some(root),
+        &concern,
+        thread_id,
+    )
+    .await
+    .map(|clearance| paths.with_floor_clearance(clearance))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -847,25 +873,9 @@ pub async fn command_guard_decision(
         }
     };
     // INVARIANT: The catastrophic floor is unconditional, including preference-off calls.
-    let floor = {
-        let tool_name = tool_name.to_string();
-        let input = input.clone();
-        let workspace_path = host.workspace_path().to_path_buf();
-        let paths = paths.clone();
-        match run_blocking_guard(move || {
-            command_guard::static_classify_with_paths(
-                &tool_name,
-                &input,
-                CommandSite::Workspace(&workspace_path),
-                &TrustedHeads::NONE,
-                &paths,
-            )
-        })
-        .await
-        {
-            Ok(verdict) => verdict,
-            Err(err) => return blocking_guard_refusal("static classification", &err),
-        }
+    let floor = match static_floor(host, tool_name, input, paths).await {
+        Ok(verdict) => verdict,
+        Err(err) => return blocking_guard_refusal("static classification", &err),
     };
     if floor == StaticVerdict::Settled(RiskLane::Catastrophic) {
         crate::log_legacy!("[CommandGuard] decision layer=floor lane=Catastrophic static_verdict=settled judge=not-called");
@@ -887,6 +897,35 @@ pub async fn command_guard_decision(
             .to_string(),
         );
     }
+    // INVARIANT: Only the floor judge lifts an `Unproven` match, and only for this one
+    // command. Every later floor read takes the cleared paths; a failed or unsure
+    // judge leaves the floor and the Allow-once card as they were.
+    let cleared_paths = if unproven_floor && ctx.enabled && ctx.judge_enabled {
+        tokio::select! {
+            cleared = clear_unproven_floor(host, tool_name, input, paths, thread_id) => cleared,
+            _ = cancel_token.cancelled() => {
+                crate::log_legacy!("[CommandGuard] decision layer=cancellation result=refuse");
+                return GuardDecision::Refuse(canceled_refusal());
+            }
+        }
+    } else {
+        None
+    };
+    let (paths, floor, unproven_floor) = match &cleared_paths {
+        Some(cleared) => match static_floor(host, tool_name, input, cleared).await {
+            Ok(StaticVerdict::Settled(RiskLane::Catastrophic)) => {
+                return GuardDecision::Refuse(command_guard::catastrophic_refusal(
+                    tool_name, input,
+                ));
+            }
+            Ok(verdict) => {
+                crate::log_legacy!("[CommandGuard] decision layer=floor-judge result=cleared");
+                (cleared, verdict, false)
+            }
+            Err(err) => return blocking_guard_refusal("static classification", &err),
+        },
+        None => (paths, floor, unproven_floor),
+    };
     if !ctx.enabled && !unproven_floor {
         let gated_by_secret_path = {
             let tool_name = tool_name.to_string();
@@ -988,14 +1027,9 @@ pub async fn command_guard_decision(
 
     let decision = match action {
         GuardAction::Proceed => GuardDecision::Proceed,
-        GuardAction::Checkpoint => {
-            match checkpoint_before_reversible_command(host, tool_name, input, summary.as_deref())
-                .await
-            {
-                Some(pending) => GuardDecision::ProceedCheckpointed(pending),
-                None => GuardDecision::Proceed,
-            }
-        }
+        GuardAction::Checkpoint => GuardDecision::ProceedCheckpointed {
+            note: checkpoint_before_reversible_command(host, tool_name, thread_id).await,
+        },
         GuardAction::Refuse => {
             GuardDecision::Refuse(command_guard::catastrophic_refusal(tool_name, input))
         }
@@ -1072,132 +1106,47 @@ pub async fn command_guard_decision(
     decision
 }
 
+/// Take the safety copy and return the note the agent reads with the result.
+/// A copy that failed never stops the command, and the note says so.
 async fn checkpoint_before_reversible_command(
     host: &dyn GuardHost,
     tool_name: &str,
-    input: &Value,
-    summary_override: Option<&str>,
-) -> Option<command_guard::PendingCheckpoint> {
-    let command = command_guard::command_text(tool_name, input).unwrap_or_default();
-    let checkpoint_id = Uuid::new_v4().to_string();
-    if let Err(e) =
-        crate::engine::git_ops::create_command_checkpoint(host.workspace_path(), &checkpoint_id)
-            .await
-    {
-        crate::log_legacy!(
-            "[CommandGuard] checkpoint failed ({}); running the command without an undo point",
-            e
-        );
-        return None;
-    }
-    Some(command_guard::PendingCheckpoint {
-        checkpoint_id,
-        command: crate::core::redact_postgres_secrets(command),
-        summary: summary_override.map(str::to_string).unwrap_or_else(|| {
-            "Deletes or overwrites files inside the workspace (recoverable).".to_string()
-        }),
-    })
-}
-
-pub async fn finalize_command_checkpoint(
-    host: &dyn GuardHost,
-    pending: command_guard::PendingCheckpoint,
     thread_id: Uuid,
-    meta: &EventMeta,
-) {
-    let workspace = host.workspace_path();
-    let id = &pending.checkpoint_id;
-    let effects = match crate::engine::git_ops::create_command_post_image(workspace, id).await {
-        Ok(()) => crate::engine::git_ops::diff_checkpoint_effects(workspace, id).await,
-        Err(e) => Err(e),
-    };
-    if let Err(e) = &effects {
-        crate::log_legacy!("[CommandGuard] checkpoint {} post image failed: {}", id, e);
-    }
-    match checkpoint_outcome(effects) {
-        CheckpointOutcome::Discard(reason) => {
+) -> String {
+    let checkpoint_id = Uuid::new_v4().to_string();
+    match crate::engine::git_ops::create_command_checkpoint(
+        host.workspace_path(),
+        &checkpoint_id,
+        thread_id,
+        tool_name,
+    )
+    .await
+    {
+        Ok(()) => checkpoint_note(&checkpoint_id),
+        Err(e) => {
             crate::log_legacy!(
-                "[CommandGuard] checkpoint {} dropped: {}",
-                id,
-                reason.explain()
+                "[CommandGuard] checkpoint failed ({e}); running the command without a copy"
             );
-            crate::engine::git_ops::delete_command_checkpoint_pair(workspace, id).await;
-        }
-        CheckpointOutcome::KeepRefsNoCard => crate::log_legacy!(
-            "[CommandGuard] checkpoint {} effects unavailable; refs kept, no card shown",
-            id
-        ),
-        CheckpointOutcome::Card { restores, removes } => {
-            host.event_bus()
-                .emit_or_log(
-                    BusEvent::Thread {
-                        thread_id,
-                        event: ThreadEvent::CommandCheckpointed {
-                            checkpoint_id: pending.checkpoint_id.clone(),
-                            command: pending.command,
-                            summary: pending.summary,
-                            restores,
-                            removes,
-                        },
-                        meta: meta.clone(),
-                    },
-                    "[CommandGuard] CommandCheckpointed",
-                )
-                .await;
+            CHECKPOINT_FAILED_NOTE.to_string()
         }
     }
 }
 
-pub async fn undo_command_checkpoint(
-    host: &dyn GuardHost,
-    checkpoint_id: &str,
-    origin: CommandCheckpointOrigin,
-    actor: Option<MessageOrigin>,
-) -> Result<(), String> {
-    let CommandCheckpointOrigin {
-        thread_id,
-        request_event_id,
-    } = origin;
+const CHECKPOINT_FAILED_NOTE: &str =
+    "[Safety copy] Lucidos could NOT save a copy of the workspace before this command. \
+     A file it deleted or overwrote may be lost. Tell the user if that matters.";
 
-    // INVARIANT: Already reverted: a second undo is a no-op, and must not re-apply
-    // the restore over edits made since the first.
-    let already: Option<Uuid> = sqlx::query_scalar(
-        "SELECT thread_id FROM events \
-         WHERE event_type = 'CommandCheckpointReverted' \
-           AND payload->>'checkpoint_id' = $1 \
-         LIMIT 1",
+fn checkpoint_note(checkpoint_id: &str) -> String {
+    let ref_name = crate::engine::git_ops::command_checkpoint_ref(checkpoint_id);
+    let restore = crate::engine::git_ops::command_checkpoint_restore_command(checkpoint_id);
+    let days = crate::engine::git_ops::CHECKPOINT_RETENTION_SECS / (24 * 60 * 60);
+    format!(
+        "[Safety copy] Lucidos saved a copy of the workspace before this command, for {days} days.\n\
+         - Restore a deleted or overwritten file or folder, from the workspace root: `{restore}`\n\
+         - If the path exists now, first compare it with `git show {ref_name}:<path>`, and ask \
+         the user before replacing it.\n\
+         - Git-ignored files are not in the copy."
     )
-    .bind(checkpoint_id)
-    .fetch_optional(host.pool())
-    .await
-    .map_err(|e| format!("revert lookup failed: {e}"))?
-    .flatten();
-    if already.is_some() {
-        return Ok(());
-    }
-
-    crate::engine::git_ops::revert_command_effects(host.workspace_path(), checkpoint_id).await?;
-    // INVARIANT: The refs deliberately survive: they are what the card's diff viewer
-    // reads, and a reverted card must still be able to show what happened.
-    // `prune_expired_checkpoints` reclaims them once they age out.
-
-    host.event_bus()
-        .emit_or_log(
-            BusEvent::Thread {
-                thread_id,
-                event: ThreadEvent::CommandCheckpointReverted {
-                    checkpoint_id: checkpoint_id.to_string(),
-                },
-                meta: EventMeta {
-                    request_event_id,
-                    actor,
-                    ..EventMeta::NONE
-                },
-            },
-            "[CommandGuard] CommandCheckpointReverted",
-        )
-        .await;
-    Ok(())
 }
 
 /// INVARIANT: Consult this fire's trigger grants after the standing deny and static floor.
@@ -1551,7 +1500,7 @@ async fn ask_command_permission(
             let site = owned_site.site();
             let head = grant_head(&tool_name, &command, site);
             let offer = if unproven_floor {
-                GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
+                unproven_offer(&tool_name, &command, site)
             } else {
                 command_card_offer_with_paths(&tool_name, &command, site, &paths, head.as_deref())
             };
@@ -1600,6 +1549,7 @@ async fn ask_command_permission(
             grant_offer: Some(offer),
             decision_trace: Some(trace.to_string()),
         };
+        let unposted = UnpostedCard::new(host.pending_command_permission(), request_id.clone());
         let posted = card_queue::post_permission_prompt(
             host.event_bus(),
             thread_id,
@@ -1609,7 +1559,7 @@ async fn ask_command_permission(
         )
         .await;
         match posted {
-            Ok(card_queue::PromptPost::Posted) => {}
+            Ok(card_queue::PromptPost::Posted) => unposted.posted(),
             Ok(card_queue::PromptPost::Canceled) => {
                 host.pending_command_permission()
                     .lock()
@@ -1618,7 +1568,8 @@ async fn ask_command_permission(
                 return GuardDecision::Refuse(canceled_refusal());
             }
             Err(e) => {
-                crate::log_legacy!("[CommandGuard] CommandPermissionRequested emit failed: {e}")
+                crate::log_legacy!("[CommandGuard] CommandPermissionRequested emit failed: {e}");
+                drop(unposted);
             }
         }
     }
@@ -1642,7 +1593,7 @@ async fn ask_command_permission(
                         request_id,
                         false,
                         Some(CANCELED_REASON.to_string()),
-                        None,
+                        CardGrant::NotAsked,
                         None,
                         meta.clone(),
                         "[CommandGuard] CommandPermissionResolved (canceled)",
@@ -1660,6 +1611,7 @@ async fn ask_command_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::unposted_card::UNPOSTED_CARD_REASON;
     use crate::test_host::TestGuardHost;
     use std::collections::HashMap;
 
@@ -1748,6 +1700,49 @@ mod tests {
         crate::test_support::teardown_test_db(&db).await;
     }
 
+    #[tokio::test]
+    async fn a_command_card_that_fails_to_post_refuses_every_waiting_call() {
+        use crate::test_support::{seed_chat_thread, setup_test_db, teardown_test_db};
+        let (pool, db) = setup_test_db().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let host = TestGuardHost::new(pool, workspace.path().to_path_buf());
+        let thread_id = seed_chat_thread(&host.event_bus, "post a").await;
+        let answers = crate::test_host::fail_the_post_two_calls_share(
+            &host,
+            &host.pending_command_permission,
+            thread_id,
+            "CommandPermissionRequested",
+            || {
+                let host = host.clone();
+                tokio::spawn(async move {
+                    ask_command_permission(
+                        host.as_ref(),
+                        tn::RUN_BASH,
+                        &serde_json::json!({ "command": "curl -X POST https://example.com" }),
+                        thread_id,
+                        "tu",
+                        &EventMeta::NONE,
+                        &CancellationToken::new(),
+                        None,
+                        None,
+                        None,
+                        "test",
+                        CommandSite::Workspace(host.workspace_path()),
+                        &command_guard::SecretPaths::conservative(),
+                        false,
+                    )
+                    .await
+                })
+            },
+        )
+        .await;
+        for answer in answers {
+            let refused = GuardDecision::Refuse(UNPOSTED_CARD_REASON.into());
+            assert_eq!(answer, refused);
+        }
+        teardown_test_db(&db).await;
+    }
+
     async fn resolved_payload(pool: &sqlx::PgPool, request_id: &str) -> Option<serde_json::Value> {
         sqlx::query_scalar(
             "SELECT payload FROM events \
@@ -1828,6 +1823,111 @@ mod tests {
         assert_eq!(resolved_payload(host.pool(), &other_id).await, None);
         other_waiter.abort();
         crate::test_support::teardown_test_db(&db).await;
+    }
+
+    /// A Python scratch Postgres whose shell-out names a `lucidos_` path, so the
+    /// floor and `shell_literal_proof` both see a conservative-only match.
+    const SCRATCH_POSTGRES_PY: &str = "import subprocess\n\
+        subprocess.run(['sh', '-c', 'pg_ctl -D \"$DATA\" stop # lucidos_scratch'], check=True)\n";
+
+    /// The chat decision for [`SCRATCH_POSTGRES_PY`] with every judge answering
+    /// `answer`, and the grant offer of any card it raised.
+    async fn scratch_postgres_decision(
+        answer: serde_json::Value,
+    ) -> (Option<GuardDecision>, Option<serde_json::Value>) {
+        use crate::core::prefs::{COMMAND_GUARD, COMMAND_GUARD_JUDGE};
+        use crate::core::PreferenceStore;
+        use crate::test_support::{seed_chat_thread, setup_test_db};
+        let (pool, db) = setup_test_db().await;
+        for key in [COMMAND_GUARD.key(), COMMAND_GUARD_JUDGE.key()] {
+            PreferenceStore::set_row_for_test(&pool, key, "true")
+                .await
+                .unwrap();
+        }
+        let judge = crate::test_host::SwitchableJudge::answering(answer);
+        judge.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        let workspace = tempfile::tempdir().unwrap();
+        let host = TestGuardHost::routing_to(pool, workspace.path().to_path_buf(), judge);
+        let thread_id = seed_chat_thread(&host.event_bus, "scratch").await;
+        let ask = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                let mut cache = HashMap::new();
+                let mut ctx = CommandGuardCtx {
+                    enabled: true,
+                    judge_enabled: true,
+                    judge_cache: &mut cache,
+                    bash_directory_resolution: None,
+                };
+                command_guard_decision(
+                    host.as_ref(),
+                    &mut ctx,
+                    tn::RUN_PYTHON,
+                    &serde_json::json!({ "code": SCRATCH_POSTGRES_PY }),
+                    thread_id,
+                    "scratch",
+                    &EventMeta::NONE,
+                    &CancellationToken::new(),
+                    &command_guard::SecretPaths::conservative(),
+                )
+                .await
+            })
+        };
+        let mut result = (None, None);
+        for _ in 0..200 {
+            if ask.is_finished() {
+                result.0 = Some(ask.await.unwrap());
+                break;
+            }
+            let offer: Option<serde_json::Value> = sqlx::query_scalar(
+                "SELECT payload->'grant_offer' FROM events \
+                 WHERE aggregate_id = $1 AND event_type = 'CommandPermissionRequested'",
+            )
+            .bind(thread_id.to_string())
+            .fetch_optional(host.pool())
+            .await
+            .unwrap();
+            if offer.is_some() {
+                ask.abort();
+                result.1 = offer;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        crate::test_support::teardown_test_db(&db).await;
+        result
+    }
+
+    #[tokio::test]
+    async fn a_cleared_python_floor_match_runs_on_the_lane_verdict() {
+        assert!(matches!(
+            command_guard::tool_catastrophe(tn::RUN_PYTHON, SCRATCH_POSTGRES_PY, None),
+            Some(Catastrophe::Unproven(_))
+        ));
+        let (decision, offer) = scratch_postgres_decision(serde_json::json!({
+            "workspace": 0.05,
+            "lane": { "safe": 1.0 },
+        }))
+        .await;
+        assert!(
+            matches!(decision, Some(GuardDecision::Proceed)),
+            "{decision:?} {offer:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_uncleared_python_floor_match_cards_naming_what_matched() {
+        let (decision, offer) = scratch_postgres_decision(serde_json::json!({
+            "workspace": 0.9,
+            "lane": { "safe": 1.0 },
+        }))
+        .await;
+        let offer = offer.unwrap_or_else(|| panic!("an Allow-once card: {decision:?}"));
+        assert_eq!(offer["withheld"], "unproven-workspace-destruction");
+        assert_eq!(
+            offer["floor_concern"],
+            "it mentions `lucidos_` together with `pg_ctl`"
+        );
     }
 
     #[tokio::test]
@@ -2058,60 +2158,6 @@ mod tests {
                 GuardDecision::Refuse(withdrawn_refusal())
             );
         }
-    }
-
-    #[test]
-    fn a_command_that_captured_nothing_gets_no_card_and_loses_its_refs() {
-        assert_eq!(
-            checkpoint_outcome(Ok(Some(CheckpointEffects::default()))),
-            CheckpointOutcome::Discard(DiscardReason::NothingCaptured)
-        );
-    }
-
-    #[test]
-    fn a_command_that_changed_something_gets_a_card_carrying_both_counts() {
-        let effects = CheckpointEffects {
-            restores: 3,
-            created: vec!["data/artifacts/out.zip".to_string()],
-        };
-        assert_eq!(
-            checkpoint_outcome(Ok(Some(effects))),
-            CheckpointOutcome::Card {
-                restores: 3,
-                removes: 1
-            }
-        );
-    }
-
-    #[test]
-    fn a_pure_destruction_still_gets_a_card() {
-        let effects = CheckpointEffects {
-            restores: 2,
-            created: vec![],
-        };
-        assert_eq!(
-            checkpoint_outcome(Ok(Some(effects))),
-            CheckpointOutcome::Card {
-                restores: 2,
-                removes: 0
-            }
-        );
-    }
-
-    #[test]
-    fn a_failed_post_image_drops_the_pair() {
-        assert_eq!(
-            checkpoint_outcome(Err("git write-tree exploded".to_string())),
-            CheckpointOutcome::Discard(DiscardReason::PostImageFailed)
-        );
-    }
-
-    #[test]
-    fn an_unreadable_diff_keeps_the_refs_rather_than_dropping_them() {
-        assert_eq!(
-            checkpoint_outcome(Ok(None)),
-            CheckpointOutcome::KeepRefsNoCard
-        );
     }
 
     #[test]
@@ -3009,10 +3055,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let manager = crate::mcp::McpManager::new(pool.clone(), bus, root.path().to_path_buf());
         assert_eq!(
             launch.fingerprint,
-            manager.launch_fingerprint(&server).unwrap()
+            server.launch_spec().fingerprint(&cwd, root.path()).unwrap()
         );
         crate::test_support::teardown_test_db(&db_name).await;
     }

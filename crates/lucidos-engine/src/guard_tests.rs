@@ -2,7 +2,7 @@ use std::path::Path;
 
 const READS_THE_TREE: &[&str] = &["CARGO_MANIFEST_DIR", "source_scan::", "route_scan::"];
 
-const REPO_ROOT_CALLS: &[&str] = &["repo_root(", "repo_or_workspace_root("];
+const REPO_ROOT_CALLS: &[&str] = &["repo_root(", "repo_or_workspace_root(", "build_tree("];
 
 fn reads_the_tree(line: &str) -> bool {
     READS_THE_TREE.iter().any(|m| line.contains(m))
@@ -181,6 +181,188 @@ mod tests {
         );
     }
 
+    /// Every Rust file under each crate's `src`, by its path from `crates`.
+    fn production_sources(crates: &Path) -> Vec<(String, String)> {
+        let mut sources = Vec::new();
+        let mut stack: Vec<_> = std::fs::read_dir(crates)
+            .expect("the crates folder")
+            .flatten()
+            .filter(|entry| entry.file_name() != "vendor")
+            .map(|entry| entry.path().join("src"))
+            .filter(|src| src.is_dir())
+            .collect();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("a readable dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let rel = path.strip_prefix(crates).unwrap().display().to_string();
+                    let text = std::fs::read_to_string(&path).expect("a readable source");
+                    sources.push((rel, text));
+                }
+            }
+        }
+        sources
+    }
+
+    #[test]
+    fn every_direct_git_start_is_listed_with_its_reason() {
+        const LISTED: &[(&str, &str)] = &[
+            (
+                "lucidos-cli/src/",
+                "runs as an agent's or the owner's own command",
+            ),
+            (
+                "lucidos-engine-bin/src/bin/",
+                "maintainer tools, run by hand in a checkout",
+            ),
+            (
+                "lucidos-engine-boot/src/host_setup.rs",
+                "`git --version` reads no repository",
+            ),
+            (
+                "lucidos-source-store/src/git.rs",
+                "the store's own repository, which agents cannot write, and object reads of \
+                 the checkout for a launch the owner typed",
+            ),
+            (
+                "lucidos-store/src/core/git/mod.rs",
+                "`git --exec-path` reads no repository",
+            ),
+        ];
+        let start = regex::Regex::new(r#"Command::new\(\s*"([^"]*/)?git"\s*\)"#).unwrap();
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = std::collections::BTreeSet::new();
+        for (rel, text) in production_sources(&crates) {
+            let lines: Vec<&str> = text.lines().collect();
+            let test = test_lines(&rel, &lines);
+            for hit in start.find_iter(&text) {
+                if !test[text[..hit.start()].matches('\n').count()] {
+                    found.insert(rel.clone());
+                }
+            }
+        }
+        let listed = |rel: &String| LISTED.iter().any(|(prefix, _)| rel.starts_with(prefix));
+        let strays: Vec<_> = found.iter().filter(|rel| !listed(rel)).collect();
+        assert!(
+            strays.is_empty(),
+            "start git through `core::git::git_cmd`, which runs it in the git sandbox, or \
+             through `offline_git` in the gateway: {strays:?}"
+        );
+        for (prefix, why) in LISTED {
+            assert!(
+                found.iter().any(|rel| rel.starts_with(prefix)),
+                "{prefix} starts no git any more, so drop its row ({why})"
+            );
+        }
+    }
+
+    /// Agents can write the checkout and not the store's two trees. So whatever
+    /// this engine starts or believes comes from those, and only work on the
+    /// repository itself uses the checkout.
+    #[test]
+    fn every_reader_of_the_source_says_which_copy_it_means() {
+        const CHECKOUT: &str = "the checkout";
+        const BUILD_TREE: &str = "the build tree";
+        const FRONTEND_TREE: &str = "the frontend tree";
+        const LISTED: &[(&str, &str, &str)] = &[
+            (
+                "lucidos-api/src/api/sdk.rs",
+                BUILD_TREE,
+                "the SDK scripts, only while it is also this engine's own checkout",
+            ),
+            (
+                "lucidos-api/src/api/sdk.rs",
+                CHECKOUT,
+                "a comparison with the build tree, so a store's engine reads no checkout",
+            ),
+            (
+                "lucidos-engine-boot/src/engine/owner_message.rs",
+                CHECKOUT,
+                "the commit of `main`, which the store's record then judges",
+            ),
+            (
+                "lucidos-engine/src/engine/engine_impl/construction.rs",
+                FRONTEND_TREE,
+                "the system knowhow and the system widgets",
+            ),
+            (
+                "lucidos-engine-boot/src/frontend_tasks.rs",
+                CHECKOUT,
+                "it receives a copy of the store's dependencies and generated files",
+            ),
+            (
+                "lucidos-core/src/engine/git_ops/worktree.rs",
+                CHECKOUT,
+                "threads branch from it and Apply updates it, through sandboxed git",
+            ),
+            (
+                "lucidos-engine-boot/src/engine/build_source.rs",
+                CHECKOUT,
+                "a store's trusted commits are compared with its `main`",
+            ),
+            (
+                "lucidos-api-threads/src/api/history.rs",
+                BUILD_TREE,
+                "the versions it reports and the relaunch script it starts",
+            ),
+            (
+                "lucidos-engine-boot/src/engine/build_source.rs",
+                BUILD_TREE,
+                "the folder that builds compile",
+            ),
+            (
+                "lucidos-engine-boot/src/engine/changelog.rs",
+                BUILD_TREE,
+                "the changelog of the running version",
+            ),
+            (
+                "lucidos-engine-boot/src/engine_build.rs",
+                BUILD_TREE,
+                "the build script and the published binaries",
+            ),
+        ];
+        let read = regex::Regex::new(
+            r"\bpaths::(?:(repo_root|repo_or_workspace_root)|(build_tree|script)|(frontend_tree))\b",
+        )
+        .unwrap();
+        let grouped = regex::Regex::new(r"crate::paths::\{").unwrap();
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = std::collections::BTreeSet::new();
+        for (rel, text) in production_sources(&crates) {
+            assert!(
+                !grouped.is_match(&text),
+                "{rel} imports from `paths` in a group, which this test cannot read"
+            );
+            let lines: Vec<&str> = text.lines().collect();
+            let test = test_lines(&rel, &lines);
+            for (line, _) in lines.iter().zip(test).filter(|(_, test)| !test) {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for hit in read.captures_iter(line) {
+                    let which = if hit.get(1).is_some() {
+                        CHECKOUT
+                    } else if hit.get(2).is_some() {
+                        BUILD_TREE
+                    } else {
+                        FRONTEND_TREE
+                    };
+                    found.insert((rel.clone(), which));
+                }
+            }
+        }
+        let listed: std::collections::BTreeSet<_> = LISTED
+            .iter()
+            .map(|(rel, which, _)| (rel.to_string(), *which))
+            .collect();
+        assert_eq!(
+            found, listed,
+            "list each reader with its reason, and drop a row that no code needs"
+        );
+    }
+
     #[test]
     fn no_preference_key_is_spelled_outside_the_catalog() {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -231,6 +413,24 @@ mod tests {
          `prefs::` handle instead:\n{}",
             offenders.join("\n")
         );
+    }
+
+    /// A `.env` is found by walking up from the working folder, through folders
+    /// that agents can write, and it sets variables for the unsandboxed engine.
+    #[test]
+    fn no_crate_loads_a_dotenv_file() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let manifests: Vec<_> = std::fs::read_dir(crates)
+            .expect("read crates/")
+            .flatten()
+            .map(|entry| entry.path().join("Cargo.toml"))
+            .filter(|manifest| manifest.is_file())
+            .collect();
+        assert!(manifests.len() > 20, "found only {}", manifests.len());
+        for manifest in manifests {
+            let text = std::fs::read_to_string(&manifest).expect("read Cargo.toml");
+            assert!(!text.contains("dotenv"), "{}", manifest.display());
+        }
     }
 
     #[test]

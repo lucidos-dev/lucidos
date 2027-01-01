@@ -485,6 +485,28 @@ async fn the_stale_resume_retry_also_carries_the_answer() {
 }
 
 #[tokio::test]
+async fn a_lane_model_retry_resumes_with_its_own_message() {
+    use crate::engine::agent_recovery::{
+        continue_input_for_reason, LANE_MODEL_RETRY_MESSAGE, LANE_MODEL_RETRY_REASON,
+    };
+
+    let (pool, db_name) = setup_test_db().await;
+    assert_eq!(
+        continue_input_for_reason(
+            &pool,
+            std::path::Path::new("/nonexistent"),
+            Uuid::new_v4(),
+            Some(LANE_MODEL_RETRY_REASON)
+        )
+        .await,
+        LANE_MODEL_RETRY_MESSAGE,
+    );
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
 async fn a_harden_request_resumes_with_the_harden_message() {
     use crate::engine::agent_recovery::{continue_input_for_reason, HARDEN_REQUESTED_REASON};
 
@@ -663,7 +685,7 @@ async fn a_thread_whose_agent_read_nothing_gets_its_engine_prompt_on_every_resum
         USER_CLICKED_CONTINUE_REASON,
     ] {
         let owed = resume_input(&pool, thread_id, Some(reason))
-            .await
+            .await.unwrap()
             .unwrap_or_else(|| panic!("the unread prompt is owed to a `{reason}` resume"));
         assert_eq!(owed.text, "Fix main: browser failed");
         assert_eq!(owed.event_ids, vec![prompt_id]);
@@ -692,10 +714,71 @@ async fn a_thread_that_started_but_read_nothing_gets_its_prompt_on_every_resume(
         USER_CLICKED_CONTINUE_REASON,
     ] {
         let owed = resume_input(&pool, thread_id, Some(reason))
-            .await
+            .await.unwrap()
             .unwrap_or_else(|| panic!("the unread prompt is owed to a `{reason}` resume"));
         assert_eq!(owed.event_ids, vec![prompt_id]);
     }
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_continue_never_replays_a_message_the_user_removed() {
+    use crate::engine::continuation_reason::USER_CLICKED_CONTINUE_REASON;
+    use crate::engine::event_bus::late_failure::FailedRun;
+    use crate::engine::thread_events::{CodingAgentExit, CodingAgentExitStage};
+    use crate::engine::undelivered_input::resume_input;
+
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread_id = Uuid::new_v4();
+    crate::test_support::start_cc_session(&bus, thread_id, "claude-code/removed", None).await;
+    let message = crate::test_support::message_received;
+    let old = emit_cc(&bus, thread_id, message("old")).await;
+    let read = ThreadEvent::CodingAgentInputRead {
+        input_event_id: old,
+        started_turn: true,
+        verbatim: false,
+    };
+    emit_cc(&bus, thread_id, read).await;
+    let withdrawn = emit_cc(&bus, thread_id, message("withdrawn")).await;
+    let kept = emit_cc(&bus, thread_id, message("kept")).await;
+    let removed = ThreadEvent::QueuedMessageRemoved {
+        removed_message_id: withdrawn,
+        restore_to_compose: false,
+        compose: None,
+    };
+    emit_cc(&bus, thread_id, removed).await;
+
+    let start_failure = CodingAgentExit {
+        stage: CodingAgentExitStage::Startup,
+        code: Some(1),
+    };
+    for (starter, agent_exit) in [(old, None), (kept, Some(start_failure))] {
+        let failure = ThreadEvent::ResponseFailed {
+            error: "the run failed".into(),
+            spend_cap: None,
+            agent_exit,
+            provider_error: None,
+        };
+        let meta = EventMeta {
+            channel: Some(EventChannel::CodingAgent),
+            request_event_id: Some(starter),
+            ..EventMeta::NONE
+        };
+        assert!(bus
+            .emit_run_failure(thread_id, failure, meta, FailedRun::answering(starter))
+            .await
+            .unwrap());
+    }
+
+    let owed = resume_input(&pool, thread_id, Some(USER_CLICKED_CONTINUE_REASON))
+        .await
+        .unwrap()
+        .expect("the message that still stands is owed");
+    assert_eq!(owed.event_ids, [kept]);
+    assert_eq!(owed.text, "kept");
 
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -730,7 +813,7 @@ async fn a_thread_whose_agent_read_its_prompt_keeps_the_bare_continue() {
         USER_CLICKED_CONTINUE_REASON,
     ] {
         assert!(
-            resume_input(&pool, thread_id, Some(reason)).await.is_none(),
+            resume_input(&pool, thread_id, Some(reason)).await.unwrap().is_none(),
             "an agent that read its prompt resumes its session, so `{reason}` replays nothing"
         );
     }
@@ -765,7 +848,7 @@ async fn a_thread_whose_agent_produced_output_keeps_the_bare_continue() {
 
         assert!(
             resume_input(&pool, thread_id, Some(AUTO_RESUME_AFTER_SWITCH_REASON))
-                .await
+                .await.unwrap()
                 .is_none(),
             "an agent that produced output was told its task"
         );
@@ -807,7 +890,7 @@ async fn a_message_the_user_took_back_is_not_replayed() {
     .await;
 
     let owed = resume_input(&pool, thread_id, Some(AUTO_RESUME_AFTER_SWITCH_REASON))
-        .await
+        .await.unwrap()
         .expect("the kept prompt is owed");
     assert_eq!(owed.event_ids, vec![kept]);
 
@@ -870,7 +953,7 @@ async fn an_engaged_thread_whose_followup_message_was_cut_by_switch_gets_it_back
     .await;
 
     let owed = resume_input(&pool, thread_id, Some(AUTO_RESUME_AFTER_SWITCH_REASON))
-        .await
+        .await.unwrap()
         .expect("unread follow-up message is owed after switch");
     assert_eq!(owed.text, "follow-up task");
     assert_eq!(owed.event_ids, vec![turn2]);
@@ -903,7 +986,7 @@ async fn an_engaged_thread_whose_followup_message_was_cut_by_switch_gets_it_back
     .await;
     assert!(
         resume_input(&pool, thread_id, Some(AUTO_RESUME_AFTER_SWITCH_REASON))
-            .await
+            .await.unwrap()
             .is_none(),
         "an already-read follow-up must not be replayed"
     );

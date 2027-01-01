@@ -109,7 +109,8 @@ pub(crate) impl LucidosEngine {
         widgets::check_set_reusable(&self.pool, &self.app_manager, app_id, reusable)
             .await
             .map_err(|e| e.to_string())?;
-        self.app_manager
+        let saved = self
+            .app_manager
             .set_widget_reusable(
                 &self.event_bus,
                 app_id,
@@ -117,11 +118,11 @@ pub(crate) impl LucidosEngine {
                 Some(super::agent_tool_actor(caller)),
             )
             .await?;
-        Ok(if reusable {
+        Ok(saved.not_kept.note_after(if reusable {
             format!("Widget '{app_id}' is reusable: any thread can show it.")
         } else {
             format!("Widget '{app_id}' is no longer reusable: its origin thread owns it again.")
-        })
+        }))
     }
 }
 
@@ -237,13 +238,15 @@ pub(crate) impl LucidosEngine {
         )
         .await?;
         let name = which.as_str();
-        Ok(match change {
-            DashboardChange::Add { .. } if made_reusable => format!(
+        Ok(match (change, made_reusable) {
+            (DashboardChange::Add { .. }, Some(not_kept)) => not_kept.note_after(format!(
                 "Made widget '{app_id}' reusable and added it to the {name} dashboard, \
                  so it stays there if its thread is deleted."
-            ),
-            DashboardChange::Add { .. } => format!("Added '{app_id}' to the {name} dashboard."),
-            DashboardChange::Remove => {
+            )),
+            (DashboardChange::Add { .. }, None) => {
+                format!("Added '{app_id}' to the {name} dashboard.")
+            }
+            (DashboardChange::Remove, _) => {
                 format!("Removed '{app_id}' from the {name} dashboard.")
             }
         })

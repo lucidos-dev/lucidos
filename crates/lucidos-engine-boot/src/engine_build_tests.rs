@@ -251,6 +251,11 @@ fn the_engine_rebuild_waits_as_a_priority_build() {
         .find(|(k, _)| *k == BUILD_SLOT_CLASS_ENV)
         .and_then(|(_, v)| v);
     assert_eq!(priority, Some(std::ffi::OsStr::new("priority")));
+    assert_eq!(
+        cmd.as_std().get_current_dir(),
+        Some(std::path::Path::new("/repo")),
+        "never the workspace, where agents can plant modules"
+    );
     let args: Vec<_> = cmd.as_std().get_args().collect();
     assert_eq!(
         args,
@@ -374,7 +379,7 @@ mod guard_tests {
         // Checked RELATIVE to the checkout. A repo living under an unrelated
         // directory named `target` is not a cargo target dir, and an
         // absolute-path scan would fail the test for it.
-        let root = lucidos_engine::paths::repo_root().expect("lock path implies a repo root");
+        let root = lucidos_engine::paths::build_tree().expect("lock path implies a build tree");
         let rel = path
             .strip_prefix(&root)
             .expect("the lock lives inside the checkout");
@@ -388,6 +393,27 @@ mod guard_tests {
             Some(".lucidos-engine-build.lock"),
             "lock filename changed: {}",
             path.display()
+        );
+    }
+
+    #[test]
+    fn the_relaunch_command_fits_the_running_build_and_survives_a_shell() {
+        let remedy = |exe: &str| {
+            relaunch_needed(
+                std::path::Path::new("/src/it's"),
+                std::path::Path::new("/ws/my space"),
+                Some(exe.into()),
+            )
+            .remedy
+            .expect("a command to run")
+        };
+        assert_eq!(
+            remedy("/src/it's/.launch/debug/plain/lucidos-engine"),
+            r"cd '/src/it'\''s' && ./scripts/web-dev.sh -w '/ws/my space' -b"
+        );
+        assert_eq!(
+            remedy("/src/it's/.launch/release/plain/lucidos-engine"),
+            r"cd '/src/it'\''s' && ./scripts/run.sh -w '/ws/my space'"
         );
     }
 }

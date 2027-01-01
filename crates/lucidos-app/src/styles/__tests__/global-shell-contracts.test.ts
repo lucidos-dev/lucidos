@@ -39,10 +39,10 @@ describe('global shell and app-frame contracts', () => {
     expect(phone?.get('overflow')).toBe('hidden');
   });
 
-  it('gives the shell and app frames identical font-size and spacing tokens', () => {
+  it('gives the shell and app frames identical font-size, spacing and control-height tokens', () => {
     const scale = (props: ReturnType<typeof root>) => Object.fromEntries([...props ?? []]
-      .filter(([name]) => /^--(?:font-size|space)-/.test(name)));
-    expect(Object.keys(scale(tokens))).toEqual(expect.arrayContaining(['--font-size-md', '--space-lg']));
+      .filter(([name]) => /^--(?:font-size|space|touch-control)-/.test(name)));
+    expect(Object.keys(scale(tokens))).toEqual(expect.arrayContaining(['--font-size-md', '--space-lg', '--touch-control-height']));
     expect(scale(root(cssRules(read(ENGINE_SERVED_CSS[0]))))).toEqual(scale(tokens));
   });
 

@@ -96,6 +96,7 @@ const CHAT_TAIL: &[FamilyRow] = &[
     (Gate::Ungated, Build::Fixed(misc::request_read_tools)),
     // INVARIANT: After request_read, so adding it moved no tool already on the wire.
     (Gate::Ungated, Build::Fixed(misc::expect_wake_tools)),
+    (Gate::Reactions, Build::Fixed(misc::react_tools)),
 ];
 
 fn offered(rows: &[FamilyRow], caps: &ToolCapabilities) -> Vec<ToolDefinition> {

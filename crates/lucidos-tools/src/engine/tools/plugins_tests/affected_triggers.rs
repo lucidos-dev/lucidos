@@ -59,6 +59,7 @@ async fn installed_v1(bus: &MockEventBus) -> (tempfile::TempDir, PathBuf) {
         &[(INDEX, b"<h1>v1</h1>\n"), (DAILY, b"# Daily price check\n")],
     );
     install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &ws,
         bus,
         &root,
@@ -76,12 +77,17 @@ async fn update_to_v2(
     triggers: Vec<TriggerConfig>,
 ) -> InstallWrite {
     let root = stage_version(ws, "v2", MANIFEST_V2, &[(INDEX, b"<h1>v2</h1>\n")]);
+    let plan = UpdatePlan {
+        removals,
+        ..Default::default()
+    };
     install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         ws,
         bus,
         &root,
         InstallContext {
-            removals,
+            reviewed: Some(removing(&plan)),
             triggers,
             ..InstallContext::plain(SourceType::Archive, true)
         },
@@ -101,11 +107,7 @@ fn staged_v2_preview(ws: &Path, triggers: &[TriggerConfig]) -> serde_json::Value
         &[(INDEX, b"<h1>v2</h1>\n")],
     );
     let installed = InstalledPlugins {
-        files: [(
-            "token-cost".to_string(),
-            vec![INDEX.to_string(), DAILY.to_string()],
-        )]
-        .into(),
+        baselines: recorded_only(&[("token-cost", &[INDEX, DAILY])]),
         ..Default::default()
     };
     let staged = affected_triggers::annotate_staged(
@@ -114,7 +116,7 @@ fn staged_v2_preview(ws: &Path, triggers: &[TriggerConfig]) -> serde_json::Value
             &pending,
             archive.to_str().unwrap(),
             &Ok(installed),
-            &GitCredentials::none(),
+            &CloneAccess::unconfined(),
             &running(),
             None,
         )
@@ -306,7 +308,8 @@ async fn an_uninstall_reports_previews_and_notifies_once() {
             "Token Cost",
             vec![INDEX.to_string(), DAILY.to_string()],
             Vec::new(),
-        ),
+        )
+        .unwrap(),
         &triggers,
     );
     let preview: serde_json::Value = serde_json::from_str(
@@ -333,9 +336,17 @@ async fn an_uninstall_reports_previews_and_notifies_once() {
         files_missing: vec![],
         created_at: chrono::Utc::now(),
     };
-    let outcome = uninstall_with_bus(&ws, &bus, &entry, &triggers, None, vec![])
-        .await
-        .expect("uninstall");
+    let outcome = uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &ws,
+        &bus,
+        &entry,
+        &triggers,
+        None,
+        vec![],
+    )
+    .await
+    .expect("uninstall");
 
     let expected = vec![daily_owned_by_app("t-daily", "Daily")];
     assert_eq!(outcome.affected_triggers, expected);

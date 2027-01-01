@@ -9,6 +9,7 @@ use axum::routing::{any, get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 
+use crate::live_connections::Access;
 use crate::pairing::{
     self, OwnerGate, PairingAnswer, PairingChannel, PairingKind, PairingRequest, PendingPairings,
     Redemption,
@@ -713,8 +714,9 @@ async fn require_gateway(
 ) -> Response {
     match state.paired_gateways().authorize(req.headers()) {
         Ok(Some(gateway)) => {
+            let access = Access::Pairing(gateway.pairing_id.clone());
             req.extensions_mut().insert(gateway);
-            next.run(req).await
+            state.while_held(access, next.run(req).await)
         }
         Ok(None) => ApiError::unauthorized("this gateway is not paired here").into_response(),
         Err(error) => ApiError::internal(error).into_response(),
@@ -1008,7 +1010,7 @@ fn end_pairing(state: &GatewayState, id: &str) -> Result<bool, ApiError> {
         .paired_gateways()
         .unpair(id)
         .map_err(ApiError::internal)?;
-    state.device_splices().abort_pairing(id);
+    state.live_connections().abort_pairing(id);
     state
         .record(|directory| Ok(directory.pairing_forgotten(id).into_iter().collect()))
         .map_err(ApiError::internal)?

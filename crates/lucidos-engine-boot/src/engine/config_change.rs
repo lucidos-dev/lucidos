@@ -3,13 +3,17 @@ use uuid::Uuid;
 
 use crate::core::credentials::{AuthType, CredentialMetadata, CredentialStore};
 use crate::core::repositories::RepositoryStore;
+use crate::core::McpToolKey;
 use crate::engine::event_bus::SystemEvent;
+use crate::engine::ports::boot::{ConfigUndoNeed, TriggerChatPick, TriggerUndoNeed};
 use crate::engine::thread_events::{ActorMode, MessageOrigin};
 use crate::engine::trigger_writes::{TriggerWrite, PREVIOUS_KEY};
 use crate::engine::LucidosEngine;
 use crate::gateway_users::UserSnapshot;
 use crate::scheduler::notifications::Tap;
+use crate::triggers::TriggerConfig;
 
+type TriggerConfigs = std::sync::RwLock<std::collections::HashMap<String, TriggerConfig>>;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub const CONFIG_CHANGE_EVENTS: [&str; 14] = [
@@ -54,7 +58,7 @@ pub enum ConfigUndo {
     },
     SetMcpToolDisabled {
         server_id: String,
-        wire_name: String,
+        tool_name: String,
         disabled: bool,
     },
     DeleteCredential {
@@ -68,36 +72,92 @@ pub enum ConfigUndo {
 }
 
 impl ConfigUndo {
-    pub fn needs_the_owner(&self, current: Option<&crate::triggers::TriggerConfig>) -> bool {
-        let ConfigUndo::WriteTrigger { write, payload, .. } = self else {
-            return false;
+    /// INVARIANT: Exhaustive on purpose. A new kind of undo states here what its
+    /// direct change needs, or an agent undoes what it could not do.
+    pub fn need(&self, current: Option<&TriggerConfig>) -> ConfigUndoNeed {
+        match self {
+            ConfigUndo::RemoveRepository { .. }
+            | ConfigUndo::RestoreRepository { .. }
+            | ConfigUndo::RemoveMcpServer { .. }
+            | ConfigUndo::SetMcpToolDisabled { .. } => ConfigUndoNeed::Caller,
+            ConfigUndo::SetMcpAutoApprove { .. } => ConfigUndoNeed::PermissionGrant,
+            ConfigUndo::DeleteCredential { auth_type, .. } => credential_need(*auth_type, None),
+            ConfigUndo::RestoreCredential { metadata, .. } => {
+                credential_need(metadata.auth_type, metadata.env_var_name.as_deref())
+            }
+            ConfigUndo::WriteTrigger { write, payload, .. } => {
+                ConfigUndoNeed::Trigger(trigger_need(*write, payload, current))
+            }
+        }
+    }
+
+    fn trigger_id(&self) -> Option<&str> {
+        match self {
+            ConfigUndo::WriteTrigger { trigger_id, .. } => Some(trigger_id),
+            _ => None,
+        }
+    }
+
+    pub fn need_in(&self, triggers: &TriggerConfigs) -> ConfigUndoNeed {
+        let triggers = triggers.read().unwrap();
+        self.need(self.trigger_id().and_then(|id| triggers.get(id)))
+    }
+}
+
+fn credential_need(auth_type: AuthType, env_var_name: Option<&str>) -> ConfigUndoNeed {
+    match (auth_type, env_var_name) {
+        (AuthType::OnepasswordServiceAccount, _) => ConfigUndoNeed::ServiceAccount,
+        (_, Some(name)) => ConfigUndoNeed::CredentialEnvName(name.to_string()),
+        (_, None) => ConfigUndoNeed::Caller,
+    }
+}
+
+fn trigger_need(
+    write: TriggerWrite,
+    payload: &Value,
+    current: Option<&TriggerConfig>,
+) -> TriggerUndoNeed {
+    if !matches!(write, TriggerWrite::Created | TriggerWrite::Updated) {
+        return TriggerUndoNeed::default();
+    }
+    let Some(current) = current else {
+        return match TriggerConfig::from_created_payload(payload) {
+            Ok(next) => TriggerUndoNeed {
+                owner_grant: next.holds_a_grant(),
+                ceiling: next.context_ceiling,
+                chat_pick: Some(chat_pick(&next)),
+            },
+            Err(_) => TriggerUndoNeed {
+                owner_grant: true,
+                ..Default::default()
+            },
         };
-        if !matches!(write, TriggerWrite::Created | TriggerWrite::Updated) {
-            return false;
-        }
-        match current {
-            None => {
-                payload.get("coding_agent_grant").and_then(Value::as_bool) == Some(true)
-                    || !crate::triggers::config::parse_side_effect_grant(
-                        payload.get("side_effect_grant"),
-                    )
-                    .is_empty()
-                    || !crate::triggers::config::parse_program_grants(payload).is_empty()
-                    || payload
-                        .get("folder_grants")
-                        .and_then(Value::as_array)
-                        .is_some_and(|grants| !grants.is_empty())
-            }
-            Some(current) => {
-                let mut next = current.clone();
-                next.apply_update(payload);
-                current.widens_a_grant(&next)
-                    || next.folder_grants != current.folder_grants
-                    || next.program_denies != current.program_denies
-                    || next.folder_denies != current.folder_denies
-                    || current.unowned_edit_clears_grants(&next)
-            }
-        }
+    };
+    let mut next = current.clone();
+    next.apply_update(payload);
+    let repicks = next.model != current.model
+        || next.reasoning_effort != current.reasoning_effort
+        || next.provider != current.provider
+        || (next.continue_key.is_some() && next.continue_key != current.continue_key);
+    TriggerUndoNeed {
+        owner_grant: current.widens_a_grant(&next)
+            || next.folder_grants != current.folder_grants
+            || next.program_denies != current.program_denies
+            || next.folder_denies != current.folder_denies
+            || current.unowned_edit_clears_grants(&next),
+        ceiling: next
+            .context_ceiling
+            .filter(|_| next.context_ceiling != current.context_ceiling),
+        chat_pick: repicks.then(|| chat_pick(&next)),
+    }
+}
+
+fn chat_pick(config: &TriggerConfig) -> TriggerChatPick {
+    TriggerChatPick {
+        model: config.model.clone(),
+        reasoning_effort: config.reasoning_effort.clone(),
+        provider: config.provider.clone(),
+        continuing: config.continue_key.is_some(),
     }
 }
 
@@ -183,11 +243,23 @@ pub fn change_of(event_type: &str, payload: &Value) -> Option<ConfigChange> {
         ),
         SystemEvent::McpServerDisabledToolsChanged {
             server_id,
+            keyed_by,
             disabled_tools,
             previous,
+            legacy_reenabled_tools,
+            previous_legacy_reenabled_tools,
             actor,
         } => {
-            let toggled = previous.and_then(|previous| one_toggled(&previous, &disabled_tools));
+            let toggled = (keyed_by == McpToolKey::ToolName)
+                .then(|| {
+                    tool_switch_toggled(
+                        previous.as_deref()?,
+                        &disabled_tools,
+                        previous_legacy_reenabled_tools.as_deref()?,
+                        &legacy_reenabled_tools,
+                    )
+                })
+                .flatten();
             let what = match &toggled {
                 Some((tool, disabled)) => format!(
                     "switched {} the tool {tool} of the MCP server \"{server_id}\"",
@@ -199,9 +271,9 @@ pub fn change_of(event_type: &str, payload: &Value) -> Option<ConfigChange> {
                 "MCP tools changed",
                 what,
                 actor,
-                toggled.map(|(wire_name, disabled)| ConfigUndo::SetMcpToolDisabled {
+                toggled.map(|(tool_name, disabled)| ConfigUndo::SetMcpToolDisabled {
                     server_id,
-                    wire_name,
+                    tool_name,
                     disabled: !disabled,
                 }),
             )
@@ -262,6 +334,24 @@ fn on_off(on: bool) -> &'static str {
         "on"
     } else {
         "off"
+    }
+}
+
+/// INVARIANT: The one tool a switch event toggled, and whether it went off. A real
+/// toggle moves one name in one list (`McpToolSwitches::toggled`). A name leaving
+/// `legacy_reenabled_tools` went off, and a name joining it went on.
+fn tool_switch_toggled(
+    previous: &[String],
+    disabled_tools: &[String],
+    previous_reenabled: &[String],
+    reenabled: &[String],
+) -> Option<(String, bool)> {
+    let explicit = one_toggled(previous, disabled_tools);
+    let legacy = one_toggled(previous_reenabled, reenabled).map(|(name, joined)| (name, !joined));
+    match (explicit, legacy) {
+        (Some(toggle), None) if previous_reenabled == reenabled => Some(toggle),
+        (None, Some(toggle)) if previous == disabled_tools => Some(toggle),
+        _ => None,
     }
 }
 
@@ -456,7 +546,7 @@ async fn changed_since(pool: &sqlx::PgPool, event_id: Uuid) -> Result<bool, sqlx
 
 fn trigger_write_applies(
     write: TriggerWrite,
-    current: Option<&crate::triggers::TriggerConfig>,
+    current: Option<&TriggerConfig>,
     payload: &Value,
 ) -> bool {
     match (write, current) {
@@ -493,6 +583,7 @@ pub async fn apply_undo(
     event_id: Uuid,
     undo: ConfigUndo,
     actor: MessageOrigin,
+    checked: &ConfigUndoNeed,
 ) -> Result<bool, BoxError> {
     let UndoTargets {
         pool,
@@ -500,7 +591,7 @@ pub async fn apply_undo(
         triggers,
         mcp,
     } = targets;
-    if changed_since(pool, event_id).await? {
+    if undo.need_in(triggers.trigger_configs) != *checked || changed_since(pool, event_id).await? {
         return Ok(false);
     }
     let actor = Some(actor);
@@ -522,6 +613,7 @@ pub async fn apply_undo(
             if !root.exists() || taken {
                 return Ok(false);
             }
+            lucidos_home::private::repository::require_public(triggers.workspace_path, root)?;
             let root_commit_sha = crate::engine::git_ops::root_commit_sha(root).await;
             RepositoryStore::register(
                 pool,
@@ -541,7 +633,8 @@ pub async fn apply_undo(
             payload,
         } => Ok(triggers
             .write_if(write, &trigger_id, payload, actor, |current, payload| {
-                trigger_write_applies(write, current, payload)
+                ConfigUndoNeed::Trigger(trigger_need(write, payload, current)) == *checked
+                    && trigger_write_applies(write, current, payload)
             })
             .await?),
         ConfigUndo::RemoveMcpServer { server_id } => {
@@ -563,16 +656,16 @@ pub async fn apply_undo(
         }
         ConfigUndo::SetMcpToolDisabled {
             server_id,
-            wire_name,
+            tool_name,
             disabled,
         } => {
             let Some(server) = crate::core::McpServerStore::get(pool, &server_id).await? else {
                 return Ok(false);
             };
-            if server.disabled_tools.contains(&wire_name) == disabled {
+            if server.switches.tool_disabled(&server_id, &tool_name) == disabled {
                 return Ok(false);
             }
-            mcp.set_tool_disabled(&server_id, &wire_name, disabled, actor)
+            mcp.set_tool_disabled(&server_id, &tool_name, disabled, actor)
                 .await?;
             Ok(true)
         }

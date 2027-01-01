@@ -2,6 +2,8 @@ use crate::codegen_inputs::SOURCE_COMMIT_FILE;
 use std::path::{Path, PathBuf};
 
 const SNAPSHOT_PARENT: &str = ".lucidos/served-frontend";
+/// In a snapshot only: the commit of an engine this frontend is known to fit.
+const FITS_ENGINE_FILE: &str = ".fits-engine";
 
 /// INVARIANT: The parent dir holding all per-generation snapshots. The refresh path uses it
 /// to guard cleanup — it only ever removes a dir *under* this parent, never the
@@ -44,6 +46,55 @@ fn resolve_served_dir_inner(static_dir: PathBuf, workspace_path: &Path, packaged
             static_dir
         }
     }
+}
+
+/// Note that `snapshot` fits the engine built from `engine`. A published folder
+/// never changes, so this does nothing outside [`snapshot_parent`].
+pub(crate) fn mark_fitting(snapshot: &Path, engine: &str) {
+    if !snapshot
+        .parent()
+        .is_some_and(|parent| parent.ends_with(SNAPSHOT_PARENT))
+    {
+        return;
+    }
+    if let Err(e) = std::fs::write(snapshot.join(FITS_ENGINE_FILE), engine) {
+        crate::log_legacy!("[Frontend] could not mark {}: {e}", snapshot.display());
+    }
+}
+
+pub(crate) fn is_known_to_fit(snapshot: &Path, engine: &str) -> bool {
+    std::fs::read_to_string(snapshot.join(FITS_ENGINE_FILE)).is_ok_and(|fits| fits == engine)
+}
+
+/// Keep the latest snapshot in the workspace that is known to fit `engine`, and
+/// remove the others. Call it at boot only.
+pub(crate) fn keep_fitting_snapshot(workspace_path: &Path, engine: &str) -> Option<PathBuf> {
+    let parent = snapshot_parent(workspace_path);
+    let (_, last) = std::fs::read_dir(&parent)
+        .ok()?
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let generation: u64 = path.file_name()?.to_str()?.parse().ok()?;
+            let fits = is_known_to_fit(&path, engine) && path.join("index.html").is_file();
+            fits.then_some((generation, path))
+        })
+        .max()?;
+    // INVARIANT: The kept snapshot becomes generation 0, since this process
+    // pins its next one as generation 1.
+    let first = generation_dir(workspace_path, 0);
+    if last != first {
+        remove_snapshot_dir(&first);
+        if let Err(e) = std::fs::rename(&last, &first) {
+            crate::log_legacy!("[Frontend] could not keep {}: {e}", last.display());
+            return None;
+        }
+    }
+    for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+        if entry.path() != first {
+            remove_snapshot_dir(&entry.path());
+        }
+    }
+    Some(first)
 }
 
 /// INVARIANT: Pin a fresh hardlink snapshot of `static_dir` as `<parent>/<generation>` and
@@ -124,7 +175,10 @@ fn pin_snapshot_into(
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let src = static_dir.to_string_lossy();
+    // INVARIANT: `cp -a` copies a symlink as a link, and a store's `dist` is one.
+    // Such a snapshot would be the published folder itself.
+    let real_dir = static_dir.canonicalize()?;
+    let src = real_dir.to_string_lossy();
     let dst_str = dst.to_string_lossy();
     let hardlink = std::process::Command::new("cp")
         .args(["-al", &src, &dst_str])
@@ -203,6 +257,23 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(served.join("assets/app.js")).unwrap(),
             "OLD-JS"
+        );
+    }
+
+    #[test]
+    fn a_linked_dist_is_pinned_by_its_contents() {
+        let scratch = tempfile::tempdir().unwrap();
+        let tmp = scratch.path().to_path_buf();
+        let (folder, link) = (tmp.join("dists/one"), tmp.join("dist"));
+        write(&folder.join("index.html"), "<html>one</html>");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+
+        let served = resolve_served_dir_inner(link, &tmp, false);
+        assert!(!served.is_symlink(), "a link would follow the folder");
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(served.join("index.html")).unwrap(),
+            "<html>one</html>"
         );
     }
 

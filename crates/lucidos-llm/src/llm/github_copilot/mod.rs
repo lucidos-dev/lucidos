@@ -58,6 +58,7 @@ impl std::fmt::Display for CopilotTokenError {
 impl std::error::Error for CopilotTokenError {}
 
 pub const DEFAULT_GITHUB_DOMAIN: &str = "github.com";
+const ENTERPRISE_DOMAIN_SUFFIX: &str = ".ghe.com";
 
 pub const COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
 pub const COPILOT_EDITOR_VERSION: &str = "vscode/1.107.0";
@@ -137,8 +138,8 @@ pub fn wire_api_for_model(wire_id: &str) -> CopilotWireApi {
     }
 }
 
-/// INVARIANT: Normalise an optional GitHub Enterprise Cloud data-residency domain
-/// (e.g. `company.ghe.com`). Blank or `github.com` returns `Ok(None)`.
+/// INVARIANT: Copilot signs in only on a host GitHub owns: `github.com`, or a
+/// subdomain of `ghe.com` (ADR 0960). Blank or `github.com` returns `Ok(None)`.
 pub fn normalize_enterprise_domain(raw: Option<&str>) -> Result<Option<String>, String> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -151,30 +152,65 @@ pub fn normalize_enterprise_domain(raw: Option<&str>) -> Result<Option<String>, 
     if host.is_empty() || host == DEFAULT_GITHUB_DOMAIN {
         return Ok(None);
     }
-    if host.contains('/')
-        || host.contains('?')
-        || host.contains('#')
-        || host.contains('@')
-        || host.contains(':')
-        || host.chars().any(char::is_whitespace)
-    {
-        return Err(
-            "Enter a GitHub Enterprise domain hostname only, such as company.ghe.com.".to_string(),
-        );
+    let is_tenant = host
+        .strip_suffix(ENTERPRISE_DOMAIN_SUFFIX)
+        .is_some_and(|tenant| tenant.split('.').all(is_dns_label));
+    if is_tenant {
+        return Ok(Some(host));
     }
-    if !host.contains('.')
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.contains("..")
-        || !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-    {
-        return Err(format!(
-            "'{trimmed}' is not a valid GitHub Enterprise hostname."
-        ));
+    Err(format!(
+        "'{trimmed}' is not a GitHub address. GitHub Copilot signs in on {DEFAULT_GITHUB_DOMAIN} \
+         or on your company's own address, such as company{ENTERPRISE_DOMAIN_SUFFIX}."
+    ))
+}
+
+fn is_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Where the workspace's saved Copilot account signs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedCopilotHost {
+    SignedOut,
+    GitHub {
+        enterprise_domain: Option<String>,
+    },
+    /// The saved address is not GitHub's. The account counts as signed out.
+    Unusable {
+        reason: String,
+    },
+}
+
+impl SavedCopilotHost {
+    pub fn of_saved_domain(saved: Option<&str>) -> Self {
+        match normalize_enterprise_domain(saved) {
+            Ok(enterprise_domain) => Self::GitHub { enterprise_domain },
+            Err(_) => Self::Unusable {
+                reason: format!(
+                    "Lucidos stopped using the saved GitHub Copilot sign-in, because its address \
+                     '{}' does not belong to GitHub. Sign in again.",
+                    saved.unwrap_or_default()
+                ),
+            },
+        }
     }
-    Ok(Some(host))
+
+    pub async fn read(pool: &sqlx::PgPool) -> Result<Self, sqlx::Error> {
+        let row: Option<Option<String>> =
+            sqlx::query_scalar("SELECT enterprise_domain FROM github_copilot_accounts")
+                .fetch_optional(pool)
+                .await?;
+        Ok(row.map_or(Self::SignedOut, |saved| {
+            Self::of_saved_domain(saved.as_deref())
+        }))
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        matches!(self, Self::GitHub { .. })
+    }
 }
 
 #[cfg(test)]
@@ -216,6 +252,24 @@ mod tests {
             "company..ghe.com",
         ] {
             assert!(normalize_enterprise_domain(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn normalize_domain_accepts_only_hosts_github_owns() {
+        for foreign in [
+            "evil.example",
+            "evilghe.com",
+            "ghe.com",
+            "company.ghe.com.evil.example",
+            "github.com.evil.example",
+            "api.github.com",
+            "https://evil.example/",
+            "-.ghe.com",
+        ] {
+            let error = normalize_enterprise_domain(Some(foreign)).expect_err(foreign);
+            assert!(error.contains("github.com"), "{error}");
+            assert!(error.contains(".ghe.com"), "{error}");
         }
     }
 

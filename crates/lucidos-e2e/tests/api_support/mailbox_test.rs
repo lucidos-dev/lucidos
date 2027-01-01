@@ -97,9 +97,9 @@ async fn mailbox_http_preserves_scope_flags_and_secret_boundary() {
     let created = owner.post(format!("{}/api/v1/credentials", base_url()))
         .json(&json!({"service_name":name,"auth_type":"email_password","base_urls":["smtp://127.0.0.1"],
             "auth_value":"e2e-mailbox-password-canary",
-            "email":{"email_address":"fixture@example.com","username":"fixture@example.com",
+            "mail_destination":{"username":"fixture@example.com",
                 "imap_host":"127.0.0.1","imap_port":port,"smtp_host":"127.0.0.1",
-                "smtp_port":port,"use_tls":false,"require_send_confirmation":true}}))
+                "smtp_port":port,"use_tls":false}}))
         .send().await.unwrap();
     assert_eq!(created.status(), 200);
     let created: Value = created.json().await.unwrap();

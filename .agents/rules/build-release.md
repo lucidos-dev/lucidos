@@ -34,6 +34,8 @@ paths:
   - "scripts/lib/onnxruntime_*.sh"
   - "crates/vendor/ort-sys/build.rs"
   - "scripts/lib/tauri_signing_key.sh"
+  - "scripts/lib/packaged_app_signature*.sh"
+  - "scripts/lib/minisign_verify.py"
   - "crates/lucidos-app/tauri.conf.json"
   - "scripts/lib/updater_payload*.sh"
   - "scripts/lib/codesign.sh"
@@ -148,9 +150,8 @@ one tree and ship another.
 
 #### The mirror's `main` is a linear release history (ADR 0039)
 
-Release N's commit has release N-1's as its only parent. That parent must be the
-object the mirror's `main` already holds, because a push sends every reachable
-object while the scan inspects only the tip. All of it is in `release_tree.sh`:
+A release commit has one parent: the mirror's current `main`.
+See `release_tree.sh`.
 
 - **`release_tree_ancestry_is_published` allows one parent**, exactly the mirror's
   `main`. **`RC_PARENT` is decided once**, in Phase A.
@@ -186,6 +187,8 @@ fails `/harden` when any other tracked script pushes. Route the push through
 - **`LucidosReleased` fires only after the landing, tag and `origin` push.**
 - **Skips reprint at the end in a `STILL OWED` block.** `origin` is never forced.
 - **`PREV_TAG` is a semver sort, never `git describe`.**
+- **Reconcile without re-announcing.** Publish one Software Factory board with
+  the updated app before running `scripts/release-commits-reconcile.sh`.
 
 ### Notarization is resumable: never a foreground `--wait`
 
@@ -196,16 +199,13 @@ fails `/harden` when any other tracked script pushes. Route the push through
   and every key is always written.
 - **Resume with `release.sh --resume-notarize <version>`.** Adopt an unrecorded
   submission with `--adopt-submission` or `--adopt-app-submission`, never both.
-- **The resume gate is strict (`release_notarize_resumable`).** Fields, hashes and
-  `source_commit` must match, or the manifest would claim a commit the DMG never
-  came from.
+- `release_notarize_resumable` requires matching fields, hashes and `source_commit`.
 - **Credentials go through `notarytool_run`.** Never `--password` in argv, never
   `store-credentials`.
 
 ### Preparing a release unattended: preflight, deadline, abandon
 
-None of `--prep-preflight`, `--notarize-deadline` or `--abandon` publishes, pushes
-to `main`, creates a `v*` tag or publishes a Release. Preserve that.
+These three modes never publish, push to `main` or create a `v*` tag.
 
 - **`--prep-preflight` is read-only.** Exit 0 is GO, 10 SKIP, 1 ERROR. An
   unreadable mirror fails closed to skip.
@@ -225,16 +225,16 @@ to `main`, creates a `v*` tag or publishes a Release. Preserve that.
   `release_staging_is_notarized` is the one question, and an absent key means
   notarized.
 
-### The updater payload is repacked from the SIGNED app (the v0.19.0 bug)
+### Signed updater payload
 
-`scripts/lib/updater_payload.sh` repacks the signed app:
-
-- **Repack and re-sign after `sign_app_bundle`**, through `tauri_signer_sign_file`.
-- **A round-trip gate and a publish gate check the bytes.** The publish gate asserts
-  a Developer ID designated requirement at `stage_release_artifacts` and
-  `upload_staged_assets`.
-- **The verdict is re-derived from the bytes, never recorded in the manifest.**
-- **Local builds fall back to the dev identity** in `scripts/lib/codesign.sh`.
+- After `sign_app_bundle`, repack via `scripts/lib/updater_payload.sh` and
+  re-sign via `tauri_signer_sign_file`.
+- Check bytes at round-trip and publish. Never store a manifest verdict.
+  Check the Developer ID designated requirement at `stage_release_artifacts`
+  and `upload_staged_assets`.
+- **Local DMG builds can use the dev identity** in `scripts/lib/codesign.sh`.
+- **Local QA builds require Developer ID** (ADR 0943). Only `--local-qa`
+  disables updater artifacts. Never select it by checking for a missing key.
 
 ### Signing, pairing and publish order
 
@@ -282,8 +282,10 @@ Commands and retries: `docs/release-pipeline-notes.md`; tester flow: `docs/deskt
   `scripts/lib/install_test.sh` enforces the subset.
 - **The service is the gateway only (ADR 0014).** It stops on SIGUSR1, not SIGTERM.
 - **Instances are slug-keyed**, and the port is a mutable property. A pinned
-  `--port` fails closed on a foreign holder. `<prefix>/<slug>/port` is the
-  discovery marker.
+  `--port` fails closed on a foreign holder. `<prefix>/<slug>/port` or the unit
+  marks it.
+- **The unit records the data folder and prefix (ADR 0959).** Never derive them
+  from the slug.
 - **Wide TLS is opt-in.** Loopback serves https from the loopback CA.
 - **Warn, never die:** the CLT preflight and CA trust step. **Degrade, never fail:** no
   service manager means a foreground launch.

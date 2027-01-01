@@ -311,12 +311,11 @@ pub(super) const BACKUP_SETTINGS_GUIDE: &str = "Settings → System → Backup s
 const ENV_VARS_SETTINGS_GUIDE: &str = "Settings → System → Environment Variables shows:\n\
      - The user's environment variables as NAME = value rows\n\
      - Buttons to add, edit, or delete a variable\n\
-     These are non-secret values injected into every subprocess Lucidos spawns \
-     (run_bash, run_python, scheduled scripts, coding agents), which pick a change up \
-     on the next spawn with no restart. The engine loads the same store into its own \
-     process environment once at startup, so a variable the engine itself reads \
-     changes only after an engine restart. For secrets like API keys, the user should \
-     use credentials instead.";
+     These are non-secret values. A value the user saves here reaches agent commands \
+     (run_bash, run_python, scheduled scripts, coding agents) and the thread terminal \
+     on their next start, and Lucidos itself after an engine restart. A value an agent \
+     saved stays in agent commands until the user taps Edit, then Save. \
+     For secrets like API keys, the user should use credentials instead.";
 
 #[cfg(test)]
 #[path = "navigate_tests.rs"]

@@ -1,9 +1,9 @@
-import type { Tokens, Renderer } from 'marked';
+import type { Tokens, TokensList, Renderer } from 'marked';
 import type { marked as Marked } from 'marked';
 import type Purifier from 'dompurify';
 import { signal, type ReadonlySignal } from '@preact/signals';
 import { lazyModule } from './lazyComponent';
-import { configureMarked } from './markedConfig';
+import { configureMarked, type TokenPass } from './markedConfig';
 import { escapeHtmlAttr } from './escapeHtmlAttr';
 import {
   BARE_EMAIL_ATTR, CODE_COPY_ATTR, COPY_ID_NONCE, TASK_CHECKBOX_ATTR, WIDGET_EMBED_SLOT_ATTR, taskCheckboxTag,
@@ -22,6 +22,7 @@ import { markdownLinkTooltip } from './markdownLinkTooltip';
 
 let marked: typeof Marked;
 let DOMPurify: typeof Purifier;
+let settleTokens: TokenPass;
 const ready = signal(false);
 export const markdownLibrariesReady: ReadonlySignal<boolean> = ready;
 const libraries = lazyModule(() => import('./markdownLibraries'));
@@ -31,8 +32,10 @@ export async function loadMarkdownLibraries(): Promise<boolean> {
   requested = true;
   if (!await libraries.preload()) return false;
   if (markdownLibrariesReady.peek()) return true;
-  ({ marked, DOMPurify } = libraries.get());
-  configureMarked(marked);
+  const loaded = libraries.get();
+  ({ marked, DOMPurify } = loaded);
+  settleTokens = (tokens) => loaded.keepBareTagsAsText(tokens, loaded.marked);
+  configureMarked(marked, settleTokens);
   inlineLinkStripRenderer = new marked.Renderer();
   inlineLinkStripRenderer.link = function({ tokens }: Tokens.Link): string {
     return this.parser.parseInline(tokens);
@@ -44,6 +47,10 @@ export async function loadMarkdownLibraries(): Promise<boolean> {
 export function markdownParser(): typeof Marked {
   if (!ready.peek()) throw new Error('Markdown parser was read before its libraries loaded');
   return marked;
+}
+
+export function lexMarkdown(content: string): TokensList {
+  return settleTokens(markdownParser().lexer(content));
 }
 
 function librariesReady(): boolean {

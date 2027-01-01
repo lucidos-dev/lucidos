@@ -650,10 +650,13 @@ impl OAuthStore {
 
     /// INVARIANT: Refresh an account's tokens in place.
     ///
-    /// Deliberately silent, and registered as the one `oauth_accounts`
+    /// Deliberately silent, and registered as an `oauth_accounts`
     /// exemption in `core::announced_surfaces`. A token rotation changes
     /// nothing the user can see, and announcing one would put a row on the
     /// timeline each time a token neared expiry.
+    ///
+    /// Refresh preserves the event history generation. The provider returns
+    /// the tokens directly to this write, with no event in between.
     pub async fn update_tokens(
         pool: &PgPool,
         id: Uuid,
@@ -679,6 +682,36 @@ impl OAuthStore {
         .await?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    /// INVARIANT: Split the comma-joined scopes stored for GitHub connections.
+    ///
+    /// GitHub answers `repo,read:user`, once stored as one scope and reported as
+    /// refused. No GitHub scope contains a comma, so the split is exact. The
+    /// connection's issuer decides, never its name, since `a,b` may be one real
+    /// scope elsewhere. The issuer is sealed, so no SQL migration can read it.
+    /// See `docs/temporary-measures.md`.
+    pub async fn split_joined_github_scopes(pool: &PgPool) -> Result<usize, sqlx::Error> {
+        let mut corrected = 0;
+        for account in Self::list(pool).await? {
+            let desired = account.desired_scopes.as_deref();
+            if !account.scopes.contains(',') && !desired.is_some_and(|scopes| scopes.contains(','))
+            {
+                continue;
+            }
+            if connection_issuer(pool, &account.provider).await? != Some("github") {
+                continue;
+            }
+            let split = |scopes: &str| merge_scopes("", &scopes.replace(',', " "));
+            sqlx::query("UPDATE oauth_accounts SET scopes = $2, desired_scopes = $3 WHERE id = $1")
+                .bind(account.id)
+                .bind(split(&account.scopes))
+                .bind(desired.map(split))
+                .execute(pool)
+                .await?;
+            corrected += 1;
+        }
+        Ok(corrected)
     }
 
     pub async fn list(pool: &PgPool) -> Result<Vec<OAuthAccountInfo>, sqlx::Error> {
@@ -961,16 +994,38 @@ fn web_redirect_uri_for(
     browser: &crate::core::oauth_callback::BrowserContext,
     client_config: &serde_json::Value,
 ) -> Result<String, BoxError> {
-    let Some(uri) = browser
-        .web_redirect_uri()
-        .filter(|uri| uri.starts_with("https://"))
-    else {
+    use crate::core::oauth_callback::{web_redirect_uri, BrowserOrigin};
+    let uri = match &browser.origin {
+        BrowserOrigin::Known(origin) => web_redirect_uri(origin),
+        BrowserOrigin::NotSeen => {
+            return Err(
+                "Lucidos has not seen this device's address since it started. Send a message \
+                 from that device, then try again."
+                    .into(),
+            )
+        }
+        BrowserOrigin::NotConfirmed => {
+            return Err(
+                "This device's address did not reach the workspace. Update Lucidos on both \
+                 computers, or connect from a computer running Lucidos."
+                    .into(),
+            )
+        }
+        BrowserOrigin::NoSharedKey => {
+            return Err(
+                "This workspace cannot verify this device's address. Restart it from its \
+                 gateway, or connect from a computer running Lucidos."
+                    .into(),
+            )
+        }
+    };
+    if !uri.starts_with("https://") {
         return Err(format!(
             "{provider} can return only to Lucidos over https, so open it at an https address, \
              or on a computer running Lucidos."
         )
         .into());
-    };
+    }
     if !web_redirect_uris(client_config).contains(&uri) {
         return Err(format!(
             "Register {uri} on a Web client, and add it under Web redirect URIs on the \
@@ -1331,22 +1386,31 @@ fn describe_token_error(
     status: reqwest::StatusCode,
     body: &str,
     invalid_client_hint: Option<&str>,
+    masks: &[String],
 ) -> String {
+    let redact =
+        |text: &str| crate::core::subprocess_secrets::redact_subprocess_output(text, masks);
     let body = body.trim();
     let mut parts: Vec<String> = Vec::new();
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
         if let Some(error) = json["error"].as_str() {
-            parts.push(error.to_string());
+            parts.push(redact(error));
         }
         if let Some(hint) = invalid_client_hint.filter(|_| json["error"] == "invalid_client") {
-            parts.push(hint.to_string());
+            parts.push(redact(hint));
         }
         if let Some(description) = json["error_description"].as_str() {
-            parts.push(description.to_string());
+            parts.push(redact(description));
         }
-        if let Some(codes) = json["error_codes"].as_array().filter(|c| !c.is_empty()) {
-            let codes: Vec<String> = codes.iter().map(|c| c.to_string()).collect();
-            parts.push(format!("error_codes: [{}]", codes.join(", ")));
+        if let Some(codes) = json["error_codes"].as_array() {
+            let codes: Vec<String> = codes
+                .iter()
+                .filter_map(serde_json::Value::as_i64)
+                .map(|code| redact(&code.to_string()))
+                .collect();
+            if !codes.is_empty() {
+                parts.push(format!("error_codes: [{}]", codes.join(", ")));
+            }
         }
     }
     if !parts.is_empty() {
@@ -1358,6 +1422,7 @@ fn describe_token_error(
             operation, status
         );
     }
+    let body = redact(body);
     format!(
         "{} failed ({}): {}",
         operation,
@@ -1399,10 +1464,27 @@ async fn post_token_request(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(describe_token_error(operation, status, &body, invalid_client_hint).into());
+        // A provider can include a submitted value in its diagnostic. Use
+        // the form that actually went out, even if storage rotated meanwhile.
+        let masks: Vec<String> = form
+            .iter()
+            .filter(|(name, _)| {
+                matches!(
+                    *name,
+                    "code" | "code_verifier" | "client_secret" | "refresh_token"
+                )
+            })
+            .map(|(_, value)| (*value).into())
+            .collect();
+        return Err(
+            describe_token_error(operation, status, &body, invalid_client_hint, &masks).into(),
+        );
     }
 
-    let token: TokenResponse = resp.json().await?;
+    let token: TokenResponse = resp
+        .json()
+        .await
+        .map_err(|_| "The OAuth endpoint returned an invalid token response.")?;
     Ok(token)
 }
 
@@ -1580,6 +1662,49 @@ pub fn merge_scopes(existing: &str, requested: &str) -> String {
         }
     }
     all.join(" ")
+}
+
+/// INVARIANT: The scopes a token response granted, in the spelling they were
+/// requested in.
+///
+/// GitHub is asked for `repo read:user` and answers `repo,read:user`. Only an
+/// answer containing a comma is read as a comma-joined list. A scope may itself
+/// contain a comma, so any other answer is kept exactly as received.
+///
+/// A requested scope is granted only by one list in the answer. Pieces of two
+/// literal scopes never add up to a third one that was refused.
+///
+/// Parts beyond the request are kept, so no granted access is hidden.
+fn granted_scopes(requested: &str, echoed: &str) -> String {
+    if !echoed.contains(',') {
+        return echoed.to_string();
+    }
+    fn parts(scope: &str) -> impl Iterator<Item = &str> {
+        scope.split(',').filter(|part| !part.is_empty())
+    }
+    let echoed = merge_scopes("", echoed).replace(", ", ",");
+    let lists: Vec<std::collections::HashSet<&str>> = echoed
+        .split_whitespace()
+        .map(|list| parts(list).collect())
+        .collect();
+    let mut granted: Vec<&str> = requested
+        .split_whitespace()
+        .filter(|scope| {
+            lists
+                .iter()
+                .any(|list| parts(scope).all(|part| list.contains(part)))
+        })
+        .collect();
+    let answered: std::collections::HashSet<&str> =
+        granted.iter().copied().flat_map(parts).collect();
+    for token in echoed.split_whitespace() {
+        if parts(token).any(|part| answered.contains(part)) {
+            granted.extend(parts(token).filter(|part| !answered.contains(part)));
+        } else {
+            granted.push(token.trim_matches(','));
+        }
+    }
+    merge_scopes("", &granted.join(" "))
 }
 
 /// INVARIANT: Scopes a provider may leave out of the echoed `scope` after granting them,
@@ -2289,7 +2414,10 @@ pub async fn prepare_oauth_flow(
 
             let token_expiry = token_resp.expiry_from(chrono::Utc::now());
 
-            let granted_scopes = token_resp.scope.as_deref().unwrap_or(&merged_scopes);
+            let granted_scopes = match token_resp.scope.as_deref() {
+                Some(echoed) => granted_scopes(&merged_scopes, echoed),
+                None => merged_scopes.clone(),
+            };
 
             let stored = OAuthStore::connect(
                 &pool,
@@ -2300,7 +2428,7 @@ pub async fn prepare_oauth_flow(
                 &token_resp.access_token,
                 token_resp.refresh_token.as_deref(),
                 token_expiry,
-                granted_scopes,
+                &granted_scopes,
                 &merged_scopes,
                 initiator,
             )
@@ -2317,7 +2445,7 @@ pub async fn prepare_oauth_flow(
             Ok(OAuthFlowOutcome {
                 email,
                 display_name,
-                granted_scopes: granted_scopes.to_string(),
+                granted_scopes,
                 requested_scopes: merged_scopes.clone(),
                 // INVARIANT: From the row the upsert left, not from `token_resp`: a
                 // re-authorization returning no refresh token keeps the one

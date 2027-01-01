@@ -9,9 +9,10 @@ interface SecretFieldProps {
   initialValue: string;
   placeholder: string;
   required?: boolean;
+  references?: boolean;
 }
 
-export function SecretField({ label, inputRef, initialValue, placeholder, required }: SecretFieldProps) {
+export function SecretField({ label, inputRef, initialValue, placeholder, required, references = true }: SecretFieldProps) {
   const storedReference = isSecretReference(initialValue);
   const [fromOnePassword, setFromOnePassword] = useState(storedReference);
   const initialForSource = storedReference === fromOnePassword ? initialValue : '';
@@ -19,7 +20,7 @@ export function SecretField({ label, inputRef, initialValue, placeholder, requir
     <div class="form-group">
       <div class="secret-field-label-row">
         {label}
-        <label class="secret-field-source">
+        {references && <label class="secret-field-source">
           From 1Password
           <span class="toggle-switch">
             <input
@@ -29,7 +30,7 @@ export function SecretField({ label, inputRef, initialValue, placeholder, requir
             />
             <span class="toggle-slider" />
           </span>
-        </label>
+        </label>}
       </div>
       {fromOnePassword ? (
         <>
@@ -39,6 +40,8 @@ export function SecretField({ label, inputRef, initialValue, placeholder, requir
             type="text"
             defaultValue={initialForSource}
             placeholder="op://vault/item/field"
+            pattern="op://.+"
+            title="Enter a 1Password reference starting with op://, not the secret itself."
             required={required}
             spellcheck={false}
           />

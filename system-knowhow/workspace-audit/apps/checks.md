@@ -104,7 +104,7 @@ One part of the `system-knowhow/workspace-audit/apps` audit section. Load every 
   `system-knowhow/building-an-app/when-an-app-is-the-right-answer.md` § Widgets, the Sizes and Transparent
   paragraphs.
   - **broken**: `sizes` is empty, names a size other than `small`, `medium`,
-    `tall`, `large` or `xl`, or names one twice. The widget loads with small, medium
+    `large`, `tall` or `xl`, or names one twice. The widget loads with small, medium
     and large, so the sizes the author meant are ignored.
   - **broken**: `sizes` or `transparent` on an app that is not a widget. The
     loader ignores both.

@@ -11,12 +11,13 @@ import { exchangeResponseEvents, scriptRetryCopy } from '../thread-events/exchan
 import type { ThreadState } from '../thread-events/thread-meta';
 import type { ResponseEvent } from '../types';
 import type { JudgeFailureInfo } from '../../generated/thread-event-wire';
+import { JUDGE_FAILURE_NOTICE_TITLE } from '../../generated/permission-notes';
 import type { SideQuestion } from '../sideQuestions';
 import { getCollapsedVisibleEvents, headClampApplies, isMeaningfulText } from '../event-rendering';
 import { markdownEngine, renderMarkdown, renderMarkdownInline } from '../../utils/renderMarkdown';
 import { QUESTION_SUPERSEDED_NOTE, typedAnswerText } from '../../components/chat/QuestionCard';
 import {
-  engineAnswerNote, engineResolutionNote, JUDGE_FAILURE_NOTICE_TITLE, renderCommandQuestion, renderMcpQuestion, renderQuestion,
+  engineAnswerNote, renderCommandQuestion, renderMcpQuestion, renderQuestion, resolutionNote, type PermissionVerdict,
 } from '../../components/chat/PermissionCard';
 import { stepRowText, waitDetail } from '../../components/chat/chat-exchange-parts';
 import { agentExitReason } from '../../components/chat/agentExitCopy';
@@ -186,7 +187,7 @@ function engineQuestionPassages(
 
 function permissionPassages(
   requestId: string,
-  resolved: { allowed: boolean; reason?: string } | undefined,
+  resolved: PermissionVerdict | undefined,
   read: PassageText,
   question: () => ComponentChildren,
   add: Add,
@@ -195,7 +196,7 @@ function permissionPassages(
   const card = `.initiator-body .permission-body[data-request-id=${css(requestId)}]`;
   add({ selector: `${card} > .permission-text` }, INITIATOR, read.drawing(`permission:${requestId}`, question));
   judgeFailurePassages(card, judgeFailure, add);
-  const note = engineResolutionNote(resolved);
+  const note = resolutionNote(resolved);
   if (note) add({ selector: `${card} > .permission-resolution-note` }, INITIATOR, note);
 }
 
@@ -237,10 +238,7 @@ function responsePassages(exchange: Exchange, read: PassageText, add: Add): void
 const findRow = (seq: number) => `[data-find-row=${css(seq)}]`;
 
 function markerPassages(event: ResponseEvent, row: string, add: Add): void {
-  if (event.type === 'checkpoint') {
-    add({ selector: `${row} .step-note-summary` }, {}, event.summary);
-    add({ selector: `${row} .step-note-detail` }, {}, event.command);
-  } else if (event.type === 'spoken_reply') {
+  if (event.type === 'spoken_reply') {
     add({ selector: `${row} .spoken-reply-words` }, {}, event.text);
   } else if (event.type === 'event_wait') {
     add({ selector: `${row} .event-row-detail` }, {}, waitDetail(event.reason));

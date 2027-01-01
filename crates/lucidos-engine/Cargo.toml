@@ -121,7 +121,6 @@ urlencoding = "2.1.3"
 regex = "1"
 rustix = { version = "1.1", features = ["fs", "pty", "termios"] }
 rayon = "1"
-dotenvy = "0.15"
 web-push = "0.11"
 # NOT used directly in code — declared only to enable `openssl-sys/vendored`, which
 # statically links OpenSSL into the engine binary across the whole dependency graph
@@ -154,7 +153,6 @@ toml = "0.8"
 semver = { version = "1", features = ["serde"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 unicode-normalization = "0.1"
-pulldown-cmark = { version = "0.13", default-features = false }
 tree-sitter = "0.25"
 tree-sitter-bash = "0.25"
 

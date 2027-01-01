@@ -8,13 +8,14 @@
 //! An HTTPS secret comes from the Lucidos credential store and nowhere else.
 //! The store is `async` over a `PgPool` while a clone is synchronous, because
 //! git2 types are not `Send`. So the caller resolves a [`GitCredentials`]
-//! before the clone and hands it in. SSH keys still come from ssh-agent, and a
+//! before the clone and hands it in, with the git sandbox, as a [`CloneAccess`]. SSH keys still come from ssh-agent, and a
 //! `git credential` helper is still consulted, because neither carries a
 //! secret through Lucidos.
 
 use crate::core::credentials::{
     credential_base_url_matches, AuthType, Credential, CredentialStore,
 };
+use crate::core::git::{GitCall, ResolvedGit};
 use git2::{Cred, CredentialType, FetchOptions, RemoteCallbacks};
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
@@ -62,6 +63,7 @@ pub enum StoredKind {
 /// `service_name` and `base_url` are safe to print. `secret` never is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredGitCredential {
+    pub revision: String,
     pub service_name: String,
     pub base_url: String,
     pub username: Option<String>,
@@ -111,16 +113,61 @@ impl StoredGitCredential {
             return Vec::new();
         };
         let username = username.filter(|u| !u.is_empty());
+        // A referenced value can rotate without a row edit. Key its in-memory
+        // retry tag per process so it cannot serve as a password verifier.
+        use hmac::{Hmac, Mac};
+        static KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(rand::random);
+        let mut mac =
+            Hmac::<sha2::Sha256>::new_from_slice(&*KEY).expect("HMAC accepts any key length");
+        mac.update(value.as_bytes());
+        let revision = format!(
+            "{}:{}:{:x}",
+            credential.id,
+            credential.updated_at.timestamp_micros(),
+            mac.finalize().into_bytes()
+        );
         credential
             .base_urls
             .iter()
             .map(|base_url| Self {
+                revision: revision.clone(),
                 service_name: credential.service_name.clone(),
                 base_url: base_url.clone(),
                 username: username.clone(),
                 secret: secret.clone(),
             })
             .collect()
+    }
+
+    fn password_user<'a>(&'a self, from_url: Option<&'a str>) -> &'a str {
+        self.username
+            .as_deref()
+            .or(from_url)
+            .unwrap_or(TOKEN_USERNAME)
+    }
+
+    pub fn https_forms(&self) -> impl Iterator<Item = (&str, &str)> {
+        Self::forms(self.kind(), self.password_user(None), &self.secret)
+    }
+
+    pub fn token_forms(token: &str) -> Vec<(String, String)> {
+        Self::forms(StoredKind::Token, TOKEN_USERNAME, token)
+            .map(|(user, pass)| (user.to_owned(), pass.to_owned()))
+            .collect()
+    }
+
+    fn forms<'a>(
+        kind: StoredKind,
+        user: &'a str,
+        secret: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        credential_plan(CredentialType::USER_PASS_PLAINTEXT, kind)
+            .into_iter()
+            .filter_map(move |source| match source {
+                CredentialSource::StoredAsPassword => Some((user, secret)),
+                CredentialSource::StoredAsUsername => Some((secret, "")),
+                _ => None,
+            })
     }
 
     fn kind(&self) -> StoredKind {
@@ -146,11 +193,7 @@ impl GitCredentials {
         Self::default()
     }
 
-    pub async fn resolve_one(pool: &PgPool, url: &str) -> Self {
-        Self::resolve_many(pool, &[url]).await
-    }
-
-    pub async fn resolve_many<S: AsRef<str>>(pool: &PgPool, urls: &[S]) -> Self {
+    pub async fn resolve<S: AsRef<str>>(pool: &PgPool, urls: &[S]) -> Self {
         let mut entries: Vec<StoredGitCredential> = Vec::new();
         for url in urls {
             let url = url.as_ref();
@@ -195,6 +238,44 @@ impl GitCredentials {
         Self { entries }
     }
 
+    /// The first credential for the origin of a source install that Git can
+    /// present, in the order of [`CredentialStore::for_origin`].
+    ///
+    /// `references` says whether a 1Password reference may be resolved.
+    pub async fn for_origin(
+        pool: &PgPool,
+        address: &str,
+        references: bool,
+    ) -> Option<StoredGitCredential> {
+        let found = match CredentialStore::for_origin(pool, address).await {
+            Ok(found) => found,
+            Err(e) => {
+                log_legacy!(
+                    "[GitAuth] credential lookup failed for {}: {}",
+                    redacted(address),
+                    e
+                );
+                return None;
+            }
+        };
+        for credential in found {
+            if credential.holds_reference() && !references {
+                continue;
+            }
+            let Some(value) = credential.secret_or_log(pool, "[GitAuth]").await else {
+                continue;
+            };
+            let entries = StoredGitCredential::entries_from_credential(credential, &value);
+            let covering = entries
+                .into_iter()
+                .find(|entry| credential_base_url_matches(&entry.base_url, address));
+            if covering.is_some() {
+                return covering;
+            }
+        }
+        None
+    }
+
     /// INVARIANT: The credential whose own `base_url` scopes `url`.
     ///
     /// libgit2 passes the URL it is authenticating against, which a redirect
@@ -204,6 +285,36 @@ impl GitCredentials {
         self.entries
             .iter()
             .find(|e| credential_base_url_matches(&e.base_url, url))
+    }
+}
+
+/// What a clone may use, resolved in async code before the blocking clone.
+#[derive(Debug, Clone)]
+pub struct CloneAccess {
+    credentials: GitCredentials,
+    /// The error stops only a clone from a local folder: no other runs git.
+    git: Result<ResolvedGit, String>,
+}
+
+impl CloneAccess {
+    pub async fn resolve<S: AsRef<str>>(pool: &PgPool, urls: &[S]) -> Self {
+        Self {
+            credentials: GitCredentials::resolve(pool, urls).await,
+            git: ResolvedGit::new().await,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unconfined() -> Self {
+        Self::under(crate::core::agent_sandbox::Sandbox::unsandboxed())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn under(sandbox: crate::core::agent_sandbox::Sandbox) -> Self {
+        Self {
+            credentials: GitCredentials::none(),
+            git: Ok(ResolvedGit::under(sandbox)),
+        }
     }
 }
 
@@ -251,6 +362,29 @@ fn has_scheme(url: &str, scheme: &str) -> bool {
 
 pub fn is_local_url(url: &str) -> bool {
     has_scheme(url, "file")
+}
+
+/// The folder that a clone of `url` reads in place, or `None` for a remote.
+fn local_source(url: &str) -> Result<Option<PathBuf>, String> {
+    let named = if is_local_url(url) {
+        let path = url.split_once("://").map_or("", |(_, path)| path);
+        let path = path
+            .strip_prefix("localhost/")
+            .map_or_else(|| path.to_string(), |rest| format!("/{rest}"));
+        urlencoding::decode(&path)
+            .map_err(|e| format!("Cannot read the path in {url}: {e}"))?
+            .into_owned()
+    } else {
+        // As git does: a colon before the first slash names a host or a scheme.
+        let head = url.find(['/', ':']).map_or("", |at| &url[at..]);
+        if head.starts_with(':') {
+            return Ok(None);
+        }
+        url.to_string()
+    };
+    std::path::absolute(&named)
+        .map(Some)
+        .map_err(|e| format!("Cannot read the path in {url}: {e}"))
 }
 
 /// INVARIANT: `url` with any inline HTTP credential replaced by `***@`.
@@ -337,11 +471,7 @@ fn build_credential(
         CredentialSource::SshAgent => Cred::ssh_key_from_agent(username_from_url.unwrap_or("git")),
         CredentialSource::StoredAsPassword => {
             let stored = stored.ok_or_else(stored_credential_missing)?;
-            let username = stored
-                .username
-                .as_deref()
-                .or(username_from_url)
-                .unwrap_or(TOKEN_USERNAME);
+            let username = stored.password_user(username_from_url);
             Cred::userpass_plaintext(username, &stored.secret)
         }
         CredentialSource::StoredAsUsername => {
@@ -403,19 +533,20 @@ fn authenticated_fetch_options(
 }
 
 pub fn shallow_clone(
+    workspace: &Path,
     url: &str,
     branch: Option<&str>,
     into: &Path,
-    credentials: &GitCredentials,
+    access: &CloneAccess,
 ) -> Result<git2::Repository, String> {
-    clone_repo(url, branch, into, credentials, None)
+    clone_repo(workspace, url, branch, into, access, None)
 }
 
 /// INVARIANT: Clone like [`shallow_clone`], but on a blocking thread, giving up after `limit`.
 ///
 /// A clone is a blocking network fetch, so an async caller must never run it on
-/// a tokio worker. libgit2 clones in-process, so no child exists to kill at the
-/// deadline. Three bounds stand in for that: the progress callbacks abort the
+/// a tokio worker. A clone from a local folder is a child that dies at the
+/// deadline. libgit2 clones a remote in-process, so no child exists to kill. Three bounds stand in for that: the progress callbacks abort the
 /// transfer, [`SERVER_IDLE_TIMEOUT_MS`] ends a silent socket, and the caller
 /// stops waiting.
 ///
@@ -423,10 +554,11 @@ pub fn shallow_clone(
 /// It moves into place only while the caller still waits for it. A clone that
 /// outlives its caller removes its own staging directory and never touches `into`.
 pub async fn shallow_clone_within(
+    workspace: &Path,
     url: &str,
     branch: Option<&str>,
     into: &Path,
-    credentials: &GitCredentials,
+    access: &CloneAccess,
     limit: Duration,
 ) -> Result<(), String> {
     let deadline = Instant::now() + limit;
@@ -435,15 +567,17 @@ pub async fn shallow_clone_within(
     let settled = Arc::new(AtomicBool::new(false));
     let mut clone = {
         let (url, branch) = (url.to_string(), branch.map(str::to_string));
-        let (into, credentials) = (into.to_path_buf(), credentials.clone());
+        let (into, access) = (into.to_path_buf(), access.clone());
+        let workspace = workspace.to_path_buf();
         let settled = settled.clone();
         tokio::task::spawn_blocking(move || {
             let staging = staging_dir(&into);
             let cloned = clone_repo(
+                &workspace,
                 &url,
                 branch.as_deref(),
                 &staging,
-                &credentials,
+                &access,
                 Some(deadline),
             );
             let result = match cloned.map(drop) {
@@ -516,30 +650,82 @@ fn bound_idle_sockets() {
 }
 
 /// INVARIANT: Every engine clone goes through here, so no site can forget the callbacks,
-/// the idle bound or the error mapping. The depth is 1 except for a local
-/// `file://` URL: libgit2's local transport rejects a shallow fetch, and a
-/// local clone costs no bandwidth to make deep.
+/// the idle bound or the error mapping. A local folder never reaches libgit2,
+/// which would read it outside the sandbox.
 fn clone_repo(
+    workspace: &Path,
     url: &str,
     branch: Option<&str>,
     into: &Path,
-    credentials: &GitCredentials,
+    access: &CloneAccess,
     deadline: Option<Instant>,
 ) -> Result<git2::Repository, String> {
+    if let Some(source) = local_source(url)? {
+        lucidos_home::private::repository::require_public(workspace, &source)?;
+        crate::core::agent_sandbox::private_file_check(workspace)(&source)?;
+        let limit = deadline.map_or(LOCAL_CLONE_LIMIT, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        return clone_local(
+            &source,
+            branch,
+            into,
+            access.git.as_ref().map_err(Clone::clone)?,
+            limit,
+        );
+    }
+    let credentials = &access.credentials;
     bound_idle_sockets();
     let offered = credentials.for_url(url).map(|c| c.service_name.clone());
     let mut builder = git2::build::RepoBuilder::new();
     let mut fetch_opts = authenticated_fetch_options(credentials, deadline);
-    if !is_local_url(url) {
-        fetch_opts.depth(1);
-    }
+    fetch_opts.depth(1);
     if let Some(branch) = branch {
         builder.branch(branch);
     }
     builder.fetch_options(fetch_opts);
+    // A folder in the working directory can be named like a URL.
+    builder.clone_local(git2::build::CloneLocal::None);
     builder
         .clone(url, into)
         .map_err(|e| describe_clone_failure(url, &e, offered.as_deref()))
+}
+
+const LOCAL_CLONE_LIMIT: Duration = Duration::from_secs(600);
+
+/// Clone the folder `source` with git in its sandbox. The source's `.git` can
+/// name any folder on the machine, and the sandbox decides which git may read.
+fn clone_local(
+    source: &Path,
+    branch: Option<&str>,
+    into: &Path,
+    git: &ResolvedGit,
+    limit: Duration,
+) -> Result<git2::Repository, String> {
+    let text = |path: &Path| {
+        path.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("{} is not valid text", path.display()))
+    };
+    let (from, to) = (text(source)?, text(into)?);
+    let branch = branch.map(|name| format!("--branch={name}"));
+    // `--no-local` sends the objects as a fetch would, so none is a hard link
+    // to a file of the source.
+    let mut args = vec!["clone", "--quiet", "--no-local"];
+    args.extend(branch.as_deref());
+    args.extend(["--", &from, &to]);
+    let dir = into.parent().unwrap_or(Path::new("/"));
+    let call = GitCall {
+        timeout: limit,
+        kill_on_timeout: true,
+        ..GitCall::default()
+    };
+    let output = git.run_blocking(&args, dir, call)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git clone failed: {}", stderr.trim()));
+    }
+    git2::Repository::open(into).map_err(|e| format!("git clone failed: {e}"))
 }
 
 fn is_auth_failure(err: &git2::Error) -> bool {

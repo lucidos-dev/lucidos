@@ -281,6 +281,24 @@ impl<T: EventEmitter + ?Sized> EventEmitter for std::sync::Arc<T> {
     }
 }
 
+/// Emit `event` unless one with this `event_id` was ever recorded. Unlike
+/// [`EventEmitter::emit_system_once`] alone, changed wording is no conflict.
+pub async fn emit_system_unless_sent(
+    pool: &sqlx::PgPool,
+    event_bus: &(impl EventEmitter + ?Sized),
+    event_id: Uuid,
+    event: SystemEvent,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let sent: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE id = $1)")
+        .bind(event_id)
+        .fetch_one(pool)
+        .await?;
+    if !sent {
+        event_bus.emit_system_once(event_id, event).await?;
+    }
+    Ok(())
+}
+
 /// Bus port for `lucidos-llm` (`AuxCapture`, `turn_chat`).
 /// Lets metered model calls emit usage events, check spend-cap holds, and
 /// resolve the Home thread without depending on `EventBus`.

@@ -14,6 +14,7 @@ vi.mock('../../utils/platform', () => ({
 
 let workspaceId: string | null = 'myws';
 vi.mock('../../utils/basePath', () => ({
+  IS_PICKER: false,
   get WORKSPACE_ID() {
     return workspaceId;
   },

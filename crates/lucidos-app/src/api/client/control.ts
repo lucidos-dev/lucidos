@@ -170,6 +170,7 @@ export interface TrashEntry {
   restore_available: boolean;
   finish_available: boolean;
   database_backup: boolean;
+  possibly_incomplete: boolean;
   bytes: number | null;
   warning: string | null;
 }

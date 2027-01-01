@@ -35,6 +35,14 @@
       color: var(--text-on-accent);
       cursor: pointer;
     }
+    /* On touch the SDK raises every button to the tap height. Grow the width
+       with it, or the round control stretches into a pill. */
+    @media (pointer: coarse) {
+      .play, .play:hover {
+        width: var(--icon-tap-target);
+        height: var(--icon-tap-target);
+      }
+    }
     .play:focus-visible { box-shadow: var(--focus-ring); }
     .play svg { width: 0.625rem; height: 0.625rem; fill: currentColor; }
     .play .pause-icon, .playing .play .play-icon { display: none; }

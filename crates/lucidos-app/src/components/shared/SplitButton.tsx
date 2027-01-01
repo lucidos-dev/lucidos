@@ -37,7 +37,7 @@ export function SplitButton(props: SplitButtonProps) {
   const close = () => { open.value = false; };
   const { attrs } = props;
   const toggle = () => { open.value = !open.value; };
-  const wholeActivate = useTouchActivated(toggle, !!props.faceOpensMenu);
+  const menuActivate = useTouchActivated(toggle);
   const whole = (
     <button
       ref={caretRef}
@@ -47,11 +47,11 @@ export function SplitButton(props: SplitButtonProps) {
       aria-disabled={props.primaryHeldBack || undefined}
       aria-haspopup="menu"
       aria-expanded={open.value}
-      onTouchStart={wholeActivate.onTouchStart}
-      onTouchMove={wholeActivate.onTouchMove}
-      onTouchCancel={wholeActivate.onTouchCancel}
-      onTouchEnd={wholeActivate.onTouchEnd}
-      onClick={wholeActivate.onClick}
+      onTouchStart={menuActivate.onTouchStart}
+      onTouchMove={menuActivate.onTouchMove}
+      onTouchCancel={menuActivate.onTouchCancel}
+      onTouchEnd={menuActivate.onTouchEnd}
+      onClick={menuActivate.onClick}
     >
       {props.primaryLabel}
     </button>
@@ -75,7 +75,11 @@ export function SplitButton(props: SplitButtonProps) {
           aria-label={props.caretAriaLabel}
           aria-haspopup="menu"
           aria-expanded={open.value}
-          onClick={toggle}
+          onTouchStart={menuActivate.onTouchStart}
+          onTouchMove={menuActivate.onTouchMove}
+          onTouchCancel={menuActivate.onTouchCancel}
+          onTouchEnd={menuActivate.onTouchEnd}
+          onClick={menuActivate.onClick}
         >
           <ChevronUpIcon size="1rem" />
         </button>

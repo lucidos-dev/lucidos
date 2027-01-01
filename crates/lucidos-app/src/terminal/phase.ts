@@ -1,5 +1,7 @@
+import { TERMINAL_INPUT_QUEUE_BYTES } from '@lucidos/engine-constants';
 import type { TerminalExitCause } from '../generated/thread-event-wire';
 import type { ConnectionState } from './connection';
+import type { InputRefusal } from './frames';
 import { relayBlockedText } from '../utils/socketProbe';
 
 export type TerminalPhase =
@@ -24,6 +26,15 @@ const EXIT_CAUSE_TEXT: Record<TerminalExitCause, string> = {
 export function exitCauseText(cause: TerminalExitCause, status: number | null): string {
   if (cause === 'exited' && status !== null && status !== 0) return `The shell exited with status ${status}.`;
   return EXIT_CAUSE_TEXT[cause];
+}
+
+const INPUT_REFUSAL_TEXT: Record<InputRefusal, string> = {
+  busy: 'The terminal is busy, so your last input was not sent. Wait, or press Ctrl-C to stop the running program.',
+  'too-large': `That paste is too large for the terminal. The limit is ${TERMINAL_INPUT_QUEUE_BYTES / 2 ** 20} MiB.`,
+};
+
+export function inputRefusalText(reason: InputRefusal): string {
+  return INPUT_REFUSAL_TEXT[reason];
 }
 
 export function terminalStatusText(phase: TerminalPhase): string {

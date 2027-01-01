@@ -14,6 +14,7 @@ vi.mock('../../store/actions/threadQueue', () => ({
 }));
 
 import { ThreadQueueView } from './ThreadQueueView';
+import { saveCapacityPolicy } from '../../store/actions/threadQueue';
 import { threadQueue, threadMap, collapsedThreadQueueSectionIds } from '../../store/store';
 import { makeThreadState } from '../../store/actions/threads-test-helpers';
 import type { CapacityPolicy, ThreadQueueEntry } from '../../store/types';
@@ -112,5 +113,58 @@ describe('Thread queue sections', () => {
     expect(button).not.toBeNull();
     expect(running.querySelector('.list-section-toggle [data-role="toggle-capacity-policy"]')).toBeNull();
     expect(button?.getAttribute('aria-expanded')).toBe('false');
+  });
+});
+
+describe('Concurrent workers per parent', () => {
+  const LABEL = 'Max concurrent workers per parent thread';
+  const field = (label: string) =>
+    [...host.querySelectorAll<HTMLElement>('.thread-queue-policy-field')]
+      .find(el => el.querySelector('span')?.textContent === label)!
+      .querySelector('input')!;
+  const saveButton = () =>
+    [...host.querySelectorAll<HTMLButtonElement>('.thread-queue-policy-actions button')]
+      .find(button => button.textContent?.trim() === 'Save policy')!;
+  const showStored = (workers: number) => act(() => {
+    threadQueue.value = {
+      status: 'loaded',
+      data: { entries: [], policy: { ...POLICY, max_concurrent_children_per_thread: workers } },
+    };
+  });
+  const openPolicy = async () => {
+    await act(() => { render(<ThreadQueueView />, host); });
+    await act(() => { host.querySelector<HTMLButtonElement>('[data-role="toggle-capacity-policy"]')!.click(); });
+  };
+  const type = (value: string) => act(() => {
+    const input = field(LABEL);
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+
+  beforeEach(() => { vi.mocked(saveCapacityPolicy).mockReset(); });
+
+  it('shows the stored limit apart from the total cap', async () => {
+    await showStored(20);
+    await openPolicy();
+    expect(field(LABEL).value).toBe('20');
+    expect(field('Max concurrent (total)').value).toBe(String(POLICY.max_concurrent_total));
+  });
+
+  it.each([[10, 20], [20, 10]])('saves a change from %i to %i and leaves every other cap alone', async (from, to) => {
+    await showStored(from);
+    await openPolicy();
+    await type(String(to));
+    await act(() => { saveButton().click(); });
+    expect(saveCapacityPolicy).toHaveBeenCalledWith({ ...POLICY, max_concurrent_children_per_thread: to });
+
+    await showStored(to);
+    expect(field(LABEL).value).toBe(String(to));
+    expect(saveButton().disabled).toBe(true);
+  });
+
+  it.each(['0', '-1', ''])('never offers to save the invalid limit "%s"', async (value) => {
+    await openPolicy();
+    await type(value);
+    expect(saveButton().disabled).toBe(true);
   });
 });

@@ -29,6 +29,7 @@ impl Follower {
                 log_legacy!("[FollowMain] main followed origin from {} to {}", from, to);
                 self.refused = None;
                 host.main_followed(from, to).await;
+                host.settle_main().await;
                 if host.automatic_builds_enabled().await {
                     host.start_build().await;
                 }
@@ -46,8 +47,12 @@ impl Follower {
     }
 }
 
+pub(crate) fn should_spawn_follow_main(packaged: bool, origin_isolated: bool) -> bool {
+    !packaged && !origin_isolated
+}
+
 pub fn spawn<H: FollowHost>(host: &Arc<H>) {
-    if is_packaged() {
+    if !should_spawn_follow_main(is_packaged(), host.is_origin_isolated()) {
         return;
     }
     let host = host.clone();
@@ -61,6 +66,7 @@ pub fn spawn<H: FollowHost>(host: &Arc<H>) {
 }
 
 async fn follow_round<H: FollowHost>(host: &Arc<H>, follower: &mut Follower) {
+    host.settle_main().await;
     match host.landing_order().await {
         LandingOrder::OriginFirst => {
             let outcome = follow_source_main(host.follow_repo()).await;

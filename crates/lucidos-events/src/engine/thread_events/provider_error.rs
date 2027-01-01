@@ -5,6 +5,8 @@ pub struct ProviderError {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +80,7 @@ mod tests {
             ProviderError {
                 code: code.to_string(),
                 detail: None,
+                status: None,
             }
             .policy_name()
         };
@@ -92,10 +95,11 @@ mod tests {
     }
 
     #[test]
-    fn an_old_payload_without_detail_deserializes() {
+    fn an_old_payload_without_detail_or_status_deserializes() {
         let provider_error: ProviderError =
             serde_json::from_value(json!({ "code": "cyber_policy" })).unwrap();
         assert_eq!(provider_error.detail, None);
+        assert_eq!(provider_error.status, None);
         assert_eq!(
             serde_json::to_value(&provider_error).unwrap(),
             json!({ "code": "cyber_policy" })

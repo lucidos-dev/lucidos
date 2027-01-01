@@ -8,11 +8,14 @@ use crate::engine::agent_session::spawn::{
     recover_renamed_branch, resolve_branch_for_resume, BranchResolution, FreshBranch,
 };
 use crate::engine::git_ops::{
-    add_paths_to_worktree_exclude, install_coding_agent_diff_hook, resolve_worktree_base,
-    worktree_add, worktree_current_branch, BranchScope,
+    add_paths_to_repo_exclude, install_coding_agent_diff_hook, resolve_worktree_base, worktree_add,
+    BranchScope,
 };
-use crate::engine::worktree_artifacts::{WORKTREE_EXCLUDE_PATHS, WORKTREE_WORKSPACE_MARKER};
-use crate::engine::worktree_provision::{provision_generated_files, provision_node_modules};
+use crate::engine::worktree_artifacts::WORKTREE_EXCLUDE_PATHS;
+use crate::engine::worktree_files::{read_in_worktree, write_marker};
+use crate::engine::worktree_provision::{
+    provision_generated_files, provision_node_modules, setup_sandbox,
+};
 use crate::engine::LucidosEngine;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -99,7 +102,11 @@ pub(crate) impl LucidosEngine {
         } else if let Some(duty) = lane_duty {
             self.ensure_lane_worktree(duty, repo_root)
                 .await
-                .map_err(|e| format!("The lane worktree could not be prepared: {e}"))?;
+                .map_err(|e| {
+                    crate::engine::start_failure::AgentStartFailure::startup(format!(
+                        "The lane worktree could not be prepared: {e}"
+                    ))
+                })?;
             let cwd = duty.worktree.path.clone();
             (
                 cwd.clone(),
@@ -347,18 +354,7 @@ pub(crate) impl LucidosEngine {
                         resume_session_id = recovered.session_id;
                         recovered.branch_name
                     } else {
-                        match worktree_current_branch(existing).await {
-                            Some(a) if a != branch_name => {
-                                log_legacy!(
-                                "[AgentSession] Worktree {} is on branch {} (expected {}) — overriding",
-                                wt_path.display(),
-                                a,
-                                branch_name
-                            );
-                                a
-                            }
-                            _ => branch_name,
-                        }
+                        fresh.branch_of_worktree(existing, branch_name).await?
                     }
                 }
             } else {
@@ -375,23 +371,42 @@ pub(crate) impl LucidosEngine {
                     .into())
                 }
             };
-            let parent_fork_sha = if existing_worktree.is_none()
+            // INVARIANT: An earlier start made this worktree and recorded no session,
+            // so this one still owes the thread its fork point and plan approval.
+            let retried_first_start = existing_worktree.is_some()
+                && !reusing_branch
+                && !crate::engine::agent_session::continuity::has_recorded_session(
+                    self.pool(),
+                    thread_id,
+                )
+                .await;
+            let forks_from_parent = (existing_worktree.is_none() || retried_first_start)
                 && !reusing_branch
                 && carried_base.is_none()
                 && !is_app_spawn
                 && !is_external_repo
-                && crate::engine::integrated::thread_is_integrated(self.pool(), thread_id).await
-            {
-                crate::engine::integrated::parent_branch_head(self.pool(), repo_root, thread_id)
+                && crate::engine::integrated::thread_is_integrated(self.pool(), thread_id).await;
+            let parent_fork_sha = match &existing_worktree {
+                _ if !forks_from_parent => None,
+                None => {
+                    crate::engine::integrated::parent_branch_head(self.pool(), repo_root, thread_id)
+                        .await
+                }
+                Some(existing) => {
+                    crate::engine::agent_session::external_edits::fork_point_off_main(
+                        repo_root, existing,
+                    )
                     .await
-            } else {
-                None
+                }
             };
             let worktree_base_branch =
                 match carried_base.clone().or_else(|| parent_fork_sha.clone()) {
                     Some(base) => Some(base),
-                    None => resolve_worktree_base(repo_root, is_external_repo).await,
+                    None => resolve_worktree_base(repo_root, is_external_repo).await?,
                 };
+
+            add_paths_to_repo_exclude(self.workspace_path(), repo_root, WORKTREE_EXCLUDE_PATHS)
+                .await?;
 
             let mut app_branch_created: Option<bool> = None;
             if existing_worktree.is_none() {
@@ -530,9 +545,15 @@ pub(crate) impl LucidosEngine {
             }
 
             if !is_external_repo && !is_app_spawn {
-                provision_node_modules(repo_root, &wt_path).await;
-
-                provision_generated_files(&wt_path).await;
+                let sandbox = setup_sandbox(self.pool(), self.workspace_path()).await;
+                provision_node_modules(
+                    self.workspace_path(),
+                    repo_root,
+                    &wt_path,
+                    sandbox.as_ref(),
+                )
+                .await;
+                provision_generated_files(&wt_path, sandbox.as_ref()).await;
             }
 
             log_legacy!(
@@ -540,17 +561,10 @@ pub(crate) impl LucidosEngine {
                 cc_start.elapsed()
             );
 
-            let marker = wt_path.join(WORKTREE_WORKSPACE_MARKER);
-            let ws_id = self.workspace_path.to_string_lossy().to_string();
-            let marker_content = match (is_external_repo, repo_id.as_ref()) {
-                (true, Some(rid)) => format!("{}\n{}", ws_id, rid),
-                _ => ws_id,
-            };
-            if let Err(e) = tokio::fs::write(&marker, &marker_content).await {
+            let external_id = repo_id.as_deref().filter(|_| is_external_repo);
+            if let Err(e) = write_marker(self.workspace_path(), &wt_path, external_id).await {
                 log_legacy!("[AgentSession] Failed to write workspace marker: {}", e);
             }
-
-            add_paths_to_worktree_exclude(&wt_path, WORKTREE_EXCLUDE_PATHS).await;
 
             let cwd = if let Some(ref app_id) = app_spawn_id {
                 wt_path.join("data").join("apps").join(app_id)
@@ -558,12 +572,12 @@ pub(crate) impl LucidosEngine {
                 wt_path.clone()
             };
             let system_prompt = if let Some(ref app_id) = app_spawn_id {
-                let manifest_path = wt_path
-                    .join("data")
-                    .join("apps")
+                let manifest = std::path::Path::new("data/apps")
                     .join(app_id)
                     .join("manifest.json");
-                let manifest_json = match tokio::fs::read_to_string(&manifest_path).await {
+                let manifest_path = wt_path.join(&manifest);
+                let read = read_in_worktree(self.workspace_path(), &wt_path, &manifest).await;
+                let manifest_json = match read {
                     Ok(s) => s,
                     Err(_) => format!(
                         "(manifest.json not yet on disk at {}; Read it to see the full app spec)",
@@ -572,11 +586,7 @@ pub(crate) impl LucidosEngine {
                 };
                 app_worktree_system_prompt(workspace_name, app_id, &manifest_json)
             } else if let Some(ref name) = external_repo_name {
-                base_ref = Some(
-                    worktree_base_branch
-                        .clone()
-                        .unwrap_or_else(|| "origin/main".to_string()),
-                );
+                base_ref = worktree_base_branch.clone();
                 external_repo_system_prompt(name)
             } else {
                 worktree_system_prompt(workspace_name)
@@ -591,10 +601,9 @@ pub(crate) impl LucidosEngine {
             // `cleanup_failed_spawn`.
             let worktree_created = existing_worktree.is_none();
             let branch_created = worktree_created && app_branch_created.unwrap_or(!reusing_branch);
-            if branch_created {
-                fork_sha = parent_fork_sha;
-            }
-            if branch_created && carried_base.is_some() {
+            fork_sha = parent_fork_sha;
+            let first_start = branch_created || retried_first_start;
+            if first_start && carried_base.is_some() {
                 crate::engine::ports::chat::carry_plan_marker(
                     self.pool(),
                     repo_root,
@@ -602,7 +611,7 @@ pub(crate) impl LucidosEngine {
                     &branch_name,
                 )
                 .await;
-            } else if branch_created && !is_app_spawn {
+            } else if first_start && !is_app_spawn {
                 if let Err(e) = crate::engine::git_ops::carry_child_planned(
                     self.pool(),
                     repo_root,
@@ -629,7 +638,9 @@ pub(crate) impl LucidosEngine {
         };
         if conflict_change.is_none() && lane_duty.is_none() && review_range.is_none() {
             if let Some(ref wt_path) = worktree_path {
-                if let Err(e) = install_coding_agent_diff_hook(repo_root, wt_path).await {
+                if let Err(e) =
+                    install_coding_agent_diff_hook(self.workspace_path(), repo_root, wt_path).await
+                {
                     log_legacy!(
                         "[AgentSession] Failed to install coding-agent diff hook for {}: {}",
                         wt_path.display(),
@@ -642,7 +653,11 @@ pub(crate) impl LucidosEngine {
             crate::core::technical_literacy::read(&self.pool).await,
         );
         let memory = self.coding_agent_memory().await;
-        let widgets = self.coding_agent_widgets().await;
+        let widgets = if is_app_spawn {
+            self.coding_agent_widgets().await
+        } else {
+            crate::engine::widget_guidance::coding_agent_widgets_pointer().to_owned()
+        };
         let capabilities = self
             .agent_registry()
             .capabilities(&coding_agent.agent_id())
@@ -661,6 +676,7 @@ pub(crate) impl LucidosEngine {
         } else {
             sub_thread_section(&self.pool, thread_id).await
         };
+        let reactions_enabled = crate::core::prefs::REACTIONS_ENABLED.read(&self.pool).await;
         let (system_prompt, session_context) = spawn_prompts(SpawnPromptInputs {
             flavor: system_prompt,
             capabilities,
@@ -673,6 +689,7 @@ pub(crate) impl LucidosEngine {
             sub_thread_section: &sub_thread,
             cache_ttl,
             read_only_review: review_range.is_some(),
+            reactions_enabled,
         });
         // Review sub-threads run with ephemeral private state under StrictReview
         // and never persist resumable transcripts across spawns.
@@ -747,6 +764,7 @@ mod tests {
     use super::*;
     use crate::engine::agent_session::resume::IdleAnchor;
     use crate::engine::git_ops::git_cmd;
+    use crate::engine::worktree_artifacts::WORKTREE_WORKSPACE_MARKER;
     use crate::test_support::{boot_mock_engine, in_engine_child, setup_test_db, teardown_test_db};
     use std::path::Path;
 
@@ -840,7 +858,11 @@ mod tests {
         {
             return;
         }
-        let (_pool, db) = setup_test_db().await;
+        let (pool, db) = setup_test_db().await;
+        let opt_out = crate::core::prefs::AGENTS_UNSANDBOXED.spec.key;
+        crate::core::PreferenceStore::set_row_for_test(&pool, opt_out, "true")
+            .await
+            .unwrap();
         let (engine, _workspace) = boot_mock_engine(&db).await;
         let (_tmp, repo) = repo_with_main().await;
         let script = "[ -e seen ] || { if [ -f node_modules/.package-lock.json ]; then echo yes > seen; else echo no > seen; fi; }\n";
@@ -922,6 +944,16 @@ mod tests {
         )
         .await
         .expect("a fresh external spawn");
+        assert!(ctx
+            .system_prompt
+            .contains(crate::engine::widget_guidance::coding_agent_widgets_pointer()));
+        assert!(ctx
+            .system_prompt
+            .contains(crate::engine::copyable_text::COPYABLE_TEXT_COMPACT));
+        assert!(ctx
+            .system_prompt
+            .contains(crate::engine::user_facing_links::USER_FACING_LINKS_COMPACT));
+        assert!(!ctx.system_prompt.contains("## Widget embeds"));
 
         let marker =
             tokio::fs::read_to_string(ctx.worktree_path.unwrap().join(WORKTREE_WORKSPACE_MARKER))
@@ -1030,6 +1062,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_detached_worktree_whose_branch_is_gone_gets_a_real_branch_at_its_commit() {
+        if !in_engine_child(&child_name(
+            "a_detached_worktree_whose_branch_is_gone_gets_a_real_branch_at_its_commit",
+        ))
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let (_tmp, repo) = repo_with_main().await;
+        let (_wt_tmp, wt) = resumable_worktree(&repo).await;
+        commit_file(&wt, "work.txt", "thread work").await;
+        let tip = git(&wt, &["rev-parse", "HEAD"]).await;
+        git(&wt, &["checkout", "--detach"]).await;
+        git(&repo, &["branch", "-D", "claude-code/legacy"]).await;
+        tokio::fs::write(wt.join("work.txt"), "not committed yet")
+            .await
+            .unwrap();
+
+        let ctx = spawn(
+            &engine,
+            &repo,
+            Uuid::new_v4(),
+            Spawn {
+                external: true,
+                resume_branch: Some("claude-code/legacy"),
+                resume_worktree_path: Some(wt.clone()),
+                ..Spawn::default()
+            },
+        )
+        .await
+        .expect("a spawn on a new branch");
+
+        assert!(same_dir(&ctx.worktree_path.unwrap(), &wt));
+        let branch_ref = format!("refs/heads/{}", ctx.branch_name);
+        assert_eq!(
+            git(&repo, &["rev-parse", "--verify", &branch_ref]).await,
+            tip
+        );
+        assert_eq!(git(&wt, &["symbolic-ref", "HEAD"]).await, branch_ref);
+        assert_eq!(
+            tokio::fs::read_to_string(wt.join("work.txt"))
+                .await
+                .unwrap(),
+            "not committed yet"
+        );
+        assert!(ctx.branch_gone);
+        assert!(
+            !ctx.worktree_created && !ctx.branch_created,
+            "a failed start must not remove the thread's work"
+        );
+        engine.pool().close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_worktree_still_naming_its_deleted_branch_is_refused_with_the_way_back() {
+        if !in_engine_child(&child_name(
+            "a_worktree_still_naming_its_deleted_branch_is_refused_with_the_way_back",
+        ))
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let (_tmp, repo) = repo_with_main().await;
+        let (_wt_tmp, wt) = resumable_worktree(&repo).await;
+        commit_file(&wt, "work.txt", "thread work").await;
+        let tip = git(&wt, &["rev-parse", "HEAD"]).await;
+        git(
+            &repo,
+            &["update-ref", "-d", "refs/heads/claude-code/legacy"],
+        )
+        .await;
+        let resume = || Spawn {
+            external: true,
+            resume_branch: Some("claude-code/legacy"),
+            resume_worktree_path: Some(wt.clone()),
+            ..Spawn::default()
+        };
+
+        let reason = spawn(&engine, &repo, Uuid::new_v4(), resume())
+            .await
+            .err()
+            .expect("a refused spawn")
+            .to_string();
+        let restore = format!("git branch claude-code/legacy {tip}");
+        assert!(reason.contains(&restore), "{reason}");
+
+        git(&repo, &["branch", "claude-code/legacy", &tip]).await;
+        let ctx = spawn(&engine, &repo, Uuid::new_v4(), resume())
+            .await
+            .expect("the restored branch resumes");
+        assert_eq!(ctx.branch_name, "claude-code/legacy");
+        assert_eq!(ctx.resume_session_id.as_deref(), Some("sid"));
+        engine.pool().close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
     async fn a_stranded_caller_worktree_path_is_not_reused() {
         if !in_engine_child(&child_name("a_stranded_caller_worktree_path_is_not_reused")).await {
             return;
@@ -1132,6 +1266,16 @@ mod tests {
         )
         .await
         .expect("an app spawn");
+        assert!(ctx.system_prompt.contains("## Widget embeds"));
+        assert!(!ctx
+            .system_prompt
+            .contains(crate::engine::widget_guidance::coding_agent_widgets_pointer()));
+        assert!(ctx
+            .system_prompt
+            .contains(crate::engine::copyable_text::COPYABLE_TEXT));
+        assert!(ctx
+            .system_prompt
+            .contains(crate::engine::user_facing_links::USER_FACING_LINKS));
 
         let wt = ctx.worktree_path.unwrap();
         assert_eq!(ctx.cwd, wt.join("data/apps/a1"));
@@ -1140,6 +1284,266 @@ mod tests {
             !wt.join("data/apps/a2").exists(),
             "another app's folder must not be exposed to the agent"
         );
+        engine.pool().close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_repository_whose_ignore_list_links_away_is_refused_before_a_worktree_exists() {
+        if !in_engine_child(&child_name(
+            "a_repository_whose_ignore_list_links_away_is_refused_before_a_worktree_exists",
+        ))
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let (tmp, repo) = repo_with_main().await;
+        let shared = tmp.path().join("shared");
+        std::fs::write(&shared, "").unwrap();
+        let info = repo.join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        let _ = std::fs::remove_file(info.join("exclude"));
+        std::os::unix::fs::symlink(&shared, info.join("exclude")).unwrap();
+        let external = || Spawn {
+            external: true,
+            repo_id: Some("rid"),
+            ..Spawn::default()
+        };
+
+        let refused = spawn(&engine, &repo, Uuid::new_v4(), external()).await;
+        let reason = refused.err().expect("a refused spawn").to_string();
+        assert!(reason.contains(WORKTREE_WORKSPACE_MARKER), "{reason}");
+        let listed = git(&repo, &["worktree", "list", "--porcelain"]).await;
+        assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+
+        std::fs::write(&shared, WORKTREE_EXCLUDE_PATHS.join("\n")).unwrap();
+        let ctx = spawn(&engine, &repo, Uuid::new_v4(), external())
+            .await
+            .expect("a spawn once git ignores the lines");
+        let status = git(&ctx.worktree_path.unwrap(), &["status", "--porcelain"]).await;
+        assert_eq!(status, "");
+        engine.pool().close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn an_app_manifest_linked_out_of_the_worktree_never_reaches_the_prompt() {
+        if !in_engine_child(&child_name(
+            "an_app_manifest_linked_out_of_the_worktree_never_reaches_the_prompt",
+        ))
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let (tmp, repo) = repo_with_main().await;
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, "outside text").unwrap();
+        let app = repo.join("data/apps/a1");
+        std::fs::create_dir_all(&app).unwrap();
+        std::os::unix::fs::symlink(&outside, app.join("manifest.json")).unwrap();
+        commit_file(&repo, "data/apps/a1/index.html", "app").await;
+
+        let ctx = spawn(
+            &engine,
+            &repo,
+            Uuid::new_v4(),
+            Spawn {
+                app: Some("a1"),
+                ..Spawn::default()
+            },
+        )
+        .await
+        .expect("an app spawn");
+        assert!(!ctx.system_prompt.contains("outside text"));
+        assert!(ctx.system_prompt.contains("manifest.json not yet on disk"));
+        engine.pool().close().await;
+        teardown_test_db(&db).await;
+    }
+
+    async fn start_session(engine: &LucidosEngine, thread_id: Uuid, repo: &Path, branch: &str) {
+        engine
+            .event_bus
+            .emit(crate::engine::event_bus::BusEvent::Thread {
+                thread_id,
+                event: crate::engine::thread_events::ThreadEvent::SessionStarted {
+                    sandbox: None,
+                    session_id: String::new(),
+                    branch: branch.to_string(),
+                    repo_id: None,
+                    coding_agent_kind: Default::default(),
+                    coding_agent_folder: repo.to_string_lossy().into_owned(),
+                    app_id: None,
+                    coding_agent: crate::runtime::CodingAgent::ClaudeCode,
+                    integrated: false,
+                    fork_sha: None,
+                    review: None,
+                    auto_compact_window: None,
+                    auto_compact_arm: None,
+                    continuity: None,
+                },
+                meta: crate::engine::thread_events::EventMeta {
+                    channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
+                    ..crate::engine::thread_events::EventMeta::NONE
+                },
+            })
+            .await
+            .expect("session started");
+    }
+
+    async fn seed_integrated_child(engine: &LucidosEngine, child: Uuid, parent: Uuid) {
+        sqlx::query(
+            "INSERT INTO thread_summaries (thread_id, parent_thread_id, source, is_coding_agent, coding_agent_integrated, status, state, created_at, last_activity, message_count) \
+             VALUES ($1, $2, 'claude_code', TRUE, TRUE, 'idle', 'active', NOW(), NOW(), 0)",
+        )
+        .bind(child)
+        .bind(parent)
+        .execute(engine.pool())
+        .await
+        .expect("seed integrated child");
+    }
+
+    async fn approve_plan(engine: &LucidosEngine, repo: &Path, branch: &str) {
+        sqlx::query(
+            "INSERT INTO planned_branches (repo_root, branch_name, state, kind, plan_path, plan_version, carried_without_plan, head_sha) \
+             VALUES ($1, $2, 'planned', 'implementation', 'docs/plans/example.md', 'v1', TRUE, 'head')",
+        )
+        .bind(crate::engine::git_ops::canonical_repo_root(repo))
+        .bind(branch)
+        .execute(engine.pool())
+        .await
+        .expect("seed plan approval");
+    }
+
+    async fn plan_is_approved(engine: &LucidosEngine, branch: &str) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM planned_branches WHERE branch_name = $1 AND state = 'planned')",
+        )
+        .bind(branch)
+        .fetch_one(engine.pool())
+        .await
+        .unwrap()
+    }
+
+    fn internal<'a>() -> Spawn<'a> {
+        Spawn {
+            repo_id: Some("rid"),
+            ..Spawn::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retried_first_start_keeps_its_fork_point_and_plan_approval() {
+        if !in_engine_child(&child_name(
+            "a_retried_first_start_keeps_its_fork_point_and_plan_approval",
+        ))
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let (_tmp, repo) = repo_with_main().await;
+        git(&repo, &["checkout", "-b", "lucidos-parent-branch"]).await;
+        commit_file(&repo, "phase1.txt", "parent phase 1").await;
+        let parent_sha = git(&repo, &["rev-parse", "HEAD"]).await;
+        let (parent, child) = (Uuid::new_v4(), Uuid::new_v4());
+        start_session(&engine, parent, &repo, "lucidos-parent-branch").await;
+        seed_integrated_child(&engine, child, parent).await;
+
+        let first = spawn(&engine, &repo, child, internal()).await.unwrap();
+        assert_eq!(first.fork_sha.as_deref(), Some(parent_sha.as_str()));
+        assert!(!plan_is_approved(&engine, &first.branch_name).await);
+        approve_plan(&engine, &repo, "lucidos-parent-branch").await;
+        commit_file(&repo, "phase2.txt", "the parent moved on").await;
+
+        let retried = spawn(&engine, &repo, child, internal()).await.unwrap();
+        assert!(!retried.worktree_created && !retried.branch_created);
+        assert_eq!(retried.branch_name, first.branch_name);
+        assert_eq!(retried.fork_sha.as_deref(), Some(parent_sha.as_str()));
+        assert!(plan_is_approved(&engine, &first.branch_name).await);
+
+        let wt = retried.worktree_path.unwrap();
+        git(&wt, &["switch", "-c", "agents-own"]).await;
+        commit_file(&wt, "child.txt", "the child's own work").await;
+        let moved = spawn(&engine, &repo, child, internal()).await.unwrap();
+        assert_eq!(moved.branch_name, "agents-own");
+        assert_eq!(moved.fork_sha.as_deref(), Some(parent_sha.as_str()));
+        assert!(plan_is_approved(&engine, "agents-own").await);
+
+        git(&wt, &["switch", "-c", "after-the-session"]).await;
+        start_session(&engine, child, &repo, "agents-own").await;
+        let later = spawn(&engine, &repo, child, internal()).await.unwrap();
+        assert_eq!(later.branch_name, "after-the-session");
+        assert_eq!(later.fork_sha, None);
+        assert!(!plan_is_approved(&engine, "after-the-session").await);
+        engine.pool().close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_retried_first_start_from_main_records_no_fork_point() {
+        if !in_engine_child(&child_name(
+            "a_retried_first_start_from_main_records_no_fork_point",
+        ))
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let (_tmp, repo) = repo_with_main().await;
+        let (parent, child) = (Uuid::new_v4(), Uuid::new_v4());
+        start_session(&engine, parent, &repo, "lucidos-missing-parent-branch").await;
+        seed_integrated_child(&engine, child, parent).await;
+
+        let first = spawn(&engine, &repo, child, internal()).await.unwrap();
+        assert_eq!(first.fork_sha, None);
+        commit_file(&first.worktree_path.unwrap(), "child.txt", "work").await;
+        let retried = spawn(&engine, &repo, child, internal()).await.unwrap();
+        assert!(!retried.worktree_created);
+        assert_eq!(retried.fork_sha, None);
+        engine.pool().close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_repository_without_an_origin_names_no_starting_branch() {
+        if !in_engine_child(&child_name(
+            "a_repository_without_an_origin_names_no_starting_branch",
+        ))
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let (tmp, repo) = repo_with_main().await;
+        let external = || Spawn {
+            external: true,
+            ..internal()
+        };
+        let context = |ctx: SpawnWorktreeContext| format!("{:?}", ctx.session_context);
+
+        let ctx = spawn(&engine, &repo, Uuid::new_v4(), external())
+            .await
+            .expect("a spawn without an origin");
+        let said = context(ctx);
+        assert!(said.contains("Your worktree is on branch"), "{said}");
+        assert!(!said.contains("based on"), "{said}");
+
+        let origin = tmp.path().join("origin.git");
+        let origin = origin.to_str().unwrap();
+        git(&repo, &["clone", "--bare", ".", origin]).await;
+        git(&repo, &["remote", "add", "origin", origin]).await;
+        let ctx = spawn(&engine, &repo, Uuid::new_v4(), external())
+            .await
+            .expect("a spawn with an origin");
+        let said = context(ctx);
+        assert!(said.contains("based on origin/main"), "{said}");
         engine.pool().close().await;
         teardown_test_db(&db).await;
     }
@@ -1164,42 +1568,8 @@ mod tests {
 
         let parent = Uuid::new_v4();
         let child = Uuid::new_v4();
-        engine
-            .event_bus
-            .emit(crate::engine::event_bus::BusEvent::Thread {
-                thread_id: parent,
-                event: crate::engine::thread_events::ThreadEvent::SessionStarted {
-                    sandbox: None,
-                    session_id: String::new(),
-                    branch: "lucidos-parent-branch".to_string(),
-                    repo_id: None,
-                    coding_agent_kind: Default::default(),
-                    coding_agent_folder: String::new(),
-                    app_id: None,
-                    coding_agent: crate::runtime::CodingAgent::ClaudeCode,
-                    integrated: false,
-                    fork_sha: None,
-                    review: None,
-                    auto_compact_window: None,
-                    auto_compact_arm: None,
-                    continuity: None,
-                },
-                meta: crate::engine::thread_events::EventMeta {
-                    channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
-                    ..crate::engine::thread_events::EventMeta::NONE
-                },
-            })
-            .await
-            .expect("parent session started");
-        sqlx::query(
-            "INSERT INTO thread_summaries (thread_id, parent_thread_id, source, is_coding_agent, coding_agent_integrated, status, state, created_at, last_activity, message_count) \
-             VALUES ($1, $2, 'claude_code', TRUE, TRUE, 'idle', 'active', NOW(), NOW(), 0)",
-        )
-        .bind(child)
-        .bind(parent)
-        .execute(engine.pool())
-        .await
-        .expect("seed integrated child");
+        start_session(&engine, parent, &repo, "lucidos-parent-branch").await;
+        seed_integrated_child(&engine, child, parent).await;
 
         let ctx = spawn(
             &engine,
@@ -1222,42 +1592,14 @@ mod tests {
         // When the parent branch does not exist in git, fall back to main with fork_sha = None.
         let orphan_parent = Uuid::new_v4();
         let fallback_child = Uuid::new_v4();
-        engine
-            .event_bus
-            .emit(crate::engine::event_bus::BusEvent::Thread {
-                thread_id: orphan_parent,
-                event: crate::engine::thread_events::ThreadEvent::SessionStarted {
-                    sandbox: None,
-                    session_id: String::new(),
-                    branch: "lucidos-missing-parent-branch".to_string(),
-                    repo_id: None,
-                    coding_agent_kind: Default::default(),
-                    coding_agent_folder: String::new(),
-                    app_id: None,
-                    coding_agent: crate::runtime::CodingAgent::ClaudeCode,
-                    integrated: false,
-                    fork_sha: None,
-                    review: None,
-                    auto_compact_window: None,
-                    auto_compact_arm: None,
-                    continuity: None,
-                },
-                meta: crate::engine::thread_events::EventMeta {
-                    channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
-                    ..crate::engine::thread_events::EventMeta::NONE
-                },
-            })
-            .await
-            .expect("orphan parent session started");
-        sqlx::query(
-            "INSERT INTO thread_summaries (thread_id, parent_thread_id, source, is_coding_agent, coding_agent_integrated, status, state, created_at, last_activity, message_count) \
-             VALUES ($1, $2, 'claude_code', TRUE, TRUE, 'idle', 'active', NOW(), NOW(), 0)",
+        start_session(
+            &engine,
+            orphan_parent,
+            &repo,
+            "lucidos-missing-parent-branch",
         )
-        .bind(fallback_child)
-        .bind(orphan_parent)
-        .execute(engine.pool())
-        .await
-        .expect("seed fallback integrated child");
+        .await;
+        seed_integrated_child(&engine, fallback_child, orphan_parent).await;
 
         let fallback_ctx = spawn(
             &engine,

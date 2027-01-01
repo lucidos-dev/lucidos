@@ -158,6 +158,10 @@ pub trait CodingAgentDriver: Send + Sync {
     }
 
     /// Exact, mount-relative loopback routes that authenticate their own caller.
+    ///
+    /// INVARIANT: Each handler must check a credential this engine process minted
+    /// and keeps only in memory. The restore guard lets these routes through on
+    /// that proof.
     fn mutating_gate_exempt_routes(&self) -> &'static [&'static str] {
         &[]
     }

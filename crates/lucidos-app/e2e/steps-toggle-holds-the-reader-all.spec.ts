@@ -10,6 +10,7 @@ const CHUNKS_PER_TURN = 14;
 const STEPS_PER_CHUNK = 1;
 const STEPS_PER_RUN = 40;
 const DRIFT_TOLERANCE_PX = 4;
+const SHORT_THREAD_HEADROOM_PX = 120;
 
 const mark = (turn: number, chunk: number) => `MARK-${turn}-${chunk}`;
 
@@ -251,6 +252,9 @@ test.describe('the step-log control holds what the reader pressed', () => {
 
   test('a thread with nothing to scroll still holds the control', async ({ page }) => {
     await assertHealthy(page);
+    const viewport = page.viewportSize();
+    if (!viewport) throw new Error('the project sets no viewport');
+    await page.setViewportSize({ width: viewport.width, height: viewport.height + SHORT_THREAD_HEADROOM_PX });
     const threadId = seedThread('Steps control on a thread with no scroll', {
       turns: 3,
       chunks: 1,
@@ -278,6 +282,10 @@ test.describe('the step-log control holds what the reader pressed', () => {
         `showing the steps moved the pressed control from ${before.top} to ${after.top}`
         + ` (before ${JSON.stringify(before)}, after ${JSON.stringify(after)})`,
       ).toBeLessThanOrEqual(DRIFT_TOLERANCE_PX);
+      expect(
+        after.scrollTop - before.scrollTop,
+        'the steps above the control did not grow, so the case proves nothing',
+      ).toBeGreaterThan(100);
     } finally {
       dropThread(threadId);
     }

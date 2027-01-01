@@ -13,6 +13,8 @@ use crate::engine::thread_events::MessageOrigin;
 
 pub use lucidos_events::core::credentials::{AuthType, CredentialMetadata};
 
+mod origin;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredentialInfo {
     pub id: Uuid,
@@ -148,24 +150,31 @@ pub fn holds_secret_reference(auth_type: AuthType, stored: &str) -> bool {
         .is_some_and(|raw| matches!(SecretField::parse(&raw), Ok(SecretField::Reference(_))))
 }
 
-pub async fn stored_secret_values(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+/// Internal masking input, not the access-only OAuth environment projection.
+pub async fn stored_oauth_values(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     use crate::core::secret_store::{OAuthAccessToken, OAuthRefreshToken};
-    let credentials = CredentialStore::list_all_with_secrets(pool).await?;
     let accounts: Vec<(Secret<OAuthAccessToken>, Option<Secret<OAuthRefreshToken>>)> =
         sqlx::query_as(
             "SELECT access_token, refresh_token FROM oauth_accounts ORDER BY provider ASC, created_at ASC",
         )
         .fetch_all(pool)
         .await?;
+    Ok(accounts
+        .into_iter()
+        .flat_map(|(access, refresh)| [Some(access.into_inner()), refresh.map(Secret::into_inner)])
+        .flatten()
+        .collect())
+}
+
+pub async fn stored_secret_values(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    let credentials = CredentialStore::list_all_with_secrets(pool).await?;
     let credential_values = credentials.iter().filter_map(|c| {
         let raw = secret_field_raw(c.auth_type, c.stored_value())?;
         matches!(SecretField::parse(&raw), Ok(SecretField::Stored(_))).then_some(raw)
     });
-    let account_tokens = accounts
-        .into_iter()
-        .flat_map(|(access, refresh)| [Some(access.into_inner()), refresh.map(Secret::into_inner)])
-        .flatten();
-    Ok(credential_values.chain(account_tokens).collect())
+    Ok(credential_values
+        .chain(stored_oauth_values(pool).await?)
+        .collect())
 }
 
 async fn resolve_secret_fields<R: SecretResolver + ?Sized>(
@@ -238,6 +247,10 @@ const CREDENTIAL_COLUMNS: &str =
 
 const INJECTABLE_SQL: &str = "auth_type NOT IN ('oauth_client', 'onepassword_service_account')";
 
+/// INVARIANT: Matches every row that can hold the mailbox password of the account bound to `$1`.
+const EMAIL_PASSWORD_ROWS_SQL: &str =
+    "auth_type = 'email_password' AND (service_name = $1 OR service_name = 'email:' || $1)";
+
 fn parse_credential(row: CredentialRow) -> Credential {
     let (
         id,
@@ -269,10 +282,7 @@ fn is_http_url(url: &str) -> bool {
 }
 
 fn is_http_proxied(auth_type: AuthType, base_urls: &[String]) -> bool {
-    matches!(
-        auth_type,
-        AuthType::ApiKey | AuthType::Bearer | AuthType::Basic | AuthType::Password
-    ) && base_urls.iter().any(|u| is_http_url(u))
+    AuthType::SENT_BY_URL.contains(&auth_type) && base_urls.iter().any(|u| is_http_url(u))
 }
 
 fn parse_credential_info(row: CredentialRow) -> CredentialInfo {
@@ -527,8 +537,7 @@ impl CredentialStore {
     ) -> Result<Option<Credential>, sqlx::Error> {
         let result = sqlx::query_as::<_, CredentialRow>(&format!(
             "SELECT {CREDENTIAL_COLUMNS} FROM credentials \
-             WHERE auth_type = 'email_password' \
-               AND (service_name = $1 OR service_name = 'email:' || $1) \
+             WHERE {EMAIL_PASSWORD_ROWS_SQL} \
              ORDER BY (service_name = $1) DESC \
              LIMIT 1"
         ))
@@ -537,6 +546,24 @@ impl CredentialStore {
         .await?;
 
         Ok(result.map(parse_credential))
+    }
+
+    /// INVARIANT: Counts every row [`Self::get_email_password`] could return for
+    /// `account`, not only the preferred one. Deleting the preferred row makes
+    /// the other one the sign-in password.
+    pub async fn another_email_password_exists(
+        pool: &PgPool,
+        account: &str,
+        credential: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(&format!(
+            "SELECT EXISTS (SELECT 1 FROM credentials \
+             WHERE {EMAIL_PASSWORD_ROWS_SQL} AND id <> $2)"
+        ))
+        .bind(account)
+        .bind(credential)
+        .fetch_one(pool)
+        .await
     }
 
     pub async fn onepassword_service_account(
@@ -819,15 +846,7 @@ impl CredentialStore {
         event_bus: &(impl EventEmitter + ?Sized),
         configured: &BTreeMap<String, BTreeSet<String>>,
     ) -> Result<Vec<(String, String)>, sqlx::Error> {
-        let inferable: Vec<String> = [
-            AuthType::ApiKey,
-            AuthType::Bearer,
-            AuthType::Basic,
-            AuthType::Password,
-        ]
-        .iter()
-        .map(AuthType::to_string)
-        .collect();
+        let inferable = AuthType::sent_by_url_values();
         let mut scoped = Vec::new();
         for (service_name, scopes) in configured {
             let base_url = match normalized_base_urls(scopes.iter().cloned().collect()) {
@@ -885,23 +904,8 @@ impl CredentialStore {
     /// naming a longer path is the more specific answer whatever else its set
     /// holds. Ties keep the first row in name order, so the answer is stable.
     pub async fn find_by_url(pool: &PgPool, url: &str) -> Result<Option<Credential>, sqlx::Error> {
-        // INVARIANT: Blind to `oauth_client`, like [`Self::get`]. An OAuth client
-        // `auth_value` is a `{client_id, client_secret, ...}` JSON blob, not a
-        // header value. Injecting it would leak the secret and fail the call.
-        // Its `base_url` is the provider's API host (`https://www.googleapis.com`),
-        // which matches requests to that provider. Because an API key can share
-        // the name, longest-matching-scope-first tie-breaking would be arbitrary.
-        // A service account token goes to the `op` child only.
-        let results = sqlx::query_as::<_, CredentialRow>(&format!(
-            "SELECT {CREDENTIAL_COLUMNS} FROM credentials \
-             WHERE {INJECTABLE_SQL} \
-             ORDER BY service_name ASC"
-        ))
-        .fetch_all(pool)
-        .await?;
-
         let mut best: Option<(usize, CredentialRow)> = None;
-        for row in results {
+        for row in Self::sent_by_url(pool).await? {
             let Some(len) = longest_matching_scope(&row.2, url) else {
                 continue;
             };
@@ -911,6 +915,20 @@ impl CredentialStore {
         }
 
         Ok(best.map(|(_, row)| parse_credential(row)))
+    }
+
+    /// INVARIANT: Only a type that is sent as a header. A `secret` signs, an
+    /// `email_password` logs in to a mailbox, and an `oauth_client` holds a JSON
+    /// blob, whatever base URLs their rows declare. Signers use [`Self::get`].
+    async fn sent_by_url(pool: &PgPool) -> Result<Vec<CredentialRow>, sqlx::Error> {
+        sqlx::query_as::<_, CredentialRow>(&format!(
+            "SELECT {CREDENTIAL_COLUMNS} FROM credentials \
+             WHERE auth_type = ANY($1) \
+             ORDER BY service_name ASC"
+        ))
+        .bind(AuthType::sent_by_url_values())
+        .fetch_all(pool)
+        .await
     }
 }
 
@@ -942,18 +960,23 @@ pub fn covering_scope_member<'a>(base_urls: &'a [String], request_url: &str) -> 
     narrowest_covering_member(base_urls, request_url).map(|(_, member)| member)
 }
 
+/// INVARIANT: A Basic pair is encoded once (RFC 7617). A stored value with no
+/// colon was encoded by its owner and passes through, since base64 holds none.
 pub fn auth_header_value(auth_type: AuthType, secret: String) -> String {
+    use base64::Engine as _;
+    let basic = |pair: &str| {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(pair);
+        format!("Basic {encoded}")
+    };
     match auth_type {
         AuthType::Bearer => format!("Bearer {secret}"),
+        AuthType::Basic if secret.contains(':') => basic(&secret),
         AuthType::Basic => format!("Basic {secret}"),
         AuthType::Password => match serde_json::from_str::<serde_json::Value>(&secret) {
             Ok(parsed) => {
-                use base64::Engine as _;
                 let user = parsed["username"].as_str().unwrap_or("");
                 let pass = parsed["password"].as_str().unwrap_or("");
-                let encoded =
-                    base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-                format!("Basic {encoded}")
+                basic(&format!("{user}:{pass}"))
             }
             Err(_) => secret,
         },
@@ -1926,6 +1949,20 @@ mod tests {
     }
 
     #[test]
+    fn a_basic_value_is_encoded_exactly_once_in_its_header() {
+        let header = |value: &str| auth_header_value(AuthType::Basic, value.to_string());
+        assert_eq!(
+            header("Aladdin:open sesame"),
+            "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
+        assert_eq!(
+            header("QWxhZGRpbjpvcGVuIHNlc2FtZQ=="),
+            "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==",
+            "a value the owner encoded by hand is not encoded again"
+        );
+    }
+
+    #[test]
     fn basic_emits_single_cred_var_with_user_colon_password() {
         let cred = make_cred("svc-basic", AuthType::Basic, "alice:s3cret");
         let env: std::collections::HashMap<_, _> = env_for(cred).into_iter().collect();
@@ -2730,117 +2767,6 @@ mod tests {
         assert_eq!(stranded.auth_type, AuthType::EmailPassword);
 
         pool.close().await;
-        teardown_test_db(&db).await;
-    }
-
-    #[tokio::test]
-    async fn find_by_url_never_returns_an_oauth_client() {
-        let (pool, db) = setup_test_db().await;
-        let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
-
-        for (name, auth_type, value) in [
-            ("acme", AuthType::OauthClient, "{\"client_id\":\"cid\"}"),
-            ("acme", AuthType::ApiKey, "the-real-key"),
-        ] {
-            CredentialStore::upsert(
-                &pool,
-                &bus,
-                name,
-                &["https://api.acme.test".to_string()],
-                auth_type,
-                value,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        }
-
-        let found = CredentialStore::find_by_url(&pool, "https://api.acme.test/v1/things")
-            .await
-            .unwrap()
-            .expect("the API key still matches");
-        assert_eq!(found.stored_value(), "the-real-key");
-
-        teardown_test_db(&db).await;
-    }
-
-    #[tokio::test]
-    async fn find_by_url_finds_nothing_when_only_an_oauth_client_matches() {
-        let (pool, db) = setup_test_db().await;
-        let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
-        CredentialStore::upsert(
-            &pool,
-            &bus,
-            "acme",
-            &["https://api.acme.test".to_string()],
-            AuthType::OauthClient,
-            "{\"client_id\":\"cid\"}",
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert!(
-            CredentialStore::find_by_url(&pool, "https://api.acme.test/v1")
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        teardown_test_db(&db).await;
-    }
-
-    #[tokio::test]
-    async fn find_by_url_ranks_on_the_matching_scope_not_the_widest_row() {
-        let (pool, db) = setup_test_db().await;
-        let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
-
-        for (name, scopes, value) in [
-            (
-                "wide",
-                vec![
-                    "https://api.acme.test".to_string(),
-                    "https://other.acme.test/a/very/long/path".to_string(),
-                ],
-                "wide-key",
-            ),
-            (
-                "narrow",
-                vec!["https://api.acme.test/v1".to_string()],
-                "narrow-key",
-            ),
-        ] {
-            CredentialStore::upsert(
-                &pool,
-                &bus,
-                name,
-                &scopes,
-                AuthType::ApiKey,
-                value,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        }
-
-        let found = CredentialStore::find_by_url(&pool, "https://api.acme.test/v1/things")
-            .await
-            .unwrap()
-            .expect("both scope it, so one must answer");
-        assert_eq!(found.stored_value(), "narrow-key");
-
-        let outside = CredentialStore::find_by_url(&pool, "https://api.acme.test/v2/things")
-            .await
-            .unwrap()
-            .expect("only the wide credential reaches here");
-        assert_eq!(outside.stored_value(), "wide-key");
-
         teardown_test_db(&db).await;
     }
 

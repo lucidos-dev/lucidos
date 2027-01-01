@@ -14,6 +14,7 @@ from unittest.mock import patch
 import stage_runtime_packaged_smoke as smoke
 import stage_runtime_packaged_lifecycle as lifecycle
 
+ENGINE_ENTITLEMENT = "com.apple.security.cs.allow-unsigned-executable-memory"
 
 class PackagedSmokeTests(unittest.TestCase):
     def test_controller_preserves_only_the_inherited_sandbox_marker(self):
@@ -54,12 +55,10 @@ class PackagedSmokeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_codesign_requests_xml_with_legacy_compatibility(self):
-        harness = (Path(__file__).resolve().parents[2] / "scripts/e2e-packaged.sh").read_text()
-        start = harness.index('ENGINE_ENTITLEMENTS=')
-        snippet = harness[start:harness.index('# Short paths', start)]
+        verifier = Path(__file__).resolve().parent / "packaged_app_signature.sh"
         with tempfile.TemporaryDirectory() as scratch:
             fixture = Path(scratch) / "entitlements.plist"
-            fixture.write_bytes(plistlib.dumps({"com.apple.security.cs.allow-unsigned-executable-memory": True}))
+            fixture.write_bytes(plistlib.dumps({ENGINE_ENTITLEMENT: True}))
             codesign = Path(scratch) / "codesign"
             codesign.write_text('''#!/bin/sh
 if [ "$2" = --xml ]; then
@@ -74,7 +73,8 @@ cat "$FIXTURE_XML"
             for mode in ("modern", "legacy"):
                 with self.subTest(mode=mode):
                     result = subprocess.run(
-                        ["bash", "-c", 'fail() { return 1; }; ENGINE_BIN=fixture; ' + snippet],
+                        ["bash", "-c", 'source "$1" && packaged_entitlements fixture | packaged_entitlements_match "$2"',
+                         "probe", str(verifier), str(fixture)],
                         env={**os.environ, "PATH": scratch + os.pathsep + os.environ["PATH"],
                              "FIXTURE_MODE": mode, "FIXTURE_XML": str(fixture)},
                         capture_output=True, text=True, timeout=5,
@@ -82,16 +82,21 @@ cat "$FIXTURE_XML"
                     self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_engine_entitlements_are_validated_from_a_nonseekable_pipe(self):
-        harness = (Path(__file__).resolve().parents[2] / "scripts/e2e-packaged.sh").read_text()
-        # Run the actual shell-embedded validator with subprocess.PIPE, exactly
-        # like codesign output reaches it. A file/BytesIO hides Python's seek.
-        validator = harness.split('printf \'%s\' "$ENGINE_ENTITLEMENTS" | python3 -c \'', 1)[1].split("\n' ", 1)[0]
-        for value, expected in ((True, 0), (False, 1), ("true", 1)):
-            with self.subTest(value=value):
-                data = plistlib.dumps({"com.apple.security.cs.allow-unsigned-executable-memory": value})
-                result = subprocess.run([sys.executable, "-c", validator], input=data,
-                                        capture_output=True, timeout=5)
-                self.assertEqual(result.returncode, expected, result.stderr.decode())
+        verifier = Path(__file__).resolve().parent / "packaged_app_signature.sh"
+        # Feed the real matcher through subprocess.PIPE, exactly like codesign
+        # output reaches it. A file/BytesIO hides Python's seek.
+        with tempfile.TemporaryDirectory() as scratch:
+            expected_plist = Path(scratch) / "expected.plist"
+            expected_plist.write_bytes(plistlib.dumps({ENGINE_ENTITLEMENT: True}))
+            for value, expected in ((True, 0), (False, 1), ("true", 1)):
+                with self.subTest(value=value):
+                    result = subprocess.run(
+                        ["bash", "-c", 'source "$1" && packaged_entitlements_match "$2"',
+                         "probe", str(verifier), str(expected_plist)],
+                        input=plistlib.dumps({ENGINE_ENTITLEMENT: value}),
+                        capture_output=True, timeout=5,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr.decode())
 
     def test_cleanup_rejects_a_surviving_listener(self):
         with tempfile.TemporaryDirectory() as root, socket.socket() as listener:
@@ -170,20 +175,28 @@ cat "$FIXTURE_XML"
                 # An unproven artifact cannot bypass this checkout's build.
                 (scripts.parent / "target/release/bundle/macos/Stale.app").mkdir(parents=True)
             shutil.copyfile(root / "scripts/e2e-packaged.sh", scripts / "e2e-packaged.sh")
+            (scripts / "lib").symlink_to(root / "scripts/lib")
             # Exercise signing preflight on every host; never build in this fixture.
             uname = scripts / "uname"
             uname.write_text(f"#!/bin/sh\nprintf '{host}\\n'\n")
             uname.chmod(0o755)
             build = scripts / "build-dmg.sh"
             build.write_text(
-                '#!/bin/sh\n[ "$1" = --check ] && exit 0\n'
+                '#!/bin/sh\n[ "$*" = "--local-qa --check" ] && exit 0\n'
                 'printf "BUILD ATTEMPTED CI=%s IGNORE=%s\\n" "$CI" "$TAURI_BUNDLER_DMG_IGNORE_CI" >&2\n'
                 'exit 1\n'
             )
             build.chmod(0o755)
+            # The harness builds only a clean, committed checkout. An inherited
+            # GIT_DIR or GIT_INDEX_FILE would aim these writes at the caller's repo.
+            isolated = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            git = ["git", "-C", str(scripts.parent), "-c", "user.name=Fixture",
+                   "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false"]
+            for step in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "fixture"]):
+                subprocess.run(git + step, env=isolated, check=True, capture_output=True, timeout=5)
             result = subprocess.run(
                 ["bash", str(scripts / "e2e-packaged.sh"), *args],
-                env={**os.environ, "APPLE_SIGNING_IDENTITY": identity, "CI": "false",
+                env={**isolated, "APPLE_SIGNING_IDENTITY": identity, "CI": "false",
                      "TAURI_BUNDLER_DMG_IGNORE_CI": "true",
                      "PATH": str(scripts) + os.pathsep + os.environ["PATH"]},
                 capture_output=True, text=True, timeout=5,

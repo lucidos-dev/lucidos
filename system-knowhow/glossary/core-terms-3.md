@@ -21,6 +21,11 @@ The owner's permission for one app to receive one OAuth provider's access
 token, for a browser library that needs it in the page. Settings → Accounts
 shows these approvals and Revoke.
 
+The grant is for the app that existed when the owner allowed it. It ends when
+that app is deleted, or when a plugin puts another app under its id. Reverting
+a change that touched the app's manifest ends it too. The next app with that id
+asks again.
+
 General script file and command-once grants are retired. No card, header
 comment or plugin declaration can enable them. Approved engine proxy
 handshakes keep their separate credential mapping and approval boundary
@@ -51,8 +56,9 @@ a credential.
 
 Lucidos reads the value through the 1Password command line tool (`op`) with a
 read-only service account token. Set both up under **Settings → Accounts →
-1Password**, and use Test there to check them. The token reaches only `op`:
-no script, request or reveal ever gets it.
+1Password**, and use Test there to check them. Only the owner adds, changes or
+removes the token. It reaches only `op`: no script, request or reveal ever gets
+it.
 
 Lucidos fetches the value only when something uses that credential, and keeps
 it in memory for 10 minutes. It is never written to disk. Saving checks the
@@ -151,10 +157,12 @@ when the agent needs two. Switching one off
 removes its definition, and the per-request token total drops. A call already
 under way is refused too, so the switch takes effect at once.
 
-The selection is stored per server, keyed on the name the agent sees, and
-survives restarts. A change is announced, so the timeline records who narrowed
-the tool surface and when. A tool the server later renames no longer matches, so
-a stale entry disables nothing rather than the wrong thing.
+The selection is stored per server, keyed on the tool's own name on the
+server, and survives restarts. A tool the server adds later cannot switch it
+back on. A change is announced, so the timeline records who narrowed the tool
+surface and when. A tool the server later renames no longer matches a switch
+made since the upgrade. A switch stored before it holds off every tool whose
+name could have carried it, so a renamed tool can stay off until switched on.
 
 ### Derived provider
 A provider name that is not a service itself but a second, separately scoped
@@ -210,7 +218,7 @@ The workspace is not gone, and the engine may be healthy: a client can lose the 
 Contrast with *Lucidos Engine*, the actor chip on work the engine did without the LLM.
 
 ### Environment variable
-A user-managed, **non-secret** `NAME=value` pair (Settings → System → Environment Variables). Lucidos injects it into every subprocess it spawns: `run_bash`, `run_python`, background tasks, scheduled scripts, *triggers*, and *coding agent* sessions. Examples: `CLAUDE_CODE_USE_VERTEX`, `LUCIDOS_REPO`, build flags, default model names.
+A user-managed, **non-secret** `NAME=value` pair (Settings → System → Environment Variables). Lucidos injects it into every agent command: `run_bash`, `run_python`, background tasks, scheduled scripts, *triggers*, and *coding agent* sessions. MCP servers get it too. Examples: `CLAUDE_CODE_USE_VERTEX`, `LUCIDOS_REPO`, build flags, default model names.
 
 Stored in the `environment_variables` table. Edited in Settings or by the *Lucidos Agent* via the grouped `env_vars` tool (`list` / `set` / `delete`; `set_environment_variable` is a back-compat alias for `set`). Applied per spawn, so a change takes effect on the next tool call or agent turn.
 
@@ -223,7 +231,12 @@ uses for migration. General scripts receive no stored credential under it or
 under `CRED_*`. An approved auth handshake receives only its configured
 `CRED_*` and `OAUTH_*` mappings.
 
-The engine also copies every pair into its own process environment once at startup. So a variable the engine itself reads picks up a change only on the next engine start.
+A value the user saved in Settings also reaches Lucidos itself and the *thread terminal*. Lucidos copies it into its own process once at startup, so a variable it reads itself changes on the next engine start. A value an agent saved stays in agent commands, apart from a few names such as `LUCIDOS_REPO` and `GIT_AUTHOR_NAME`. Saving it in Settings makes it the user's. An MCP server that holds a *credential* counts with Lucidos here, not with agent commands.
+See also: *held variable*.
+
+### Held variable
+An *environment variable* an agent saved under a name only the user may set, such as `GIT_SSH_COMMAND`. Nothing loads it. A notification names it, and it waits in Settings → System → Environment Variables. The user taps Edit, then Save, to use it, or Delete to remove it.
+Distinct from a reserved name, such as `PATH`: Lucidos owns that one, and no save makes it load.
 
 <!--gloss-event-start-->
 ### Event

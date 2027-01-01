@@ -4,8 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::ARTIFACTS_DIR;
-use crate::core::repository_lock::WorkspaceRepoLock;
+use super::{add_data_changes, data_changes, UnreadableNested, ARTIFACTS_DIR};
+use crate::core::keep_before_change::{
+    keep_before_change, CommittedChange, KeptBefore, UpcomingChange,
+};
+use crate::core::pinned_path::PinnedPath;
+use crate::core::repository_lock::{MainLocks, WorkspaceRepoLock, MAIN_LOCKS};
 use crate::engine::event_bus::{BusEvent, EventEmitter, SystemEvent};
 
 pub const BROWSEABLE_DATA_SUBDIRS: &[&str] = &["artifacts", "apps", "knowhow", "triggers"];
@@ -132,6 +136,23 @@ fn reject_path_traversal(p: &str) -> Result<(), git2::Error> {
     Ok(())
 }
 
+fn index_matches_head(repo: &Repository, index: &mut git2::Index) -> Result<bool, git2::Error> {
+    match repo.head() {
+        Ok(head) => Ok(index.write_tree()? == head.peel_to_tree()?.id()),
+        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => Ok(index.is_empty()),
+        Err(e) => Err(e),
+    }
+}
+
+/// INVARIANT: A commit that failed leaves nothing staged. The next attempt would
+/// otherwise read those entries as the user's own and refuse.
+fn unstage(repo: &Repository, index: &mut git2::Index) {
+    let undone = super::reset_index_to_head(repo, index).and_then(|_| index.write());
+    if let Err(e) = undone {
+        log_legacy!("[Artifacts] Could not unstage after a failed commit: {e}");
+    }
+}
+
 pub enum WriteAnnouncement {
     Entity {
         source: Option<String>,
@@ -156,9 +177,74 @@ pub struct ArtifactManager {
     repo: Arc<Mutex<Repository>>,
 }
 
-struct PreparedDirtyIndex {
+#[derive(Clone, Copy)]
+enum DirtyTarget {
+    Current,
+    Main,
+    BeforeCommand,
+}
+
+impl DirtyTarget {
+    /// INVARIANT: What the user or agent staged, a conflict and an unfinished
+    /// merge survive every target but `Current`, which rebuilds the index.
+    fn leaves_git_work_alone(self) -> bool {
+        !matches!(self, Self::Current)
+    }
+
+    fn unreadable_nested(self) -> UnreadableNested {
+        match self {
+            Self::Current | Self::Main => UnreadableNested::Refuse,
+            Self::BeforeCommand => UnreadableNested::Skip,
+        }
+    }
+}
+
+/// INVARIANT: libgit2's scan does not follow a linked `data/`. It would stage
+/// the link over the tracked folder, so the save before a command skips it.
+fn refuse_linked_data(workspace: &Path) -> Result<(), git2::Error> {
+    let data = workspace.join(crate::core::DATA_DIR);
+    if fs::symlink_metadata(&data).is_ok_and(|found| found.file_type().is_symlink()) {
+        return Err(git2::Error::from_str(
+            "data/ is a link, which the scan cannot follow",
+        ));
+    }
+    Ok(())
+}
+
+pub struct PreparedDirtyIndex {
     base: super::IndexBase,
     entries: Vec<git2::IndexEntry>,
+    has_changes: bool,
+}
+
+const KEEP_BEFORE_COMMAND_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the edits already in `data/` are in history before a command runs.
+#[must_use = "the reply must say when earlier edits may not be in history"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditsBeforeCommand {
+    InHistory,
+    MaybeNotInHistory,
+}
+
+impl EditsBeforeCommand {
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Self::InHistory => None,
+            Self::MaybeNotInHistory => Some(
+                "[Edits made in data/ before this ran may not be in history: \
+                 Lucidos could not commit them first.]",
+            ),
+        }
+    }
+
+    pub fn note_after(self, reply: String) -> String {
+        match self.note() {
+            Some(note) if reply.is_empty() => note.to_string(),
+            Some(note) => format!("{reply}\n\n{note}"),
+            None => reply,
+        }
+    }
 }
 
 impl ArtifactManager {
@@ -215,11 +301,7 @@ impl ArtifactManager {
         self.repo.clone()
     }
 
-    fn write_artifact(
-        &self,
-        relative_path: &str,
-        content: impl AsRef<[u8]>,
-    ) -> Result<PathBuf, std::io::Error> {
+    fn pin_artifact(&self, relative_path: &str) -> Result<PinnedPath, std::io::Error> {
         // INVARIANT: Defence-in-depth: API/data_api validates already, but artifact writes
         // also reach here from LLM tool handlers (`engine/tools/import.rs`,
         // `image.rs`, `http.rs`, `email.rs`, memory consumer) that pass paths
@@ -227,23 +309,20 @@ impl ArtifactManager {
         // let the joined path escape `data/artifacts/`.
         reject_path_traversal(relative_path)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-        let full_path = crate::core::contained_path::join_contained(
-            &self.workspace_path.join(ARTIFACTS_DIR),
-            relative_path,
+        crate::core::data_access::pin_data_write(
+            &self.workspace_path,
+            &format!("artifacts/{relative_path}"),
         )
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("'{relative_path}' resolves outside artifacts/ through a symlink"),
-            )
-        })?;
+    }
 
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        fs::write(&full_path, content)?;
-        Ok(full_path)
+    fn write_artifact(
+        &self,
+        relative_path: &str,
+        content: impl AsRef<[u8]>,
+    ) -> Result<PathBuf, std::io::Error> {
+        let target = self.pin_artifact(relative_path)?;
+        target.write(content)?;
+        Ok(target.named().to_path_buf())
     }
 
     pub async fn write_and_commit(
@@ -254,7 +333,7 @@ impl ArtifactManager {
         content: impl AsRef<[u8]>,
         message: &str,
         announcement: WriteAnnouncement,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
         let writer = match &announcement {
             WriteAnnouncement::Entity { writer, .. } => {
                 Some(writer.clone().resolve(event_bus.pool()).await?)
@@ -262,7 +341,15 @@ impl ArtifactManager {
             WriteAnnouncement::SupersededBy(_) => None,
         };
         let existed = self.artifact_exists(relative_path);
-        self.write_artifact(relative_path, content)?;
+        let target = self.pin_artifact(relative_path)?;
+        let kept = keep_before_change(
+            &self.workspace_path,
+            held,
+            std::slice::from_ref(&target),
+            UpcomingChange::Replace,
+        )
+        .await?;
+        target.write(content)?;
         let commit_sha = self.commit(held, relative_path, message).await?;
         if let WriteAnnouncement::Entity {
             source,
@@ -284,7 +371,7 @@ impl ArtifactManager {
                 )
                 .await;
         }
-        Ok(commit_sha)
+        Ok(kept.finish(commit_sha))
     }
 
     pub async fn write_batch_and_commit(
@@ -313,7 +400,8 @@ impl ArtifactManager {
     ) -> Result<String, git2::Error> {
         reject_path_traversal(artifact_path)?;
         let repo_path = format!("{}/{}", ARTIFACTS_DIR, artifact_path);
-        self.commit_repo_path(&repo_path, message).await
+        self.commit_repo_path(&repo_path, message, super::commit_index)
+            .await
     }
 
     pub(crate) async fn commit_batch(
@@ -355,7 +443,8 @@ impl ArtifactManager {
     ) -> Result<String, git2::Error> {
         reject_path_traversal(data_relative_path)?;
         let repo_path = format!("data/{}", data_relative_path);
-        self.commit_repo_path(&repo_path, message).await
+        self.commit_repo_path(&repo_path, message, super::commit_index)
+            .await
     }
 
     pub async fn commit_data_paths(
@@ -389,16 +478,27 @@ impl ArtifactManager {
         .unwrap()
     }
 
+    async fn keep_before_delete<'held>(
+        &self,
+        held: &'held WorkspaceRepoLock,
+        target: &PinnedPath,
+    ) -> Result<KeptBefore<'held>, Box<dyn std::error::Error + Send + Sync>> {
+        let targets = std::slice::from_ref(target);
+        keep_before_change(&self.workspace_path, held, targets, UpcomingChange::Delete).await
+    }
+
     pub async fn delete_data_path_and_commit(
         &self,
-        _held: &WorkspaceRepoLock,
+        held: &WorkspaceRepoLock,
         event_bus: &dyn EventEmitter,
         data_relative_path: &str,
         message: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
         reject_path_traversal(data_relative_path)?;
-        let full_path = self.workspace_path.join("data").join(data_relative_path);
-        fs::remove_file(&full_path)?;
+        let file =
+            crate::core::data_access::pin_data_removal(&self.workspace_path, data_relative_path)?;
+        let kept = self.keep_before_delete(held, &file).await?;
+        file.remove_file()?;
         let commit_id = self
             .commit_removal(data_relative_path, false, message)
             .await?;
@@ -413,7 +513,7 @@ impl ArtifactManager {
                 )
                 .await;
         }
-        Ok(commit_id)
+        Ok(kept.finish(commit_id))
     }
 
     /// INVARIANT: Delete a data-relative folder, commit the deletion and emit `announce`,
@@ -421,25 +521,23 @@ impl ArtifactManager {
     /// removed itself, never what it points at.
     pub async fn delete_data_dir_and_commit(
         &self,
-        _held: &WorkspaceRepoLock,
+        held: &WorkspaceRepoLock,
         event_bus: &dyn EventEmitter,
         data_relative_dir: &str,
         message: &str,
         announce: SystemEvent,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
         reject_path_traversal(data_relative_dir)?;
-        let full_path = self.workspace_path.join("data").join(data_relative_dir);
-        let is_dir = fs::symlink_metadata(&full_path)?.is_dir();
-        if is_dir {
-            fs::remove_dir_all(&full_path)?;
-        } else {
-            fs::remove_file(&full_path)?;
-        }
+        let folder =
+            crate::core::data_access::pin_data_removal(&self.workspace_path, data_relative_dir)?;
+        let is_dir = fs::symlink_metadata(folder.real())?.is_dir();
+        let kept = self.keep_before_delete(held, &folder).await?;
+        folder.remove_all()?;
         let commit_id = self
             .commit_removal(data_relative_dir, is_dir, message)
             .await?;
         event_bus.emit(BusEvent::System(announce)).await?;
-        Ok(commit_id)
+        Ok(kept.finish(commit_id))
     }
 
     /// INVARIANT: Commit the removal of a data-relative path already gone from disk.
@@ -480,6 +578,7 @@ impl ArtifactManager {
         &self,
         repo_path: &str,
         message: &str,
+        commit_index: fn(&Repository, &str, super::IndexBase) -> Result<String, git2::Error>,
     ) -> Result<String, git2::Error> {
         let repo = self.repo.clone();
         let repo_path = repo_path.to_string();
@@ -493,7 +592,7 @@ impl ArtifactManager {
                 super::add_path_unless_ignored(&repo, &mut index, &repo_path)?;
                 index.write()?;
 
-                super::commit_index(&repo, &message, base)
+                commit_index(&repo, &message, base)
             })
         })
         .await
@@ -507,24 +606,98 @@ impl ArtifactManager {
     /// queue a lock acquisition. Once acquired, the blocking writer owns the
     /// guard until it returns, even if the caller stops waiting.
     pub async fn commit_all_dirty(&self, message: &str) -> Result<Option<String>, git2::Error> {
-        let workspace = self.workspace_path.clone();
-        let prepared = tokio::task::spawn_blocking(move || Self::prepare_dirty_index(&workspace))
-            .await
-            .unwrap();
-
+        let prepared = self.prepare_dirty().await;
         let held = crate::core::repository_lock::lock_workspace_repo().await;
+        self.commit_prepared(message, prepared, held, DirtyTarget::Current)
+            .await
+            .0
+    }
+
+    pub fn workspace_path(&self) -> &Path {
+        &self.workspace_path
+    }
+
+    pub async fn prepare_dirty(&self) -> Option<PreparedDirtyIndex> {
+        let workspace = self.workspace_path.clone();
+        // Preparation can race a writer. The locked scan remains authoritative.
+        tokio::task::spawn_blocking(move || Self::prepare_dirty_index(&workspace))
+            .await
+            .unwrap()
+            .ok()
+    }
+
+    pub async fn commit_all_dirty_holding(
+        &self,
+        message: &str,
+        prepared: Option<PreparedDirtyIndex>,
+        held: WorkspaceRepoLock,
+    ) -> (Result<Option<String>, git2::Error>, WorkspaceRepoLock) {
+        self.commit_prepared(message, prepared, held, DirtyTarget::Main)
+            .await
+    }
+
+    /// Commit the edits already in `data/` before a command that may replace them.
+    /// Best effort: the command runs whatever this returns.
+    pub async fn keep_before_command(&self) -> EditsBeforeCommand {
+        self.keep_before_command_within(&MAIN_LOCKS, KEEP_BEFORE_COMMAND_WAIT)
+            .await
+    }
+
+    /// INVARIANT: The scan and the lock each wait at most `wait`. A commit that
+    /// has started runs to its end, so it never overlaps the command.
+    async fn keep_before_command_within(
+        &self,
+        locks: &MainLocks,
+        wait: std::time::Duration,
+    ) -> EditsBeforeCommand {
+        let unsaved = |why: &str| {
+            log_legacy!("[Artifacts] Edits not committed before a command: {why}");
+            EditsBeforeCommand::MaybeNotInHistory
+        };
+        let workspace = self.workspace_path.clone();
+        let scan = tokio::task::spawn_blocking(move || Self::prepare_dirty_index(&workspace));
+        let prepared = match tokio::time::timeout(wait, scan).await {
+            Ok(Ok(Ok(prepared))) => prepared,
+            Ok(Ok(Err(e))) => return unsaved(&format!("the scan failed: {e}")),
+            Ok(Err(e)) => return unsaved(&format!("the scan stopped: {e}")),
+            Err(_) => return unsaved("the scan took too long"),
+        };
+        if !prepared.has_changes {
+            return EditsBeforeCommand::InHistory;
+        }
+        let Some(held) = locks.lock_repo_with_timeout(wait).await else {
+            return unsaved(&format!("still locked by {}", locks.describe_holders()));
+        };
+        let message = "Keep uncommitted edits before a command runs";
+        let (kept, _held) = self
+            .commit_prepared(message, Some(prepared), held, DirtyTarget::BeforeCommand)
+            .await;
+        match kept {
+            Ok(_) => EditsBeforeCommand::InHistory,
+            Err(e) => unsaved(&e.to_string()),
+        }
+    }
+
+    async fn commit_prepared(
+        &self,
+        message: &str,
+        prepared: Option<PreparedDirtyIndex>,
+        held: WorkspaceRepoLock,
+        target: DirtyTarget,
+    ) -> (Result<Option<String>, git2::Error>, WorkspaceRepoLock) {
         let repo = self.repo.clone();
         let message = message.to_string();
         tokio::task::spawn_blocking(move || {
             let repo = repo.lock().unwrap();
-            // Preparation can race a writer. The locked scan remains authoritative.
-            Self::commit_dirty_index(&repo, prepared.ok(), &message, &held)
+            let result = Self::commit_dirty_index_for(&repo, prepared, &message, &held, target);
+            (result, held)
         })
         .await
         .unwrap()
     }
 
     fn prepare_dirty_index(workspace: &Path) -> Result<PreparedDirtyIndex, git2::Error> {
+        refuse_linked_data(workspace)?;
         let repo = Repository::open(workspace)?;
         let real_index = repo.index()?;
         let real_path = real_index
@@ -545,30 +718,66 @@ impl ArtifactManager {
         let mut index = git2::Index::open(&scratch_path)?;
         repo.set_index(&mut index)?;
         let base = super::reset_index_to_head(&repo, &mut index)?;
-        repo.diff_index_to_workdir(
-            Some(&index),
-            Some(
-                git2::DiffOptions::new()
-                    .pathspec(super::DATA_DIR)
-                    .update_index(true),
-            ),
+        let changes = data_changes(
+            &repo,
+            &index,
+            UnreadableNested::Skip,
+            git2::DiffOptions::new().update_index(true),
         )?;
         let entries = index
             .iter()
             .filter(|entry| entry.path.starts_with(b"data/"))
             .collect();
-        Ok(PreparedDirtyIndex { base, entries })
+        Ok(PreparedDirtyIndex {
+            base,
+            entries,
+            has_changes: !changes.is_empty(),
+        })
     }
 
+    #[cfg(test)]
     fn commit_dirty_index(
+        repo: &Repository,
+        prepared: Option<PreparedDirtyIndex>,
+        message: &str,
+        held: &WorkspaceRepoLock,
+    ) -> Result<Option<String>, git2::Error> {
+        Self::commit_dirty_index_for(repo, prepared, message, held, DirtyTarget::Current)
+    }
+
+    fn commit_dirty_index_for(
         repo: &Repository,
         mut prepared: Option<PreparedDirtyIndex>,
         message: &str,
         _held: &WorkspaceRepoLock,
+        target: DirtyTarget,
     ) -> Result<Option<String>, git2::Error> {
         super::retry_while_repo_contended(|| {
+            // INVARIANT: Lock the symbolic ref before resolving it. A checkout at the
+            // same commit would otherwise pass the parent check on another branch.
+            let mut refs = repo.transaction()?;
+            if matches!(target, DirtyTarget::Main) {
+                refs.lock_ref("HEAD")?;
+                if repo.find_reference("HEAD")?.symbolic_target() != Some("refs/heads/main") {
+                    return Err(git2::Error::from_str("Workspace is not on main"));
+                }
+            }
+            if target.leaves_git_work_alone() && repo.state() != git2::RepositoryState::Clean {
+                return Err(git2::Error::from_str("Workspace has unfinished Git work"));
+            }
+            if matches!(target, DirtyTarget::BeforeCommand) {
+                let workdir = repo
+                    .workdir()
+                    .ok_or_else(|| git2::Error::from_str("bare repo"))?;
+                refuse_linked_data(workdir)?;
+            }
             let mut index = repo.index()?;
             index.read(true)?;
+            if target.leaves_git_work_alone()
+                && (index.has_conflicts() || !index_matches_head(repo, &mut index)?)
+            {
+                return Err(git2::Error::from_str("Workspace has staged changes"));
+            }
             let base = super::reset_index_to_head(repo, &mut index)?;
             if let Some(prepared) = prepared
                 .take()
@@ -581,7 +790,7 @@ impl ArtifactManager {
                 }
             }
 
-            index.add_all([super::DATA_DIR], git2::IndexAddOption::DEFAULT, None)?;
+            add_data_changes(repo, &mut index, target.unreadable_nested())?;
             index.write()?;
 
             let tree_id = index.write_tree()?;
@@ -593,7 +802,9 @@ impl ArtifactManager {
                 }
             }
 
-            super::commit_index(repo, message, base).map(Some)
+            super::commit_index(repo, message, base)
+                .map(Some)
+                .inspect_err(|_| unstage(repo, &mut index))
         })
     }
 
@@ -650,7 +861,7 @@ impl ArtifactManager {
         event_bus: &dyn EventEmitter,
         relative_path: &str,
         message: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
         let data_relative = format!("artifacts/{}", relative_path);
         self.delete_data_path_and_commit(held, event_bus, &data_relative, message)
             .await
@@ -689,8 +900,18 @@ impl ArtifactManager {
         relative_path: &str,
         commit_hash: &str,
     ) -> Result<String, git2::Error> {
+        self.read_artifact_text_at_commit(relative_path, commit_hash)?
+            .ok_or_else(|| git2::Error::from_str("File is not valid UTF-8"))
+    }
+
+    /// `Ok(None)` when the file at that commit is not UTF-8 text.
+    pub fn read_artifact_text_at_commit(
+        &self,
+        relative_path: &str,
+        commit_hash: &str,
+    ) -> Result<Option<String>, git2::Error> {
         let bytes = self.read_artifact_at_commit(relative_path, commit_hash)?;
-        String::from_utf8(bytes).map_err(|_| git2::Error::from_str("File is not valid UTF-8"))
+        Ok(String::from_utf8(bytes).ok())
     }
 
     pub fn list_artifacts_at_commit(&self, commit_hash: &str) -> Result<Vec<String>, git2::Error> {
@@ -842,6 +1063,10 @@ impl ArtifactManager {
 }
 
 #[cfg(test)]
+#[path = "artifacts_before_command_tests.rs"]
+mod before_command_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
@@ -961,6 +1186,55 @@ mod tests {
         let tree = head.tree().unwrap();
         assert!(tree.get_path(path).is_err());
         assert!(tree.get_path(Path::new("data/artifacts/dirty.txt")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn auto_commit_never_stores_a_file_behind_a_swapped_folder() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let hidden = dir.path().join("hidden");
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("note.md"), "text the agent may not read").unwrap();
+        let manager = ArtifactManager::new(workspace.clone()).unwrap();
+        manager.write_artifact("notes/note.md", "ours").unwrap();
+        let folder = workspace.join(ARTIFACTS_DIR).join("notes");
+        let (swapped, target) = (folder.clone(), hidden.clone());
+        super::super::pinned_path::swap_hook::before_next_use(&folder.join("note.md"), move || {
+            fs::rename(&swapped, swapped.with_file_name("aside")).unwrap();
+            std::os::unix::fs::symlink(target, swapped).unwrap();
+        });
+
+        let refused = manager.commit_all_dirty("auto").await.unwrap_err();
+        assert!(folder.is_symlink(), "the swap never ran");
+        assert!(refused.message().contains("symlink"), "{refused}");
+        manager.commit_all_dirty("next").await.unwrap().unwrap();
+
+        let repo = Repository::open(&workspace).unwrap();
+        let odb = repo.odb().unwrap();
+        odb.foreach(|id| {
+            let object = odb.read(*id).unwrap();
+            let text = String::from_utf8_lossy(object.data());
+            assert!(!text.contains("text the agent may not read"));
+            true
+        })
+        .unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let link = tree.get_path(Path::new("data/artifacts/notes")).unwrap();
+        assert_eq!(link.filemode(), i32::from(git2::FileMode::Link));
+    }
+
+    #[tokio::test]
+    async fn auto_commit_records_a_script_deletion() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_owned()).unwrap();
+        manager.write_artifact("state", "seed").unwrap();
+        manager.commit_all_dirty("seed").await.unwrap().unwrap();
+        let path = Path::new("data/artifacts/state");
+        fs::remove_file(dir.path().join(path)).unwrap();
+        manager.commit_all_dirty("removed").await.unwrap().unwrap();
+        let repo = Repository::open(dir.path()).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_path(path).is_err());
     }
 
     #[tokio::test]
@@ -1440,6 +1714,92 @@ mod tests {
         crate::test_support::teardown_test_db(&db_name).await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_write_or_delete_follows_a_folder_swapped_for_a_link() {
+        for what in ["write", "delete file", "delete folder"] {
+            let bus = crate::test_support::MockEventEmitter::new();
+            let dir = tempdir().unwrap();
+            let outside = tempdir().unwrap();
+            let am = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+            let folder = dir.path().join(ARTIFACTS_DIR).join("reports");
+            for reports in [&folder, &outside.path().to_path_buf()] {
+                fs::create_dir_all(reports.join("old")).unwrap();
+                fs::write(reports.join("note.md"), "keep me").unwrap();
+                fs::write(reports.join("old/note.md"), "keep me").unwrap();
+            }
+            let used = if what == "delete folder" {
+                "old"
+            } else {
+                "note.md"
+            };
+            let (link, target) = (folder.clone(), outside.path().to_path_buf());
+            crate::core::pinned_path::swap_hook::before_next_use(&folder.join(used), move || {
+                fs::rename(&link, link.with_extension("aside")).unwrap();
+                std::os::unix::fs::symlink(target, link).unwrap();
+            });
+
+            let held = crate::core::repository_lock::lock_workspace_repo().await;
+            let refused = match what {
+                "write" => am.write_artifact("reports/note.md", "planted").is_err(),
+                "delete file" => am
+                    .delete_data_path_and_commit(&held, &bus, "artifacts/reports/note.md", "delete")
+                    .await
+                    .is_err(),
+                _ => am
+                    .delete_data_dir_and_commit(
+                        &held,
+                        &bus,
+                        "artifacts/reports/old",
+                        "delete",
+                        SystemEvent::EventHookRemoved {
+                            slug: "old".into(),
+                            actor: None,
+                        },
+                    )
+                    .await
+                    .is_err(),
+            };
+
+            assert!(folder.is_symlink(), "{what}: the swap never ran");
+            assert!(refused, "{what} must be refused");
+            for file in ["note.md", "old/note.md"] {
+                let kept = fs::read_to_string(outside.path().join(file));
+                assert_eq!(kept.unwrap(), "keep me", "{what} reached {file}");
+            }
+            assert!(bus.emitted().is_empty(), "{what} was announced");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleting_a_linked_folder_removes_the_link_and_keeps_its_target() {
+        let bus = crate::test_support::MockEventEmitter::new();
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let am = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        fs::write(outside.path().join("hook.json"), "keep me").unwrap();
+        fs::create_dir_all(dir.path().join("data/hooks")).unwrap();
+        let link = dir.path().join("data/hooks/linked");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+        am.delete_data_dir_and_commit(
+            &crate::core::repository_lock::lock_workspace_repo().await,
+            &bus,
+            "hooks/linked",
+            "remove",
+            SystemEvent::EventHookRemoved {
+                slug: "linked".into(),
+                actor: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!link.is_symlink());
+        assert!(outside.path().join("hook.json").exists());
+    }
+
     #[tokio::test]
     async fn committing_a_gitignored_data_path_stages_nothing() {
         let dir = tempdir().unwrap();
@@ -1447,12 +1807,15 @@ mod tests {
         let am = ArtifactManager::new(ws.to_path_buf()).unwrap();
 
         std::fs::create_dir_all(ws.join("data/artifacts")).unwrap();
-        std::fs::write(ws.join("data/.env"), "OPENAI_API_KEY=sk-secret").unwrap();
+        let secrets = [".env", ".env.not-imported-20260101T000000Z"];
+        for secret in secrets {
+            std::fs::write(ws.join("data").join(secret), "OPENAI_API_KEY=sk-secret").unwrap();
+        }
         std::fs::write(ws.join("data/artifacts/report.csv"), "col1\n1").unwrap();
 
         am.commit_data_paths(
             &crate::core::repository_lock::lock_workspace_repo().await,
-            &[".env".to_string(), "artifacts/report.csv".to_string()],
+            &[secrets[0], secrets[1], "artifacts/report.csv"].map(String::from),
             "test: a script's output beside a secret",
         )
         .await
@@ -1466,14 +1829,203 @@ mod tests {
             .unwrap()
             .tree()
             .unwrap();
-        assert!(
-            tree.get_path(Path::new("data/.env")).is_err(),
-            "data/.env is gitignored and must never be committed"
-        );
+        for secret in secrets {
+            assert!(
+                tree.get_path(&Path::new("data").join(secret)).is_err(),
+                "{secret} is gitignored and must never be committed"
+            );
+        }
         assert!(
             tree.get_path(Path::new("data/artifacts/report.csv"))
                 .is_ok(),
             "the script's real output must still commit"
         );
+    }
+
+    async fn replace(
+        manager: &ArtifactManager,
+        path: &str,
+        content: &str,
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
+        manager
+            .write_and_commit(
+                &crate::core::repository_lock::lock_workspace_repo().await,
+                &crate::test_support::MockEventEmitter::new(),
+                path,
+                content,
+                "Replace",
+                WriteAnnouncement::SupersededBy("ArtifactImported"),
+            )
+            .await
+    }
+
+    /// The text of `repo_path` in each commit from HEAD back, `None` where absent.
+    fn history(workspace: &Path, repo_path: &str) -> Vec<Option<String>> {
+        let repo = Repository::open(workspace).unwrap();
+        let mut commits = repo.revwalk().unwrap();
+        commits.push_head().unwrap();
+        commits
+            .map(|id| {
+                let tree = repo.find_commit(id.unwrap()).unwrap().tree().unwrap();
+                let entry = tree.get_path(Path::new(repo_path)).ok()?;
+                let blob = repo.find_blob(entry.id()).unwrap();
+                Some(String::from_utf8(blob.content().to_vec()).unwrap())
+            })
+            .collect()
+    }
+
+    fn texts(versions: &[&str]) -> Vec<Option<String>> {
+        versions.iter().map(|v| Some(v.to_string())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_replaced_edit_that_was_never_committed_stays_in_history() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        let file = dir.path().join(ARTIFACTS_DIR).join("report.csv");
+
+        replace(&manager, "report.csv", "first").await.unwrap();
+        fs::write(&file, "my edit").unwrap();
+        replace(&manager, "report.csv", "second").await.unwrap();
+
+        assert_eq!(read_back(&manager, "report.csv"), "second");
+        let versions = history(dir.path(), "data/artifacts/report.csv");
+        assert_eq!(versions[..3], texts(&["second", "my edit", "first"]));
+    }
+
+    #[tokio::test]
+    async fn a_replaced_file_that_git_never_saw_stays_in_history() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        manager.write_artifact("mine.txt", "by hand").unwrap();
+
+        replace(&manager, "mine.txt", "downloaded").await.unwrap();
+
+        let versions = history(dir.path(), "data/artifacts/mine.txt");
+        assert_eq!(versions[..2], texts(&["downloaded", "by hand"]));
+    }
+
+    #[tokio::test]
+    async fn a_replace_through_a_link_keeps_the_file_behind_it() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        manager
+            .write_artifact("real/report.csv", "my edit")
+            .unwrap();
+        let link = dir.path().join(ARTIFACTS_DIR).join("latest.csv");
+        std::os::unix::fs::symlink("real/report.csv", &link).unwrap();
+
+        replace(&manager, "latest.csv", "new").await.unwrap();
+
+        assert!(link.is_symlink());
+        assert_eq!(read_back(&manager, "real/report.csv"), "new");
+        let versions = history(dir.path(), "data/artifacts/real/report.csv");
+        assert!(versions.contains(&Some("my edit".into())), "{versions:?}");
+    }
+
+    #[tokio::test]
+    async fn replacing_a_committed_file_adds_one_commit() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        replace(&manager, "daily.json", "monday").await.unwrap();
+        let before = history(dir.path(), "data/artifacts/daily.json").len();
+
+        replace(&manager, "daily.json", "tuesday").await.unwrap();
+
+        let versions = history(dir.path(), "data/artifacts/daily.json");
+        assert_eq!(versions.len(), before + 1);
+        assert_eq!(versions[..2], texts(&["tuesday", "monday"]));
+    }
+
+    #[tokio::test]
+    async fn an_ignored_file_is_replaced_and_never_committed() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        let artifacts = dir.path().join(ARTIFACTS_DIR);
+        fs::write(artifacts.join(".gitignore"), "*.secret\n").unwrap();
+        fs::write(artifacts.join("key.secret"), "old").unwrap();
+
+        replace(&manager, "key.secret", "new").await.unwrap();
+
+        assert_eq!(read_back(&manager, "key.secret"), "new");
+        let versions = history(dir.path(), "data/artifacts/key.secret");
+        assert!(versions.iter().all(Option::is_none), "{versions:?}");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_replaced_when_the_old_version_cannot_be_committed() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        manager.write_artifact("mine.txt", "by hand").unwrap();
+        fs::write(dir.path().join(".git/index.lock"), "").unwrap();
+
+        assert!(replace(&manager, "mine.txt", "downloaded").await.is_err());
+
+        assert_eq!(read_back(&manager, "mine.txt"), "by hand");
+    }
+
+    async fn delete(
+        manager: &ArtifactManager,
+        path: &str,
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
+        let held = crate::core::repository_lock::lock_workspace_repo().await;
+        let bus = crate::test_support::MockEventEmitter::new();
+        if manager.workspace_path().join("data").join(path).is_dir() {
+            let gone = hook_removed("gate");
+            manager
+                .delete_data_dir_and_commit(&held, &bus, path, "Delete", gone)
+                .await
+        } else {
+            manager
+                .delete_data_path_and_commit(&held, &bus, path, "Delete")
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deleted_edit_that_was_never_committed_stays_in_history() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        replace(&manager, "report.csv", "first").await.unwrap();
+        fs::write(dir.path().join("data/artifacts/report.csv"), "my edit").unwrap();
+
+        delete(&manager, "artifacts/report.csv").await.unwrap();
+
+        let versions = history(dir.path(), "data/artifacts/report.csv");
+        assert_eq!(versions[0], None);
+        assert_eq!(versions[1..3], texts(&["my edit", "first"]));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_folder_stays_in_history_with_edits_and_new_files() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        replace(&manager, "app/index.html", "first").await.unwrap();
+        let app = dir.path().join("data/artifacts/app");
+        fs::write(app.join("index.html"), "my edit").unwrap();
+        fs::create_dir_all(app.join("lib")).unwrap();
+        fs::write(app.join("lib/new.js"), "new").unwrap();
+
+        delete(&manager, "artifacts/app").await.unwrap();
+
+        assert!(!app.exists());
+        let page = history(dir.path(), "data/artifacts/app/index.html");
+        assert_eq!(page[..2], [None, Some("my edit".into())]);
+        let script = history(dir.path(), "data/artifacts/app/lib/new.js");
+        assert_eq!(script[..2], [None, Some("new".into())]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_deleted_when_the_content_cannot_be_committed() {
+        for path in ["artifacts/app/mine.txt", "artifacts/app"] {
+            let dir = tempdir().unwrap();
+            let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+            manager.write_artifact("app/mine.txt", "by hand").unwrap();
+            fs::write(dir.path().join(".git/index.lock"), "").unwrap();
+
+            assert!(delete(&manager, path).await.is_err());
+
+            assert_eq!(read_back(&manager, "app/mine.txt"), "by hand", "{path}");
+        }
     }
 }

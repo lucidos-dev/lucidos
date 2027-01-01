@@ -8,14 +8,19 @@ use axum::{
     response::Response,
 };
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::RouteState;
 use super::{authorize, capture_on_route, refusal, streamed, vertex, Refusal, Report, UPSTREAM};
 use crate::core::{prefs, AuthType, CredentialStore};
+use crate::engine::model_reachability::{PI_ROUTE_TIMED_OUT, PI_ROUTE_UNREACHABLE};
 use crate::llm::anthropic_wire::ANTHROPIC_OAUTH_BETA;
 use crate::llm::github_copilot::{copilot_headers, copilot_request_headers};
 use crate::llm::model_registry::{self, ModelRegistry, ProviderKind, RouteEntry, Unconfigured};
-use crate::llm::provider_factory::{CopilotSessionAccess, GatewayOrigin};
+use crate::llm::openai_wire::{
+    apply_responses_affinity_body, apply_responses_affinity_headers, thread_affinity_key,
+};
+use crate::llm::provider_factory::{ChatGptPlanAccess, CopilotSessionAccess, GatewayOrigin};
 use crate::llm::vertex_defaults as llm_vertex;
 use crate::llm::{
     log_retry, lucidos_user_agent, resolve_anthropic_auth, resolve_bearer_key,
@@ -32,8 +37,28 @@ pub(super) struct PreparedCall {
     pub(super) model: String,
     pub(super) route: RouteEntry,
     pub(super) body: Bytes,
+    cache_affinity: Option<String>,
     pub(super) copilot_is_agent_turn: bool,
     pub(super) copilot_has_images: bool,
+}
+
+impl PreparedCall {
+    fn openai_request(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        key: &str,
+    ) -> reqwest::RequestBuilder {
+        let request = client
+            .post(url)
+            .bearer_auth(key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(self.body.clone());
+        match self.cache_affinity.as_deref() {
+            Some(affinity) => apply_responses_affinity_headers(request, affinity),
+            None => request,
+        }
+    }
 }
 
 /// Validate the incoming JSON body against the Pi menu and resolve the route.
@@ -45,6 +70,7 @@ pub(super) fn prepare_call(
     raw_body: Bytes,
     pinned_model: Option<&str>,
     approved: Option<ProviderKind>,
+    thread_id: Uuid,
 ) -> Result<PreparedCall, Refusal> {
     let mut json: Value = serde_json::from_slice(&raw_body)
         .map_err(|_| refusal(StatusCode::BAD_REQUEST, "Request body must be valid JSON"))?;
@@ -112,8 +138,21 @@ pub(super) fn prepare_call(
     }
     let (copilot_is_agent_turn, copilot_has_images) = copilot_body_signals(&json, expected_family);
 
-    let body = if route.wire_id != model {
+    // Use the admitted thread, not the key or headers supplied by the Pi process.
+    let cache_affinity = (expected_family == PiWireFamily::OpenAiResponses
+        && matches!(
+            route.provider,
+            ProviderKind::ChatGptPlan | ProviderKind::OpenAi
+        ))
+    .then(|| thread_affinity_key(thread_id));
+    if let Some(affinity) = cache_affinity.as_deref() {
+        apply_responses_affinity_body(&mut json, affinity);
+    }
+    let rewrite_model = route.wire_id != model;
+    if rewrite_model {
         json["model"] = Value::String(route.wire_id.clone());
+    }
+    let body = if rewrite_model || cache_affinity.is_some() {
         Bytes::from(
             serde_json::to_vec(&json)
                 .map_err(|e| refusal(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
@@ -126,6 +165,7 @@ pub(super) fn prepare_call(
         model,
         route,
         body,
+        cache_affinity,
         copilot_is_agent_turn,
         copilot_has_images,
     })
@@ -256,14 +296,37 @@ fn send_error(provider: ProviderKind, e: reqwest::Error) -> Refusal {
     if e.is_timeout() && !e.is_connect() {
         refusal(
             StatusCode::GATEWAY_TIMEOUT,
-            format!("{label} did not answer this call in time"),
+            format!("{PI_ROUTE_TIMED_OUT} ({label})"),
+        )
+    } else if (e.is_connect() || e.is_request()) && !names_a_certificate(&e) {
+        refusal(
+            StatusCode::BAD_GATEWAY,
+            format!("{PI_ROUTE_UNREACHABLE} ({label})"),
         )
     } else {
         refusal(
             StatusCode::BAD_GATEWAY,
-            format!("Lucidos could not reach {label} for this call"),
+            format!("Lucidos could not send this call to {label}. The engine log names the cause."),
         )
     }
+}
+
+/// INVARIANT: A certificate the provider presents does not heal by waiting, so it is
+/// never reported as an unreachable model. reqwest files it under a connect error.
+/// The scan starts at the causes, since the top-level text holds the request URL.
+pub(super) fn names_a_certificate(e: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(e);
+    while let Some(error) = source {
+        if error
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("certificate")
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 fn apply_anthropic_passthrough_headers(
@@ -447,22 +510,36 @@ async fn forward_claude_gateway(
     }
 }
 
-async fn forward_chatgpt_plan(
-    state: &RouteState,
-    body: Bytes,
+pub(super) async fn forward_openai(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: &str,
+    family: PiWireFamily,
+    prepared: &PreparedCall,
     query: Option<&str>,
 ) -> Result<reqwest::Response, Refusal> {
-    let access = state
-        .engine
-        .provider_context
-        .chatgpt_plan_access
-        .as_ref()
-        .ok_or_else(|| {
-            refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ChatGPT plan access is unavailable in this workspace",
-            )
-        })?;
+    let suffix = match family {
+        PiWireFamily::OpenAiResponses => "responses",
+        _ => "chat/completions",
+    };
+    let url = with_query(
+        format!("{}/{suffix}", base_url.trim_end_matches('/')),
+        query,
+    );
+    send_upstream(
+        ProviderKind::OpenAi,
+        prepared.openai_request(client, &url, key),
+    )
+    .await
+}
+
+pub(super) async fn forward_chatgpt_plan_to(
+    client: &reqwest::Client,
+    base_url: &str,
+    access: &ChatGptPlanAccess,
+    prepared: &PreparedCall,
+    query: Option<&str>,
+) -> Result<reqwest::Response, Refusal> {
     if let Some(limit_err) = access.pause.refusal() {
         return Err(refusal(
             StatusCode::TOO_MANY_REQUESTS,
@@ -470,10 +547,7 @@ async fn forward_chatgpt_plan(
         ));
     }
     let url = with_query(
-        format!(
-            "{}/responses",
-            OPENAI_DEFAULT_BASE_URL.trim_end_matches('/')
-        ),
+        format!("{}/responses", base_url.trim_end_matches('/')),
         query,
     );
     let mut refreshed = false;
@@ -486,11 +560,7 @@ async fn forward_chatgpt_plan(
         })?;
         let upstream = send_upstream(
             ProviderKind::ChatGptPlan,
-            UPSTREAM
-                .post(&url)
-                .bearer_auth(&token)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body.clone()),
+            prepared.openai_request(client, &url, &token),
         )
         .await?;
         if upstream.status() == StatusCode::UNAUTHORIZED && !refreshed {
@@ -512,6 +582,7 @@ async fn dispatch_call(
 ) -> Result<Response, Refusal> {
     let engine = &state.engine;
     let admitted = authorize(&state.keys, &headers)?;
+    let thread_id = admitted.thread_id();
     let configured = engine.configured_provider_kinds();
     let prepared = prepare_call(
         engine.model_registry(),
@@ -520,6 +591,7 @@ async fn dispatch_call(
         raw_body,
         admitted.pinned_model(),
         admitted.approved_route_provider(),
+        thread_id,
     )?;
     let anthropic_auth_resolved = if prepared.route.provider == ProviderKind::Anthropic {
         Some(anthropic_auth(&state.pool).await?)
@@ -592,26 +664,35 @@ async fn dispatch_call(
                     "OpenAI is not configured in this workspace",
                 )
             })?;
-            let suffix = match family {
-                PiWireFamily::OpenAiResponses => "responses",
-                _ => "chat/completions",
-            };
-            let url = with_query(
-                format!("{}/{suffix}", OPENAI_DEFAULT_BASE_URL.trim_end_matches('/')),
+            forward_openai(
+                &UPSTREAM,
+                OPENAI_DEFAULT_BASE_URL,
+                &key,
+                family,
+                &prepared,
                 query.as_deref(),
-            );
-            send_upstream(
-                ProviderKind::OpenAi,
-                UPSTREAM
-                    .post(&url)
-                    .bearer_auth(key)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(prepared.body),
             )
             .await?
         }
         ProviderKind::ChatGptPlan => {
-            forward_chatgpt_plan(&state, prepared.body, query.as_deref()).await?
+            let access = engine
+                .provider_context
+                .chatgpt_plan_access
+                .as_ref()
+                .ok_or_else(|| {
+                    refusal(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "ChatGPT plan access is unavailable in this workspace",
+                    )
+                })?;
+            forward_chatgpt_plan_to(
+                &UPSTREAM,
+                OPENAI_DEFAULT_BASE_URL,
+                access,
+                &prepared,
+                query.as_deref(),
+            )
+            .await?
         }
         ProviderKind::OpenRouter => {
             let cred = credential_pair(&state.pool, "openrouter").await?;

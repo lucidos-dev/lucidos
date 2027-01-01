@@ -402,7 +402,7 @@ async fn query_events_masks_a_stored_secret_used_as_a_key() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
     let secret = "stored-row-secret-value";
-    crate::core::EnvironmentVariableStore::upsert(&pool, &bus, "GITHUB_TOKEN", secret, None)
+    crate::core::EnvironmentVariableStore::upsert(&bus, "GITHUB_TOKEN", secret, None)
         .await
         .expect("store the secret");
 
@@ -621,6 +621,78 @@ fn a_restore_snapshot_tap_is_refused() {
     );
 }
 
+#[tokio::test]
+async fn query_events_states_a_total_only_when_it_read_every_match() {
+    let (pool, db) = setup_test_db().await;
+    let thread_id = Uuid::new_v4();
+    for n in 0..201 {
+        insert_thread_event(
+            &pool,
+            Uuid::new_v4(),
+            thread_id,
+            "DayEnded",
+            json!({"summary": n}),
+        )
+        .await;
+    }
+    let query = |args: serde_json::Value| {
+        let pool = pool.clone();
+        async move {
+            let out = query_events_impl(&pool, &args, some_caller())
+                .await
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()
+        }
+    };
+
+    let cut = query(json!({"event_type": "DayEnded", "limit": 200})).await;
+    assert_eq!(cut["returned"], 200);
+    assert_eq!(cut["truncated"], true);
+    assert!(cut.get("total_matching").is_none(), "an unread total");
+    assert!(cut["hint"].as_str().unwrap().contains("`limit`"));
+    assert_eq!(cut["events"][0]["payload"]["summary"], 200, "newest first");
+    assert_eq!(cut["events"][199]["payload"]["summary"], 1);
+
+    sqlx::query("DELETE FROM events WHERE (payload->>'summary')::int >= 3")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for limit in [3, 4] {
+        let whole = query(json!({"event_type": "DayEnded", "limit": limit})).await;
+        assert_eq!(whole["total_matching"], 3, "limit {limit}");
+        assert_eq!(whole["returned"], 3);
+        assert_eq!(whole["truncated"], false);
+        assert!(whole.get("hint").is_none());
+    }
+    let cut = query(json!({"event_type": "DayEnded", "limit": 2})).await;
+    assert_eq!(cut["returned"], 2);
+    assert_eq!(cut["truncated"], true);
+    assert!(cut.get("total_matching").is_none());
+
+    insert_thread_event(
+        &pool,
+        Uuid::new_v4(),
+        thread_id,
+        "DayEnded",
+        json!({"summary": "x".repeat(4000)}),
+    )
+    .await;
+    let bytes_only = query(json!({"event_type": "DayEnded", "byte_limit": 1024})).await;
+    assert_eq!(bytes_only["truncated"], true);
+    assert_eq!(bytes_only["total_matching"], 4, "every match was read");
+    assert!(!bytes_only["hint"].as_str().unwrap().contains("`limit`"));
+    let both = query(json!({"event_type": "DayEnded", "limit": 3, "byte_limit": 1024})).await;
+    assert!(both.get("total_matching").is_none());
+    let hint = both["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("`limit`") && hint.contains("byte_limit"),
+        "{hint}"
+    );
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
 mod build_query_events_response_tests {
     use crate::core::EventRow;
     use crate::engine::tools::build_query_events_response;
@@ -642,7 +714,7 @@ mod build_query_events_response_tests {
     #[test]
     fn returns_full_set_when_under_budget() {
         let events = vec![row("Small", 10), row("Small", 10), row("Small", 10)];
-        let out = build_query_events_response(&events, 100_000, None);
+        let out = build_query_events_response(&events, false, 100_000, None);
         let parsed: serde_json::Value = serde_json::from_str(&out).expect("compact JSON");
         assert_eq!(parsed["total_matching"], 3);
         assert_eq!(parsed["returned"], 3);
@@ -659,7 +731,7 @@ mod build_query_events_response_tests {
             row("Huge", 50_000),
             row("Tiny", 10),
         ];
-        let out = build_query_events_response(&events, 1_000, None);
+        let out = build_query_events_response(&events, false, 1_000, None);
         let parsed: serde_json::Value = serde_json::from_str(&out).expect("compact JSON");
         assert_eq!(parsed["total_matching"], 4);
         assert_eq!(parsed["returned"], 2);
@@ -670,7 +742,7 @@ mod build_query_events_response_tests {
     #[test]
     fn empty_events_when_first_alone_exceeds_budget() {
         let events = vec![row("Huge", 50_000)];
-        let out = build_query_events_response(&events, 1_000, None);
+        let out = build_query_events_response(&events, false, 1_000, None);
         let parsed: serde_json::Value = serde_json::from_str(&out).expect("compact JSON");
         assert_eq!(parsed["total_matching"], 1);
         assert_eq!(parsed["returned"], 0);
@@ -696,6 +768,7 @@ mod build_query_events_response_tests {
         .expect("the LLM schema is a JSON object");
         let properties = schema.as_object().expect("schema is a JSON object");
 
+        assert!(properties.contains_key("limit"));
         for filter in crate::engine::tools::QUERY_EVENTS_HINT_FILTERS {
             assert!(
                 properties.contains_key(*filter),
@@ -714,7 +787,8 @@ mod build_query_events_response_tests {
 
         for column in ["aggregate", "aggregate_id", "thread_id", "sequence"] {
             assert!(
-                !crate::engine::tools::QUERY_EVENTS_TRUNCATION_HINT.contains(column),
+                !crate::engine::tools::QUERY_EVENTS_TRUNCATION_HINT.contains(column)
+                    && !crate::engine::tools::QUERY_EVENTS_LIMIT_HINT.contains(column),
                 "the truncation hint mentions `{column}`, an events-table column \
                  that `query_events` cannot filter on.",
             );
@@ -748,8 +822,8 @@ mod build_query_events_response_tests {
         assert!(header.len() <= 256, "{} bytes: {header}", header.len());
 
         let events: Vec<EventRow> = (0..20).map(|_| row("Tiny", 40)).collect();
-        let bare = build_query_events_response(&events, 1_024, None);
-        let out = build_query_events_response(&events, 1_024, Some(&liveness));
+        let bare = build_query_events_response(&events, false, 1_024, None);
+        let out = build_query_events_response(&events, false, 1_024, Some(&liveness));
         let header_at = out.find("\"liveness\"").expect("a header");
         let events_at = out.find("\"events\"").expect("the events");
         assert!(header_at < events_at, "{out}");
@@ -772,7 +846,7 @@ mod build_query_events_response_tests {
 
     #[test]
     fn empty_input_yields_empty_array_no_hint() {
-        let out = build_query_events_response(&[], 100_000, None);
+        let out = build_query_events_response(&[], false, 100_000, None);
         let parsed: serde_json::Value = serde_json::from_str(&out).expect("compact JSON");
         assert_eq!(parsed["total_matching"], 0);
         assert_eq!(parsed["returned"], 0);
@@ -785,7 +859,7 @@ mod build_query_events_response_tests {
     #[test]
     fn output_is_compact_json_not_pretty_printed() {
         let events = vec![row("Tiny", 10)];
-        let out = build_query_events_response(&events, 100_000, None);
+        let out = build_query_events_response(&events, false, 100_000, None);
         assert!(
             !out.contains("\n  "),
             "result must be compact JSON (no indentation): {}",
@@ -868,9 +942,8 @@ fn a_refusal_that_waiting_cannot_fix_does_not_name_apply_when_settled() {
     }
 }
 
-#[test]
-fn thread_queue_policy_patch_merges_with_current_policy() {
-    let current = CapacityPolicy {
+fn customized_thread_queue_policy() -> CapacityPolicy {
+    CapacityPolicy {
         max_concurrent_total: 16,
         max_concurrent_event_trigger: 6,
         max_concurrent_cron: 6,
@@ -882,7 +955,75 @@ fn thread_queue_policy_patch_merges_with_current_policy() {
         overflow: OverflowPolicy::DropOldest,
         max_event_trigger_depth: 5,
         max_concurrent_children_per_thread: 10,
+    }
+}
+
+#[test]
+fn thread_queue_update_policy_envelope_changes_only_the_named_field() {
+    use crate::llm::tool_names as tn;
+
+    let current = customized_thread_queue_policy();
+    let envelope = json!({
+        "action": "update_policy",
+        "max_concurrent_children_per_thread": 20
+    });
+
+    assert_eq!(
+        super::dispatch_name(tn::THREAD_QUEUE, &envelope),
+        Ok(tn::UPDATE_THREAD_QUEUE_POLICY)
+    );
+    assert_eq!(
+        merge_thread_queue_policy_patch(current.clone(), &envelope),
+        Ok(CapacityPolicy {
+            max_concurrent_children_per_thread: 20,
+            ..current
+        })
+    );
+}
+
+#[test]
+fn thread_queue_update_policy_envelope_is_still_validated() {
+    let refusal = |args: serde_json::Value| {
+        merge_thread_queue_policy_patch(customized_thread_queue_policy(), &args)
+            .expect_err("invalid envelope must be refused")
     };
+
+    assert!(refusal(json!({"action": "update_policy"})).contains("at least one"));
+    assert!(refusal(json!({
+        "action": "update_policy",
+        "max_concurrent_children_per_thread": 20,
+        "max_total": 12
+    }))
+    .contains("unknown Thread Queue policy field `max_total`"));
+    for bad in [json!(0), json!(-1), json!(1.5), json!("20"), json!(null)] {
+        assert!(
+            refusal(json!({
+                "action": "update_policy",
+                "max_concurrent_children_per_thread": bad
+            }))
+            .contains("max_concurrent_children_per_thread must be"),
+            "{bad} must be refused"
+        );
+    }
+}
+
+#[test]
+fn thread_queue_policy_patch_refuses_an_action_that_is_not_its_own() {
+    for action in [json!("list"), json!("nope"), json!(""), json!(1)] {
+        let out = merge_thread_queue_policy_patch(
+            customized_thread_queue_policy(),
+            &json!({"action": action, "max_concurrent_children_per_thread": 20}),
+        );
+        assert!(
+            matches!(&out, Err(msg) if msg.contains("unknown Thread Queue policy field `action`")),
+            "action {action} should error, got: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn thread_queue_policy_patch_merges_with_current_policy() {
+    let current = customized_thread_queue_policy();
 
     let out = merge_thread_queue_policy_patch(
         current.clone(),

@@ -80,12 +80,7 @@ pub fn estimate(
     };
     let extra_cost_usd = match (rebuilds_cache, context_tokens, from, to) {
         (CacheRebuild::Yes | CacheRebuild::Unknown, Some(tokens), Some(from), Some(to)) => {
-            // INVARIANT: A write with no known lifetime bills at the plain write rate,
-            // as `ApiUsage::usd_on` prices one.
-            let write_share = ttl
-                .lifetime()
-                .map_or(to.cache.write_5m, |lifetime| lifetime.write_share(to.cache));
-            let write = to.input * write_share;
+            let write = to.input * ttl.write_share(to.cache);
             let read = from.input * from.cache.read;
             Some(tokens as f64 * (write - read).max(0.0) / 1e6)
         }
@@ -192,8 +187,9 @@ pub async fn cache_remaining_and_ttl(
 }
 
 /// INVARIANT: Seconds since the thread's cache last refreshed (a turn request or a
-/// keep-alive copy beat), and the TTL its latest cache write shows. A thread
-/// that never wrote to a prompt cache has no age, so nothing of its is warm.
+/// keep-alive copy beat), and the TTL its latest cache write shows. A session
+/// that reads the cache and reports no write has an unknown TTL. One that did
+/// neither has no age, so nothing of its is warm.
 async fn cache_age_and_ttl(
     pool: &PgPool,
     thread_id: Uuid,
@@ -206,12 +202,28 @@ async fn cache_age_and_ttl(
     .bind(thread_id)
     .fetch_one(&mut *tx)
     .await?;
-    let write = last_cache_write_in(&mut tx, thread_id).await?;
-    tx.commit().await?;
-    let Some(write) = write else {
-        return Ok((None, CacheTtl::Unknown));
+    let shown = match last_cache_write_in(&mut tx, thread_id).await? {
+        Some(write) => (age, write.ttl),
+        None if session_read_cache_in(&mut tx, thread_id).await? => (age, CacheTtl::Unknown),
+        None => (None, CacheTtl::Unknown),
     };
-    Ok((age, write.ttl))
+    tx.commit().await?;
+    Ok(shown)
+}
+
+async fn session_read_cache_in(
+    conn: &mut sqlx::PgConnection,
+    thread_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM events \
+          WHERE thread_id = $1 AND {} \
+            AND (payload->'usage'->>'cache_read_tokens')::bigint > 0)",
+        current_session_capture_sql("$1")
+    ))
+    .bind(thread_id)
+    .fetch_one(conn)
+    .await
 }
 
 pub struct CacheWrite {

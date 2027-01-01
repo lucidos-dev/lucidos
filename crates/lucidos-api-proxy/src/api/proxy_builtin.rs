@@ -558,6 +558,11 @@ fn is_publisher_model_call(base_url: &str, url: &str) -> bool {
     let ["", "publishers", publisher, "models", model_method] = segments.as_slice() else {
         return false;
     };
+    // INVARIANT: Decode after the split, so an encoded slash stays inside the
+    // label and is refused.
+    let Ok(model_method) = urlencoding::decode(model_method) else {
+        return false;
+    };
     let Some((model, method)) = model_method.split_once(':') else {
         return false;
     };
@@ -720,6 +725,9 @@ mod tests {
             "/publishers/google/models/:generateContent",
             "/publishers/google/models/gemini-3-flash:generateContent/extra",
             "/publishers/google/models/gemini%2F3:generateContent",
+            "/publishers/google/models/gemini%252F3:generateContent",
+            "/publishers/google/models/gemini%3Fx:generateContent",
+            "/publishers/google/models/gemini%FF:generateContent",
             "/projects/other/locations/eu/publishers/google/models/m:predict",
         ] {
             let url = crate::api::proxy::build_target_url(&base, path, None);
@@ -744,6 +752,14 @@ mod tests {
         let prior = HashMap::new();
         for (path, query) in [
             (MODEL_CALL, None),
+            (
+                "/publishers/anthropic/models/claude-opus-4-8%40default:rawPredict",
+                None,
+            ),
+            (
+                "/publishers/anthropic/models/claude-opus-4-8%40default%3ArawPredict",
+                None,
+            ),
             (
                 "/publishers/google/models/gemini-3-flash:streamGenerateContent",
                 Some("alt=sse"),

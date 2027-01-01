@@ -7,9 +7,12 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 vi.mock('../../api/client', () => ({
   engineVersionStatus: vi.fn(),
   rebuildEngine: vi.fn(),
+  trustAndBuild: vi.fn(),
   restartBuildWatch: vi.fn(),
   acknowledgeBuildWatchNotice: vi.fn(),
 }));
+const copied = vi.hoisted(() => vi.fn());
+vi.mock('../../utils/clipboard', () => ({ copyToClipboard: copied }));
 vi.mock('./chat-changes', () => ({
   initiateEngineRestart: vi.fn(),
   confirmAndRestartEngine: vi.fn(() => Promise.resolve()),
@@ -27,7 +30,7 @@ vi.mock('../../hooks/sw-update', () => ({
 
 import { openBuildLog } from '../engineBuildLog';
 import { BUILD_WATCH_TOAST_KEY, showEngineBuildLog, checkEngineVersion, strandedMessage, openEngineVersionToast, resetEngineVersionToastForTest, handleFrontendUpdateDeferred, handleFrontendUpdateStranded, handleEngineBuildStateChanged, handleFrontendRefreshStateChanged, handleEngineVersionStatusChanged, DEFERRED_HINT_STALE_AFTER_MS } from './engine-update';
-import { acknowledgeBuildWatchNotice, engineVersionStatus, rebuildEngine, restartBuildWatch } from '../../api/client';
+import { acknowledgeBuildWatchNotice, engineVersionStatus, rebuildEngine, restartBuildWatch, trustAndBuild } from '../../api/client';
 import { confirmAndRestartEngine, initiateEngineRestart } from './chat-changes';
 import type { BuildFailure, PendingCommits, QueuedBuild, DeferredBuild } from '../../api/client';
 import { noteAnnouncedEngineVersion, wasEngineVersionDismissed, markEngineVersionDismissed } from '../../hooks/sw-update';
@@ -639,6 +642,145 @@ describe('the build-failed toast says what broke, and what to do', () => {
     mockStatus.mockResolvedValue(status({ source_behind_head: true, build_state: 'failed' }));
     await checkEngineVersion();
     expect(failedToast()?.action?.label).toBe('Retry build');
+  });
+
+  const REVIEW = {
+    kind: 'awaits-review', summary: 'main has commits to review before a build.', repeatable: false,
+    review: { commit: 'c'.repeat(40), total: 5, newest: ['fix: a (Test User)', 'chore: b (Test User)', 'feat: c (Test User)'] },
+  } satisfies BuildFailure;
+
+  it('shows the relaunch command and copies it whole', async () => {
+    const remedy = `cd '/home/u/${'deep/'.repeat(60)}lucidos' && ./scripts/web-dev.sh -w '/home/u/ws' -b`;
+    mockStatus.mockResolvedValue(status({ build_failure: { kind: 'relaunch-needed', summary: 's', remedy, repeatable: false } }));
+    await checkEngineVersion();
+    const toast = failedToast();
+    expect(toast?.title).toBe('Relaunch Lucidos to finish a security update');
+    expect(toast?.message.split('\n')[1]).toContain("cd '/home/u/");
+    expect(toast?.secondaryAction).toBeUndefined();
+    toast?.action?.onClick();
+    expect(copied).toHaveBeenCalledWith(remedy, expect.any(String));
+  });
+
+  it('keeps both review actions and distinguishes each access finding for the same commit', async () => {
+    const revisions = new Set<string | undefined>();
+    for (const finding of ['missing', 'refused', 'no-repository'] as const) {
+      const access = { finding, address: 'https://git.example.org/team/project', host: 'git.example.org', repository: 'team/project', references: false, token_page: null };
+      mockStatus.mockResolvedValue(status({ build_failure: { ...REVIEW, review: { ...REVIEW.review, access } } }));
+      await checkEngineVersion();
+      const toast = failedToast();
+      expect(toast?.title).toContain(access.host);
+      expect(toast?.message).toContain('5 new commits');
+      expect(toast?.message.split('\n').slice(1)).toEqual([...REVIEW.review.newest, 'and 2 more']);
+      expect(toast?.tertiaryAction?.label).toBe('Show build log');
+      expect(toast?.secondaryAction?.label).toBe('Trust and build');
+      expect(toast?.action?.label).toBe('Set up access');
+      revisions.add(toast?.revision);
+    }
+    expect(revisions.size).toBe(3);
+  });
+
+  it('lists three commits, and Trust and build confirms the newest', async () => {
+    mockStatus.mockResolvedValue(status({ build_failure: REVIEW }));
+    await checkEngineVersion();
+    const toast = failedToast();
+    expect(toast?.title).toBe('main has 5 commits to review before a build');
+    expect(toast?.message.split('\n').slice(1)).toEqual([...REVIEW.review!.newest, 'and 2 more']);
+    expect(toast?.secondaryAction?.label).toBe('Show build log');
+    expect(toast?.action?.label).toBe('Trust and build');
+    mockStatus.mockResolvedValue(status({}));
+    toast?.action?.onClick();
+    expect(vi.mocked(trustAndBuild)).toHaveBeenCalledWith(REVIEW.review!.commit);
+    await vi.waitFor(() => expect(failedToast()).toBeUndefined());
+  });
+
+  it('keeps Switch available beside a review, and asks again for a newer commit', async () => {
+    mockStatus.mockResolvedValue(status({ update_available: true, build_state: 'ready', build_failure: REVIEW }));
+    await checkEngineVersion();
+    expect(engineVersionReady.value).toBe(true);
+    dismissToast('engine-build-failed');
+    await checkEngineVersion();
+    expect(failedToast()).toBeUndefined();
+    mockStatus.mockResolvedValue(status({
+      build_failure: { ...REVIEW, review: { commit: 'd'.repeat(40), total: 1, newest: ['fix: d (Test User)'] } },
+    }));
+    await checkEngineVersion();
+    expect(failedToast()?.title).toBe('main has 1 commit to review before a build');
+  });
+
+  it('asks about a main that went back', async () => {
+    mockStatus.mockResolvedValue(status({
+      build_failure: { ...REVIEW, review: { commit: 'e'.repeat(40), total: 0, newest: [] } },
+    }));
+    await checkEngineVersion();
+    expect(failedToast()?.title).toBe('main went back to an older commit');
+    expect(failedToast()?.action?.label).toBe('Trust and build');
+  });
+
+  it('gives the relaunch command when only that builds the older commit', async () => {
+    const remedy = "cd '/home/u/lucidos' && ./scripts/web-dev.sh -w '/home/u/ws' -b";
+    mockStatus.mockResolvedValue(status({
+      build_failure: { ...REVIEW, remedy, review: { commit: 'e'.repeat(40), total: 0, newest: [] } },
+    }));
+    await checkEngineVersion();
+    const toast = failedToast();
+    expect(toast?.title).toBe('main went back to an older commit');
+    expect(toast?.message.split('\n')[1]).toBe(remedy);
+    expect(toast?.secondaryAction?.label).toBe('Show build log');
+    expect(toast?.action?.label).toBe('Copy command');
+    toast?.action?.onClick();
+    expect(copied).toHaveBeenCalledWith(remedy, expect.any(String));
+  });
+
+  it('trusts no commit that replaced the one in view', async () => {
+    const newer = { ...REVIEW, review: { commit: 'd'.repeat(40), total: 6, newest: ['fix: d (Test User)'] } };
+    vi.mocked(trustAndBuild).mockClear();
+    mockStatus.mockResolvedValue(status({ build_failure: REVIEW }));
+    await checkEngineVersion();
+    failedToast()?.secondaryAction?.onClick();
+    mockStatus.mockResolvedValue(status({ build_failure: newer }));
+    await checkEngineVersion();
+    failedToast()?.action?.onClick();
+    expect(trustAndBuild).not.toHaveBeenCalled();
+    expect(toasts.value.some((t) => t.message.includes('main changed since your last look'))).toBe(true);
+
+    failedToast()?.secondaryAction?.onClick();
+    failedToast()?.action?.onClick();
+    expect(trustAndBuild).toHaveBeenCalledWith(newer.review.commit);
+    openBuildLog.value = null;
+  });
+
+  it('remembers the commit in view when the message goes away for a moment', async () => {
+    const newer = { ...REVIEW, review: { ...REVIEW.review, commit: 'd'.repeat(40) } };
+    vi.mocked(trustAndBuild).mockClear();
+    mockStatus.mockResolvedValue(status({ build_failure: REVIEW }));
+    await checkEngineVersion();
+    failedToast()?.secondaryAction?.onClick();
+    mockStatus.mockResolvedValue(status({}));
+    await checkEngineVersion();
+    expect(failedToast()).toBeUndefined();
+    mockStatus.mockResolvedValue(status({ build_failure: newer }));
+    await checkEngineVersion();
+    failedToast()?.action?.onClick();
+    expect(trustAndBuild).not.toHaveBeenCalled();
+    openBuildLog.value = null;
+  });
+
+  it('trusts no commit in the place of another failure', async () => {
+    vi.mocked(trustAndBuild).mockClear();
+    mockStatus.mockResolvedValue(failedWith({ summary: 'error: boom', repeatable: false }));
+    await checkEngineVersion();
+    mockStatus.mockResolvedValue(status({ build_failure: REVIEW }));
+    await checkEngineVersion();
+    failedToast()?.action?.onClick();
+    expect(trustAndBuild).not.toHaveBeenCalled();
+  });
+
+  it('offers a retry when the source does not match its commit', async () => {
+    mockStatus.mockResolvedValue(status({ build_failure: { kind: 'source-mismatch', summary: 's', repeatable: false } }));
+    await checkEngineVersion();
+    expect(failedToast()?.title).toBe('The source on disk does not match its commit');
+    expect(failedToast()?.action?.label).toBe('Retry build');
+    expect(failedToast()?.secondaryAction?.label).toBe('Show build log');
   });
 
   it.each(['not-delivered', 'unsupported-launch'] as const)('keeps Retry for a %s failure', async (kind) => {

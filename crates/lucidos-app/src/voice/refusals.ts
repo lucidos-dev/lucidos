@@ -1,4 +1,5 @@
 import { errorDetail } from '../utils/errorDetail';
+import { inIosShell } from '../utils/iosShell';
 
 export class CallSetupError extends Error {
   constructor(message: string) {
@@ -11,6 +12,8 @@ export const UNEXPECTED_SETUP_FAILURE = 'The call could not be started. Try agai
 
 export const NO_WEB_AUDIO = 'This browser cannot play audio, so it cannot hold a call.';
 
+export const PLAYBACK_FALLBACK = 'Call playback switched to standard audio. You may hear echo or miss part of the reply.';
+
 export const NO_MICROPHONE_API =
   'This page cannot open a microphone. A call needs a secure connection.';
 
@@ -18,6 +21,12 @@ export function wrongAudioRate(actualHz: number, wantedHz: number): string {
   return `This browser opened audio at ${actualHz} Hz, and a call needs ${wantedHz} Hz. `
     + 'Your voice would not come through, so the call was not placed.';
 }
+
+export const CALL_INTERRUPTED = 'The call ended because a phone call or another app took over the audio.';
+
+export const IOS_MICROPHONE_REFUSED =
+  'Lucidos may not use the microphone. Try again and allow it. '
+  + "If the iPhone does not ask, allow it in the iPhone's Settings, under Lucidos → Microphone.";
 
 export const CALL_REFUSED = 'Could not connect the call. This thread may already be on one.';
 
@@ -46,7 +55,9 @@ export function microphoneRefusal(err: unknown): string {
   switch (refusalName(err)) {
     case 'NotAllowedError':
     case 'SecurityError':
-      return 'Lucidos needs permission to use the microphone. Allow it and try again.';
+      return inIosShell()
+        ? IOS_MICROPHONE_REFUSED
+        : 'Lucidos needs permission to use the microphone. Allow it and try again.';
     case 'NotFoundError':
     case 'OverconstrainedError':
       return 'No microphone was found on this device.';

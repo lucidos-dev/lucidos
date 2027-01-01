@@ -79,8 +79,8 @@ The host carries them in the frame URL, so they are visible there. Never put a c
 |---|---:|---:|
 | `small` | 1 | 1 |
 | `medium` | 2 | 1 |
-| `tall` | 1 | 2 |
 | `large` | 2 | 2 |
+| `tall` | 2 | 3 |
 | `xl` | 4 | 2 |
 
 A widget that declares none takes small, medium and large, and starts medium. Tall and XL are opt-in. Set `sizes` in `create_app` or the manifest, with the default first. Only a widget takes sizes, and each name may appear once.
@@ -116,7 +116,7 @@ Sizes are names, never pixels. A cell is one size in rem, and a narrow phone col
 
 - **In an option**, the engine lifts the embed into the option, and the card draws the widget under the option's label. One embed per option. A broken embed, an unknown or non-widget id, another thread's widget that is not reusable, or params the manifest does not take refuse the card. Fix the embed and ask again.
 - **In a reply**, a bad embed cannot be refused, so it reads "This widget is not available" in place. Under that it gives the reason an option would get, such as `Widget 'habit-tracker' takes no param 'date'.` Pass only the params the widget's manifest declares. While the reply streams it shows its label; the widget mounts once the text is final.
-- **A card starts at the widget's default size** unless the device remembers a suggestion from `lucidos.ui.preferSize()`. The user's size pick wins and sticks to that instance in the thread, on every device and after a reload.
+- **A card starts at the widget's default size** unless the device remembers a suggestion or reads a video shape. Set `"media": "video"` on the clip param in the app manifest. Portrait workspace videos start at `tall` when declared. Use `lucidos.ui.preferSize()` for remote clips and formats the engine cannot read. The user's size pick wins and sticks to that instance in the thread, on every device and after a reload.
 
 **Built-in widgets ship with Lucidos.** A *built-in widget* is a reusable widget under an id starting `lucidos-`, such as `lucidos-sound-player` or `lucidos-video-player` (each takes param `clip`: a workspace path or an https URL). It is read-only: no tool, route or CLI command can change, delete or stop reusing it, and `create_app` refuses a new `lucidos-` id. Read its files at `apps/<id>/` to build your own from it. Prefer a built-in over building the same thing again.
 

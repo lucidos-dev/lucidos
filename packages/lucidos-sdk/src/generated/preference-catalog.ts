@@ -319,6 +319,20 @@ export const PREF_VOICE_ENABLED = {
   fallback: "false",
 } as const;
 
+export const PREF_REACTIONS_ENABLED = {
+  key: "reactions_enabled",
+  scope: "global",
+  type: "flag",
+  fallback: "false",
+} as const;
+
+export const PREF_REACTION_SOUNDS = {
+  key: "reaction_sounds",
+  scope: "global",
+  type: "flag",
+  fallback: "true",
+} as const;
+
 export const PREF_MODEL_VOICE_TALKER = {
   key: "model_voice_talker",
   scope: "global",
@@ -1242,6 +1256,8 @@ export const PREFERENCE_CATALOG = {
   "reasoning_query_classification": PREF_REASONING_QUERY_CLASSIFICATION,
   "model_conversation_summary": PREF_MODEL_CONVERSATION_SUMMARY,
   "voice_enabled": PREF_VOICE_ENABLED,
+  "reactions_enabled": PREF_REACTIONS_ENABLED,
+  "reaction_sounds": PREF_REACTION_SOUNDS,
   "model_voice_talker": PREF_MODEL_VOICE_TALKER,
   "model_voice_transcriber": PREF_MODEL_VOICE_TRANSCRIBER,
   "voice_language": PREF_VOICE_LANGUAGE,

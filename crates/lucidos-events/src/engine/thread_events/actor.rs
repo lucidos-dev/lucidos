@@ -567,6 +567,21 @@ impl MessageOrigin {
         }
     }
 
+    /// Whether this actor's credentials prove it is the workspace owner: a
+    /// stamped device, or a process the machine-local token vouches for.
+    pub fn is_proven_owner(&self) -> bool {
+        matches!(
+            self,
+            Self::Device { .. }
+                | Self::Api {
+                    mode: ActorMode::Engine,
+                    source_thread_id: None,
+                    emitting_trigger_id: None,
+                    ..
+                }
+        )
+    }
+
     /// Convenience constructor for engine-initiated origins. Tightens emit sites
     /// like `Some(MessageOrigin::engine(EngineReason::ContinuationStarted))`.
     pub fn engine(reason: EngineReason) -> Self {

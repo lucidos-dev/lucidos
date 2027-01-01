@@ -236,6 +236,7 @@ export async function runCloseCascade(): Promise<void> {
   if (!focused) return;
   if (
     applyingNowThreadIds.value.has(focused) ||
+    applyingChangeThreadIds.value.has(focused) ||
     discardingCCThreadIds.value.has(focused) ||
     archiveRequestInFlight(focused)
   ) {

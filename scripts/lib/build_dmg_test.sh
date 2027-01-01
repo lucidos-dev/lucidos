@@ -476,11 +476,73 @@ for flag in --resume-notarize --adopt-submission; do
     fi
 done
 
+BUILD_DMG="$PROJECT_DIR/scripts/build-dmg.sh"
+echo "test: local QA and release credentials are independent"
+# shellcheck source=scripts/lib/tauri_signing_key.sh
+source "$SCRIPT_DIR/tauri_signing_key.sh"
+conf="$PROJECT_DIR/crates/lucidos-app/tauri.conf.json"
+if tauri_updater_key_required "$conf" '{}' &&
+    tauri_updater_key_required "$conf" '{"bundle":{"createUpdaterArtifacts":"v1Compatible"}}' &&
+    ! tauri_updater_key_required "$conf" '{"bundle":{"createUpdaterArtifacts":false}}' &&
+    ! tauri_updater_key_required "$conf" '{"plugins":{"updater":{"pubkey":null}}}'; then
+    pass "merged Tauri config decides the key requirement"
+else
+    fail "Tauri key predicate disagrees with committed config or overlay"
+fi
+without_credentials() {
+    env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PATH \
+        -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD -u APPLE_API_KEY_PATH -u APPLE_API_KEY_ID \
+        -u APPLE_API_ISSUER_ID -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID \
+        APPLE_SIGNING_IDENTITY=fixture "$@"
+}
+if out="$(without_credentials "$BUILD_DMG" --release-build 2>&1)" ||
+    [[ "$out" != *TAURI_SIGNING_PRIVATE_KEY* || "$out" == *Compiling* ]]; then
+    fail "release must refuse missing updater key before compiling"
+else
+    pass "release requires updater key before compiling"
+fi
+if out="$(without_credentials PATH=/usr/bin:/bin:/usr/sbin:/sbin "$BUILD_DMG" 2>&1)" ||
+    [[ "$out" != *TAURI_SIGNING_PRIVATE_KEY* || "$out" != *--local-qa* ]]; then
+    fail "plain build must explain the missing updater key before toolchain checks"
+else
+    pass "plain build directs keyless callers to QA"
+fi
+if out="$(APPLE_SIGNING_IDENTITY='' "$BUILD_DMG" --local-qa --check 2>&1)" ||
+    [[ "$out" != *APPLE_SIGNING_IDENTITY* ]]; then
+    fail "QA must require an Apple identity"
+fi
+if out="$(without_credentials TAURI_SIGNING_PRIVATE_KEY_PATH=/missing/fixture \
+    APPLE_API_KEY_PATH=/missing/notary "$BUILD_DMG" --local-qa --check 2>&1)" &&
+    [[ "$out" == *'no updater artifacts'* ]]; then
+    pass "QA checks the actual overlay without resolving inherited key paths"
+else
+    fail "QA preflight with inherited credentials"
+fi
+qa_conflict() {
+    if out="$(without_credentials "$BUILD_DMG" "$@" --local-qa --check 2>&1)" ||
+        [[ "$out" != *'--local-qa cannot'* ]]; then
+        fail "QA should refuse $1"
+    fi
+}
+for flag in --release --release-build --release-attach --emit-tarball --resume-notarize \
+    --allow-pending-notarization --defer-notarization; do
+    qa_conflict "$flag"
+done
+for flag in --staging-dir --upload-tag --release-version --notes-file --repo-slug \
+    --adopt-submission --adopt-app-submission --notarize-deadline; do
+    qa_conflict "$flag" 1234567890
+done
+if awk '/^ *packaged_app_signature_assert / {qa=1}
+    qa && /^ *exit 0/ {done=1}
+    /^ *repack_updater_payload$|^run_dmg_notarize_stage$|^finalize_release_artifacts$/ {if (!done) exit 1; n++}
+    END {if (!done || n < 3) exit 1}' "$BUILD_DMG"; then
+    pass "QA stops before repack, notarization and staging"
+else
+    fail "missing QA stop before release steps"
+fi
+
 echo ""
 echo "test: the notary submit no longer holds a foreground --wait"
-# The whole point: a wait that outlives the process can never complete, because
-# the orchestration layer caps background tasks (an hour by default, 4 h at most).
-BUILD_DMG="$PROJECT_DIR/scripts/build-dmg.sh"
 if grep -q -- '--no-wait' "$BUILD_DMG"; then
     pass "submit uses --no-wait"
 else

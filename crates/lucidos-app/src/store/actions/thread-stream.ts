@@ -96,7 +96,7 @@ const loadSink = async (onDemand: boolean) => {
   if (!loaded) {
     if (epoch !== dispatchEpoch) return;
     showToast('Live update code could not load. Your updates are waiting.', 'error', {
-      key: 'event-dispatch-error', action: { label: 'Retry', onClick: () => { void loadSink(true); } },
+      key: 'event-dispatch-error', action: { label: 'Retry', pending: 'Loading live updates…', onClick: () => loadSink(true) },
     });
     return;
   }

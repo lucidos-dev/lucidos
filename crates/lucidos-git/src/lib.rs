@@ -13,5 +13,5 @@ pub(crate) mod test_support {
 pub mod engine;
 pub mod service;
 
-pub use lucidos_core::ports::git::register_main_landed_hook;
+pub use lucidos_core::ports::git::{register_main_landed_hook, register_main_push_hook};
 pub use service::LiveGitService;

@@ -185,8 +185,15 @@ impl EventStore {
         .fetch_all(&self.pool)
         .await?;
 
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        // SQL uses the legacy display title only for ranking. The returned
+        // row still contains the full source, which must be masked first.
+        let secrets = crate::core::credentials::stored_oauth_values(&self.pool).await?;
         rows.into_iter()
-            .map(|r| {
+            .map(|mut r| {
+                r.row.mask_titles(&secrets)?;
                 Ok(ThreadSearchResult {
                     info: row_to_thread_summary(r.row)?,
                     score: r.score,
@@ -293,7 +300,7 @@ impl EventStore {
             .fetch_all(&self.pool)
             .await?;
 
-        let infos = Self::rows_to_thread_summaries(rows)?;
+        let infos = self.rows_to_thread_summaries(rows).await?;
         let mut results: Vec<ThreadSearchResult> = infos
             .into_iter()
             .map(|info| {

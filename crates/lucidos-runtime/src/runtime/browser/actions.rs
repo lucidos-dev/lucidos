@@ -1,5 +1,6 @@
 use super::*;
-use crate::core::{is_path_traversal, ARTIFACTS_DIR};
+use crate::core::is_path_traversal;
+use crate::core::pinned_path::PinnedPath;
 use chrono::Local;
 use std::path::Path;
 use std::time::Duration;
@@ -535,12 +536,8 @@ impl BrowserRuntime {
 
         let artifact_path = screenshot_target(&self.workspace_path, &timestamped_path)?;
 
-        if let Some(parent) = artifact_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create directory: {}", e))?;
-        }
-
-        std::fs::write(&artifact_path, &screenshot_data)
+        artifact_path
+            .write(&screenshot_data)
             .map_err(|e| format!("Failed to save screenshot: {}", e))?;
 
         Ok(format!(
@@ -551,14 +548,9 @@ impl BrowserRuntime {
     }
 }
 
-fn screenshot_target(workspace: &Path, rel: &str) -> Result<std::path::PathBuf, String> {
-    crate::core::contained_path::join_contained(&workspace.join(ARTIFACTS_DIR), rel).ok_or_else(
-        || {
-            format!(
-                "Invalid screenshot path '{rel}': it resolves outside artifacts/ through a symlink"
-            )
-        },
-    )
+fn screenshot_target(workspace: &Path, rel: &str) -> Result<PinnedPath, String> {
+    crate::core::data_access::pin_data_write(workspace, &format!("artifacts/{rel}"))
+        .map_err(|e| format!("Invalid screenshot path '{rel}': {e}"))
 }
 
 fn js_string_literal(s: &str) -> String {
@@ -568,13 +560,14 @@ fn js_string_literal(s: &str) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::core::ARTIFACTS_DIR;
 
     #[test]
     fn a_screenshot_lands_under_artifacts() {
         let ws = tempfile::tempdir().unwrap();
         let target = screenshot_target(ws.path(), "shots/page_1.png").unwrap();
         assert_eq!(
-            target,
+            target.named(),
             ws.path().join(ARTIFACTS_DIR).join("shots/page_1.png")
         );
     }
@@ -589,5 +582,31 @@ mod tests {
 
         assert!(screenshot_target(ws.path(), "shots/page_1.png").is_err());
         assert!(screenshot_target(ws.path(), "shots/deeper/page_1.png").is_err());
+    }
+
+    #[test]
+    fn a_screenshot_never_lands_inside_git() {
+        let ws = tempfile::tempdir().unwrap();
+        let repo = ws.path().join(ARTIFACTS_DIR).join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::os::unix::fs::symlink(".git", repo.join("linked")).unwrap();
+
+        for bad in ["repo/.git/page_1.png", "repo/linked/page_1.png"] {
+            assert!(screenshot_target(ws.path(), bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_folder_swapped_after_the_check_never_receives_the_screenshot() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let shots = ws.path().join(ARTIFACTS_DIR).join("shots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let target = screenshot_target(ws.path(), "shots/page_1.png").unwrap();
+        std::fs::remove_dir(&shots).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &shots).unwrap();
+
+        assert!(target.write(b"png").is_err());
+        assert!(!outside.path().join("page_1.png").exists());
     }
 }

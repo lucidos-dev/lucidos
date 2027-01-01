@@ -22,6 +22,7 @@ pub mod build_deferral;
 pub mod coding_agent_updates;
 pub mod copyable_text;
 pub use lucidos_agent_runtime::engine::managed_binary;
+pub mod model_reachability;
 pub mod model_swap;
 pub mod sign_in_contexts;
 pub mod terminal;
@@ -95,7 +96,6 @@ pub mod memory {
     pub use lucidos_core::ports::memory::{MEMORY_CORRECTED, MEMORY_CORRECTION_THRESHOLD};
 }
 pub mod message_events;
-pub mod notification_plain_text;
 pub mod open_question;
 pub mod pending_answers {
     pub use lucidos_content::engine::pending_answers::{
@@ -116,6 +116,7 @@ pub mod prompt_footprint {
     };
 }
 pub mod raw_credential_ask;
+pub mod raw_credential_cleanup;
 pub mod read_request;
 pub mod reply_language;
 pub mod release_notices {
@@ -207,7 +208,9 @@ pub use lucidos_content::engine::widgets;
 pub mod workspace_classification;
 pub mod workspace_deletion;
 pub mod workspace_directory;
-pub use lucidos_core::engine::{worktree_artifacts, worktree_provision, worktree_removal};
+pub use lucidos_core::engine::{
+    worktree_artifacts, worktree_files, worktree_provision, worktree_removal,
+};
 pub mod worktree_cleanup;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -836,6 +839,9 @@ pub struct LucidosEngine {
     /// INVARIANT: An agent, demo, eval or e2e workspace. It never lands or checks
     /// main, whatever its settings say (ADR 0868).
     pub machine_made_workspace: bool,
+    /// INVARIANT: An e2e build or e2e workspace never touches origin (no lander
+    /// lock, no queue intake, no handoff, and no follow_main).
+    pub origin_isolated: bool,
     /// Wakes the follow task before its interval runs out. A paired gateway
     /// that just landed sends it (ADR 0589).
     pub(crate) follow_main_nudge: tokio::sync::Notify,

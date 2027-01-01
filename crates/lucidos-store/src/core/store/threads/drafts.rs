@@ -170,8 +170,15 @@ impl EventStore {
             .bind(limit)
             .fetch_all(&self.pool)
             .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let secrets = crate::core::credentials::stored_oauth_values(&self.pool).await?;
         rows.into_iter()
-            .map(|row| row.into_summary(workspace, thread_id.is_some()))
+            .map(|mut row| {
+                super::mask_title_sources(&mut row.title, &mut row.first_message, &secrets)?;
+                row.into_summary(workspace, thread_id.is_some())
+            })
             .collect()
     }
 }

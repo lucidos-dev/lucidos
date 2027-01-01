@@ -126,7 +126,7 @@ pub(super) fn search_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "pattern": {
                         "type": "string",
-                        "description": "Glob pattern, e.g. 'apps/**/index.html'. Braces alternate: 'artifacts/{notes,drafts}/**'."
+                        "description": "E.g. 'apps/**/index.html'. `*` also matches subfolders. Braces alternate: 'artifacts/{notes,drafts}/**'."
                     },
                     "repo": repo_arg(),
                     "limit": {
@@ -150,11 +150,11 @@ pub(super) fn search_tools() -> Vec<ToolDefinition> {
                     "repo": repo_arg(),
                     "path_glob": {
                         "type": "string",
-                        "description": "Optional glob restricting which files are searched, e.g. 'apps/**/*.html' or '{apps,knowhow}/**'. Defaults to all files under data/."
+                        "description": "Limits which files are searched, e.g. 'apps/**/*.html' or '{apps,knowhow}/**'. `*` also matches subfolders. Default: all under data/."
                     },
                     "case_insensitive": {
                         "type": "boolean",
-                        "description": "Match case-insensitively (default false)."
+                        "description": "Default false."
                     },
                     "max_matches": {
                         "type": "integer",
@@ -192,7 +192,7 @@ pub(super) fn search_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: tn::DELETE_FILE.to_string(),
-            description: "Delete a file (recoverable from git history). Refuses a plugin-owned path and names the owning plugin id; use the plugins tool's uninstall action with that id instead, so the user sees a confirm panel first.".to_string(),
+            description: "Delete a file (recoverable from git history, unless git ignores it). Refuses a plugin-owned path and names the owning plugin id; use the plugins tool's uninstall action with that id instead, so the user sees a confirm panel first.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

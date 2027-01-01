@@ -249,16 +249,61 @@ class ControllerTest(unittest.TestCase):
         self.ops.cleanup.assert_called_once_with(BRANCH)
         self.assertEqual(self.state().running["from_sha"], B)
 
+    def test_refused_tree_closes_immediately_and_waits_for_a_new_tip(self):
+        self.head = B
+        self.add(landing(A, B))
+        self.ops.dispatch.return_value = "refused:private-data"
+        with self.assertRaisesRegex(OperationError, "private-data"):
+            self.fire()
+        result = json.loads(self.render_status("--json"))
+        self.assertEqual(result["state"], "unavailable")
+        self.assertIsNone(result["running"])
+        self.assertIsNone(result["repair"])
+        self.assertIn("private-data", self.render_status())
+        self.assertEqual(result["queued"], {"from_sha": A, "to_sha": B})
+        for age in (1, controller.LINK_DEADLINE_SECS, controller.SETTLEMENT_DEADLINE_SECS):
+            self.fire(age=age)
+        self.ops.dispatch.assert_called_once()
+        self.ops.lookup.assert_not_called()
+        self.ops.cleanup.assert_not_called()
+        self.assertEqual([row["event_type"] for row in self.events[1:]],
+                         ["FactoryMainCheckStarted", "FactoryMainCheckAbandoned"])
+        self.head = C
+        self.add(landing(B, C))
+        self.ops.dispatch.return_value = URL
+        self.fire()
+        self.assertEqual(self.state().running["from_sha"], A)
+        self.assertEqual(self.state().running["to_sha"], C)
+        self.ops.read.return_value = {"verdict": "pass"}
+        self.fire()
+        self.assertEqual(json.loads(self.render_status("--json"))["state"], "passed")
+
+    def test_setup_refusal_retries_only_after_the_old_deadline(self):
+        self.add(landing(A, B))
+        self.ops.dispatch.return_value = "refused:preflight"
+        with self.assertRaisesRegex(OperationError, "before push"):
+            self.fire()
+        self.fire(age=controller.LINK_DEADLINE_SECS - 1)
+        self.ops.lookup.assert_not_called()
+        self.ops.dispatch.assert_called_once()
+        self.ops.dispatch.return_value = URL
+        self.fire(age=controller.LINK_DEADLINE_SECS)
+        self.assertEqual(self.state().running["run_url"], URL)
+
     def test_recovers_reserved_branch_after_lost_dispatch_reply(self):
         self.add(landing(A, B))
         self.ops.dispatch.side_effect = OperationError("dispatch reply was lost")
         with self.assertRaises(OperationError):
             self.fire()
         self.assertEqual(self.state().running["branch"], BRANCH)
+        self.ops.lookup.side_effect = [None, URL]
         self.fire()
+        self.ops.read.return_value = {"verdict": "pass"}
+        self.fire(age=controller.LINK_DEADLINE_SECS)
         self.ops.dispatch.assert_called_once()
-        self.ops.lookup.assert_called_once_with(BRANCH)
-        self.assertEqual(self.state().running["run_url"], URL)
+        self.assertEqual([call.args for call in self.ops.lookup.call_args_list], [(BRANCH,), (BRANCH,)])
+        self.assertEqual(self.state().last["run_url"], URL)
+        self.assertEqual(self.state().last["verdict"], "Passed")
 
     def test_lane_members_check_the_published_head_even_before_batch_notification(self):
         self.head = D
@@ -311,6 +356,31 @@ class ControllerTest(unittest.TestCase):
         self.fire()
         self.ops.dispatch.assert_not_called()
         self.assertIn(B, self.state().checked_targets)
+
+    def test_idle_fire_dispatches_main_ahead_without_landing_event(self):
+        self.head = C
+        self.add(start(), link(), event("FactoryMainCheckPassed", check_id=CHECK))
+        self.fire()
+        self.ops.dispatch.assert_called_once()
+        self.assertEqual(self.state().running["from_sha"], B)
+        self.assertEqual(self.state().running["to_sha"], C)
+        self.fire()
+        self.ops.dispatch.assert_called_once()
+
+    def test_idle_fire_dispatches_main_ahead_after_change_applied_without_merge_sha(self):
+        self.head = C
+        self.add(start(), link(), event("FactoryMainCheckPassed", check_id=CHECK),
+                 event("ChangeApplied", thread_id="x", pre_merge_sha=None, landing_merge_sha=None))
+        self.fire()
+        self.ops.dispatch.assert_called_once()
+        self.assertEqual(self.state().running["from_sha"], B)
+        self.assertEqual(self.state().running["to_sha"], C)
+
+    def test_fresh_workspace_without_prior_check_does_not_dispatch_head(self):
+        self.head = C
+        self.fire()
+        self.ops.dispatch.assert_not_called()
+        self.assertIsNone(self.state().queued)
 
     def test_dispatch_failure_waits_for_link_deadline_and_then_a_later_tick(self):
         self.head = B
@@ -500,6 +570,79 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(state.red["check_id"], "follow-up")
         self.assertEqual(state.closures, {})
 
+    def render_status(self, *args):
+        config = self.state_dir / "status-config.json"
+        config.write_text("{}")
+        with (patch.object(status, "config_path", return_value=config),
+              patch.object(status, "resolve_source", return_value=SOURCE),
+              patch.object(status, "snapshot", return_value=self.state()),
+              patch("sys.argv", ["status.py", *args]),
+              patch("sys.stdout", new_callable=io.StringIO) as out):
+            status.main()
+            return out.getvalue()
+
+    def test_repair_status_keeps_verdict_gaps_from_the_latest_failed_check_only(self):
+        self.add(start(), link())
+        missing = [
+            {"phase": "browser chromium", "shard": "chromium-2-3", "reason": "missing artifact"},
+            {"phase": "engine-macos", "shard": None, "reason": "not recorded"},
+        ]
+        old_failure = {"suite": "engine", "name": "first failure"}
+        new_failure = {"suite": "scripts", "name": "second failure"}
+        self.ops.read.return_value = {"verdict": "fail", "summary": "Failed: engine.",
+                                      "failures": [old_failure], "failed_phases": ["engine"],
+                                      "no_verdict": missing}
+        self.fire()
+        first = self.state().red
+        self.assertEqual(first["no_verdict"], missing)
+        self.assertEqual(first["failed_phases"], ["engine"])
+        text = self.render_status()
+        self.assertIn("\n- engine first failure\nNo verdict: chromium-2-3 (missing artifact)\n", text)
+        self.assertIn("\nNo verdict: engine-macos (not recorded)\n", text)
+
+        self.add(start("follow-up", B, C),
+                 event("FactoryMainCheckRunLinked", check_id="follow-up", branch=BRANCH, run_url=URL))
+        self.ops.read.return_value = {"verdict": "fail", "summary": "Failed: scripts.",
+                                      "failures": [new_failure], "failed_phases": ["scripts"],
+                                      "no_verdict": []}
+        self.fire()
+        current = json.loads(self.render_status("--json"))["repair"]["finding"]
+        self.assertEqual(current["fix_thread_id"], first["fix_thread_id"])
+        self.assertEqual(current["failures"], [old_failure, new_failure])
+        self.assertEqual(current["failed_phases"], ["scripts"])
+        self.assertEqual(current["no_verdict"], [])
+        self.assertNotIn("No verdict:", self.render_status())
+
+    def test_old_failed_event_preserves_unrecorded_fields_in_status(self):
+        self.add(start(), link(), failure())
+        self.assertIn("retry", self.render_status())
+        self.assertNotIn("No verdict:", self.render_status())
+        current = json.loads(self.render_status("--json"))["repair"]["finding"]
+        self.assertNotIn("no_verdict", current)
+        self.assertNotIn("failed_phases", current)
+
+    def test_repair_prompt_does_not_ask_to_fix_missing_verdicts(self):
+        self.add(start(), link(), failure())
+        ops = controller.Operations(SOURCE, "source", "dev", self.state_dir)
+        with patch.object(controller, "command") as command:
+            ops.spawn(FIX, self.state())
+        self.assertIn("Shards under `no_verdict` tested nothing and are not failures to fix.",
+                      command.call_args.args[-1])
+
+    def test_abandoned_event_keeps_shard_evidence_without_opening_a_repair(self):
+        self.add(start(), link())
+        missing = [{"phase": "browser chromium", "shard": "chromium-2-3", "reason": "missing artifact"}]
+        self.ops.read.return_value = {"verdict": "no-verdict", "summary": "No verdict: chromium-2-3.",
+                                      "failed_phases": [], "no_verdict": missing}
+        self.fire()
+        result = next(row["payload"] for row in self.events
+                      if row["event_type"] == "FactoryMainCheckAbandoned")
+        self.assertEqual(result["no_verdict"], missing)
+        self.assertNotIn("fix_thread_id", result)
+        self.assertIsNone(self.state().red)
+        self.assertIn("\nNo verdict: chromium-2-3 (missing artifact)\n", self.render_status())
+        self.ops.spawn.assert_not_called()
+
     def test_no_verdict_does_not_open_a_repair(self):
         self.add(start(), link())
         self.ops.read.return_value = {"verdict": "unavailable", "summary": "Artifacts expired."}
@@ -544,6 +687,8 @@ class ControllerTest(unittest.TestCase):
                               if row["event_type"] == event_type)
                 self.assertEqual(result["from_sha"], A)
                 self.assertEqual(result["to_sha"], B)
+                self.assertNotIn("failed_phases", result)
+                self.assertNotIn("no_verdict", result)
 
 
 class MainEntryTest(unittest.TestCase):

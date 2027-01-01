@@ -131,6 +131,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_script_run_keeps_earlier_edits_and_says_when_it_could_not() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let root = engine.workspace_path().to_path_buf();
+        let note = root.join("data/artifacts/note.md");
+        std::fs::create_dir_all(root.join("data/scripts")).unwrap();
+        let script = root.join("data/scripts/replace.sh");
+        std::fs::write(&script, "echo replaced > data/artifacts/note.md; echo ran").unwrap();
+        std::fs::write(&note, "an edit nobody committed").unwrap();
+        let run = || engine.execute_script("data/scripts/replace.sh", &[], &[], None);
+
+        let output = run().await.unwrap().output;
+
+        assert_eq!(output.trim(), "ran");
+        let texts = crate::test_support::git_history(&root, "data/artifacts/note.md");
+        assert!(texts.iter().any(|t| t == "an edit nobody committed"));
+
+        let stage = || {
+            std::fs::write(&note, uuid::Uuid::new_v4().to_string()).unwrap();
+            let repo = git2::Repository::open(&root).unwrap();
+            let mut index = repo.index().unwrap();
+            index
+                .add_path(std::path::Path::new("data/artifacts/note.md"))
+                .unwrap();
+            index.write().unwrap();
+        };
+        stage();
+        let output = run().await.unwrap().output;
+        assert!(output.starts_with("ran"), "{output}");
+        assert!(output.contains("may not be in history"), "{output}");
+
+        std::fs::write(&script, "echo broken >&2; exit 3").unwrap();
+        stage();
+        let error = run().await.unwrap_err().to_string();
+        assert!(error.contains("broken"), "{error}");
+        assert!(error.contains("may not be in history"), "{error}");
+
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
     async fn shell_script_timeout_kills_child() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();

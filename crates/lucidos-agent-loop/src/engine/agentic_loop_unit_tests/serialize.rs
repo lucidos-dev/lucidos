@@ -285,6 +285,9 @@ mod relation_tests {
         let child = Uuid::new_v4();
         let text = |mode| Relation::Child(mode).run_thread_success_text(child, "dev");
         assert!(text(WakeMode::NoWake).contains("no finish resumes this conversation, not even"));
+        assert!(text(WakeMode::NoWake).contains("Its prompt decides who reads the result"));
+        assert!(text(WakeMode::NoWake).contains("If the user waits for this answer"));
+        assert!(!text(WakeMode::NoWake).contains("since the user reads the result"));
         assert!(text(WakeMode::WakeWhenAllDone).contains("the last one to finish resumes"));
         assert!(text(WakeMode::Wake).contains("automatically resumes"));
         let queued = Relation::Child(WakeMode::NoWake).queued_spawn_text("Thread", child, 2);

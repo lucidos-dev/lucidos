@@ -59,6 +59,19 @@ and a hardware keyboard look exactly the same from JavaScript.
 - A regression test must model a wrong FIRST reading, not only a stale one
   left behind by our own state. A reload does not reset WebKit.
 
+## Amendment: the wrong wake reading warns of the missing keyboard
+
+The second fault now has a fallback, the *Blind visual viewport* row in
+`docs/temporary-measures.md`. While it is armed, a focused field shrinks the
+shell by the last measured keyboard. A measured keyboard disarms it.
+
+On 2026-12-25 the two faults came in sequence. A page with a healthy keyboard
+woke at 402 by 402, then read 874 with the keys up until a relaunch. So on iOS
+a square reading that matches one side of the screen also arms the fallback.
+It is impossible for a phone at rest, so it needs no guess about ghost focus.
+The alternative rejected below still stands: a focus that brings no shrink is
+not a signal by itself.
+
 ## Alternatives considered
 
 - **Clamp to `screen.height` minus the safe-area insets.** True only for a

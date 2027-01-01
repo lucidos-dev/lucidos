@@ -21,6 +21,20 @@ const HYDRATED_VARS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
 ];
 
+/// Folders that hold the owner's start-up files and servers, which the sandbox
+/// guards. They are passed on as [`GUARDED_PREFIX`] names, because a child
+/// shell that got `ZDOTDIR` itself would skip `~/.zshenv`.
+const GUARDED_FOLDER_VARS: &[&str] = &[
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "ZDOTDIR",
+    "TMUX_TMPDIR",
+    "SCREENDIR",
+];
+
+/// `start_up.rs` of `lucidos-agent-sandbox` reads this prefix.
+const GUARDED_PREFIX: &str = "LUCIDOS_LOGIN_SHELL_";
+
 #[cfg(target_os = "macos")]
 const DEFAULT_SHELL: &str = "/bin/zsh";
 #[cfg(not(target_os = "macos"))]
@@ -38,7 +52,12 @@ const DRAIN_GRACE: Duration = Duration::from_secs(1);
 // after the shell exits cannot grow this process's memory.
 const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 
-pub fn hydrate_login_shell_env(log: impl Fn(String)) {
+/// `start` makes the command that runs the shell, so the caller decides what
+/// confines it. The startup files it reads are not trusted.
+pub fn hydrate_login_shell_env(
+    log: impl Fn(String),
+    start: impl FnOnce(&Path) -> std::io::Result<Command>,
+) {
     let packaged = std::env::var_os("LUCIDOS_PACKAGED");
     let shlvl = std::env::var_os("SHLVL");
     if !should_hydrate(packaged.as_deref(), shlvl.as_deref()) {
@@ -48,7 +67,10 @@ pub fn hydrate_login_shell_env(log: impl Fn(String)) {
         return;
     }
     let shell = login_shell(std::env::var_os("SHELL"));
-    let stdout = match read_login_shell_env(&shell, SHELL_TIMEOUT) {
+    let read = start(&shell)
+        .map_err(|e| format!("could not confine {}: {e}", shell.display()))
+        .and_then(|cmd| read_login_shell_env(cmd, &shell, SHELL_TIMEOUT));
+    let stdout = match read {
         Ok(stdout) => stdout,
         Err(e) => {
             log(format!(
@@ -105,8 +127,7 @@ fn login_shell(shell: Option<OsString>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SHELL))
 }
 
-fn login_shell_command(shell: &Path) -> Command {
-    let mut cmd = Command::new(shell);
+fn login_shell_command(mut cmd: Command) -> Command {
     cmd.arg("-ilc")
         .arg(format!("printf '%s' '{MARKER}'; /usr/bin/env -0"))
         .stdin(Stdio::null())
@@ -115,9 +136,9 @@ fn login_shell_command(shell: &Path) -> Command {
     cmd
 }
 
-fn read_login_shell_env(shell: &Path, timeout: Duration) -> Result<Vec<u8>, String> {
+fn read_login_shell_env(cmd: Command, shell: &Path, timeout: Duration) -> Result<Vec<u8>, String> {
     read_stdout_bounded(
-        login_shell_command(shell),
+        login_shell_command(cmd),
         &shell.display().to_string(),
         timeout,
     )
@@ -238,6 +259,10 @@ fn hydration_plan(
         let merged = merged_path(OsStr::new(shell_path), inherited("PATH").as_deref());
         plan.push(("PATH".to_string(), merged));
     }
+    let guarded = shell_env
+        .iter()
+        .filter(|(name, value)| GUARDED_FOLDER_VARS.contains(&name.as_str()) && !value.is_empty());
+    plan.extend(guarded.map(|(name, value)| (format!("{GUARDED_PREFIX}{name}"), value.into())));
     plan
 }
 
@@ -435,6 +460,24 @@ mod tests {
     }
 
     #[test]
+    fn a_relocated_start_up_folder_is_passed_on_under_a_name_no_shell_obeys() {
+        let shell_env = env(&[("ZDOTDIR", "/home/u/zsh"), ("TMUX_TMPDIR", "")]);
+        assert_eq!(
+            hydration_plan(&shell_env, |_| None),
+            [("LUCIDOS_LOGIN_SHELL_ZDOTDIR".into(), "/home/u/zsh".into())]
+        );
+    }
+
+    #[test]
+    fn the_sandbox_reads_every_guarded_folder_under_the_same_prefix() {
+        let sandbox = include_str!("../../lucidos-agent-sandbox/src/start_up.rs");
+        assert!(sandbox.contains(&format!("= \"{GUARDED_PREFIX}\";")));
+        for name in GUARDED_FOLDER_VARS {
+            assert!(sandbox.contains(&format!("\"{name}\"")), "{name}");
+        }
+    }
+
+    #[test]
     fn a_name_already_set_here_is_never_overridden() {
         let shell_env = env(&[
             ("OPENAI_API_KEY", "from-profile"),
@@ -551,7 +594,8 @@ mod tests {
 
     #[test]
     fn a_real_shell_answers_with_a_marked_null_delimited_environment() {
-        let stdout = read_login_shell_env(Path::new("/bin/sh"), Duration::from_secs(10))
+        let shell = Path::new("/bin/sh");
+        let stdout = read_login_shell_env(Command::new(shell), shell, Duration::from_secs(10))
             .expect("/bin/sh answers");
         let payload = env_after_marker(&stdout).expect("the marker is printed before the dump");
         let parsed = parse_null_delimited(payload);
@@ -577,7 +621,7 @@ mod tests {
             ),
         )
         .expect("write the profile");
-        let mut cmd = login_shell_command(Path::new("/bin/sh"));
+        let mut cmd = login_shell_command(Command::new("/bin/sh"));
         cmd.env("HOME", home).env_remove("ENV");
         let stdout = read_stdout_bounded(cmd, "the test shell", Duration::from_secs(10));
         let stdout = stdout.expect("/bin/sh answers");
@@ -600,8 +644,12 @@ mod tests {
             "a value the service already has outranks the profile"
         );
         assert!(
-            plan.iter()
-                .all(|(name, _)| HYDRATED_VARS.contains(&name.as_str())),
+            plan.iter().all(|(name, _)| {
+                HYDRATED_VARS.contains(&name.as_str())
+                    || name
+                        .strip_prefix(GUARDED_PREFIX)
+                        .is_some_and(|folder| GUARDED_FOLDER_VARS.contains(&folder))
+            }),
             "nothing off the allowlist may be applied: {plan:?}"
         );
         let path: Vec<PathBuf> =
@@ -721,7 +769,8 @@ mod tests {
 
     #[test]
     fn a_shell_that_is_not_there_is_an_error_not_a_panic() {
-        let err = read_login_shell_env(Path::new("/nonexistent/shell"), Duration::from_millis(200))
+        let shell = Path::new("/nonexistent/shell");
+        let err = read_login_shell_env(Command::new(shell), shell, Duration::from_millis(200))
             .expect_err("a missing shell cannot be run");
         assert!(err.contains("could not run"), "unexpected message: {err}");
     }

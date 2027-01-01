@@ -124,6 +124,35 @@ async fn health_has_expected_fields() {
         metadata.is_boolean(),
         "agent_sandbox_metadata_unguarded must be a bool, got {metadata}"
     );
+    let apparmor = body
+        .get("agent_sandbox_apparmor")
+        .expect("AppArmor health field");
+    if !apparmor.is_null() {
+        assert_eq!(metadata, true);
+        assert!(apparmor["executable"].is_string() || apparmor["executable"].is_null());
+        match apparmor["kind"].as_str() {
+            Some("missing-profile") => {
+                let profile = &apparmor["profile"];
+                if !profile.is_null() {
+                    assert!(profile["filename"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("lucidos-engine-source-"));
+                    assert!(profile["text"].as_str().unwrap().contains("userns,"));
+                }
+            }
+            Some("profile-denied") => {
+                assert!(apparmor["profile"].is_string());
+                assert!(apparmor["step"].is_string());
+            }
+            _ => panic!("unknown AppArmor advice: {apparmor}"),
+        }
+    }
+    let docker = &body["agent_sandbox_docker_reachable"];
+    assert!(
+        docker.is_boolean(),
+        "agent_sandbox_docker_reachable must be a bool, got {docker}"
+    );
 }
 
 #[tokio::test]

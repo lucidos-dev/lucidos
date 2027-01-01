@@ -4587,7 +4587,6 @@ crates/lucidos-core/src/core/mod.rs	c5dffb7fa0d7d555	keep	Guard and label shell 
 crates/lucidos-core/src/core/mod.rs	c85b056aeda992da	keep	Flat names are back-compat aliases; grouped arms must dispatch on action or labels mislead.
 crates/lucidos-core/src/core/mod.rs	ce1536180e160c34	adr	Records rejected sentence verbs; vocabulary chosen to match Claude Code rows.
 crates/lucidos-core/src/core/mod.rs	d278ec317c1af2e6	keep	Must not unify with guard unwrap; would show a command that never ran.
-crates/lucidos-core/src/core/mod.rs	d3d734643eb3ded1	keep	Stops dotenv forging gateway provenance; the save and restore is load-bearing.
 crates/lucidos-core/src/core/mod.rs	dc8ea6a1f6d12e1d	adr	Backends share transcript components, so matching sentences per arm is the design.
 crates/lucidos-core/src/core/mod.rs	dcca028084ca5d6c	keep	Unquoted multi-word suffix sets $0 in POSIX; splitting it shows a phantom command.
 crates/lucidos-core/src/core/mod.rs	e4902e6f665fbd14	keep	Trailing whitespace stops prefix matching: 'form' must not strip 'for'.

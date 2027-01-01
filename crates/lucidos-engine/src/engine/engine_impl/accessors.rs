@@ -1,5 +1,6 @@
 use super::super::*;
-use crate::core::contained_path::{join_contained, join_data_contained};
+use crate::core::contained_path::{pin_contained, pin_data_contained};
+use crate::core::pinned_path::PinnedPath;
 use crate::llm::judgment::{system_one_or_default_for, JudgmentProvider, JudgmentSite};
 
 /// INVARIANT: Release the apply claim that the session behind `claimant` took.
@@ -100,33 +101,6 @@ impl LucidosEngine {
                 cancel_token,
                 sandbox,
             )
-            .await
-    }
-
-    pub async fn finalize_command_checkpoint(
-        &self,
-        pending: crate::engine::command_guard::PendingCheckpoint,
-        thread_id: Uuid,
-        meta: &crate::engine::thread_events::EventMeta,
-    ) {
-        if let Some(service) = self.guard_service() {
-            service
-                .finalize_command_checkpoint(pending, thread_id, meta)
-                .await;
-        }
-    }
-
-    pub async fn undo_command_checkpoint(
-        &self,
-        checkpoint_id: &str,
-        origin: crate::engine::command_permission::CommandCheckpointOrigin,
-        actor: Option<crate::engine::thread_events::MessageOrigin>,
-    ) -> Result<(), String> {
-        let Some(service) = self.guard_service() else {
-            return Err("Guard service is not registered".into());
-        };
-        service
-            .undo_command_checkpoint(checkpoint_id, origin, actor)
             .await
     }
 
@@ -233,10 +207,7 @@ impl LucidosEngine {
         self.vertex_token_cache.clone()
     }
 
-    pub fn resolve_data_path(
-        &self,
-        relative_path: &str,
-    ) -> Result<(String, std::path::PathBuf), String> {
+    pub fn resolve_data_path(&self, relative_path: &str) -> Result<(String, PinnedPath), String> {
         let normalized = normalize_data_path(relative_path)?;
 
         if let Some(rel) = normalized.strip_prefix("system-knowhow/") {
@@ -244,11 +215,12 @@ impl LucidosEngine {
                 .system_knowhow_dir
                 .as_deref()
                 .ok_or_else(|| "System knowhow is not available".to_string())?;
-            let full_path = join_contained(dir, rel).ok_or_else(|| symlink_escape(&normalized))?;
+            let full_path = pin_contained(dir, rel).ok_or_else(|| symlink_escape(&normalized))?;
             return Ok((normalized, full_path));
         }
 
-        if let Some(full_path) = self.app_manager.built_in_data_path(&normalized) {
+        if let Some(built_in) = self.app_manager.built_in_data_path(&normalized) {
+            let full_path = built_in.map_err(|_| symlink_escape(&normalized))?;
             return Ok((normalized, full_path));
         }
 
@@ -257,18 +229,18 @@ impl LucidosEngine {
             return Ok((normalized, full_path));
         }
 
-        let full_path = join_data_contained(
+        let full_path = pin_data_contained(
             &self.workspace_path.join(crate::core::DATA_DIR),
             &normalized,
         )
         .ok_or_else(|| symlink_escape(&normalized))?;
 
-        if normalized.starts_with("knowhow/") && !full_path.exists() {
+        if normalized.starts_with("knowhow/") && !full_path.real().exists() {
             let kh_relative = normalized.strip_prefix("knowhow/").unwrap();
             let shared_path = self
                 .shared_knowhow_dir()
-                .and_then(|shared_dir| join_contained(&shared_dir, kh_relative));
-            if let Some(shared_path) = shared_path.filter(|p| p.exists()) {
+                .and_then(|shared_dir| pin_contained(&shared_dir, kh_relative));
+            if let Some(shared_path) = shared_path.filter(|p| p.real().exists()) {
                 return Ok((normalized, shared_path));
             }
         }
@@ -356,7 +328,9 @@ impl LucidosEngine {
     }
 
     pub fn shared_knowhow_dir(&self) -> Option<PathBuf> {
-        self.user_dir.as_ref().map(|ud| ud.join("knowhow"))
+        self.user_dir
+            .as_deref()
+            .map(lucidos_home::shared_knowhow_dir_in)
     }
 
     pub fn system_knowhow_dir(&self) -> Option<&std::path::Path> {
@@ -365,6 +339,9 @@ impl LucidosEngine {
 
     pub fn knowhow_dirs(&self) -> crate::core::knowhow::KnowhowDirs {
         crate::core::knowhow::KnowhowDirs {
+            access: crate::core::agent_sandbox::FileAccessCheck::for_workspace(
+                &self.workspace_path,
+            ),
             shared: self.shared_knowhow_dir(),
             local: self.workspace_path.join(crate::core::KNOWHOW_DIR),
             apps: Some(self.workspace_path.join(crate::core::APPS_DIR)),
@@ -387,9 +364,10 @@ impl LucidosEngine {
         Vec<crate::core::KnowhowSummary>,
         Vec<(String, crate::core::KnowhowSummary)>,
     ) {
-        let summaries = crate::core::KnowhowStore::load_merged_summaries(&self.knowhow_dirs());
+        let dirs = self.knowhow_dirs();
+        let summaries = crate::core::KnowhowStore::load_merged_summaries(&dirs);
         let apps_dir = self.workspace_path.join(crate::core::APPS_DIR);
-        let app_summaries = crate::core::KnowhowStore::load_app_summaries(&apps_dir);
+        let app_summaries = crate::core::KnowhowStore::load_app_summaries(&dirs.access, &apps_dir);
         (summaries, app_summaries)
     }
 
@@ -814,17 +792,13 @@ fn symlink_escape(normalized: &str) -> String {
 pub fn resolve_tmp_path(
     workspace_path: &std::path::Path,
     normalized: &str,
-) -> Result<std::path::PathBuf, String> {
-    let full_path = workspace_path.join(normalized);
-    let tmp_root = workspace_path.join(crate::core::TMP_DIR);
-    if crate::core::contained_path::resolves_outside(&tmp_root, &full_path) {
-        return Err(format!(
-            "'{}' resolves outside {}/ through a symlink",
-            normalized,
-            crate::core::TMP_DIR
-        ));
-    }
-    Ok(full_path)
+) -> Result<PinnedPath, String> {
+    let tmp = crate::core::TMP_DIR;
+    std::path::Path::new(normalized)
+        .strip_prefix(tmp)
+        .ok()
+        .and_then(|rel| pin_contained(&workspace_path.join(tmp), rel.to_str()?))
+        .ok_or_else(|| format!("'{normalized}' resolves outside {tmp}/ through a symlink"))
 }
 
 impl LucidosEngine {
@@ -1292,6 +1266,31 @@ impl LucidosEngine {
         app_id: Option<&str>,
         link_thread_id: Option<uuid::Uuid>,
         link_event_id: Option<uuid::Uuid>,
+        tap: crate::scheduler::notifications::Tap,
+        actor: Option<crate::engine::thread_events::MessageOrigin>,
+    ) -> Result<uuid::Uuid, Box<dyn std::error::Error + Send + Sync>> {
+        self.create_notification_with_id(
+            uuid::Uuid::new_v4(),
+            title,
+            message,
+            app_id,
+            link_thread_id,
+            link_event_id,
+            tap,
+            actor,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_notification_with_id(
+        &self,
+        notification_id: uuid::Uuid,
+        title: &str,
+        message: &str,
+        app_id: Option<&str>,
+        link_thread_id: Option<uuid::Uuid>,
+        link_event_id: Option<uuid::Uuid>,
         mut tap: crate::scheduler::notifications::Tap,
         actor: Option<crate::engine::thread_events::MessageOrigin>,
     ) -> Result<uuid::Uuid, Box<dyn std::error::Error + Send + Sync>> {
@@ -1309,7 +1308,6 @@ impl LucidosEngine {
         // so there is no ambient thread an alias could mean here.
         crate::scheduler::notifications::resolve_thread_tap_id(&mut tap, None)?;
 
-        let notification_id = uuid::Uuid::new_v4();
         self.event_bus
             .emit(crate::engine::event_bus::BusEvent::System(
                 crate::engine::event_bus::SystemEvent::NotificationCreated {

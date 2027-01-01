@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::core::git_auth::GitCredentials;
+use crate::core::git_auth::CloneAccess;
 use crate::core::plugin_marketplaces::InstalledPluginSummary;
 use crate::core::plugin_media::{self, MediaSource, PluginMedia};
 use crate::core::plugins::{self, compare_versions, PluginManifest, UpdateDecision};
@@ -9,7 +9,7 @@ use crate::core::DATA_DIR;
 use crate::engine::release_notices::running_release;
 use crate::triggers::definition::TriggerDefinition;
 
-use super::source::{credentials_for_source, detect_source, fetch_source};
+use super::source::{access_for_source, detect_source, fetch_source};
 
 fn install_canonical_id(payload: &serde_json::Value, aggregate_id: &str) -> String {
     payload
@@ -32,31 +32,38 @@ fn uninstall_canonical_id(payload: &serde_json::Value, aggregate_id: &str) -> St
 async fn project_installs(
     pool: &sqlx::PgPool,
 ) -> Result<
-    std::collections::BTreeMap<String, serde_json::Value>,
+    std::collections::BTreeMap<String, InstalledRecord>,
     Box<dyn std::error::Error + Send + Sync>,
 > {
     let rows: Vec<(String, String, serde_json::Value)> = sqlx::query_as(
         r#"SELECT event_type, aggregate_id, payload
            FROM events
            WHERE event_type IN ('PluginInstalled', 'PluginUninstalled')
+              OR (event_type IN ('TriggerCreated', 'TriggerUpdated')
+                  AND payload->>'plugin_id' <> '')
            ORDER BY sequence ASC"#,
     )
     .fetch_all(pool)
     .await?;
 
-    let mut state: std::collections::BTreeMap<String, serde_json::Value> =
+    let mut state: std::collections::BTreeMap<String, InstalledRecord> =
         std::collections::BTreeMap::new();
     for (event_type, aggregate_id, payload) in rows {
         match event_type.as_str() {
             "PluginInstalled" => {
                 let id = install_canonical_id(&payload, &aggregate_id);
-                state.insert(id, payload);
+                state.insert(id, InstalledRecord::new(payload));
             }
             "PluginUninstalled" => {
                 let id = uninstall_canonical_id(&payload, &aggregate_id);
                 state.remove(&id);
             }
-            _ => {}
+            _ => {
+                let owner = payload.get("plugin_id").and_then(|v| v.as_str());
+                if let Some(record) = owner.and_then(|id| state.get_mut(id)) {
+                    record.note_trigger_event(&payload);
+                }
+            }
         }
     }
     Ok(state)
@@ -73,14 +80,13 @@ pub(crate) async fn installed_plugin_summaries(
         let diff_ctx = repo.as_ref().map(RepoDiffContext::new);
         installs
             .into_iter()
-            .map(|(id, payload)| {
-                let rec = InstalledRecord { payload };
+            .map(|(id, rec)| {
                 let files = rec.files();
                 let app_id = primary_app_id(&files, &id);
                 let content = crate::core::plugin_marketplaces::content_dirs_from_files(
                     files.iter().map(String::as_str),
                 );
-                let status = plugin_modification_status(diff_ctx.as_ref(), &ws, &rec);
+                let status = plugin_modification_status(diff_ctx.as_ref(), &ws, &id, &rec);
                 InstalledPluginSummary {
                     id: id.clone(),
                     name: rec.name().unwrap_or(&id).to_string(),
@@ -124,8 +130,8 @@ pub(crate) async fn event_hook_plugin_ids(
     pool: &sqlx::PgPool,
 ) -> Result<std::collections::BTreeMap<String, String>, Box<dyn std::error::Error + Send + Sync>> {
     let mut hooks = std::collections::BTreeMap::new();
-    for (id, payload) in project_installs(pool).await? {
-        for hook in (InstalledRecord { payload }).hooks()? {
+    for (id, rec) in project_installs(pool).await? {
+        for hook in rec.hooks()? {
             hooks.insert(hook.slug, id.clone());
         }
     }
@@ -136,21 +142,24 @@ pub(crate) async fn latest_install(
     pool: &sqlx::PgPool,
     id: &str,
 ) -> Result<Option<InstalledRecord>, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(project_installs(pool)
-        .await?
-        .remove(id)
-        .map(|payload| InstalledRecord { payload }))
+    Ok(project_installs(pool).await?.remove(id))
 }
 
-#[derive(Debug, Clone)]
+/// The definition each trigger had when the plugin registered it, by its
+/// `data/`-relative `trigger.toml` path.
+pub(crate) type ShippedTriggers = std::collections::BTreeMap<String, TriggerDefinition>;
+
+/// What an installed plugin shipped. A `commit` or trigger that is absent is
+/// unknown, never unedited.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct PluginBaseline {
-    pub(crate) commit: String,
+    pub(crate) commit: Option<String>,
     pub(crate) files: Vec<String>,
+    pub(crate) triggers: ShippedTriggers,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InstalledPlugins {
-    pub(crate) files: std::collections::BTreeMap<String, Vec<String>>,
     pub(crate) baselines: std::collections::BTreeMap<String, PluginBaseline>,
     pub(crate) setups: std::collections::BTreeMap<String, PriorSetup>,
     pub(crate) hooks:
@@ -159,14 +168,21 @@ pub(crate) struct InstalledPlugins {
 
 impl InstalledPlugins {
     pub(crate) fn contains(&self, id: &str) -> bool {
-        self.files.contains_key(id)
+        self.baselines.contains_key(id)
+    }
+
+    pub(crate) fn recorded_files(&self) -> crate::engine::pending_plugins::RecordedFiles {
+        self.baselines
+            .iter()
+            .map(|(id, baseline)| (id.clone(), baseline.files.clone()))
+            .collect()
     }
 
     pub(crate) fn recorded_by_others(&self, id: &str) -> BTreeSet<&str> {
-        self.files
+        self.baselines
             .iter()
             .filter(|(other, _)| other.as_str() != id)
-            .flat_map(|(_, files)| files.iter().map(String::as_str))
+            .flat_map(|(_, baseline)| baseline.files.iter().map(String::as_str))
             .collect()
     }
 }
@@ -175,28 +191,20 @@ pub(crate) async fn project_installed_plugins(
     pool: &sqlx::PgPool,
 ) -> Result<InstalledPlugins, Box<dyn std::error::Error + Send + Sync>> {
     let mut installed = InstalledPlugins::default();
-    for (id, payload) in project_installs(pool).await? {
-        let rec = InstalledRecord { payload };
-        let files = rec.files();
-        if let Some(commit) = rec.commit() {
-            let baseline = PluginBaseline {
-                commit: commit.to_string(),
-                files: files.clone(),
-            };
-            installed.baselines.insert(id.clone(), baseline);
-        }
+    for (id, rec) in project_installs(pool).await? {
         let hooks = rec.hooks()?;
         if !hooks.is_empty() {
             installed.hooks.insert(id.clone(), hooks);
         }
         installed.setups.insert(id.clone(), rec.prior_setup());
-        installed.files.insert(id, files);
+        installed.baselines.insert(id, rec.into_baseline());
     }
     Ok(installed)
 }
 
 pub(crate) struct InstalledRecord {
     payload: serde_json::Value,
+    triggers: ShippedTriggers,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -207,6 +215,31 @@ pub(crate) struct PriorSetup {
 }
 
 impl InstalledRecord {
+    fn new(payload: serde_json::Value) -> Self {
+        Self {
+            payload,
+            triggers: ShippedTriggers::new(),
+        }
+    }
+
+    /// INVARIANT: Only a trigger's first event after the install is its
+    /// registration. A later one that carries the plugin id is an undo.
+    fn note_trigger_event(&mut self, payload: &serde_json::Value) {
+        if let Some(definition) = TriggerDefinition::from_event_payload(payload) {
+            self.triggers
+                .entry(super::plugin_trigger_path(&definition.slug))
+                .or_insert(definition);
+        }
+    }
+
+    pub(crate) fn into_baseline(self) -> PluginBaseline {
+        PluginBaseline {
+            commit: self.commit().map(str::to_string),
+            files: self.files(),
+            triggers: self.triggers,
+        }
+    }
+
     pub(super) fn hooks(
         &self,
     ) -> Result<Vec<crate::engine::pending_plugins::PluginHook>, serde_json::Error> {
@@ -352,10 +385,7 @@ async fn snapshot_installed(
     Ok(project_installs(pool)
         .await?
         .into_iter()
-        .map(|(id, payload)| {
-            let rec = InstalledRecord { payload };
-            InstalledIndex::from(&rec, &id)
-        })
+        .map(|(id, rec)| InstalledIndex::from(&rec, &id))
         .collect())
 }
 
@@ -420,8 +450,7 @@ pub(crate) async fn find_plugin_owning_file(
     if data_relative.is_empty() {
         return Ok(None);
     }
-    for (id, payload) in project_installs(pool).await? {
-        let rec = InstalledRecord { payload };
+    for (id, rec) in project_installs(pool).await? {
         if rec.files().iter().any(|f| f == data_relative) {
             let plugin_name = rec.name().unwrap_or(&id).to_string();
             return Ok(Some(PluginOwner {
@@ -441,8 +470,7 @@ pub(crate) async fn find_plugin_owning_app(
         return Ok(None);
     }
     let prefix = format!("apps/{}/", app_id);
-    for (id, payload) in project_installs(pool).await? {
-        let rec = InstalledRecord { payload };
+    for (id, rec) in project_installs(pool).await? {
         if rec.files().iter().any(|f| f.starts_with(&prefix)) {
             let plugin_name = rec.name().unwrap_or(&id).to_string();
             return Ok(Some(PluginOwner {
@@ -460,15 +488,54 @@ pub(crate) struct ModificationStatus {
     pub(crate) modified_paths: Vec<String>,
 }
 
-fn trigger_functional_eq(a: &TriggerDefinition, b: &TriggerDefinition) -> bool {
-    let normalize = |d: &TriggerDefinition| {
-        let mut d = d.clone();
-        d.slug = String::new();
-        d.plugin_id = None;
-        d.group_id = None;
-        d
-    };
-    normalize(a) == normalize(b)
+pub(crate) enum LiveTrigger {
+    Missing,
+    /// The user's own trigger, or another plugin's, in a folder of the same name.
+    NotThePlugins,
+    ThePlugins(Box<TriggerDefinition>),
+    Unreadable,
+}
+
+impl LiveTrigger {
+    pub(crate) fn parse(bytes: Option<&[u8]>, plugin_id: &str) -> Self {
+        let Some(bytes) = bytes else {
+            return Self::Missing;
+        };
+        let definition = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| TriggerDefinition::from_toml(text).ok());
+        match definition {
+            None => Self::Unreadable,
+            Some(d) if d.plugin_id.as_deref() == Some(plugin_id) => Self::ThePlugins(Box::new(d)),
+            Some(_) => Self::NotThePlugins,
+        }
+    }
+}
+
+/// The plugin's triggers that differ from what it shipped. One whose shipped
+/// version is unknown is never listed.
+fn modified_triggers(
+    workspace_path: &Path,
+    plugin_id: &str,
+    files: &[String],
+    shipped: &ShippedTriggers,
+) -> Vec<String> {
+    let data_dir = workspace_path.join(DATA_DIR);
+    files
+        .iter()
+        .filter(|rel| {
+            let Some(shipped) = shipped.get(rel.as_str()) else {
+                return false;
+            };
+            let live = std::fs::read(data_dir.join(rel)).ok();
+            match LiveTrigger::parse(live.as_deref(), plugin_id) {
+                LiveTrigger::ThePlugins(now) => now.shipped_part() != shipped.shipped_part(),
+                LiveTrigger::NotThePlugins => false,
+                LiveTrigger::Missing | LiveTrigger::Unreadable => true,
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 pub(crate) struct RepoDiffContext<'a> {
@@ -510,12 +577,23 @@ impl<'a> RepoDiffContext<'a> {
 pub(crate) fn plugin_modification_status(
     ctx: Option<&RepoDiffContext<'_>>,
     workspace_path: &Path,
+    plugin_id: &str,
     record: &InstalledRecord,
 ) -> ModificationStatus {
-    let (Some(ctx), Some(commit_sha)) = (ctx, record.commit()) else {
-        return ModificationStatus::default();
+    let files = record.files();
+    let mut status = match (ctx, record.commit()) {
+        (Some(ctx), Some(commit)) => {
+            modification_status_in_repo(ctx, workspace_path, commit, &files)
+        }
+        _ => ModificationStatus::default(),
     };
-    modification_status_in_repo(ctx, workspace_path, commit_sha, &record.files())
+    let triggers = modified_triggers(workspace_path, plugin_id, &files, &record.triggers);
+    if !triggers.is_empty() {
+        status.modified = true;
+        status.modified_paths.extend(triggers);
+        status.modified_paths.sort();
+    }
+    status
 }
 
 pub(crate) fn modification_status_for(
@@ -533,6 +611,7 @@ pub(crate) fn modification_status_for(
 /// INVARIANT: Compare only the plugin's own subtrees and recorded files against
 /// the install commit tree. Never run `diff_tree_to_workdir_with_index` over
 /// the whole workspace repo, as it stalls plugin endpoints on large workspaces.
+/// A `trigger.toml` is skipped: git ignores it, so the tree does not hold it.
 fn modification_status_in_repo(
     ctx: &RepoDiffContext<'_>,
     workspace_path: &Path,
@@ -543,7 +622,6 @@ fn modification_status_in_repo(
 
     let mut app_dirs: BTreeSet<String> = BTreeSet::new();
     let mut flat_files: Vec<String> = Vec::new();
-    let mut trigger_files: Vec<String> = Vec::new();
     for f in files {
         if let Some(rest) = f.strip_prefix("apps/") {
             if let Some(seg) = rest.split('/').next().filter(|s| !s.is_empty()) {
@@ -551,8 +629,7 @@ fn modification_status_in_repo(
                 continue;
             }
         }
-        if f.starts_with("triggers/") && f.ends_with("/trigger.toml") {
-            trigger_files.push(f.clone());
+        if super::plugin_trigger_slug(f).is_some() {
             continue;
         }
         flat_files.push(f.clone());
@@ -624,28 +701,6 @@ fn modification_status_in_repo(
                 {
                     changed.insert(f.clone());
                 }
-            }
-        }
-    }
-
-    for tf in &trigger_files {
-        let shipped = tree
-            .get_path(Path::new(&format!("data/{}", tf)))
-            .ok()
-            .and_then(|entry| ctx.repo.find_blob(entry.id()).ok())
-            .map(|blob| blob.content().to_vec())
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .and_then(|text| TriggerDefinition::from_toml(&text).ok());
-        let Some(shipped) = shipped else {
-            continue;
-        };
-        let current = std::fs::read_to_string(workspace_path.join(DATA_DIR).join(tf))
-            .ok()
-            .and_then(|text| TriggerDefinition::from_toml(&text).ok());
-        match current {
-            Some(current) if trigger_functional_eq(&shipped, &current) => {}
-            _ => {
-                changed.insert(tf.clone());
             }
         }
     }
@@ -936,8 +991,7 @@ pub(crate) async fn check_plugin_updates_impl(
             let data_dir = workspace_path.join(DATA_DIR);
             projected
                 .into_iter()
-                .filter_map(|(id, payload)| {
-                    let rec = InstalledRecord { payload };
+                .filter_map(|(id, rec)| {
                     if all_recorded_files_missing(&data_dir, &rec.files()) {
                         None
                     } else {
@@ -1055,10 +1109,10 @@ pub(crate) async fn fetch_remote_manifest(
     source_str: &str,
 ) -> Result<PluginManifest, String> {
     let workspace_path = workspace_path.to_path_buf();
-    let credentials = credentials_for_source(pool, source_str).await;
+    let access = access_for_source(pool, source_str).await;
     let source_str = source_str.to_string();
     tokio::task::spawn_blocking(move || {
-        fetch_remote_manifest_blocking(&workspace_path, &source_str, &credentials)
+        fetch_remote_manifest_blocking(&workspace_path, &source_str, &access)
     })
     .await
     .map_err(|e| format!("manifest fetch task panicked: {}", e))?
@@ -1069,10 +1123,10 @@ pub(crate) async fn fetch_remote_manifest(
 fn fetch_remote_manifest_blocking(
     workspace_path: &Path,
     source_str: &str,
-    credentials: &GitCredentials,
+    access: &CloneAccess,
 ) -> Result<PluginManifest, String> {
     let source = detect_source(source_str)?;
-    let (_scratch, plugin_root, _source_type) = fetch_source(workspace_path, &source, credentials)?;
+    let (_scratch, plugin_root, _source_type) = fetch_source(workspace_path, &source, access)?;
     plugins::read_manifest(&plugin_root).map_err(|e| e.to_string())
 }
 
@@ -1160,10 +1214,8 @@ mod modification_status_tests {
     fn plugin_modification_status(ws: &Path, rec: &InstalledRecord) -> ModificationStatus {
         let repo = git2::Repository::open(ws).ok();
         let ctx = repo.as_ref().map(RepoDiffContext::new);
-        super::plugin_modification_status(ctx.as_ref(), ws, rec)
+        super::plugin_modification_status(ctx.as_ref(), ws, "demo", rec)
     }
-    use crate::triggers::config::TriggerRun;
-    use crate::triggers::definition::TriggerDefinition;
     use std::path::{Path, PathBuf};
 
     fn temp_workspace() -> (tempfile::TempDir, PathBuf) {
@@ -1195,17 +1247,15 @@ mod modification_status_tests {
                 .unwrap()
                 .insert("commit".into(), serde_json::json!(c));
         }
-        InstalledRecord {
-            payload: serde_json::json!({ "data": { "manifest": manifest, "files": files } }),
-        }
+        InstalledRecord::new(
+            serde_json::json!({ "data": { "manifest": manifest, "files": files } }),
+        )
     }
 
     fn record_with_manifest(manifest: serde_json::Value) -> InstalledRecord {
-        InstalledRecord {
-            payload: serde_json::json!({
-                "data": { "manifest": { "manifest": manifest }, "files": [] }
-            }),
-        }
+        InstalledRecord::new(serde_json::json!({
+            "data": { "manifest": { "manifest": manifest }, "files": [] }
+        }))
     }
 
     #[test]
@@ -1231,8 +1281,6 @@ mod modification_status_tests {
         assert_eq!(rec.setup_revision(), 0);
         assert_eq!(rec.prior_setup().text, None);
     }
-
-    const TRIGGER_TOML: &str = "name = \"Watcher\"\n\n[[on]]\nevent_type = \"FooHappened\"\n\n[run]\ntype = \"intent\"\nintent = \"do the thing\"\n";
 
     #[test]
     fn clean_install_is_not_modified() {
@@ -1343,44 +1391,6 @@ mod modification_status_tests {
         install_commit(&ws, &["knowhow/demo.md"]);
         write_data(&ws, "knowhow/demo.md", "EDITED");
         assert!(!plugin_modification_status(&ws, &record(None, &["knowhow/demo.md"])).modified);
-    }
-
-    #[test]
-    fn trigger_reserialized_projection_is_not_modified() {
-        let (_tmp, ws) = temp_workspace();
-        write_data(&ws, "triggers/watch/trigger.toml", TRIGGER_TOML);
-        let sha = install_commit(&ws, &["triggers/watch/trigger.toml"]);
-        let mut def = TriggerDefinition::from_toml(TRIGGER_TOML).unwrap();
-        def.slug = "watch".to_string();
-        def.plugin_id = Some("demo".to_string());
-        let reserialized = def.to_toml().unwrap();
-        assert_ne!(reserialized, TRIGGER_TOML, "test premise: bytes differ");
-        write_data(&ws, "triggers/watch/trigger.toml", &reserialized);
-        let status =
-            plugin_modification_status(&ws, &record(Some(&sha), &["triggers/watch/trigger.toml"]));
-        assert!(
-            !status.modified,
-            "a re-serialized-but-equivalent trigger must not flag: {:?}",
-            status.modified_paths
-        );
-    }
-
-    #[test]
-    fn editing_trigger_definition_marks_modified() {
-        let (_tmp, ws) = temp_workspace();
-        write_data(&ws, "triggers/watch/trigger.toml", TRIGGER_TOML);
-        let sha = install_commit(&ws, &["triggers/watch/trigger.toml"]);
-        let mut def = TriggerDefinition::from_toml(TRIGGER_TOML).unwrap();
-        def.run = TriggerRun::Intent {
-            intent: "do something ELSE".to_string(),
-        };
-        write_data(&ws, "triggers/watch/trigger.toml", &def.to_toml().unwrap());
-        let status =
-            plugin_modification_status(&ws, &record(Some(&sha), &["triggers/watch/trigger.toml"]));
-        assert!(
-            status.modified,
-            "an edited trigger intent must flag modified"
-        );
     }
 
     #[test]

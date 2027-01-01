@@ -9,7 +9,7 @@ fn repo_scripts() -> PathBuf {
 /// app-relative script paths resolve inside the sandbox.
 struct Fixture {
     _root: tempfile::TempDir,
-    app: PathBuf,
+    app: WatchedApp,
 }
 
 impl Fixture {
@@ -26,6 +26,7 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let app = root.path().join("crates/lucidos-app");
         std::fs::create_dir_all(build_watch::dir(&app)).unwrap();
+        let app = WatchedApp::at(&app, VersionTracking::PinnedToBuild).unwrap();
         Self { _root: root, app }
     }
 

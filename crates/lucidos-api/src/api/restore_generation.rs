@@ -11,16 +11,26 @@ use crate::core::subprocess_origin::{subprocess_origin, SubprocessOrigin};
 
 pub(super) use crate::api_shared::request_caller::{browser_shaped, CALLER_KIND};
 
-fn requires_generation(headers: &HeaderMap, route: &str, local: bool) -> bool {
+/// INVARIANT: A restore runs with the engine stopped. So a credential this engine
+/// process minted belongs to the current generation, and no page can forge one.
+/// A verified origin token is such a credential. `driver_routes` check another in
+/// their handlers.
+fn requires_generation(
+    headers: &HeaderMap,
+    route: &str,
+    local: bool,
+    driver_routes: &[&str],
+) -> bool {
     // A verified subprocess can also carry a local token on an unsandboxed install.
     // Its explicit generation still belongs to the session that sent the request.
-    if headers.contains_key(GENERATION)
-        && matches!(
-            subprocess_origin(headers),
-            SubprocessOrigin::Subprocess { .. }
-        )
-    {
-        return true;
+    if matches!(
+        subprocess_origin(headers),
+        SubprocessOrigin::Subprocess { .. }
+    ) {
+        return headers.contains_key(GENERATION);
+    }
+    if driver_routes.contains(&route) {
+        return false;
     }
     if matches!(route, "/devices/register" | "/devices/hand-over") {
         return false;
@@ -65,11 +75,21 @@ pub(super) async fn enforce(
     request: Request,
     next: Next,
 ) -> Response {
-    enforce_with_pool(State((state.pool, state.socket_tickets)), request, next).await
+    let driver_routes = state.engine.agent_registry().mutating_gate_exempt_routes();
+    enforce_with_pool(
+        State((state.pool, state.socket_tickets, driver_routes)),
+        request,
+        next,
+    )
+    .await
 }
 
 async fn enforce_with_pool(
-    State((pool, tickets)): State<(sqlx::PgPool, super::socket_ticket::SocketTickets)>,
+    State((pool, tickets, driver_routes)): State<(
+        sqlx::PgPool,
+        super::socket_ticket::SocketTickets,
+        Vec<&'static str>,
+    )>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -82,6 +102,7 @@ async fn enforce_with_pool(
             request.headers(),
             route,
             super::local_auth::is_local_process(request.headers()),
+            &driver_routes,
         )
     {
         return next.run(request).await;
@@ -137,7 +158,7 @@ mod tests {
             .route("/voice", get(|| async { StatusCode::ACCEPTED }))
             .route("/threads/list", get(|| async { StatusCode::ACCEPTED }))
             .layer(axum::middleware::from_fn_with_state(
-                (pool.clone(), tickets.clone()),
+                (pool.clone(), tickets.clone(), Vec::new()),
                 enforce_with_pool,
             ));
         for (method, path, header, expected) in [
@@ -277,23 +298,41 @@ mod tests {
             "/voice",
             "/proxy/:name",
         ] {
-            assert!(requires_generation(&headers, route, true), "{route}");
+            assert!(requires_generation(&headers, route, true, &[]), "{route}");
         }
         headers.insert(CALLER_KIND, "local-process".parse().unwrap());
-        assert!(!requires_generation(&headers, "/chat/stream", true));
-        assert!(requires_generation(&headers, "/chat/stream", false));
+        assert!(!requires_generation(&headers, "/chat/stream", true, &[]));
+        assert!(requires_generation(&headers, "/chat/stream", false, &[]));
         headers.remove(CALLER_KIND);
         headers.insert("x-forwarded-prefix", "/workspace/".parse().unwrap());
-        assert!(requires_generation(&headers, "/chat/stream", true));
-        assert!(requires_generation(&headers, "/proxy/:name", true));
+        assert!(requires_generation(&headers, "/chat/stream", true, &[]));
+        assert!(requires_generation(&headers, "/proxy/:name", true, &[]));
         headers.insert(CALLER_KIND, "external".parse().unwrap());
-        assert!(!requires_generation(&headers, "/proxy/:name", true));
-        assert!(requires_generation(&headers, "/chat/stream", true));
+        assert!(!requires_generation(&headers, "/proxy/:name", true, &[]));
+        assert!(requires_generation(&headers, "/chat/stream", true, &[]));
         headers.insert(
             crate::core::subprocess_origin::HEADER_DEVICE_ID,
             "device".parse().unwrap(),
         );
-        assert!(requires_generation(&headers, "/chat/stream", true));
+        assert!(requires_generation(&headers, "/chat/stream", true, &[]));
+    }
+
+    #[test]
+    fn a_driver_route_is_exempt_only_by_its_exact_route() {
+        let mut headers = HeaderMap::new();
+        headers.insert("sec-fetch-mode", "cors".parse().unwrap());
+        let driver_routes = ["/coding-agents/example/call"];
+        for (route, required) in [
+            ("/coding-agents/example/call", false),
+            ("/coding-agents/example/call/other", true),
+            ("/chat/stream", true),
+        ] {
+            assert_eq!(
+                requires_generation(&headers, route, false, &driver_routes),
+                required,
+                "{route}"
+            );
+        }
     }
 
     #[test]
@@ -310,15 +349,21 @@ mod tests {
         assert!(requires_generation(
             &headers,
             "/internal/ask-user-question",
-            true
+            true,
+            &[]
         ));
         assert!(!matches_generation(&headers, Some(uuid::Uuid::new_v4())));
+
+        headers.remove(GENERATION);
+        assert!(!requires_generation(&headers, "/chat/stream", false, &[]));
+        headers.insert(GENERATION, NO_RESTORE_GENERATION.parse().unwrap());
 
         headers.remove(HEADER_AGENT_ORIGIN_TOKEN);
         assert!(!requires_generation(
             &headers,
             "/internal/ask-user-question",
-            true
+            true,
+            &[]
         ));
     }
 }

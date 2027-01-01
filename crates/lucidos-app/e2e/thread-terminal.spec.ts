@@ -29,6 +29,14 @@ async function typeLine(page: Page, line: string): Promise<void> {
   await page.keyboard.press('Enter');
 }
 
+async function pasteText(page: Page, text: string): Promise<void> {
+  await page.locator(`${VIEW} .xterm-helper-textarea`).evaluate((textarea, pasted) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', pasted);
+    textarea.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+  }, text);
+}
+
 test.describe('the thread terminal', () => {
   test.beforeEach(async ({ page }) => {
     await assertHealthy(page);
@@ -76,6 +84,30 @@ test.describe('the thread terminal', () => {
     await expect(page.locator(STATUS)).toContainText('Shell ended.', { timeout: 20_000 });
     await expect(page.locator('.terminal-view:visible .terminal-exit-cause')).toContainText('archived');
     await expect(page.locator(SCREEN)).toBeHidden();
+  });
+
+  test('takes a paste over one frame, and Ctrl-C drops a paste that waits', async ({ page }) => {
+    const put = await apiRequest(page).put(SWITCH, { data: { value: 'true' } });
+    expect(put.ok()).toBe(true);
+    await startChatThread(page);
+    await page.locator(TERMINAL_BUTTON).click();
+    await expect(page.locator(VIEW)).toHaveAttribute('data-phase', 'attached', { timeout: 20_000 });
+
+    await typeLine(page, 'wc -c; echo "counted-$((6*7))"');
+    const line = `${'x'.repeat(99)}\n`;
+    await pasteText(page, line.repeat(1000));
+    await page.keyboard.press('Control+d');
+    await expect(page.locator(SCREEN)).toContainText('100000', { timeout: 20_000 });
+    await expect(page.locator(SCREEN)).toContainText('counted-42');
+
+    await typeLine(page, 'clear; echo "sleeping-$((6*7))"; sleep 100');
+    await expect(page.locator(SCREEN)).toContainText('sleeping-42', { timeout: 10_000 });
+    await pasteText(page, 'echo "leaked-$((6*7))"\n'.repeat(4000));
+    await page.keyboard.press('Control+c');
+    await typeLine(page, 'clear; echo "back-$((6*7))"');
+    await expect(page.locator(SCREEN)).toContainText('back-42', { timeout: 10_000 });
+    await expect(page.locator(SCREEN)).not.toContainText('leaked-42');
+    await expect(page.locator(VIEW)).toHaveAttribute('data-phase', 'attached');
   });
 
   test('turning the switch off ends an open pane', async ({ page }) => {

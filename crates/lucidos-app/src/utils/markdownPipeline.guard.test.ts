@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 
 const sources = import.meta.glob('../**/*.{ts,tsx}', { query: '?raw', import: 'default', eager: true });
 const owners: Record<string, string> = {
+  './bareHtmlTags.ts': 'turns tags named in prose into text tokens before the parser renders them',
   './markdownEngine.ts': 'owns sanitization, resolution and remote scoping',
   './markdownLibraries.ts': 'loads the parser and sanitizer behind the rendering gate',
   './markedConfig.ts': 'configures the shared parser without exposing HTML',

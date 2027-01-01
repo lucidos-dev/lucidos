@@ -1,9 +1,14 @@
+use std::sync::LazyLock;
+
 use uuid::Uuid;
 
 use crate::engine::continuation_reason::{
-    AUTO_RESUME_AFTER_SWITCH_REASON, OWNER_ALLOWED_START_REASON, USER_CLICKED_CONTINUE_REASON,
+    AUTO_RESUME_AFTER_SWITCH_REASON, LANE_MODEL_RETRY_REASON, OWNER_ALLOWED_START_REASON,
+    USER_CLICKED_CONTINUE_REASON,
 };
+use crate::engine::event_bus::late_failure::forwarded_to_a_session_sql;
 use crate::engine::replay_inputs::rebuilt_inputs;
+use crate::engine::thread_events::EventMeta;
 use crate::engine::thread_stop::{
     CHILD_REPORT_OFFERED_SQL, NOT_TAKEN_SQL, OWED_ROW_COLUMNS, UNSETTLED_INPUT_SQL,
 };
@@ -20,6 +25,7 @@ pub struct UndeliveredInput {
 const SEARCHED_EVENT_TYPES: &[&str] = &[
     "MessageReceived",
     "ResponseFailed",
+    "SupersededRunFailed",
     "ResponseGenerated",
     "ResponseCanceled",
     "ResponseAborted",
@@ -30,6 +36,7 @@ const SWITCH_SEARCHED_EVENT_TYPES: &[&str] = &[
     "MessageReceived",
     "ChildThreadCompleted",
     "ResponseFailed",
+    "SupersededRunFailed",
     "ResponseGenerated",
     "ResponseCanceled",
     "ResponseAborted",
@@ -41,14 +48,29 @@ const SWITCH_SEARCHED_EVENT_TYPES: &[&str] = &[
 
 const SEARCH_WINDOW: i64 = 100;
 
+/// INVARIANT: SQL for "a resume still owes message `m` on thread `$1`". The agent has not
+/// read it, the user has not removed it, and no next session redelivers it.
+static OWED_MESSAGE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "({UNSETTLED_INPUT_SQL} AND NOT {forwarded} AND NOT EXISTS ( \
+             SELECT 1 FROM events d \
+              WHERE d.thread_id = $1 \
+                AND d.event_type = 'CodingAgentInputDiscarded' \
+                AND d.payload->>'input_event_id' = m.id::text))",
+        forwarded = forwarded_to_a_session_sql("m"),
+    )
+});
+
 #[doc(hidden)]
 pub type Row = (Uuid, String, serde_json::Value);
 
+/// INVARIANT: Only a lane retry reports a failed read. Its timer asks again, so it
+/// never runs without the messages it could not read.
 pub async fn resume_input(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
     continue_reason: Option<&str>,
-) -> Option<UndeliveredInput> {
+) -> Result<Option<UndeliveredInput>, sqlx::Error> {
     resume_input_before(pool, thread_id, continue_reason, None).await
 }
 
@@ -57,19 +79,22 @@ async fn resume_input_before(
     thread_id: Uuid,
     continue_reason: Option<&str>,
     before: Option<i64>,
-) -> Option<UndeliveredInput> {
+) -> Result<Option<UndeliveredInput>, sqlx::Error> {
+    if continue_reason == Some(LANE_MODEL_RETRY_REASON) {
+        return input_since_engaged(pool, thread_id, before).await;
+    }
     if agent_never_engaged(pool, thread_id).await {
-        return unengaged_input(pool, thread_id, before).await;
+        return Ok(unengaged_input(pool, thread_id, before).await);
     }
     let owed = match continue_reason {
         Some(USER_CLICKED_CONTINUE_REASON) => Owed::FailedStarts,
         Some(OWNER_ALLOWED_START_REASON) => Owed::ParkedStart,
         Some(AUTO_RESUME_AFTER_SWITCH_REASON) => {
-            return switch_cut_input(pool, thread_id, before).await;
+            return Ok(switch_cut_input(pool, thread_id, before).await);
         }
-        _ => return None,
+        _ => return Ok(None),
     };
-    owed_input(pool, thread_id, owed, before).await
+    Ok(owed_input(pool, thread_id, owed, before).await)
 }
 
 pub struct ParkedStartSource {
@@ -110,7 +135,7 @@ pub async fn parked_start_source(
         .await?;
     let reason = payload["reason"].as_str();
     let prior = if event_type == "ContinuationRequested" {
-        resume_input_before(pool, thread_id, reason, Some(sequence)).await
+        resume_input_before(pool, thread_id, reason, Some(sequence)).await?
     } else {
         None
     };
@@ -245,6 +270,34 @@ async fn agent_never_engaged(pool: &sqlx::PgPool, thread_id: Uuid) -> bool {
         })
 }
 
+/// INVARIANT: The messages a resume still owes that arrived after the agent last took
+/// anything in, oldest first, whoever wrote them (see [`OWED_MESSAGE_SQL`]).
+async fn input_since_engaged(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    before: Option<i64>,
+) -> Result<Option<UndeliveredInput>, sqlx::Error> {
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT m.id, m.event_type, m.payload FROM events m \
+          WHERE m.thread_id = $1 AND m.event_type = 'MessageReceived' \
+            AND ($2::bigint IS NULL OR m.sequence < $2) \
+            AND {owed_message} \
+            AND m.sequence > COALESCE(( \
+                SELECT MAX(g.sequence) FROM events g \
+                 WHERE g.thread_id = $1 AND g.event_type IN ({AGENT_ENGAGED_EVENT_TYPES})), 0) \
+          ORDER BY m.sequence",
+        owed_message = *OWED_MESSAGE_SQL,
+    ))
+    .bind(thread_id)
+    .bind(before)
+    .fetch_all(pool)
+    .await?;
+    Ok(joined(
+        rows.iter()
+            .map(|(id, _, payload)| (*id, text_of(payload), payload)),
+    ))
+}
+
 async fn unengaged_input(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -293,14 +346,8 @@ pub enum Owed {
     ParkedStart,
 }
 
-/// INVARIANT: The human messages the thread's latest failed starts left unread, oldest
-/// first, or `None` when the agent read everything it was sent.
-///
-/// Reads backward from the newest event. A start failure and a human message
-/// are skipped or collected. Anything else (another terminal, or the agent
-/// reading an input) means the agent saw everything before it, so the search
-/// ends there. A follow-up a session forwarded is left out: the next session
-/// redelivers it (`stranded_follow_ups`).
+/// INVARIANT: Replay unread human messages and work openings across failed starts, oldest first.
+/// The next session redelivers forwarded follow-ups separately (`stranded_follow_ups`).
 pub async fn undelivered_input(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<UndeliveredInput> {
     owed_input(pool, thread_id, Owed::FailedStarts, None).await
 }
@@ -311,17 +358,15 @@ async fn owed_input(
     owed: Owed,
     before: Option<i64>,
 ) -> Option<UndeliveredInput> {
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT e.id, e.event_type, e.payload FROM events e \
-          WHERE e.thread_id = $1 AND e.event_type = ANY($2::text[]) \
-            AND ($4::bigint IS NULL OR e.sequence < $4) \
-            AND NOT (e.event_type = 'MessageReceived' AND EXISTS ( \
-                  SELECT 1 FROM events p \
-                   WHERE p.thread_id = $1 \
-                     AND p.event_type = 'CodingAgentPromptSent' \
-                     AND p.payload->>'input_event_id' = e.id::text)) \
-          ORDER BY e.sequence DESC LIMIT $3",
-    )
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT m.id, m.event_type, m.payload FROM events m \
+          WHERE m.thread_id = $1 AND m.event_type = ANY($2::text[]) \
+            AND ($4::bigint IS NULL OR m.sequence < $4) \
+            AND (m.event_type <> 'ResponseFailed' OR m.payload->'agent_exit'->>'stage' IS DISTINCT FROM 'startup') \
+            AND (m.event_type <> 'MessageReceived' OR {owed_message}) \
+          ORDER BY m.sequence DESC LIMIT $3",
+        owed_message = *OWED_MESSAGE_SQL,
+    ))
     .bind(thread_id)
     .bind(SEARCHED_EVENT_TYPES)
     .bind(SEARCH_WINDOW)
@@ -349,18 +394,7 @@ async fn switch_cut_input(
         "SELECT {OWED_ROW_COLUMNS} FROM events m \
           WHERE m.thread_id = $1 AND m.event_type = ANY($2::text[]) \
             AND ($4::bigint IS NULL OR m.sequence < $4) \
-            AND NOT (m.event_type = 'MessageReceived' AND ( \
-                  NOT ({UNSETTLED_INPUT_SQL}) \
-                  OR EXISTS ( \
-                      SELECT 1 FROM events p \
-                       WHERE p.thread_id = $1 \
-                         AND p.event_type = 'CodingAgentPromptSent' \
-                         AND p.payload->>'input_event_id' = m.id::text) \
-                  OR EXISTS ( \
-                      SELECT 1 FROM events d \
-                       WHERE d.thread_id = $1 \
-                         AND d.event_type = 'CodingAgentInputDiscarded' \
-                         AND d.payload->>'input_event_id' = m.id::text))) \
+            AND (m.event_type <> 'MessageReceived' OR {owed_message}) \
             AND NOT (m.event_type = 'ChildThreadCompleted' AND ( \
                   NOT ({UNSETTLED_INPUT_SQL} AND {NOT_TAKEN_SQL}) \
                   OR {CHILD_REPORT_OFFERED_SQL} \
@@ -369,7 +403,8 @@ async fn switch_cut_input(
                        WHERE d.thread_id = $1 \
                          AND d.event_type = 'CodingAgentInputDiscarded' \
                          AND d.payload->>'input_event_id' = m.id::text))) \
-          ORDER BY m.sequence DESC LIMIT $3"
+          ORDER BY m.sequence DESC LIMIT $3",
+        owed_message = *OWED_MESSAGE_SQL,
     );
     let rows: Vec<crate::core::EventRow> = sqlx::query_as(&sql)
         .bind(thread_id)
@@ -385,9 +420,16 @@ async fn switch_cut_input(
             Vec::new()
         });
     let mut collected = Vec::new();
+    let mut failed_starter = None;
     for row in rows {
+        if failed_starter == Some(row.id) {
+            break;
+        }
         match row.event_type.as_str() {
             "ResponseAborted" if row.payload["cause"].as_str() == Some("engine_shutdown") => {}
+            "SupersededRunFailed" if starter_of(&row.payload).is_some() => {
+                failed_starter = failed_starter.or(starter_of(&row.payload));
+            }
             "MessageReceived" | "ChildThreadCompleted" => collected.push(row),
             _ => break,
         }
@@ -408,10 +450,17 @@ async fn switch_cut_input(
 pub fn owed_input_from(newest_first: &[Row], owed: Owed) -> Option<UndeliveredInput> {
     let parked = owed == Owed::ParkedStart;
     let mut messages = Vec::new();
+    let mut failed_starter = None;
     for (id, event_type, payload) in newest_first {
+        if failed_starter == Some(*id) {
+            break;
+        }
         match event_type.as_str() {
-            "ResponseFailed" if parked || is_start_failure(payload) => {}
-            "MessageReceived" if parked || is_human(payload) => {
+            "ResponseFailed" | "SupersededRunFailed" if parked || is_start_failure(payload) => {}
+            "SupersededRunFailed" if starter_of(payload).is_some() => {
+                failed_starter = failed_starter.or(starter_of(payload));
+            }
+            "MessageReceived" if parked || is_work_input(payload) => {
                 messages.push((*id, text_of(payload), payload));
             }
             _ => break,
@@ -455,7 +504,22 @@ fn is_start_failure(payload: &serde_json::Value) -> bool {
     payload["agent_exit"]["stage"] == "startup"
 }
 
-fn is_human(payload: &serde_json::Value) -> bool {
+/// The input that started a late-failed run. Messages after it were never that run's.
+fn starter_of(payload: &serde_json::Value) -> Option<Uuid> {
+    EventMeta::from_payload(payload).request_event_id
+}
+
+fn is_work_input(payload: &serde_json::Value) -> bool {
+    use crate::engine::thread_events::{EngineReason, MessageOrigin};
+    use serde::Deserialize;
+    if payload["origin"]["kind"] == "engine" {
+        return matches!(
+            MessageOrigin::deserialize(&payload["origin"]),
+            Ok(MessageOrigin::Engine {
+                reason: EngineReason::SuccessorSession | EngineReason::MergeConflict
+            })
+        );
+    }
     payload["mode"].as_str().unwrap_or("human") == "human"
 }
 

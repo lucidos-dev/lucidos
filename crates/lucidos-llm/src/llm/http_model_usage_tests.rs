@@ -182,6 +182,58 @@ fn uses_the_model_from_vertex_or_gemini_paths_and_the_version_from_usage() {
 }
 
 #[test]
+fn an_encoded_model_path_is_recorded_under_the_decoded_model() {
+    for (tail, model) in [
+        (
+            "claude-opus-4-8%40default:rawPredict",
+            "claude-opus-4-8@default",
+        ),
+        (
+            "claude-opus-4-8%40default%3ArawPredict",
+            "claude-opus-4-8@default",
+        ),
+        ("family%2Fclaude:rawPredict", "family/claude"),
+    ] {
+        let call = observe(
+            Upstream::Builtin(Provider::Vertex),
+            &format!("v1/projects/p/locations/global/publishers/anthropic/models/{tail}"),
+            b"{}",
+            StatusCode::OK,
+            &HeaderMap::new(),
+            br#"{"usage":{"input_tokens":3,"output_tokens":5}}"#,
+        )
+        .unwrap_or_else(|| panic!("{tail} was not recorded"));
+        assert_eq!(call.model, model, "{tail}");
+    }
+}
+
+#[test]
+fn an_encoded_endpoint_still_counts_as_a_model_call() {
+    for path in [
+        "v1/chat%2Fcompletions",
+        "v1/chat/completions%2F",
+        "v1/audio%2Fspeech",
+        "v1/audio/speech%2F",
+    ] {
+        let call = observe(
+            Upstream::Direct(Provider::Openai),
+            path,
+            br#"{"model":"gpt-6.1"}"#,
+            StatusCode::OK,
+            &HeaderMap::new(),
+            b"{}",
+        );
+        assert!(call.is_some(), "{path}");
+    }
+    for path in ["/v1/audio%2Fspeech", "/v1/audio/speech%2F"] {
+        assert!(
+            is_openai_speech(crate::llm::OPENAI_DEFAULT_BASE_URL, path),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn speech_uses_reported_tokens_or_forwarded_characters_but_never_both() {
     let stream = b"data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":2,\"output_tokens\":48}}\n\n";
     for (model, input, output) in [

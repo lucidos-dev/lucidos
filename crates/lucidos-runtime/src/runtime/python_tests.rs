@@ -24,7 +24,7 @@ exit 1
 
     for _ in 0..2 {
         let error = runtime
-            .ensure_venv_with(tokio::process::Command::new(&launcher))
+            .ensure_venv_with(&Sandbox::unsandboxed(), launcher.as_os_str())
             .await
             .unwrap_err();
         assert!(error.contains("ensurepip is not available"), "{error}");
@@ -53,7 +53,7 @@ async fn failed_repair_keeps_the_existing_venv() {
     fs::write(runtime.python_bin(), "").unwrap();
 
     let error = runtime
-        .ensure_venv_with(tokio::process::Command::new(&launcher))
+        .ensure_venv_with(&Sandbox::unsandboxed(), launcher.as_os_str())
         .await
         .unwrap_err();
     assert!(error.contains("ensurepip is not available"), "{error}");
@@ -630,7 +630,10 @@ async fn ensure_venv_makes_python_bin_executable() {
         "python_bin must not exist on a fresh PythonRuntime before ensure_venv"
     );
 
-    runtime.ensure_venv().await.expect("ensure_venv");
+    runtime
+        .ensure_venv(&Sandbox::unsandboxed())
+        .await
+        .expect("ensure_venv");
 
     assert!(
         runtime.python_bin().exists(),
@@ -1293,6 +1296,77 @@ fn agent_origin_shim_fills_every_placeholder() {
     );
     assert!(shim.contains(ENV_AGENT_ORIGIN_TOKEN));
     assert!(shim.contains(HEADER_AGENT_ORIGIN_TOKEN));
+}
+
+#[tokio::test]
+async fn a_script_cannot_send_its_run_logs_through_a_link() {
+    let dir = tempdir().unwrap();
+    let runtime = warmed_runtime(dir.path(), Duration::from_secs(3)).await;
+    let target = dir.path().join("protected");
+    fs::write(&target, "untouched").unwrap();
+    let plant = format!(
+        "import os, sys, time\n\
+         here = os.path.dirname(os.path.abspath(__file__))\n\
+         for name in ('stdout.txt', 'stderr.txt'):\n\
+         \x20   os.symlink({target:?}, os.path.join(here, name))\n\
+         print('planted', flush=True)\n\
+         print('planted', file=sys.stderr, flush=True)\n"
+    );
+    let sandbox = Sandbox::unsandboxed();
+
+    let out = runtime.execute(&sandbox, &plant).await.unwrap();
+    assert_eq!(out.trim(), "planted");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+
+    let runaway = format!("{plant}time.sleep({RUNAWAY_SLEEP_SECS})\n");
+    let err = runtime.execute(&sandbox, &runaway).await.unwrap_err();
+    assert!(err.contains("timed out"), "{err}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+}
+
+#[tokio::test]
+async fn the_shim_replaces_a_planted_link_and_never_writes_through_it() {
+    let dir = tempdir().unwrap();
+    let runtime = PythonRuntime::new(dir.path().to_path_buf()).unwrap();
+    let sandbox = Sandbox::unsandboxed();
+    runtime.ensure_venv(&sandbox).await.unwrap();
+    let target = dir.path().join("protected");
+    fs::write(&target, "untouched").unwrap();
+    let lib = fs::read_dir(runtime.venv_path.join("lib")).unwrap();
+    let site = lib
+        .flatten()
+        .map(|entry| entry.path().join("site-packages"))
+        .find(|site| site.is_dir())
+        .unwrap();
+    let names = [
+        "_lucidos_agent_origin.py",
+        "_lucidos_agent_origin.pth",
+        "sitecustomize.py",
+    ];
+    for name in names {
+        let _ = fs::remove_file(site.join(name));
+        std::os::unix::fs::symlink(&target, site.join(name)).unwrap();
+    }
+
+    runtime.ensure_venv(&sandbox).await.unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+    for name in names {
+        assert!(!site.join(name).is_symlink(), "{name}");
+    }
+    assert!(site.join(names[0]).is_file() && site.join(names[1]).is_file());
+}
+
+#[tokio::test]
+async fn no_environment_is_made_in_a_folder_linked_out_of_the_runtime() {
+    let dir = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let runtime = PythonRuntime::new(dir.path().to_path_buf()).unwrap();
+    fs::create_dir_all(&runtime.runtime_path).unwrap();
+    std::os::unix::fs::symlink(outside.path(), runtime.runtime_path.join("python")).unwrap();
+
+    let refused = runtime.ensure_venv(&Sandbox::unsandboxed()).await;
+    assert!(refused.unwrap_err().contains("symlink"));
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
 }
 
 mod guard_tests {

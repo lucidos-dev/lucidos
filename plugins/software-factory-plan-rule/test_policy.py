@@ -62,9 +62,14 @@ class PolicyTest(unittest.TestCase):
                         "change_context": {"coding_agent_kind": "lucidos",
                                            "landing_files": [PATH]}}
 
-    def check(self, event_type="ChangeProposed", **payload):
+    def traced(self, event_type="ChangeProposed", evidence=None, read_plan=None, **payload):
         return evaluate({"event_type": event_type, "payload": {**self.payload, **payload}},
-                        self.db, self.read_plan)
+                        evidence or self.db, read_plan or self.read_plan)
+
+    def check(self, event_type="ChangeProposed", **payload):
+        result = self.traced(event_type, **payload)
+        result.pop("trace", None)
+        return result
 
     def test_domain_plan_requires_card_answered_device_approval_for_latest_proposal_and_version(self):
         proposal = proposed()
@@ -158,6 +163,40 @@ class PolicyTest(unittest.TestCase):
         self.plan["events"] = [null_variants, approved(null_variants), hardened()]
         self.read_plan.return_value = VERSION
         self.assertEqual(self.check(), {"answer": "allow"})
+
+    def test_revised_plan_needs_a_bound_tap_on_its_own_proposal(self):
+        revised, edited = "c" * 64, "d" * 64
+        first = proposed(seq=1)
+        first_tap = approved(first, seq=3, card_answered_sequence=2)
+        newest_legacy = {"state": "planned", "plan_path": PATH, "plan_version": revised}
+        self.plan.update(plan=newest_legacy)
+        self.read_plan.return_value = revised
+        self.plan["events"] = [first, first_tap, hardened(seq=9)]
+        self.assertIn("changed", self.check()["reason"],
+                      "a newer legacy marker must not stand in for Factory evidence")
+        second = proposed(seq=5, plan_version=revised)
+        unbound = [
+            [],
+            [approved(first, seq=7, card_answered_sequence=6)],
+            [approved(second, seq=7, card_answered_sequence=6, plan_version=VERSION)],
+            [approved(second, seq=7, card_answered_sequence=6, plan_version=revised,
+                      actor=AGENT)],
+            [approved(second, seq=7, card_answered_sequence=4, plan_version=revised)],
+        ]
+        for later in unbound:
+            with self.subTest(later=later):
+                self.plan["events"] = [first, first_tap, second, *later, hardened(seq=9)]
+                self.assertIn("awaits", self.check()["reason"])
+        second_tap = approved(second, seq=7, card_answered_sequence=6, plan_version=revised)
+        self.plan["events"] = [first, first_tap, second, second_tap, hardened(seq=9)]
+        self.assertEqual(self.check(), {"answer": "allow"})
+        later_only = approved(second, seq=7, card_answered_sequence=6, plan_version=revised,
+                              scope="plan-only")
+        self.plan["events"] = [first, first_tap, second, later_only, hardened(seq=9)]
+        self.assertIn("plan files alone", self.check()["reason"])
+        self.plan["events"] = [first, first_tap, second, second_tap, hardened(seq=9)]
+        self.read_plan.return_value = edited
+        self.assertIn("changed", self.check()["reason"])
 
     def test_apply_consumes_approved_plan_but_preserves_pending_proposal_for_next_round(self):
         proposal = proposed(seq=1)
@@ -285,6 +324,105 @@ class PolicyTest(unittest.TestCase):
         self.db.side_effect = RuntimeError("not for output")
         self.assertNotIn("not for output", json.dumps(self.check()))
         self.assertEqual(self.check()["answer"], "refuse")
+
+    def test_trace_names_the_evidence_each_verdict_selected(self):
+        def ids(*rows):
+            roles = {"SoftwareFactoryPlanProposed": "proposal",
+                     "SoftwareFactoryPlanApproved": "approval",
+                     "HardeningPassed": "certificate"}
+            return {"evidence": [{"role": roles[row["event_type"]], "event_id": row["id"]}
+                                 for row in rows]}
+
+        first = proposed(seq=1)
+        first_tap = approved(first, seq=3)
+        certificate = hardened(seq=4)
+        self.plan["events"] = [first, first_tap, certificate]
+        self.assertEqual(self.traced("ChangeApplyRequested"),
+                         {"answer": "allow", "trace": ids(first, first_tap, certificate)})
+        self.read_plan.return_value = "b" * 64
+        changed = self.traced("ChangeApplyRequested")
+        self.assertIn("changed", changed["reason"])
+        self.assertEqual(changed["trace"], ids(first, first_tap),
+                         "a changed plan names the approval it compared against")
+        self.read_plan.return_value = VERSION
+        self.plan["events"] = [first, certificate]
+        self.assertEqual(self.traced("ChangeApplyRequested")["trace"], ids(first))
+        self.plan["events"] = [first, first_tap, hardened(seq=4, commit_sha=BEFORE)]
+        stale = self.traced("ChangeApplyRequested")
+        self.assertIn("full hardening certificate", stale["reason"])
+        self.assertEqual(stale["trace"], ids(first, first_tap, self.plan["events"][2]))
+        self.plan.update(events=[], plan={"state": "acknowledged_simple"},
+                         harden={"head_sha": HEAD, "tier": "full"})
+        self.assertEqual(self.traced("ChangeApplyRequested"), {"answer": "allow"},
+                         "legacy markers select no evidence event")
+
+    def test_trace_names_consumed_evidence_that_decided_a_refusal(self):
+        proposal = proposed(seq=1)
+        consumed_tap = approved(proposal, seq=3, card_answered_sequence=2)
+        consumed_certificate = hardened(seq=4)
+        self.plan.update(events=[proposal, consumed_tap, consumed_certificate],
+                         harden={"head_sha": HEAD, "tier": "full"}, applied=5)
+        result = self.traced("ChangeApplyRequested")
+        self.assertIn("implementation-plan marker", result["reason"])
+        self.assertEqual([e["event_id"] for e in result["trace"]["evidence"]],
+                         [proposal["id"], consumed_tap["id"]])
+        self.plan.update(events=[proposed(seq=6, kind="acknowledged_simple", commit_sha=HEAD,
+                                          reason="Local fix"),
+                                 consumed_certificate])
+        result = self.traced("ChangeApplyRequested")
+        self.assertIn("full hardening certificate", result["reason"],
+                      "a consumed certificate never falls back to the legacy marker")
+        self.assertEqual(result["trace"]["evidence"][-1],
+                         {"role": "certificate", "event_id": consumed_certificate["id"]})
+
+    @patch("scripts.plan_rule.subprocess.run")
+    def test_a_database_failure_reports_only_its_category(self, run):
+        url = "postgresql://agent:opaque-secret@db.example.com:5432/workspace"
+        failures = [
+            subprocess.CalledProcessError(2, ["psql"], output=f"FATAL: {url}",
+                                          stderr=f"could not connect to {url}"),
+            subprocess.TimeoutExpired(["psql"], 7, output=url),
+            OSError(f"psql not found for {url}"),
+        ]
+        request = {"event_type": "ChangeApplyRequested", "payload": self.payload}
+        with patch.dict("os.environ", {"LUCIDOS_DATABASE_URL": url}):
+            for failure in failures:
+                with self.subTest(failure=type(failure).__name__):
+                    run.side_effect = failure
+                    result = evaluate(request, read_plan=self.read_plan)
+                    self.assertEqual(result["trace"], {"failure": "database"})
+                    self.assertIn("could not read or verify", result["reason"])
+                    for secret in ("opaque-secret", "db.example.com", "FATAL"):
+                        self.assertNotIn(secret, json.dumps(result))
+            run.side_effect = None
+            run.return_value.stdout = f"not json {url}"
+            result = evaluate(request, read_plan=self.read_plan)
+        self.assertEqual(result["trace"], {"failure": "database"})
+        self.assertNotIn("opaque-secret", json.dumps(result))
+
+    def test_a_git_failure_reports_only_its_category(self):
+        proposal = proposed()
+        self.plan["events"] = [proposal, approved(proposal), hardened()]
+        result = self.traced("ChangeApplyRequested", read_plan=committed_plan)
+        self.assertEqual(result["answer"], "refuse")
+        self.assertEqual(result["trace"]["failure"], "git")
+        self.assertNotIn("fatal", json.dumps(result).lower())
+
+    def test_malformed_evidence_reports_only_its_category(self):
+        proposal = proposed()
+        for rows in ({"events": [{"sequence": 1}], "plan": None, "harden": None, "applied": 0},
+                     {"events": [proposal, approved(proposal)], "plan": None, "harden": None}):
+            with self.subTest(rows=rows):
+                self.db.return_value = rows
+                result = self.traced("ChangeApplyRequested")
+                self.assertEqual(result["answer"], "refuse")
+                self.assertEqual(result["trace"]["failure"], "evidence")
+        self.db.return_value = {"events": [], "applied": 0, "harden": None,
+                                "plan": {"state": "planned", "plan_path": "../x",
+                                         "plan_version": VERSION}}
+        result = self.traced("ChangeApplyRequested", read_plan=committed_plan)
+        self.assertEqual(result["trace"], {"failure": "evidence"},
+                         "a plan path outside the repository is bad evidence, not a Git failure")
 
     def test_plan_status_flip_does_not_change_hash(self):
         self.assertEqual(plan_version(b"- **Status**: Proposed\r\nBody\n"),

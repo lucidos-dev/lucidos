@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use super::plain_text::plain_text_line;
+
 pub fn awaited_subject(reason: &str) -> &str {
     // INVARIANT: Matched as verb, gap, preposition rather than as six literal phrases.
     // The TS twin's `\s+` accepts ANY run of whitespace, and the two must not
@@ -586,7 +588,7 @@ pub fn tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
                     .filter(|s| !s.is_empty())
                     .or_else(|| q.get("header").and_then(|v| v.as_str()))
                     .unwrap_or("a question");
-                format!("Asking: {}", truncate(text, 60))
+                format!("Asking: {}", truncate(&plain_text_line(text), 60))
             }
             _ => "Asking a question...".to_string(),
         },
@@ -597,7 +599,10 @@ pub fn tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             match reason {
-                Some(reason) => format!("Waiting: {}", truncate(awaited_subject(reason), 60)),
+                Some(reason) => format!(
+                    "Waiting: {}",
+                    truncate(awaited_subject(&plain_text_line(reason)), 60)
+                ),
                 None => "Waiting for an event...".to_string(),
             }
         }
@@ -623,7 +628,10 @@ pub fn tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
         "view_image" => format!("Viewing {}...", args["image"].as_str().unwrap_or("image")),
         "generate_image" => format!(
             "Generating image: {}...",
-            middle_truncate(args["prompt"].as_str().unwrap_or("image"), 50)
+            middle_truncate(
+                &plain_text_line(args["prompt"].as_str().unwrap_or("image")),
+                50
+            )
         ),
         "git_clone" => format!(
             "Cloning {}...",
@@ -635,12 +643,15 @@ pub fn tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
         ),
         "run_thread" => format!(
             "Running thread: {}...",
-            middle_truncate(args["prompt"].as_str().unwrap_or("task"), 50)
+            middle_truncate(
+                &plain_text_line(args["prompt"].as_str().unwrap_or("task")),
+                50
+            )
         ),
         "follow_up_child_thread" => match args["message"].as_str() {
             Some(message) => format!(
                 "Following up with child thread: {}...",
-                middle_truncate(message, 50)
+                middle_truncate(&plain_text_line(message), 50)
             ),
             None => "Following up with child thread...".to_string(),
         },
@@ -654,6 +665,7 @@ pub fn tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
         "archive_thread" => "Archiving a thread...".to_string(),
         "switch_cache_keep_alive" => keep_alive_switch_label(args),
         "set_context_ceiling" => CONTEXT_CEILING_LABEL.to_string(),
+        crate::llm::tool_names::REACT => "Reacting to your message".to_string(),
         "request_read" => match args[crate::llm::tool_capabilities::READ_ARG].as_bool() {
             Some(false) => "No read needed".to_string(),
             _ => "Asking you to read this reply...".to_string(),
@@ -1215,7 +1227,7 @@ pub fn cc_builtin_tool_label(name: &str, args: &serde_json::Value) -> Option<Str
             if desc.is_empty() {
                 "Run agent".into()
             } else {
-                desc.to_string()
+                plain_text_line(desc)
             }
         }
         "Skill" | "skill" => {
@@ -1249,7 +1261,7 @@ pub fn cc_builtin_tool_label(name: &str, args: &serde_json::Value) -> Option<Str
         "ask_user_question" | "AskUserQuestion" | "ask_user" => {
             let direct = str_arg("question").trim();
             if !direct.is_empty() {
-                format!("Ask: {}", middle_truncate(first_command_line(direct), 60))
+                format!("Ask: {}", middle_truncate(&plain_text_line(direct), 60))
             } else if let Some(questions) = args.get("questions").and_then(|v| v.as_array()) {
                 if questions.len() > 1 {
                     format!("Ask {} questions", questions.len())
@@ -1268,7 +1280,7 @@ pub fn cc_builtin_tool_label(name: &str, args: &serde_json::Value) -> Option<Str
                         });
                     match q {
                         Some(text) => {
-                            format!("Ask: {}", middle_truncate(first_command_line(text), 60))
+                            format!("Ask: {}", middle_truncate(&plain_text_line(text), 60))
                         }
                         None => "Ask user".into(),
                     }
@@ -1285,13 +1297,13 @@ pub fn cc_builtin_tool_label(name: &str, args: &serde_json::Value) -> Option<Str
             if intent.is_empty() {
                 "Report intent".into()
             } else {
-                middle_truncate(first_command_line(intent), 60)
+                middle_truncate(&plain_text_line(intent), 60)
             }
         }
         "sql" => {
             let desc = str_arg("description").trim();
             if !desc.is_empty() {
-                desc.to_string()
+                plain_text_line(desc)
             } else {
                 let query = str_arg("query");
                 let line = first_command_line(query);

@@ -63,11 +63,6 @@ const GATED_HANDLERS: &[(&str, &str, &str)] = &[
     ("threads_compose.rs", THREADS_COMPOSE_RS, "delete_thread"),
     ("blobs.rs", BLOBS_RS, "post_blob"),
     (
-        "command_checkpoint.rs",
-        COMMAND_CHECKPOINT_RS,
-        "undo_command_checkpoint",
-    ),
-    (
         "command_permission.rs",
         COMMAND_PERMISSION_RS,
         "submit_command_consent",
@@ -108,8 +103,6 @@ const ACTIONS_RS: &str = include_str!("../../../lucidos-api-threads/src/api/thre
 const ARCHIVE_RS: &str = include_str!("../../../lucidos-api-threads/src/api/threads/archive.rs");
 const THREADS_COMPOSE_RS: &str =
     include_str!("../../../lucidos-api-threads/src/api/threads_compose.rs");
-const COMMAND_CHECKPOINT_RS: &str =
-    include_str!("../../../lucidos-api/src/api/command_checkpoint.rs");
 const BLOBS_RS: &str = include_str!("../../../lucidos-api/src/api/blobs.rs");
 const TOOLS_RS: &str = include_str!("../../../lucidos-tools/src/engine/tools/mod.rs");
 const COMMAND_PERMISSION_RS: &str =
@@ -127,7 +120,6 @@ const GATE_CALLS: &[&str] = &[
     "refuse_batch_change_verb",
     "refuse_tool_without_authority",
     "refuse_permission_answer",
-    "authorize_checkpoint_undo",
 ];
 
 #[test]
@@ -155,11 +147,6 @@ fn every_clause_4_route_asks_the_gate() {
         (
             THREAD_REACH_RS,
             "refuse_permission_answer",
-            "refuse_without_authority",
-        ),
-        (
-            COMMAND_CHECKPOINT_RS,
-            "authorize_checkpoint_undo",
             "refuse_without_authority",
         ),
     ] {
@@ -294,6 +281,7 @@ async fn seed_thread_opened_by(
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "work".into(),
@@ -1016,6 +1004,7 @@ fn an_agent_never_writes_a_human_only_preference() {
     let named = [
         prefs::COMMAND_GUARD.key(),
         prefs::MAX_TOOL_CALLS.key(),
+        prefs::MEMORY_MODULE.key(),
         prefs::LOCAL_BASE_URL.key(),
         prefs::CLAUDE_GATEWAY_URL.key(),
         AGENT_HUMAN_PREF.key,
@@ -1055,6 +1044,8 @@ fn every_human_only_route_refuses_an_agent_before_it_acts() {
     let reveal = include_str!("../../../lucidos-api/src/api/credential_reveal.rs");
     let backup = include_str!("../../../lucidos-api/src/api/backup.rs");
     let gateway = include_str!("../../../lucidos-api/src/api/claude_gateway.rs");
+    let copilot = include_str!("../../../lucidos-api/src/api/github_copilot.rs");
+    let memory = include_str!("../../../lucidos-api/src/api/memory.rs");
     let pref_gate = "require_owner_for_human_only_preference(";
     let agent_gate = "require_attested_owner(";
     for (path, source, handler, gate, act) in [
@@ -1094,6 +1085,13 @@ fn every_human_only_route_refuses_an_agent_before_it_acts() {
             ".apply_preference_write(",
         ),
         (
+            "github_copilot.rs",
+            copilot,
+            "device_start",
+            agent_gate,
+            ".github_copilot_device_start(",
+        ),
+        (
             "credential_reveal.rs",
             reveal,
             "mint_reveal_token",
@@ -1120,6 +1118,27 @@ fn every_human_only_route_refuses_an_agent_before_it_acts() {
             "check_key_access",
             agent_gate,
             ".redeem(",
+        ),
+        (
+            "memory.rs",
+            memory,
+            "rebuild_memory",
+            agent_gate,
+            ".rebuild_memory(",
+        ),
+        (
+            "memory.rs",
+            memory,
+            "cancel_rebuild_memory",
+            agent_gate,
+            ".cancel_memory_rebuild(",
+        ),
+        (
+            "memory.rs",
+            memory,
+            "raise_tree_backfill_cap",
+            agent_gate,
+            "TreeBackfillCapRaised",
         ),
     ] {
         let body = handler_body(source, handler)
@@ -1213,20 +1232,6 @@ fn draft_and_undo_routes_ask_the_gate_before_they_write() {
             "refuse_without_authority",
             "DISCARD_DRAFT_VERB",
             &["SELECT state", "ThreadDiscarded"][..],
-        ),
-        (
-            COMMAND_CHECKPOINT_RS,
-            "authorize_checkpoint_undo",
-            "refuse_without_authority",
-            "Action::Revert",
-            &[][..],
-        ),
-        (
-            COMMAND_CHECKPOINT_RS,
-            "undo_command_checkpoint",
-            "authorize_checkpoint_undo",
-            "authorize_checkpoint_undo",
-            &[".undo_command_checkpoint("][..],
         ),
     ] {
         let body = handler_body(source, handler).expect("the handler exists");

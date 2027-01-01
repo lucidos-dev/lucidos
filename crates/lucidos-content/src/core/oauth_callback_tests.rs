@@ -12,90 +12,167 @@ fn browser(prefix: &str, local: bool, origin: Option<&str>) -> BrowserContext {
     BrowserContext {
         prefix: prefix.into(),
         local,
-        origin: origin.map(Into::into),
+        origin: origin.map_or(BrowserOrigin::NotSeen, known),
     }
+}
+
+fn known(origin: &str) -> BrowserOrigin {
+    BrowserOrigin::Known(origin.into())
+}
+
+const STAMPED: GatewayProof<'static> = GatewayProof {
+    device: true,
+    origin: None,
+};
+
+fn proxied(extra: &[(&'static str, &str)]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-prefix", "/dev@cloud/".parse().unwrap());
+    for (name, value) in extra {
+        headers.append(*name, value.parse().unwrap());
+    }
+    headers
+}
+
+fn origin_of(method: Method, headers: &HeaderMap, proof: GatewayProof<'_>) -> BrowserOrigin {
+    BrowserContext::of_request(&method, headers, proof)
+        .expect("a proxied request has a context")
+        .origin
 }
 
 #[test]
 fn without_a_gateway_the_engine_binds_the_port_itself() {
-    assert_eq!(
-        CallbackRoute::select(
-            false,
-            Some(browser("/dev/", true, None)),
-            Some("dev".into())
-        ),
-        CallbackRoute::OwnListener
-    );
+    for browser in [
+        None,
+        Some(browser("/dev/", true, None)),
+        Some(last_seen_browser("a-device-never-heard-from")),
+    ] {
+        assert_eq!(
+            CallbackRoute::select(false, browser),
+            CallbackRoute::OwnListener
+        );
+    }
     assert_eq!(CallbackRoute::OwnListener.state_for("n0nce"), "n0nce");
 }
 
 #[test]
 fn under_a_gateway_the_state_names_the_browser_prefix() {
-    let browser = browser("/dev@cloud/", true, None);
-    let route = CallbackRoute::select(true, Some(browser), Some("dev".into()));
+    let route = CallbackRoute::select(true, Some(browser("/dev@cloud/", true, None)));
     assert_eq!(route.state_for("n0nce"), "/dev@cloud/~n0nce");
 }
 
 #[test]
-fn an_unknown_browser_falls_back_to_a_local_one_on_the_engines_own_workspace() {
-    let route = CallbackRoute::select(true, None, Some("dev".into()));
-    assert_eq!(route.state_for("n0nce"), "/dev/~n0nce");
-    assert_eq!(route, CallbackRoute::Gateway(browser("/dev/", true, None)));
+fn a_flow_with_no_device_falls_back_to_a_local_browser() {
+    let CallbackRoute::Gateway(browser) = CallbackRoute::select(true, None) else {
+        panic!("a gateway owns the port");
+    };
+    assert!(browser.local);
+}
+
+#[test]
+fn a_named_device_never_heard_from_is_not_taken_for_a_local_one() {
+    let browser = last_seen_browser(&uuid::Uuid::new_v4().to_string());
+    assert!(!browser.local);
+    assert_eq!(browser.origin, BrowserOrigin::NotSeen);
 }
 
 #[test]
 fn only_a_proxied_request_carries_a_browser_context() {
-    let mut headers = HeaderMap::new();
-    assert_eq!(BrowserContext::from_headers(&headers), None);
-    headers.insert("x-forwarded-prefix", "/dev@cloud/".parse().unwrap());
     assert_eq!(
-        BrowserContext::from_headers(&headers),
+        BrowserContext::of_request(&Method::GET, &HeaderMap::new(), STAMPED),
+        None
+    );
+    assert_eq!(
+        BrowserContext::of_request(&Method::GET, &proxied(&[]), STAMPED),
         Some(browser("/dev@cloud/", false, None))
     );
 }
 
 #[test]
 fn a_browser_is_local_only_by_the_gateways_stamp() {
-    let mut headers = HeaderMap::new();
-    headers.insert("x-forwarded-prefix", "/dev/".parse().unwrap());
-    headers.insert(HEADER_LOCAL_BROWSER, "yes".parse().unwrap());
-    assert!(!BrowserContext::from_headers(&headers).unwrap().local);
-    headers.insert(HEADER_LOCAL_BROWSER, "1".parse().unwrap());
-    assert!(BrowserContext::from_headers(&headers).unwrap().local);
+    let local = |value| {
+        BrowserContext::of_request(
+            &Method::GET,
+            &proxied(&[(HEADER_LOCAL_BROWSER, value)]),
+            STAMPED,
+        )
+        .unwrap()
+        .local
+    };
+    assert!(!local("yes"));
+    assert!(local("1"));
 }
 
 #[test]
-fn the_origin_is_read_as_scheme_host_and_port() {
-    let read = |origin: &str| {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-prefix", "/dev/".parse().unwrap());
-        headers.insert("origin", origin.parse().unwrap());
-        BrowserContext::from_headers(&headers).unwrap().origin
+fn a_missing_origin_names_its_cause() {
+    let bare = proxied(&[]);
+    for (method, stamped) in [
+        (Method::GET, BrowserOrigin::NotSeen),
+        (Method::HEAD, BrowserOrigin::NotSeen),
+        (Method::POST, BrowserOrigin::NotConfirmed),
+        (Method::PUT, BrowserOrigin::NotConfirmed),
+        (Method::DELETE, BrowserOrigin::NotConfirmed),
+    ] {
+        assert_eq!(origin_of(method.clone(), &bare, STAMPED), stamped);
+        assert_eq!(
+            origin_of(method, &bare, GatewayProof::default()),
+            BrowserOrigin::NoSharedKey
+        );
+    }
+}
+
+#[test]
+fn a_verified_origin_wins_over_a_raw_one() {
+    let raw = proxied(&[
+        ("origin", "https://raw.example"),
+        ("sec-fetch-site", "same-origin"),
+    ]);
+    let proof = GatewayProof {
+        device: true,
+        origin: Some("https://host.example:8443"),
     };
     assert_eq!(
-        read("https://Laptop.Example.ts.net").as_deref(),
-        Some("https://laptop.example.ts.net")
+        origin_of(Method::GET, &raw, proof),
+        known("https://host.example:8443")
     );
-    assert_eq!(
-        read("https://host.example:8443").as_deref(),
-        Some("https://host.example:8443")
-    );
-    assert_eq!(
-        read("https://host.example:443").as_deref(),
-        Some("https://host.example")
-    );
-    assert_eq!(read("null"), None);
-    assert_eq!(read("file:///etc/passwd"), None);
+}
+
+#[test]
+fn a_raw_origin_counts_only_from_one_same_origin_browser_request() {
+    const SAME: (&str, &str) = ("sec-fetch-site", "same-origin");
+    const ORIGIN: (&str, &str) = ("origin", "https://host.example");
+    let read = |headers: &[(&'static str, &str)]| {
+        origin_of(Method::POST, &proxied(headers), GatewayProof::default())
+    };
+    for (raw, serialized) in [
+        (
+            "https://Laptop.Example.ts.net",
+            "https://laptop.example.ts.net",
+        ),
+        ("https://host.example:8443", "https://host.example:8443"),
+        ("https://host.example:443", "https://host.example"),
+    ] {
+        assert_eq!(read(&[("origin", raw), SAME]), known(serialized));
+    }
+    for refused in [
+        &[ORIGIN][..],
+        &[ORIGIN, ("sec-fetch-site", "cross-site")],
+        &[ORIGIN, ("sec-fetch-site", "same-site")],
+        &[ORIGIN, SAME, SAME],
+        &[ORIGIN, ORIGIN, SAME],
+        &[("origin", "null"), SAME],
+        &[("origin", "file:///etc/passwd"), SAME],
+    ] {
+        assert_eq!(read(refused), BrowserOrigin::NoSharedKey, "{refused:?}");
+    }
 }
 
 #[test]
 fn the_web_redirect_uri_sits_on_the_browsers_origin() {
-    let remote = browser("/dev/", false, Some("https://host.example"));
     assert_eq!(
-        remote.web_redirect_uri().as_deref(),
-        Some("https://host.example/~/oauth/callback")
+        web_redirect_uri("https://host.example"),
+        "https://host.example/~/oauth/callback"
     );
-    assert_eq!(browser("/dev/", false, None).web_redirect_uri(), None);
 }
 
 #[test]
@@ -106,11 +183,36 @@ fn a_device_is_remembered_by_its_latest_prefix_and_last_origin() {
         &device,
         browser("/dev/", false, Some("https://host.example")),
     );
-    note_browser(&device, browser("/dev@cloud/", false, None));
-    assert_eq!(
-        browser_for_device(&device),
-        Some(browser("/dev@cloud/", false, Some("https://host.example")))
-    );
+    let merged = note_browser(&device, browser("/dev@cloud/", false, None));
+    let expected = browser("/dev@cloud/", false, Some("https://host.example"));
+    assert_eq!(merged, expected);
+    assert_eq!(browser_for_device(&device), Some(expected));
+}
+
+#[test]
+fn a_later_request_replaces_an_origin_only_with_better_news() {
+    use BrowserOrigin::{NoSharedKey, NotConfirmed, NotSeen};
+    let a = || known("https://a.example");
+    for (earlier, now, then) in [
+        (NotSeen, a(), a()),
+        (NotConfirmed, a(), a()),
+        (NoSharedKey, a(), a()),
+        (known("https://b.example"), a(), a()),
+        (a(), NotSeen, a()),
+        (a(), NotConfirmed, a()),
+        (a(), NoSharedKey, a()),
+        (NotSeen, NotConfirmed, NotConfirmed),
+        (NotConfirmed, NotSeen, NotConfirmed),
+        (NotConfirmed, NoSharedKey, NoSharedKey),
+        (NoSharedKey, NotSeen, NotSeen),
+        (NoSharedKey, NotConfirmed, NotConfirmed),
+    ] {
+        assert_eq!(
+            now.clone().after(Some(&earlier)),
+            then,
+            "{earlier:?}, {now:?}"
+        );
+    }
 }
 
 async fn deliver_to_flow(

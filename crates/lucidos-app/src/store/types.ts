@@ -225,15 +225,6 @@ type ResponseEventKind =
       resolved?: { allowed: boolean; reason?: string };
     }
   | {
-      type: 'checkpoint';
-      checkpoint_id: string;
-      command: string;
-      summary: string;
-      reverted: boolean;
-      restores: number;
-      removes: number;
-    }
-  | {
       type: 'widget';
       app_id: string;
       params?: Record<string, unknown>;
@@ -436,6 +427,11 @@ export interface EmailAccountInfo {
   updated_at: string;
 }
 
+export type MailDestination = Pick<
+  EmailAccountInfo,
+  'imap_host' | 'imap_port' | 'smtp_host' | 'smtp_port' | 'username' | 'use_tls'
+>;
+
 export interface OAuthAccountInfo {
   id: string;
   provider: string;
@@ -493,6 +489,7 @@ export interface App {
 export type { TileSize, WidgetSize };
 
 export interface AppParam {
+  media?: 'video';
   description: string;
   required?: boolean;
 }
@@ -586,9 +583,13 @@ export interface PromptState {
 
 export type ToastType = 'success' | 'info' | 'error' | 'warning';
 
+export type ToastOutcome = 'accepted' | 'failed' | 'keep';
+
 export interface ToastAction {
   label: string;
-  onClick: () => void;
+  onClick: () => void | Promise<void | ToastOutcome>;
+  pending?: string;
+  availableWhilePending?: boolean;
   variant?: 'danger' | 'confirm';
   deliberate?: boolean;
 }
@@ -600,12 +601,15 @@ export interface StepProgress {
 
 export interface ToastItem {
   id: number;
+  revision?: string;
+  autoDismissMs?: number;
   title?: string;
   message: string;
   type: ToastType;
   key?: string;
   action?: ToastAction;
   secondaryAction?: ToastAction;
+  tertiaryAction?: ToastAction;
   onClick?: () => void;
   spinning?: boolean;
   progress?: number | null;

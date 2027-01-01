@@ -33,9 +33,10 @@ modal is a Classic answer, so it asks once.
   still gets a real figure.
 - **The stored value is the only state.** No "asked" flag. A peer device's
   answer arrives as a preference change and closes the modal there too.
-- **The agent does not choose.** An agent writing `memory_module` skips the
-  cost the modal shows, so the knowhow points the user at the memory choice
-  or Settings.
+- **The agent does not choose.** An agent writing `memory_module` would skip
+  the cost the modal shows. The engine refuses that write, since only the
+  attested owner may set the key. The same check guards a memory rebuild, its
+  cancel and a raise of the backfill cap, because each decides what is spent.
 
 ## Consequences
 

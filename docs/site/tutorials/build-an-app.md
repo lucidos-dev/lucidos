@@ -85,7 +85,7 @@ An app is a set of files in your workspace under `data/apps/<id>/`:
 data/apps/habit-tracker/
   manifest.json     # user-facing name, description, icon (NOT in the LLM's context)
   index.html        # the UI
-  knowhow/          # optional: how-to docs the agent loads when the app is active
+  knowhow/          # optional: app-specific knowledge the agent loads when relevant
   intents/          # optional: stable statements of what you want
   scripts/          # optional: helper code
   triggers/         # optional: app-specific automation

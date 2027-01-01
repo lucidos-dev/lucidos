@@ -6,6 +6,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/scripts" "$WORK/bin" "$WORK/home" "$WORK/cache"
 cp "$ROOT/scripts/block-ort-upstream.sh" "$WORK/scripts/"
+ln -s "$ROOT/scripts/lib" "$WORK/scripts/lib"
 cat > "$WORK/bin/id" <<'STUB'
 #!/bin/sh
 echo 0
@@ -20,15 +21,23 @@ echo "${TEST_OS:-Linux}"
 STUB
 chmod +x "$WORK/bin/"*
 export HOME="$WORK/home" XDG_CACHE_HOME="$WORK/cache" PATH="$WORK/bin:$PATH"
-unset CARGO_TARGET_DIR
+unset CARGO_TARGET_DIR TEST_OS
+export LUCIDOS_PRIVATE_DIR="$WORK/private root"
+# shellcheck source=scripts/lib/source_store.sh
+source "$ROOT/scripts/lib/source_store.sh"
+store="$(source_store_dir "$WORK")"
+other="$(source_store_dir "$WORK/home")/tree/target/debug/build/ort-sys-other/output"
+mkdir -p "$(dirname "$other")"
 script="$WORK/scripts/block-ort-upstream.sh"
 expect_fail() { if bash "$script" --assert > "$WORK/log" 2>&1; then echo 'unexpected evidence pass' >&2; return 1; fi; }
 mirror='fetched ONNX Runtime from the Lucidos mirror: https://example.test/archive'
 upstream='fetched ONNX Runtime from upstream: https://example.test/archive'
+echo "$upstream" > "$other"
 expect_fail
-for layout in target/debug target/launch-tree/target/local-release target/aarch64-unknown-linux-gnu/release; do
-    output="$WORK/$layout/build/ort-sys-abc/output"
-    mkdir -p "$(dirname "$output")" "$WORK/$layout/.fingerprint/ort-sys-abc" "$XDG_CACHE_HOME/dfbin"
+for profile in "$store/tree/target/local-release" "$WORK/target/debug" \
+    "$WORK/target/launch-tree/target/local-release" "$WORK/target/aarch64-unknown-linux-gnu/release"; do
+    output="$profile/build/ort-sys-abc/output"
+    mkdir -p "$(dirname "$output")" "$profile/.fingerprint/ort-sys-abc" "$XDG_CACHE_HOME/dfbin"
     echo "cached without a fetch" > "$output"
     expect_fail
     echo "$mirror" > "$output"
@@ -39,8 +48,11 @@ for layout in target/debug target/launch-tree/target/local-release target/aarch6
     mkdir -p "$WORK/target/debug/build/ort-sys-other"
     echo "$upstream" > "$WORK/target/debug/build/ort-sys-other/output"
     expect_fail
+    cache="$store/caches/home/.cache/ort.pyke.io/dfbin"
+    mkdir -p "$cache"
     bash "$script" --wipe
-    [[ ! -e "$output" && ! -d "$WORK/$layout/.fingerprint/ort-sys-abc" && ! -d "$XDG_CACHE_HOME/dfbin" ]]
+    [[ -f "$other" && ! -d "$cache" ]]
+    [[ ! -e "$output" && ! -d "$profile/.fingerprint/ort-sys-abc" && ! -d "$XDG_CACHE_HOME/dfbin" ]]
     expect_fail
 done
 for target in "$WORK/custom-target" relative-target; do
@@ -52,7 +64,8 @@ for target in "$WORK/custom-target" relative-target; do
     [[ ! -d "$target/debug/build/ort-sys-abc" && ! -d "$target/debug/.fingerprint/ort-sys-abc" ]]
 done
 unset CARGO_TARGET_DIR
-mkdir -p "$HOME/Library/Caches/ort.pyke.io/dfbin"
+cache="$store/caches/home/Library/Caches/ort.pyke.io/dfbin"
+mkdir -p "$HOME/Library/Caches/ort.pyke.io/dfbin" "$cache"
 TEST_OS=Darwin bash "$script" --wipe
-[[ ! -d "$HOME/Library/Caches/ort.pyke.io/dfbin" && -s "$HOME/hosts.fixture" ]]
+[[ ! -d "$cache" && ! -d "$HOME/Library/Caches/ort.pyke.io/dfbin" && -s "$HOME/hosts.fixture" ]]
 echo 'PASS: ORT evidence and wipe fixtures'

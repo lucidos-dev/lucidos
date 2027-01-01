@@ -23,6 +23,10 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 
 - **Sequence pages combined across history changes.** Check that each page uses the first page's horizon.
   Restart the read if the generation, restore ID, or restore boundary differs.
+  A bounded OAuth repair can change the generation without adding a new event.
+
+- **Origin access.** Flag scripts that treat a row in `guided_origin_credentials` as a credential grant.
+  See `system-knowhow/agent-sandbox.md` for the owner check.
 
 - **Ungranted credential lookups.** Compare script uses with `lucidos credentials raw-uses`; apply `cross-cutting`'s credentials check.
   Reference `system-knowhow/lucidos-cli/subcommands-13.md` § `lucidos credentials raw-uses`; recommend proxy or mailbox broker migration; general scripts cannot obtain raw grants.
@@ -136,6 +140,12 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
   Flag a script that retries after an unknown outcome without the same `--retry-key` as **broken**: it may hand the owner another draft.
   A 415 is a definitive refusal, not an unknown outcome. Flag scripts that retry it unchanged as **broken**.
 
+- **A `POST` that must not repeat, sent through the ordinary proxy.** Look for `lucidos proxy` calls with `-X POST` that publish, upload, schedule or post a message.
+  Flag one as **stale** and recommend `--single-attempt`, since an ordinary proxied call can re-send the body; see `system-knowhow/lucidos-cli/subcommands-13.md` § `lucidos proxy`.
+  A copy of a shipped chat-tool template installed before the flag lacks it too.
+  Skip a call that must follow a redirect, such as one to a renamed repository.
+  Flag a script that retries after exit 3, or reads it as success, as **broken**: exit 3 means check the upstream before repeating.
+
 - **Draft submission retried with a fresh key.** Check scripts against `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos threads submit-draft`.
   Flag a script that retries `threads submit-draft` with a new `--retry-key` as **broken**: a fresh key is a new send, not a receipt read.
 
@@ -224,4 +234,6 @@ Flag direct writes to `diagnostic_bundles` or `diagnostic_drop_cursor` as **brok
   Flag procedures starting Vite directly as **broken** when they promise a preview that outlives that turn.
   Reference: `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos frontend-preview`.
 - **Check scripts attesting to unchecked commits.** Flag scripts that attest without checking the entire phase on the same clean commit as **broken**. Use the repository's [integration check flow](../coding-agent-flows/implementation-plan.md).
+- **Scripts certifying without review coverage.** Flag scripts that accept a local file or an unknown result as proof of review as **broken**.
+  See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos hardened coverage`.
 - **Hardening scripts assuming `main` or bare reviewed heads.** Check branch-scope scripts against `system-knowhow/lucidos-cli/subcommands-10.md`. Use `lucidos hardened base` instead of hardcoding `main`, and accept `<fork_sha>..<head_sha>` ranges from `lucidos hardened reviewed-heads`. Flag scripts that reject ranges as **stale**.

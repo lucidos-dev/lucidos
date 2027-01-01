@@ -329,6 +329,45 @@ test_the_handoff_defaults_to_github() {
         "$(handoff_outcome "" browser -- --local)"
 }
 
+test_help_starts_nothing() {
+    echo "test: a help request prints the script's own header and starts no run, here or on GitHub"
+    local suite out
+    for suite in all api browser wasm embedder; do
+        expect_outcome "$suite --help prints the header" "*e2e_github_test.sh*" "$(handoff_outcome "" "$suite" --help)"
+        for out in "$(handoff_outcome "" "$suite" --help)" \
+            "$(handoff_outcome "" "$suite" --local -f health --help)" \
+            "$(LUCIDOS_E2E_LOCAL=1 handoff_outcome "" "$suite" --help)"; do
+            [[ "$out" != *"running on"* && "$out" != *"github $suite"* && "$out" != *env=1* ]] ||
+                fail "$suite --help started a run: $out"
+        done
+    done
+    expect_outcome "api -h is a help request" "*e2e_github_test.sh*" "$(handoff_outcome "" api -h)"
+    expect_outcome "browser -h still means headed" "*local --no-webkit -h -f a.spec.ts env=1" \
+        "$(handoff_outcome "" browser -h -f a.spec.ts)"
+    expect_outcome "--help after -- belongs to Playwright" "*running on GitHub*github browser -- --help" \
+        "$(handoff_outcome "" browser -- --help)"
+
+    # Copies outside any repository, with every tool a run needs stubbed: a
+    # script that ignores --help fails here instead of starting a real run.
+    local tree="$SANDBOX/help-tree" script tool rc
+    mkdir -p "$tree/bin" "$tree/home"
+    cp -R "$SCRIPT_DIR/.." "$tree/scripts"
+    for tool in git gh cargo docker node npm npx curl psql; do
+        printf '#!/bin/sh\necho "stub ran: %s" >&2\nexit 97\n' "$tool" >"$tree/bin/$tool"
+        chmod +x "$tree/bin/$tool"
+    done
+    for script in e2e.sh e2e-api.sh e2e-browser.sh e2e-wasm.sh e2e-embedder.sh "e2e-github.sh api" "e2e-github.sh confinement"; do
+        rc=0
+        # shellcheck disable=SC2086 # the suite is its own word on purpose
+        out="$(HOME="$tree/home" PATH="$tree/bin:$PATH" "$tree/scripts/"$script --help 2>&1)" || rc=$?
+        if [ "$rc" -eq 0 ] && [[ "$out" == *"./scripts/${script%% *}"* && "$out" != *"stub ran"* ]]; then
+            pass "$script --help exits 0 with its usage"
+        else
+            fail "$script --help: exit $rc, '${out:0:160}'"
+        fi
+    done
+}
+
 # shellcheck disable=SC2030,SC2031 # each export is scoped to its own $(...) on purpose
 test_the_handoff_stays_local_when_asked_or_inherited() {
     echo "test: --local, a local-only flag, or an inherited LUCIDOS_E2E_LOCAL keeps the run here"
@@ -798,6 +837,41 @@ test_the_report_matches_the_local_tally_and_exit_codes() {
     mkdir -p "$d"
     e2e_github_report "$d" >/dev/null 2>&1; rc=$?
     if [ "$rc" = "$E2E_GITHUB_NO_VERDICT_EXIT" ]; then pass "no plan is no verdict"; else fail "no plan rc=$rc"; fi
+}
+
+test_the_report_lists_every_shard_verdict_with_its_reason() {
+    echo "test: a red run records both reported and missing verdicts on Linux and macOS"
+    local d="$SANDBOX/report-mixed" out rc nv="$E2E_GITHUB_NO_VERDICT_EXIT" rows
+    mkdir -p "$d/e2e-plan"
+    printf '%s\n' 'engine engine - 1 1' 'engine-macos engine - 1 1' 'scripts scripts - 1 1' \
+        'chromium-1-3 browser chromium 1 3' 'chromium-2-3 browser chromium 2 3' \
+        'chromium-3-3 browser chromium 3 3' 'mobile-webkit-1-2 browser mobile-webkit 1 2' \
+        'mobile-webkit-2-2 browser mobile-webkit 2 2' >"$d/e2e-plan/entries"
+    fake_shard "$d" engine 0 'ERROR: warm-up task apt failed in a diagnostic fixture'
+    fake_shard "$d" scripts - 'shard produced a log but no exit code'
+    fake_shard "$d" chromium-1-3 1 "$PW_FAIL_LOG"
+    fake_shard "$d" chromium-3-3 0 "$PW_PASS_LOG"
+    fake_shard "$d" mobile-webkit-1-2 "$E2E_WARM_FAILED_EXIT" 'ERROR: warm-up task apt failed (exit 1).'
+    fake_shard "$d" mobile-webkit-2-2 "$HOST_MEMORY_BUILD_REFUSED_EXIT" 'build refused'
+
+    out="$(e2e_github_report "$d" 2>&1)"; rc=$?
+    rows="$(printf '%s\n' "$out" | awk 'after; /^── Shard verdicts ──$/ { after = 1 }' | LC_ALL=C sort)"
+    if [ "$rc" = 1 ] && [ "$rows" = "$(printf '  %s\n' \
+        'chromium-1-3 browser chromium fail 1 -' \
+        "chromium-2-3 browser chromium no-verdict $nv missing-artifact" \
+        'chromium-3-3 browser chromium pass 0 -' \
+        'engine engine - pass 0 -' \
+        "engine-macos engine - no-verdict $nv missing-artifact" \
+        "mobile-webkit-1-2 browser mobile-webkit no-verdict $nv setup-failed:apt" \
+        "mobile-webkit-2-2 browser mobile-webkit no-verdict $nv build-refused" \
+        "scripts scripts - no-verdict $nv no-exit-code")" ] \
+        && [[ "$out" == *'── Per-project exit codes ──'*'── Shard verdicts ──'* ]] \
+        && [[ "$out" == *'ERROR: the chromium-2-3 shard uploaded no artifact'* ]] \
+        && [[ "$out" == *'ERROR: the scripts shard has no usable exit code'* ]]; then
+        pass 'each shard has one verdict row and missing evidence is diagnosed'
+    else
+        fail "rc=$rc: $out"
+    fi
 }
 
 test_the_report_counts_the_engine_suite() {
@@ -1418,6 +1492,22 @@ test_confinement_has_its_own_job_and_keeps_the_verdict() {
         pass "confinement gets a separate job without an engine build"
     else
         fail "confinement plan: $(cat "$ghout")"
+    fi
+    if grep -qx 'confinement={"include":\[{"id":"confinement","os":"ubuntu-latest"}\]}' "$ghout"; then
+        pass "confinement tests the Linux sandbox only"
+    else
+        fail "confinement matrix: $(cat "$ghout")"
+    fi
+    echo '{"suites": ["confinement-macos"], "browser": {"projects": []}}' >"$req"
+    : >"$ghout"
+    E2E_GITHUB_REQUEST="$req" E2E_GITHUB_OUT="$out" GITHUB_OUTPUT="$ghout" \
+        "$SCRIPT_DIR/../e2e-github-shard.sh" plan >/dev/null
+    if grep -qx 'has_confinement=true' "$ghout" \
+        && grep -qx 'confinement={"include":\[{"id":"confinement-macos","os":"macos-15"}\]}' "$ghout" \
+        && grep -qx 'confinement-macos confinement - 1 1' "$out/plan/entries"; then
+        pass "confinement-macos tests the macOS sandbox"
+    else
+        fail "confinement-macos plan: $(cat "$ghout")"
     fi
     echo '{"suites": ["api"], "browser": {"projects": []}}' >"$req"
     : >"$ghout"
@@ -2355,6 +2445,7 @@ test_delete_refuses_anything_but_a_run_branch
 test_stopping_a_run_survives_a_broken_stderr
 test_the_push_goes_through_the_mirror_door
 test_the_handoff_defaults_to_github
+test_help_starts_nothing
 test_the_handoff_stays_local_when_asked_or_inherited
 test_the_handoff_falls_back_only_without_github
 test_an_agent_sandbox_runs_locally_like_any_host
@@ -2376,6 +2467,7 @@ if [ -n "$HAVE_RELEASE_TREE" ]; then
     test_dispatch_only_succeeds_in_a_read_only_repo
 fi
 test_the_report_matches_the_local_tally_and_exit_codes
+test_the_report_lists_every_shard_verdict_with_its_reason
 test_the_report_counts_the_engine_suite
 test_a_refused_build_is_no_verdict_and_a_failure_outranks_it
 test_a_failed_setup_is_no_verdict_and_a_failure_outranks_it

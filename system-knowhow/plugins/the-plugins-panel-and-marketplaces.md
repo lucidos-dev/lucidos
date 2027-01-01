@@ -46,6 +46,8 @@ Each card has one button, which progresses **Install → Setup → Open**. The d
 
 **Plugin uninstall is the single removal authority for a plugin's app.** **Delete** in an app row's ⋯ menu on the Apps panel would `rm -rf` only `apps/<id>/`, leaving the plugin registered and its sibling `triggers/`/`knowhow/`/`scripts/` orphaned. So `DELETE /api/v1/app?id=...` returns **409** with `{ error, plugin_id, plugin_name }` when the app belongs to an installed plugin. That mirrors the `delete_file` guard, which refuses raw deletes of plugin-owned files. The UI catches the 409 and routes the user to the plugin **Uninstall** panel, which removes the whole plugin tree and emits `PluginUninstalled`. Standalone apps (no `PluginInstalled` record) keep deleting directly.
 
+**A plugin that puts its app over another one ends that app's raw token grant.** The *raw credential grant* belonged to the app that was there. An uninstall ends the grant too. An update of the plugin's own app keeps it.
+
 Installed marketplace plugins are **not** auto-updated: the engine notifies, and the user decides. It scans registered marketplaces at startup, after a marketplace is registered or renamed, and every five minutes. A newer version of an installed plugin produces one deduplicated `NotificationCreated` ("Plugin update(s) available") and installs nothing. Its tap opens the Plugins panel's installed list, with the **Installed only** filter on:
 
 - **One update**: the list scrolls to and pulse-highlights that plugin, carried as the navigate `id`.

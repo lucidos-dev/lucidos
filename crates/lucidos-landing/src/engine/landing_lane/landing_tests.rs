@@ -31,6 +31,7 @@ async fn branch_writing(repo: &Path, branch: &str, file: &str, text: &str) -> St
     let tree = tempfile::tempdir().unwrap();
     let wt = tree.path().join("wt");
     git(repo, &["worktree", "add", wt.to_str().unwrap(), branch]).await;
+    std::fs::create_dir_all(wt.join(file).parent().unwrap()).unwrap();
     std::fs::write(wt.join(file), text).unwrap();
     git(&wt, &["add", "."]).await;
     git(&wt, &["commit", "-m", &format!("{branch}: write {file}")]).await;
@@ -306,6 +307,7 @@ fn a_rev_list_line_names_the_merge_and_its_parents() {
 async fn a_revert_waits_for_a_landing_pass_and_cannot_fail_it() {
     use crate::engine::change_ops::{revert_on_main, RevertTarget};
     let (_tmp, repo) = repo().await;
+    let artifacts = crate::core::ArtifactManager::new(repo.clone()).unwrap();
     let locks = MainLocks::private_for_test();
     let first = branch_writing(&repo, "b1", "a.txt", "a").await;
     let published = publish_clean_pass(
@@ -330,6 +332,7 @@ async fn a_revert_waits_for_a_landing_pass_and_cannot_fail_it() {
     let mut revert = tokio::spawn(async move {
         revert_on_main(
             locks,
+            &artifacts,
             &revert_repo,
             RevertTarget::LandingMerge(&first_merge.merge_sha),
         )
@@ -432,11 +435,15 @@ mod with_origin {
         let before = f.local_main().await;
         let a = branch_writing(&f.repo, "b1", "a.txt", "a").await;
         let order = LandingOrder::Unknown("the gateway is down".into());
-        let CleanPass::WaitingForOrigin(why) = pass_in_order(&f, &order, &[input(1, &a)]).await
+        let CleanPass::WaitingForOrigin {
+            reason: why,
+            attempted_pushes,
+        } = pass_in_order(&f, &order, &[input(1, &a)]).await
         else {
             panic!("the pass must wait");
         };
         assert_eq!(why, "the gateway is down");
+        assert!(attempted_pushes.is_empty());
         assert_eq!(f.local_main().await, before);
     }
 
@@ -448,6 +455,29 @@ mod with_origin {
         let merge = landed(&published.chain, 0);
         assert_eq!(f.origin_main().await, merge.merge_sha);
         assert_eq!(f.local_main().await, merge.merge_sha);
+    }
+
+    #[tokio::test]
+    async fn a_protected_path_is_never_pushed_and_the_rest_lands() {
+        use crate::core::git::test_support::with_checkout_policy;
+        let f = OriginFixture::new().await;
+        let bad = branch_writing(&f.repo, "b1", ".lucidos/protected", "x").await;
+        let good = branch_writing(&f.repo, "b2", "a.txt", "a").await;
+        let inputs = [input(1, &bad), input(2, &good)];
+
+        let published = with_checkout_policy(&f.repo, pass(&f, &inputs))
+            .await
+            .published();
+
+        let LandingStep::Refused(why) = &published.chain.steps[0].1 else {
+            panic!("not refused: {:?}", published.chain.steps[0]);
+        };
+        assert!(why.contains(".lucidos/protected"), "{why}");
+        let merge = landed(&published.chain, 1);
+        assert_eq!(f.origin_main().await, merge.merge_sha);
+        assert_eq!(f.local_main().await, merge.merge_sha);
+        let landed = git(&f.repo, &["ls-tree", "-r", "--name-only", "main"]).await;
+        assert_eq!(landed, "a.txt\nshared.txt");
     }
 
     #[tokio::test]
@@ -502,10 +532,15 @@ mod with_origin {
         let before = f.local_main().await;
         let a = branch_writing(&f.repo, "b1", "a.txt", "a").await;
         f.cut_origin().await;
-        let CleanPass::WaitingForOrigin(why) = pass(&f, &[input(1, &a)]).await else {
+        let CleanPass::WaitingForOrigin {
+            reason: why,
+            attempted_pushes,
+        } = pass(&f, &[input(1, &a)]).await
+        else {
             panic!("the pass must wait");
         };
         assert!(why.contains("could not fetch"), "{why}");
+        assert!(attempted_pushes.is_empty());
         assert_eq!(f.local_main().await, before);
     }
 
@@ -515,10 +550,18 @@ mod with_origin {
         let before = f.local_main().await;
         let a = branch_writing(&f.repo, "b1", "a.txt", "a").await;
         f.refuse_pushes();
-        let CleanPass::WaitingForOrigin(why) = pass(&f, &[input(1, &a)]).await else {
+        let CleanPass::WaitingForOrigin {
+            reason: why,
+            attempted_pushes,
+        } = pass(&f, &[input(1, &a)]).await
+        else {
             panic!("the pass must wait");
         };
         assert!(why.contains("could not push"), "{why}");
+        assert!(
+            attempted_pushes.is_empty(),
+            "definite hook refusal must not record an ambiguous push"
+        );
         assert_eq!(f.local_main().await, before);
         assert_eq!(f.origin_main().await, before);
     }

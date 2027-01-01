@@ -125,7 +125,7 @@ pub(super) fn git_clone_tools() -> Vec<ToolDefinition> {
                     },
                     "destination": {
                         "type": "string",
-                        "description": "REQUIRED: one of the two prefixes above. A bare name is rejected, so data/artifacts/ cannot bloat silently."
+                        "description": "REQUIRED: one of the two prefixes above, never a bare name. A folder that exists is refused."
                     },
                     "include_patterns": {
                         "type": "array",
@@ -431,6 +431,14 @@ pub(super) fn event_wait_agent_tools() -> Vec<ToolDefinition> {
             }),
         },
     ]
+}
+
+pub(super) fn react_tools() -> Vec<ToolDefinition> {
+    vec![ToolDefinition {
+        name: tn::REACT.into(),
+        description: "React to the current human message with one emoji. A lone reaction ends your turn. Answer a reaction in text.".into(),
+        parameters: json!({"type":"object", "properties":{"emoji":{"type":"string"}}, "required":["emoji"], "additionalProperties":false}),
+    }]
 }
 
 pub const READ_ARG: &str = "read";

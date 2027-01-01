@@ -158,8 +158,90 @@ async fn a_push_behind_origin_is_rejected_and_a_refused_one_fails() {
     let again = f.local_main().await;
     assert!(matches!(
         push_to_origin_main(&f.repo, &again).await,
-        PushOutcome::Failed(_)
+        PushOutcome::Refused(_)
     ));
+}
+
+#[tokio::test]
+async fn push_origin_refs_outcome_classifies_rejected_refused_and_ambiguous_transport() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = OriginFixture::new().await;
+    let base = f.local_main().await;
+    let queue_ref = "refs/lucidos/queue/test-outcome";
+    assert_eq!(
+        push_origin_refs_outcome(&f.repo, &[&format!("{base}:{queue_ref}")]).await,
+        PushOutcome::Pushed
+    );
+
+    // Wrong lease triggers a movement/stale-info rejection.
+    let stale = push_origin_refs_outcome(
+        &f.repo,
+        &[
+            &format!("--force-with-lease={queue_ref}:0000000000000000000000000000000000000000"),
+            &format!(":{queue_ref}"),
+        ],
+    )
+    .await;
+    assert!(matches!(stale, PushOutcome::Rejected(_)), "{stale:?}");
+
+    // Remote pre-receive hook refusal is definitely Refused (not ambiguous Failed).
+    f.refuse_pushes();
+    let refused = push_origin_refs_outcome(
+        &f.repo,
+        &[
+            &format!("--force-with-lease={queue_ref}:{base}"),
+            &format!(":{queue_ref}"),
+        ],
+    )
+    .await;
+    assert!(matches!(refused, PushOutcome::Refused(_)), "{refused:?}");
+    std::fs::remove_file(f.origin.join("hooks/pre-receive")).unwrap();
+
+    // A receive-pack that applies the push and then fails transport returns Failed (ambiguous).
+    let wrapper = f.origin.parent().unwrap().join("drop-after-receive.sh");
+    std::fs::write(&wrapper, "#!/bin/sh\ngit-receive-pack \"$@\"\nexit 1\n").unwrap();
+    let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&wrapper, perms).unwrap();
+    git_ok(
+        &f.repo,
+        &[
+            "config",
+            "remote.origin.receivepack",
+            wrapper.to_str().unwrap(),
+        ],
+    )
+    .await;
+
+    let ambiguous = push_origin_refs_outcome(
+        &f.repo,
+        &[
+            &format!("--force-with-lease={queue_ref}:{base}"),
+            &format!(":{queue_ref}"),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(ambiguous, PushOutcome::Failed(_)),
+        "transport drop after receive-pack must be ambiguous Failed, got {ambiguous:?}"
+    );
+
+    // Same transport drop on push_to_origin_main also maps to ambiguous Failed.
+    std::fs::write(f.repo.join("lost.txt"), "lost\n").unwrap();
+    git_ok(&f.repo, &["add", "."]).await;
+    git_ok(&f.repo, &["commit", "-m", "lost answer"]).await;
+    let lost_tip = f.local_main().await;
+    let main_ambiguous = push_to_origin_main(&f.repo, &lost_tip).await;
+    assert!(
+        matches!(main_ambiguous, PushOutcome::Failed(_)),
+        "transport drop on main push must be ambiguous Failed, got {main_ambiguous:?}"
+    );
+    assert_eq!(
+        f.origin_main().await,
+        lost_tip,
+        "origin actually accepted the commit before the answer was lost"
+    );
 }
 
 #[tokio::test]

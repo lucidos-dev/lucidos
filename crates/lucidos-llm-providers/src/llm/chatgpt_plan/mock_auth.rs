@@ -5,13 +5,21 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::Form;
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Json;
 
 use super::auth_server::AuthServer;
 use super::id_token::test_support::test_jwks;
+use crate::llm::mock_hold::{aborted_reply, held, Hold, HoldSlot};
 
-type Replies = Arc<Mutex<VecDeque<(StatusCode, serde_json::Value)>>>;
+#[derive(Clone)]
+enum TokenReply {
+    Json(StatusCode, serde_json::Value),
+    Aborted,
+}
+
+type Replies = Arc<Mutex<VecDeque<TokenReply>>>;
 
 type Forms = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
 
@@ -19,6 +27,7 @@ pub struct MockAuth {
     pub auth: AuthServer,
     forms: Forms,
     token_replies: Replies,
+    token_hold: HoldSlot,
 }
 
 impl MockAuth {
@@ -27,6 +36,9 @@ impl MockAuth {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let forms: Forms = Arc::default();
         let token_replies: Replies = Arc::default();
+        let token_hold: HoldSlot = Arc::default();
+        // INVARIANT: Like OpenAI: a refresh token it rotated out is spent, and presenting
+        // it again is `refresh_token_reused`. A grant that keeps it leaves it live.
         let spent: Arc<Mutex<HashSet<String>>> = Arc::default();
 
         let discovery = {
@@ -40,24 +52,47 @@ impl MockAuth {
             }
         };
         let token = {
-            let (forms, replies) = (forms.clone(), token_replies.clone());
+            let (forms, replies, hold) = (forms.clone(), token_replies.clone(), token_hold.clone());
             move |Form(form): Form<HashMap<String, String>>| async move {
                 forms.lock().unwrap().push(("token".into(), form.clone()));
-                if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
-                    let presented = form.get("refresh_token").cloned().unwrap_or_default();
-                    if !spent.lock().unwrap().insert(presented) {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({"error": "refresh_token_reused"})),
-                        );
+                let presented = (form.get("grant_type").map(String::as_str)
+                    == Some("refresh_token"))
+                .then(|| form.get("refresh_token").cloned().unwrap_or_default());
+                let reply = if presented
+                    .as_ref()
+                    .is_some_and(|token| spent.lock().unwrap().contains(token))
+                {
+                    TokenReply::Json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": "refresh_token_reused"}),
+                    )
+                } else {
+                    let reply = replies
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or(TokenReply::Json(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            serde_json::json!({"error": "unscripted"}),
+                        ));
+                    if let (Some(presented), TokenReply::Json(status, body)) = (&presented, &reply)
+                    {
+                        let rotated = body["refresh_token"]
+                            .as_str()
+                            .is_some_and(|issued| !issued.is_empty() && issued != presented);
+                        if status.is_success() && rotated {
+                            spent.lock().unwrap().insert(presented.clone());
+                        }
                     }
+                    reply
+                };
+                if let Some(hold) = held(&hold) {
+                    hold.hold().await;
                 }
-                let reply = replies.lock().unwrap().pop_front();
-                let (status, body) = reply.unwrap_or((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({"error": "unscripted"}),
-                ));
-                (status, Json(body))
+                match reply {
+                    TokenReply::Json(status, body) => (status, Json(body)).into_response(),
+                    TokenReply::Aborted => aborted_reply(),
+                }
             }
         };
         let revoke = {
@@ -81,11 +116,30 @@ impl MockAuth {
             auth: AuthServer::parse(&origin).unwrap(),
             forms,
             token_replies,
+            token_hold,
         }
     }
 
     pub fn reply_to_token(&self, status: StatusCode, body: serde_json::Value) {
-        self.token_replies.lock().unwrap().push_back((status, body));
+        self.token_replies
+            .lock()
+            .unwrap()
+            .push_back(TokenReply::Json(status, body));
+    }
+
+    /// The next token request is acted on, then its reply is cut mid-body.
+    pub(crate) fn abort_token_reply(&self) {
+        self.token_replies
+            .lock()
+            .unwrap()
+            .push_back(TokenReply::Aborted);
+    }
+
+    /// Holds every token request after acting on it, until released.
+    pub(crate) fn hold_token_replies(&self) -> Hold {
+        let hold = Hold::new();
+        *self.token_hold.lock().unwrap() = Some(hold.clone());
+        hold
     }
 
     pub(crate) fn token_forms(&self) -> Vec<HashMap<String, String>> {

@@ -1,5 +1,6 @@
 use super::super::LucidosEngine;
 use super::bulk_limits::{bulk_threshold_error, BulkContext, MAX_BULK_BYTES};
+use super::REPLACED_NOTE;
 use crate::core::oauth::{self, AccountLookupError, UrlAccount};
 use crate::core::WriteAnnouncement;
 use crate::core::{auth_header_value, credential_for_url, OAuthStore};
@@ -42,8 +43,43 @@ impl std::fmt::Display for HttpStatusFailure {
 impl std::error::Error for HttpStatusFailure {}
 
 fn bearer_header(token: &str) -> Result<HeaderValue, &'static str> {
-    HeaderValue::from_str(&format!("Bearer {token}"))
-        .map_err(|_| "OAuth token is not a valid header value. Reconnect the account.")
+    let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| "OAuth token is not a valid header value. Reconnect the account.")?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+/// The body a request tool sends: text as written, any other value as its JSON
+/// text, and null or absent as no body.
+pub(super) fn request_body(args: &serde_json::Value) -> Option<Bytes> {
+    match args.get("body") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) => Some(Bytes::copy_from_slice(text.as_bytes())),
+        Some(value) => Some(value.to_string().into()),
+    }
+}
+
+/// The headers a request tool sends. One it cannot send refuses the request.
+pub(super) fn request_headers(args: &serde_json::Value) -> Result<HeaderMap, String> {
+    let given = match args.get("headers") {
+        None | Some(serde_json::Value::Null) => return Ok(HeaderMap::new()),
+        Some(serde_json::Value::Object(given)) => given,
+        Some(_) => {
+            return Err("headers must be an object. The request was not sent.".to_string());
+        }
+    };
+    let mut headers = HeaderMap::new();
+    for (key, value) in given {
+        let name = HeaderName::from_bytes(key.as_bytes())
+            .map_err(|_| format!("Invalid header name '{key}'. The request was not sent."))?;
+        let text = value.as_str().ok_or_else(|| {
+            format!("The value of header '{key}' must be text. The request was not sent.")
+        })?;
+        let value = HeaderValue::from_str(text)
+            .map_err(|_| format!("Invalid value for header '{key}'. The request was not sent."))?;
+        headers.insert(name, value);
+    }
+    Ok(headers)
 }
 
 /// What one `http_request` attempt came back with, as far as retrying goes.
@@ -136,12 +172,13 @@ async fn oauth_token_for_request(pool: &PgPool, provider: &str) -> Result<Option
 async fn refresh_http_oauth(
     pool: &PgPool,
     provider: &str,
-) -> Result<Option<HeaderValue>, BoxError> {
+) -> Result<Option<(HeaderValue, String)>, BoxError> {
     let Some(mut account) = OAuthStore::get_by_provider(pool, provider).await? else {
         return Ok(None);
     };
     oauth::force_refresh_oauth(pool, &mut account).await?;
-    Ok(Some(bearer_header(&account.access_token)?))
+    let header = bearer_header(&account.access_token)?;
+    Ok(Some((header, account.access_token)))
 }
 
 #[easy_ext::ext(ToolsHttpExt)]
@@ -174,21 +211,11 @@ pub(crate) impl LucidosEngine {
             "DELETE" => client.delete(url),
             _ => return Err(format!("Unsupported method: {method}").into()),
         };
-        if let Some(body) = args["body"].as_str() {
-            request = request.body(body.to_owned());
+        if let Some(body) = request_body(args) {
+            request = request.body(body);
         }
 
-        let mut headers = HeaderMap::new();
-        if let Some(h) = args.get("headers").and_then(|v| v.as_object()) {
-            for (key, value) in h {
-                let name =
-                    HeaderName::from_bytes(key.as_bytes()).map_err(|_| "Invalid header name")?;
-                let value =
-                    HeaderValue::from_str(value.as_str().ok_or("Header value must be text")?)
-                        .map_err(|_| format!("Invalid value for header {name}"))?;
-                headers.insert(name, value);
-            }
-        }
+        let mut headers = request_headers(args)?;
 
         // INVARIANT: Stored credentials replace supplied auth. A failed lookup is not a miss.
         let resolved = credential_for_url(&self.pool, url, args["oauth_provider"].as_str())
@@ -204,6 +231,9 @@ pub(crate) impl LucidosEngine {
                 return Err(format!("{refusal}. The request was not sent.").into())
             }
         };
+        // INVARIANT: Pin the credentials used by this operation, including any
+        // retry replacing a bearer. Rotation cannot unmask a later response.
+        let mut request_secrets = Vec::new();
         if let Some(cred) = resolved.stored {
             let secret = cred
                 .secret(&self.pool)
@@ -212,14 +242,19 @@ pub(crate) impl LucidosEngine {
             let name = HeaderName::from_bytes(cred.auth_header.as_bytes()).map_err(|_| {
                 "Stored credential has an invalid header name. The request was not sent."
             })?;
-            let value = HeaderValue::from_str(&auth_header_value(cred.auth_type, secret)).map_err(
-                |_| "Stored credential has an invalid header value. The request was not sent.",
-            )?;
+            request_secrets.extend(crate::core::echo_forms(&secret));
+            let header = auth_header_value(cred.auth_type, secret);
+            let mut value = HeaderValue::from_str(&header).map_err(|_| {
+                "Stored credential has an invalid header value. The request was not sent."
+            })?;
+            value.set_sensitive(true);
             headers.insert(name, value);
+            request_secrets.extend(crate::core::header_echo_forms(&header));
         }
         if let Some(provider) = oauth_provider.as_deref() {
             if let Some(token) = oauth_token_for_request(&self.pool, provider).await? {
                 headers.insert(AUTHORIZATION, bearer_header(&token)?);
+                request_secrets.push(token);
             }
         }
 
@@ -306,10 +341,13 @@ pub(crate) impl LucidosEngine {
             if attempts > MAX_RETRIES || !retry_allowed(method, outcome) {
                 if let Some((status, response)) = error_response {
                     let snippet = match read_metered_body(response, model_request, &capture).await {
-                        Ok(bytes) => String::from_utf8_lossy(&bytes)
-                            .chars()
-                            .take(500)
-                            .collect::<String>(),
+                        Ok(bytes) => crate::core::redact_subprocess_output(
+                            &String::from_utf8_lossy(&bytes),
+                            &request_secrets,
+                        )
+                        .chars()
+                        .take(500)
+                        .collect::<String>(),
                         Err(_) => String::new(),
                     };
                     let text = if snippet.is_empty() {
@@ -328,8 +366,9 @@ pub(crate) impl LucidosEngine {
                 (outcome, oauth_provider.as_deref())
             {
                 match refresh_http_oauth(&self.pool, provider).await {
-                    Ok(Some(header)) => {
+                    Ok(Some((header, token))) => {
                         headers.insert(AUTHORIZATION, header);
+                        request_secrets.push(token);
                     }
                     Ok(None) => {}
                     Err(e) => log_legacy!(@http_request, "OAuth refresh for retry failed: {e}"),
@@ -352,17 +391,25 @@ pub(crate) impl LucidosEngine {
             .await
             .map_err(|e| format!("Request failed reading response body: {}", e.without_url()))?;
 
+        let masked = crate::core::redact_secret_bytes(&body_bytes, &request_secrets);
+        if masked.is_some() && (temp_data_path.is_some() || resolved_output.is_some()) {
+            return Err(
+                "The HTTP response contained a credential used by the request. No file was saved."
+                    .into(),
+            );
+        }
+
         if let Some(data_path) = &temp_data_path {
             // INVARIANT: Check the path again in case a link appeared during the request.
             let (_, full_path) = self.resolve_data_path(data_path)?;
-            if let Some(parent) = full_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create parent dir for {data_path}: {e}"))?;
-            }
-            std::fs::write(full_path, &body_bytes)
+            crate::core::data_access::check_data_write(self.workspace_path(), &full_path)?;
+            full_path
+                .write(&body_bytes)
                 .map_err(|e| format!("Failed to write {data_path}: {e}"))?;
         }
 
+        let mut replaced = false;
+        let mut not_kept = crate::core::keep_before_change::NotKept::default();
         // Handle output_path - save to artifacts/ (git-tracked). Pre-checked
         // Content-Length above; this re-checks actual body size as a safety net
         // for servers that lie or omit the header.
@@ -377,7 +424,9 @@ pub(crate) impl LucidosEngine {
                 .into());
             }
             let held = self.lock_workspace_repo().await;
-            self.artifact_manager
+            replaced = self.artifact_manager.artifact_exists(artifact_path);
+            let saved = self
+                .artifact_manager
                 .write_and_commit(
                     &held,
                     &self.event_bus,
@@ -393,6 +442,7 @@ pub(crate) impl LucidosEngine {
                     },
                 )
                 .await?;
+            not_kept = saved.not_kept;
             self.user_profile
                 .artifact_written(artifact_path, &body_bytes)
                 .await;
@@ -400,9 +450,14 @@ pub(crate) impl LucidosEngine {
 
         let saved = temp_data_path.or_else(|| resolved_output.map(|(path, _)| path));
         let text = if let Some(path) = saved {
-            format!("[SAVED] {path} ({} bytes)", body_bytes.len())
+            let note = if replaced {
+                format!(". {REPLACED_NOTE}")
+            } else {
+                String::new()
+            };
+            not_kept.note_after(format!("[SAVED] {path} ({} bytes){note}", body_bytes.len()))
         } else {
-            render_http_body(&body_bytes)
+            render_http_body(masked.as_deref().unwrap_or(&body_bytes))
         };
         let recovery = (attempts > 0).then(|| {
             format!(
@@ -859,7 +914,7 @@ mod tests {
                 assert!(result.unwrap().text.starts_with("[SAVED]"));
                 let path = format!("{}/metered-reply.bin", crate::core::TMP_DIR);
                 let (_, full_path) = engine.resolve_data_path(&path).unwrap();
-                assert_eq!(std::fs::read(full_path).unwrap(), reply_body);
+                assert_eq!(full_path.read().unwrap(), reply_body);
             } else if status.is_success() {
                 assert_eq!(result.unwrap().text.as_bytes(), reply_body);
             } else {
@@ -873,6 +928,236 @@ mod tests {
                     .contains(std::str::from_utf8(reply_body).unwrap().trim_end()));
             }
             server.abort();
+        }
+        engine.pool().close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn an_http_request_sends_its_whole_body_and_refuses_a_bad_header() {
+        use super::super::proxy_port_fixture::{refused_headers, sent_bodies};
+        use crate::test_support::{boot_mock_engine, setup_test_db, teardown_test_db};
+        use std::sync::{Arc, Mutex};
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let received = Arc::new(Mutex::new(Vec::<Bytes>::new()));
+        let app = axum::Router::new().fallback({
+            let received = received.clone();
+            move |body: Bytes| async move {
+                received.lock().unwrap().push(body);
+                "ok"
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        for (mut args, body) in sent_bodies() {
+            args["method"] = "POST".into();
+            args["url"] = url.clone().into();
+            let result = engine
+                .execute_http_tool_with_client(&args, uuid::Uuid::new_v4(), client.clone())
+                .await;
+            assert_eq!(result.unwrap().text, "ok", "{args}");
+            let sent = received.lock().unwrap().pop().expect("one request");
+            assert_eq!(sent, body.as_bytes(), "{args}");
+        }
+
+        for (headers, named) in refused_headers() {
+            let args = serde_json::json!({"url": url, "headers": headers});
+            let result = engine
+                .execute_http_tool_with_client(&args, uuid::Uuid::new_v4(), client.clone())
+                .await;
+            let refusal = result.expect_err(named).to_string();
+            assert!(refusal.contains(named), "{args}: {refusal}");
+            assert!(received.lock().unwrap().is_empty(), "{args} was sent");
+        }
+
+        server.abort();
+        engine.pool().close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn http_delivery_uses_the_credential_pinned_until_the_response() {
+        use crate::test_support::{
+            boot_mock_engine, in_engine_child, seed_credential, setup_test_db, teardown_test_db,
+        };
+
+        if !in_engine_child("engine::tools::http::tests::http_delivery_uses_the_credential_pinned_until_the_response").await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        const TOKEN: &str = "fixture-opaque-http-credential";
+        let reply_file = "fixture-reply.bin";
+        for (status, save) in [
+            (axum::http::StatusCode::OK, false),
+            (axum::http::StatusCode::FORBIDDEN, false),
+            (axum::http::StatusCode::OK, true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            seed_credential(
+                &pool,
+                "fixture-http",
+                &url,
+                crate::core::AuthType::Bearer,
+                TOKEN,
+            )
+            .await;
+            let app = axum::Router::new().route(
+                "/",
+                axum::routing::get({
+                    let pool = pool.clone();
+                    move |headers: axum::http::HeaderMap| {
+                        let pool = pool.clone();
+                        async move {
+                            assert_eq!(
+                                headers
+                                    .get(axum::http::header::AUTHORIZATION)
+                                    .unwrap()
+                                    .to_str()
+                                    .unwrap(),
+                                format!("Bearer {TOKEN}")
+                            );
+                            sqlx::query(
+                                "DELETE FROM credentials WHERE service_name = 'fixture-http'",
+                            )
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                            (status, format!("diagnostic: {TOKEN}"))
+                        }
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let result = engine
+                .execute_http_tool_with_client(
+                    &serde_json::json!({"url": url, "temp_path": save.then_some(reply_file)}),
+                    uuid::Uuid::new_v4(),
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .unwrap(),
+                )
+                .await;
+            server.abort();
+            if save {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .ends_with("No file was saved."));
+                let data_path = format!("{}/{reply_file}", crate::core::TMP_DIR);
+                let (_, full_path) = engine.resolve_data_path(&data_path).unwrap();
+                assert!(!full_path.real().exists());
+            } else if status.is_success() {
+                assert_eq!(result.unwrap().text, "diagnostic: [REDACTED]");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "HTTP Error 403: diagnostic: [REDACTED]"
+                );
+            }
+        }
+        engine.pool().close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_stored_credential_signs_in_and_no_form_of_it_is_shown() {
+        use crate::core::AuthType;
+        use crate::test_support::{
+            boot_mock_engine, in_engine_child, seed_credential, setup_test_db, teardown_test_db,
+        };
+
+        if !in_engine_child(
+            "engine::tools::http::tests::a_stored_credential_signs_in_and_no_form_of_it_is_shown",
+        )
+        .await
+        {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        const ENCODED: &str = "QWxhZGRpbjpvcGVuIHNlc2FtZQ==";
+        const BASIC_FORMS: [&str; 4] = [
+            ENCODED,
+            "Aladdin:open sesame",
+            "open sesame",
+            "open%20sesame",
+        ];
+        for (auth_type, stored, sent, forms) in [
+            (
+                AuthType::Basic,
+                "Aladdin:open sesame",
+                format!("Basic {ENCODED}"),
+                BASIC_FORMS,
+            ),
+            (
+                AuthType::Password,
+                r#"{"username":"Aladdin","password":"open sesame"}"#,
+                format!("Basic {ENCODED}"),
+                BASIC_FORMS,
+            ),
+            (
+                AuthType::Bearer,
+                "two part, token",
+                "Bearer two part, token".to_string(),
+                [
+                    "two part, token",
+                    "two%20part%2C%20token",
+                    "two+part%2C+token",
+                    "two%20part%2c%20token",
+                ],
+            ),
+        ] {
+            let echoed = forms.join(" | ");
+            let app = axum::Router::new().route(
+                "/",
+                axum::routing::get(move |headers: axum::http::HeaderMap| async move {
+                    let got = headers[axum::http::header::AUTHORIZATION].to_str().unwrap();
+                    format!("accepted={} | {got} | {echoed}", got == sent)
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            seed_credential(&pool, "fixture-basic", &url, auth_type, stored).await;
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let reply = engine
+                .execute_http_tool_with_client(
+                    &serde_json::json!({ "url": url }),
+                    uuid::Uuid::new_v4(),
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .text;
+            server.abort();
+            assert_eq!(
+                reply,
+                "accepted=true | [REDACTED] | [REDACTED] | [REDACTED] | [REDACTED] | [REDACTED]",
+                "{auth_type:?}"
+            );
+            sqlx::query("DELETE FROM credentials WHERE service_name = 'fixture-basic'")
+                .execute(&pool)
+                .await
+                .unwrap();
         }
         engine.pool().close().await;
         pool.close().await;
@@ -1001,6 +1286,51 @@ mod tests {
 
         assert!(reply.contains("Request failed"), "{reply}");
         assert!(!reply.contains("[SAVED]"), "{reply}");
+
+        engine.pool().close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_download_over_an_edited_file_keeps_the_edit_and_says_so() {
+        use crate::test_support::{
+            boot_mock_engine, in_engine_child, setup_test_db, teardown_test_db,
+        };
+
+        if !in_engine_child(
+            "engine::tools::http::tests::a_download_over_an_edited_file_keeps_the_edit_and_says_so",
+        )
+        .await
+        {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let (addr, _hit) = serve_raw(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfirst",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecond",
+        ])
+        .await;
+        let thread_id = uuid::Uuid::new_v4();
+        let args = serde_json::json!({
+            "method": "GET",
+            "url": format!("http://{addr}/report.csv"),
+            "output_path": "artifacts/report.csv",
+        });
+        let file = engine.workspace_path().join("data/artifacts/report.csv");
+
+        let first = engine.execute_http_tool(&args, thread_id).await.unwrap();
+        assert!(!first.text.contains("Replaced"), "{}", first.text);
+        std::fs::write(&file, "my edit").unwrap();
+        let second = engine.execute_http_tool(&args, thread_id).await.unwrap();
+
+        assert!(second.text.contains(REPLACED_NOTE), "{}", second.text);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+        assert_eq!(
+            super::super::previous_version(engine.workspace_path(), "artifacts/report.csv"),
+            "my edit"
+        );
 
         engine.pool().close().await;
         pool.close().await;

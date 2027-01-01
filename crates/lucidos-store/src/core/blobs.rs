@@ -2,6 +2,10 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use super::contained_path::pin_under;
+use super::data_access::{check_data_read, check_data_write};
+use super::pinned_path::PinnedPath;
+
 pub const BLOBS_SUBDIR: &str = "data/blobs";
 
 pub const ALLOWED_IMAGE_MIME_EXT: &[(&str, &str)] = &[
@@ -21,7 +25,7 @@ pub struct ResolvedBlob {
     pub hash: String,
     pub mime: String,
     pub byte_size: u64,
-    pub path: PathBuf,
+    pub path: PinnedPath,
 }
 
 pub fn compute_hash(bytes: &[u8]) -> String {
@@ -29,10 +33,23 @@ pub fn compute_hash(bytes: &[u8]) -> String {
 }
 
 pub fn blob_path(workspace: &Path, hash: &str, ext: &str) -> PathBuf {
-    workspace
-        .join(BLOBS_SUBDIR)
-        .join(&hash[..2])
-        .join(format!("{hash}.{ext}"))
+    workspace.join(BLOBS_SUBDIR).join(fan_out(hash, ext))
+}
+
+fn fan_out(hash: &str, ext: &str) -> String {
+    format!("{}/{hash}.{ext}", &hash[..2])
+}
+
+/// INVARIANT: Agents can write `data/blobs/`, so a link out of it is no blob.
+/// The whole folder may still sit on another disk.
+fn pin_blob(workspace: &Path, hash: &str, ext: &str) -> std::io::Result<PinnedPath> {
+    let folder = PinnedPath::resolve(workspace.join(BLOBS_SUBDIR))?;
+    pin_under(&folder, fan_out(hash, ext)).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the image links outside data/blobs/",
+        )
+    })
 }
 
 pub fn resolve_blob(workspace: &Path, hash: &str) -> Option<ResolvedBlob> {
@@ -40,23 +57,36 @@ pub fn resolve_blob(workspace: &Path, hash: &str) -> Option<ResolvedBlob> {
         return None;
     }
     for &(mime, ext) in ALLOWED_IMAGE_MIME_EXT {
-        let path = blob_path(workspace, hash, ext);
-        if let Ok(meta) = std::fs::metadata(&path) {
-            return Some(ResolvedBlob {
+        if !blob_path(workspace, hash, ext).exists() {
+            continue;
+        }
+        return match open_blob(workspace, hash, ext) {
+            Ok((path, byte_size)) => Some(ResolvedBlob {
                 hash: hash.to_string(),
                 mime: mime.to_string(),
-                byte_size: meta.len(),
+                byte_size,
                 path,
-            });
-        }
+            }),
+            Err(e) => {
+                crate::log_legacy!("[Blobs] refused {hash}.{ext}: {e}");
+                None
+            }
+        };
     }
     None
+}
+
+fn open_blob(workspace: &Path, hash: &str, ext: &str) -> std::io::Result<(PinnedPath, u64)> {
+    let path = pin_blob(workspace, hash, ext)?;
+    check_data_read(workspace, &path)?;
+    let byte_size = path.open()?.metadata()?.len();
+    Ok((path, byte_size))
 }
 
 pub fn read_blob_as_base64(workspace: &Path, hash: &str) -> Option<(String, String)> {
     use base64::Engine as _;
     let ResolvedBlob { mime, path, .. } = resolve_blob(workspace, hash)?;
-    let bytes = std::fs::read(&path).ok()?;
+    let bytes = path.read().ok()?;
     Some((
         base64::engine::general_purpose::STANDARD.encode(&bytes),
         mime,
@@ -228,27 +258,17 @@ pub fn stored_mime_matches(stored_mime: &str, sniffed_mime: &str) -> bool {
 /// allowlist (so the upload endpoint can reject with 415 before any
 /// disk write).
 ///
-/// The write goes to a sibling `.tmp-<hash>-<nonce>` path then renames into
-/// place atomically; a crash mid-write leaves no half-written blob. The
-/// per-call nonce keeps two concurrent uploads of the same bytes off one tmp
-/// path: without it the first to rename takes the file out from under the
-/// second, whose own rename then fails with ENOENT on a successful upload.
-/// Same reasoning as `get_or_create_preview` below.
+/// The write is atomic, so a crash leaves no half-written blob.
 pub fn write_blob(workspace: &Path, bytes: &[u8]) -> Result<ResolvedBlob, BlobError> {
     let mime = sniff_image_mime(bytes)
         .ok_or_else(|| BlobError::UnsupportedMime(classify_unsupported_image(bytes)))?;
     let ext = ext_for_mime(mime).ok_or(BlobError::UnsupportedMime(UnsupportedImage::Unknown))?;
     let hash = compute_hash(bytes);
-    let path = blob_path(workspace, &hash, ext);
+    let path = pin_blob(workspace, &hash, ext)?;
+    check_data_write(workspace, &path)?;
 
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let nonce = uuid::Uuid::new_v4().simple();
-        let tmp = path.with_file_name(format!(".tmp-{hash}-{nonce}.{ext}"));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &path)?;
+    if !path.real().exists() {
+        path.write_atomic(bytes)?;
     }
 
     Ok(ResolvedBlob {

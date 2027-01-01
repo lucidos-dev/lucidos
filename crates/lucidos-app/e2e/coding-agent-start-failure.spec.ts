@@ -38,7 +38,7 @@ test.describe('a coding agent that cannot start', () => {
     const card = page.locator('.exchange-error:visible').first();
     await expect(card.locator('strong')).toHaveText('Claude Code could not start', { timeout: 60_000 });
     await expect(card.locator('.exchange-error-output')).toHaveText(GATEWAY_WORDS);
-    await expect(card.locator('.exchange-error-reason')).toContainText('Lucidos did not retry');
+    await expect(card.locator('.exchange-error-reason')).toContainText('A start failure usually repeats');
     const tryAgain = card.getByRole('button', { name: 'Try again' });
     await expect(tryAgain).toBeVisible();
 

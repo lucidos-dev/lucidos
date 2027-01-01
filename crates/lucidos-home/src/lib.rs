@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 pub mod claude_transcript;
 pub mod disposable;
 pub mod private;
+pub mod source_builds;
 pub mod workspace_relocation;
 
 #[cfg(test)]
 mod disposable_tests;
 
 pub const HOME_DIR_NAME: &str = ".lucidos";
+pub const SHARED_KNOWHOW_DIR: &str = "knowhow";
 pub const WORKTREES_SUBPATH: &str = ".lucidos/worktrees";
 pub const SHORT_THREAD_ID_LEN: usize = 8;
 
@@ -48,6 +50,10 @@ pub fn path_in(home: &Path) -> PathBuf {
 fn path_from(home: Option<OsString>) -> Option<PathBuf> {
     let home = home.filter(|h| !h.is_empty())?;
     Some(path_in(Path::new(&home)))
+}
+
+pub fn shared_knowhow_dir_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home.join(SHARED_KNOWHOW_DIR)
 }
 
 /// Shared engine-managed executable tree; readable but never writable by agents.

@@ -2127,7 +2127,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_returns_a_pair_whose_beat_reads_the_turn() {
-        let (base, bodies) =
+        let (base, requests) =
             super::super::serve_recording("/v1/chat/completions", COMPLETED_TURN, PREFILL_REPLY)
                 .await;
         let provider = OpenAiProvider::new_with_base_url(
@@ -2163,8 +2163,8 @@ mod tests {
         assert_eq!(beat.usage.map(|u| u.cache_read_tokens), Some(880));
         assert_eq!(beat.usage.map(|u| u.output_tokens), Some(1));
 
-        let sent = bodies.lock().unwrap().clone();
-        let [_, beat_body] = sent.as_slice() else {
+        let sent = requests.lock().unwrap();
+        let [_, (_, beat_body)] = sent.as_slice() else {
             panic!("expected a turn and a beat, saw {}", sent.len());
         };
         assert_eq!(beat_body, &json(&pair.stable.body));

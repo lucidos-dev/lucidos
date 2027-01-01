@@ -104,6 +104,12 @@ async fn retire_waiting(
         .bind(matches!(retirement, Retirement::OvertakenStart))
         .fetch_all(engine.pool())
         .await?;
+    supersede(engine, cards).await;
+    Ok(())
+}
+
+/// Close waiting cards, each named by its thread and its `tool_use_id`.
+pub(super) async fn supersede(engine: &Arc<LucidosEngine>, cards: Vec<(String, String)>) {
     for (thread, id) in cards {
         let Ok(thread_id) = Uuid::parse_str(&thread) else {
             continue;
@@ -115,5 +121,4 @@ async fn retire_waiting(
             crate::log_legacy!("[CardRetirement] Card {id} on {thread_id} stays: {reason}");
         }
     }
-    Ok(())
 }

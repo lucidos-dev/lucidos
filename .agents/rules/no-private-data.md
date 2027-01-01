@@ -60,8 +60,8 @@ with `GOVERNANCE.md` as its allowed path, never to the credits file alone.
 A diff that introduces prohibited data is a `/harden` failure on the same footing
 as a failing test.
 
-- **Semantic**: `/harden` (per-change) and `/harden-project` (whole-project) sweep
-  the diff or tree against this rule, catching *novel* private data no regex
+- **Semantic**: `/harden` sweeps the diff and `/harden-project` a part of the
+  tree against this rule, catching *novel* private data no regex
   anticipates. The `code-review` skill carries the same check as a review angle.
 - **Deterministic**: the release guard in `scripts/release-to-lucidos.sh` is the
   fail-closed floor at the irreversible public push.

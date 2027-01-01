@@ -33,19 +33,18 @@ export function installInteractiveDeliveryService(
 
 function perform(action: (current: InteractiveDeliveryService) => Promise<void>): void {
   const owner = Symbol('interactive-delivery-action');
-  const runAttempt = (retriedAbort: boolean) => {
+  const runAttempt = (retriedAbort: boolean): Promise<void> | void => {
     const retry = () => runAttempt(false);
     if (!service) {
       failed(new Error('Interactive delivery is not ready. Reopen Lucidos and retry.'), retry, owner);
       return;
     }
     const current = service;
-    void action(current).then(
+    return action(current).then(
       () => recovered(owner),
       (error) => {
         if (!retriedAbort && isAbortError(error) && service === current) {
-          runAttempt(true);
-          return;
+          return runAttempt(true);
         }
         if (rerunWhenPageShows(error, retry)) return;
         failed(error, retry, owner);

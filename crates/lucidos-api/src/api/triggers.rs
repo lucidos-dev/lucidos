@@ -276,7 +276,7 @@ fn ceiling_setter(headers: &HeaderMap) -> crate::engine::context_ceiling::Ceilin
     )
 }
 
-async fn refuse_agent_trigger_raise(
+pub(super) async fn refuse_agent_trigger_raise(
     state: &AppState,
     headers: &HeaderMap,
     ceiling: Option<ContextCeiling>,
@@ -305,6 +305,19 @@ pub(crate) fn validate_update_slug(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// INVARIANT: A plugin update finds its trigger by slug, so a changed one would
+/// make the update delete the trigger and create a fresh one.
+fn keep_plugin_slug(existing: &TriggerConfig, slug: String) -> Result<String, String> {
+    match &existing.plugin_id {
+        Some(plugin) if slug != existing.slug => Err(format!(
+            "The slug of '{}' cannot change, because the plugin '{plugin}' installed it and \
+             plugin updates find it by its slug.",
+            existing.name
+        )),
+        _ => Ok(slug),
+    }
 }
 
 pub(crate) fn validate_explicit_create_slug(
@@ -432,7 +445,7 @@ fn refuse_unowned_revokes(
     Ok(())
 }
 
-async fn refuse_agent_chat_pick(
+pub(super) async fn refuse_agent_chat_pick(
     state: &AppState,
     headers: &HeaderMap,
     model: Option<&str>,
@@ -763,7 +776,7 @@ pub(super) async fn update_trigger(
         update_payload["go_to_review"] = serde_json::json!(v);
     }
     if let Some(slug_raw) = request.slug.as_ref() {
-        match validate_update_slug(slug_raw) {
+        match validate_update_slug(slug_raw).and_then(|slug| keep_plugin_slug(&existing, slug)) {
             Ok(slug) => update_payload["slug"] = serde_json::json!(slug),
             Err(e) => return Ok(ApiResult::err(e)),
         }
@@ -1182,6 +1195,22 @@ mod tests {
         assert!(err.contains("Invalid slug"));
         let err = validate_update_slug("-leading").unwrap_err();
         assert!(err.contains("Invalid slug"));
+    }
+
+    #[test]
+    fn a_plugin_triggers_slug_cannot_change() {
+        let trigger = |plugin_id: Option<&str>| {
+            TriggerConfig::from_created_payload(&serde_json::json!({
+                "trigger_id": "t1", "name": "Watcher", "slug": "watch",
+                "run": { "type": "intent", "intent": "x" }, "plugin_id": plugin_id,
+            }))
+            .unwrap()
+        };
+        let shipped = trigger(Some("demo"));
+        let err = keep_plugin_slug(&shipped, "mine".to_string()).unwrap_err();
+        assert!(err.contains("demo"), "{err}");
+        assert!(keep_plugin_slug(&shipped, "watch".to_string()).is_ok());
+        assert!(keep_plugin_slug(&trigger(None), "mine".to_string()).is_ok());
     }
 
     #[test]

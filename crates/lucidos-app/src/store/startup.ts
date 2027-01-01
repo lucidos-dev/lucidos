@@ -50,7 +50,7 @@ import { installDevWindowFollow } from './actions/dev-window';
 import { restoreRepoSelectionFromStorage } from './actions/repoSelectionRestore';
 import { effect, untracked } from '@preact/signals';
 import { markBoot } from '../utils/bootTiming';
-import { activeMenuItem, backupStatusVersion, connectionStatus, intelligenceLadderVersion, notificationsFilter, settingsSubview, serviceWorkerBuildId, threadsLoaded, showToast, CONNECTION_POLL_INTERVAL_MS, FOCUSED_THREAD_KEY, focusedThreadId, setFocusedThread, currentApp } from './store';
+import { activeMenuItem, appUpdateCommitted, backupStatusVersion, connectionStatus, intelligenceLadderVersion, notificationsFilter, settingsSubview, serviceWorkerBuildId, threadsLoaded, showToast, CONNECTION_POLL_INTERVAL_MS, FOCUSED_THREAD_KEY, focusedThreadId, setFocusedThread, currentApp } from './store';
 import { requestServiceWorkerBuildId } from '../hooks/sw-update';
 import { syncClientUpdateFromBuild } from './actions/client-update';
 import {
@@ -151,7 +151,10 @@ export function startClient(): () => void {
   });
   const stopReleasingWithheld = releaseWithheldToLiveWindow(withheld);
   const stopRestoreOffer = offerWithheldThread(withheld?.threadId ?? null);
-  const stopRestoreGuard = installRestoreGuard(() => focusedThreadId.peek());
+  const stopRestoreGuard = installRestoreGuard(
+    () => focusedThreadId.peek(),
+    isTauri() ? appUpdateCommitted : undefined,
+  );
 
   restoreRestartState();
 

@@ -54,6 +54,7 @@ CODEGEN_INPUT_ROOTS=(
     crates/lucidos-landing
     crates/lucidos-llm
     crates/lucidos-llm-providers
+    crates/lucidos-mcp
     crates/lucidos-memory
     crates/lucidos-runtime
     crates/lucidos-scheduler
@@ -81,8 +82,10 @@ CODEGEN_INPUT_ROOTS=(
     crates/lucidos-pg-url
     crates/lucidos-pi-tools
     crates/lucidos-secret-store
+    crates/lucidos-source-store
     crates/lucidos-stray-signal
     crates/lucidos-tailscale
+    crates/lucidos-turn-markers
     crates/vendor
 )
 
@@ -95,6 +98,7 @@ CODEGEN_RENDERER_PACKAGES=(lucidos-engine-bin lucidos-engine-boot lucidos-cli)
 # reason to render again. Keeping them out is what lets a frontend-only change
 # stay a cache hit. A path here must never feed a generated file.
 CODEGEN_COMPILE_ONLY=(
+    system-knowhow/git-hosts.json
     crates/crate-tiers.tsv
     crates/engine_crate_paths.rs
     crates/lucidos-store/migrations
@@ -248,7 +252,7 @@ codegen_sync() { # <rendering> <root>
         fi
     done < <(cd "$from" && find . -type f | LC_ALL=C sort)
     if [ -f "$from/$CODEGEN_BLOCKS" ]; then
-        python3 "$root/scripts/lib/codegen_blocks.py" sync "$from/$CODEGEN_BLOCKS" "$root"
+        python3 -I "$root/scripts/lib/codegen_blocks.py" sync "$from/$CODEGEN_BLOCKS" "$root"
     fi
 }
 
@@ -366,7 +370,7 @@ codegen_writer() { # <root> <out> <package> <--lib|--bin=lucidos> <test>
 
 # Print the local dependency artifacts and their required dep-info files.
 codegen_artifacts() { # <root> <cargo-json-log>
-    python3 - "$2" "$1" <<'PYARTIFACTS'
+    python3 -I - "$2" "$1" <<'PYARTIFACTS'
 import json
 import pathlib
 import sys
@@ -419,7 +423,7 @@ codegen_cli_surface() { # <root> <out> [cli]
         rm -f "$out/cli-surface.json"
         codegen_writer "$root" "$out" lucidos-cli --bin=lucidos tests::write_agent_surface || return 1
     fi
-    python3 - "$out" <<'PYCOMBINE'
+    python3 -I - "$out" <<'PYCOMBINE'
 import json
 import pathlib
 import sys
@@ -533,7 +537,7 @@ codegen_undeclared_inputs() { # <root> <dep-info>
 # resolves symlinks in every path.
 codegen_uncovered_crates_in() { # metadata on stdin
     CODEGEN_COVERED=$(printf '%s\n' "${CODEGEN_INPUT_ROOTS[@]}" "${CODEGEN_COMPILE_ONLY[@]}") \
-        CODEGEN_RENDERERS=$(printf '%s\n' "${CODEGEN_RENDERER_PACKAGES[@]}") python3 -c '
+        CODEGEN_RENDERERS=$(printf '%s\n' "${CODEGEN_RENDERER_PACKAGES[@]}") python3 -I -c '
 import json, os, sys
 meta = json.load(sys.stdin)
 root = meta["workspace_root"]

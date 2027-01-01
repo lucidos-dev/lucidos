@@ -9,11 +9,12 @@ import { smallLazyChunk, smallLazyChunks } from './vite/smallLazyChunks';
 import { shellChunkPreload } from './vite/shellChunkPreload';
 import { inlineBootScript } from './vite/inlineBootScript';
 import { layoutMediaPlugin } from './vite/layoutMediaPlugin';
-import { readHeadCommit, sourceCommitStamp } from './vite/sourceCommitStamp';
+import { engineConstant, readHeadCommit, sourceCommitStamp } from './vite/sourceCommitStamp';
 import { installedClientInventory } from './vite/installedClientInventory';
+import { emojiDataModule } from './vite/emojiData';
 import { ensureGenerated } from './vite/ensureGenerated';
 import { frontendPreviewPath, previewPathFromEnv } from './vite/frontendPreviewPath';
-import { BUILD_ID_ENV, publishStagedDist } from './atomic-dist.mjs';
+import { BUILD_ID_ENV, DIST_FOLDER_ENV, publishDistFolder, publishStagedDist } from './atomic-dist.mjs';
 
 ensureGenerated(resolve(__dirname, '../..'));
 
@@ -160,7 +161,10 @@ function atomicDistPublish(): Plugin {
     },
     closeBundle() {
       if (!enabled) return;
-      if (!publishStagedDist(__dirname, process.env[BUILD_ID_ENV])) {
+      const folder = process.env[DIST_FOLDER_ENV];
+      const buildId = process.env[BUILD_ID_ENV];
+      const sdk = { [engineConstant('SERVED_SDK_DIR')]: resolve(__dirname, '../../packages/lucidos-sdk/dist') };
+      if (!(folder ? publishDistFolder(__dirname, folder, buildId, sdk) : publishStagedDist(__dirname, buildId))) {
         console.warn('[atomic-dist] staged build has no index.html, so the previous dist/ stays');
       }
     },
@@ -171,7 +175,7 @@ export default defineConfig({
   base: previewPath ?? './',
   plugins: [
     ...(previewPath ? [frontendPreviewPath(previewPath, process.env.LUCIDOS_FRONTEND_PREVIEW_WORKSPACE_ID!)] : []),
-    buildIdVirtualModule(), suppressMergeReload(), inlineAppearanceBoot(), syncPublicDir(),
+    buildIdVirtualModule(), emojiDataModule(), suppressMergeReload(), inlineAppearanceBoot(), syncPublicDir(),
     stampServiceWorker(), preact(), smallLazyChunks(underDevBuildWatch(process.env, process.ppid)), chunkBudget(underDevBuildWatch(process.env, process.ppid)),
     shellChunkPreload(),
     sourceCommitStamp(!!process.env.LUCIDOS_ATOMIC_DIST, () => readHeadCommit(__dirname), resolve(__dirname, 'dist')),
@@ -218,7 +222,10 @@ export default defineConfig({
             || id.endsWith('/src/api/client/diagnostics.ts')) return 'owner-approval';
           if (/\/src\/(?:components\/terminal\/|terminal\/)/.test(id)) return 'terminal';
           if (id.endsWith('/src/utils/highlightLibrary.ts')) return 'highlight';
-          if (id.endsWith('/src/utils/markdownLibraries.ts')) return 'marked';
+          if (id.endsWith('/src/utils/markdownLibraries.ts')
+            || id.endsWith('/src/utils/bareHtmlTags.ts')) return 'marked';
+          if (id.endsWith('/src/components/chat/EmojiPicker.tsx')
+            || id.endsWith('/src/components/chat/emojiSearch.ts') || id.includes('virtual:emoji-data')) return 'emoji-picker';
           if (id.includes('commonjsHelpers')) return 'vendor';
           if (id.includes('node_modules')) {
             if (id.includes('highlight.js')) return 'highlight';

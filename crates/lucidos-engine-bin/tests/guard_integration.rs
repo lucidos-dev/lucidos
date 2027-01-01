@@ -42,7 +42,8 @@ use lucidos_engine::engine::LucidosEngine;
 use lucidos_engine::runtime::agent_driver::CanonicalTool;
 use lucidos_engine::runtime::{AgentId, AgentRegistry, StubAgentDriver};
 use lucidos_engine::test_support::{
-    arm_hook, run_on_engine_runtime, seed_chat_thread, teardown_test_db, FakeHookAsker,
+    arm_hook, run_on_engine_runtime, seed_chat_thread, seed_coding_thread, teardown_test_db,
+    FakeHookAsker,
 };
 
 async fn setup_test_db() -> (sqlx::PgPool, String) {
@@ -56,7 +57,7 @@ use lucidos_guard::engine::coding_command_grants::{
 use lucidos_guard::engine::command_guard::{
     static_classify, CommandSite, RiskLane, StaticVerdict, TrustedHeads,
 };
-use lucidos_guard::mcp::McpManager;
+use lucidos_mcp::mcp::McpManager;
 use lucidos_scheduler::tokio_util::sync::CancellationToken;
 use serde_json::json;
 use tower::ServiceExt as _;
@@ -94,9 +95,8 @@ fn bash_tools_receive_the_environment_captured_for_permission_checks() {
             let thread = seed_chat_thread(&engine.event_bus, "check tools").await;
             let sandbox = Sandbox::unsandboxed();
             let args = json!({"command": "printf '%s' \"$CDPATH\""});
-            let set = |value| {
-                EnvironmentVariableStore::upsert(&pool, &engine.event_bus, "CDPATH", value, None)
-            };
+            let set =
+                |value| EnvironmentVariableStore::upsert(&engine.event_bus, "CDPATH", value, None);
             set("first-directory").await.unwrap();
             let launch = engine.capture_bash_tool_environment(thread).await;
             assert_ne!(
@@ -540,32 +540,28 @@ async fn only_the_owners_click_approves_a_launch_line() {
 
 #[tokio::test]
 async fn the_launch_audit_line_states_approval_and_the_static_verdict() {
+    use lucidos_engine::core::McpLaunchLine;
+    use lucidos_tools::engine::tools::mcp::launch_audit_line;
     let (_pool, db) = setup_test_db().await;
     let (engine, ws) = boot_guard_engine(&db).await;
     let root = ws.path();
-    let line = lucidos_tools::engine::tools::mcp::launch_audit_line(
-        &engine,
-        Some("npx -y server"),
-        false,
-        root,
-    );
+    let audit = |shown: &str, full: &str, approved| {
+        let line = McpLaunchLine::new(shown.to_string(), full.to_string());
+        launch_audit_line(&engine, Some(&line), approved, root)
+    };
+    let line = audit("npx -y server", "npx -y server", false);
     assert!(line.contains("not approved"), "{line}");
     assert!(line.contains("needs a judgment at start"), "{line}");
     assert!(line.ends_with("npx -y server\n"), "{line}");
-    let line =
-        lucidos_tools::engine::tools::mcp::launch_audit_line(&engine, Some("echo hi"), true, root);
+    let line = audit("echo hi", "echo hi", true);
     assert!(line.contains("(approved, static check: safe)"), "{line}");
-    let line = lucidos_tools::engine::tools::mcp::launch_audit_line(
-        &engine,
-        Some("rm -rf /"),
-        false,
-        root,
-    );
-    assert!(line.contains("catastrophic"), "{line}");
+    let line = audit("echo '[REDACTED]'", "rm -rf /", false);
     assert!(
-        lucidos_tools::engine::tools::mcp::launch_audit_line(&engine, None, false, root)
-            .contains("unknown")
+        line.contains("catastrophic"),
+        "the verdict reads the whole command: {line}"
     );
+    assert!(line.ends_with("echo '[REDACTED]'\n"), "{line}");
+    assert!(launch_audit_line(&engine, None, false, root).contains("unknown"));
     teardown_test_db(&db).await;
 }
 
@@ -590,8 +586,20 @@ fn a_child_whose_first_message_a_hook_allows_inherits_its_parents_servers() {
 }
 
 async fn allowed_child_case() {
-    let (_pool, db) = setup_test_db().await;
+    let (pool, db) = setup_test_db().await;
     let (engine, _workspace) = boot_guard_engine(&db).await;
+    lucidos_engine::core::McpServerStore::register(
+        &pool,
+        &engine.event_bus,
+        "stub",
+        "stub",
+        "/usr/local/bin/stub",
+        &[],
+        &Default::default(),
+        None,
+    )
+    .await
+    .unwrap();
     let parent = seed_chat_thread(&engine.event_bus, "fan out").await;
     engine
         .event_bus
@@ -838,6 +846,105 @@ fn a_copilot_bash_call_maps_to_stored_bash_grants_and_protects_copilot_dir() {
     );
 }
 
+#[tokio::test]
+async fn claude_codes_other_shell_tools_are_judged_as_commands() {
+    use lucidos_guard::engine::agent_permission::{
+        prompt_coding_agent_permission, PermissionPromptContext,
+    };
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_guard_engine(&db).await;
+    let registry = AgentRegistry::new(
+        vec![Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new())],
+        lucidos_engine::runtime::CodingAgent::ClaudeCode.agent_id(),
+    )
+    .unwrap();
+    let thread = seed_coding_thread(&engine.event_bus, None).await;
+    lucidos_engine::engine::permission::standing_deny::record(
+        &engine,
+        thread,
+        "Bash(forbidden-bin:*)".into(),
+        AnsweredBy::tap(None),
+    )
+    .await
+    .unwrap();
+    let pending = std::sync::Mutex::default();
+    let ask = |tool: &str, input: serde_json::Value| {
+        prompt_coding_agent_permission(
+            PermissionPromptContext {
+                pool: &pool,
+                event_bus: &engine.event_bus,
+                pending: &pending,
+                workspace_path: workspace.path(),
+                worktree_path: None,
+                registry: &registry,
+                host: None,
+            },
+            lucidos_guard::ports::guard::CodingAgentPermissionInput {
+                thread_id: thread,
+                tool_use_id: Uuid::new_v4().to_string(),
+                tool_name: tool.into(),
+                input,
+            },
+        )
+    };
+    let offer = async |tool: &str, input: serde_json::Value| {
+        tokio::select! {
+            outcome = ask(tool, input) => panic!("{tool} must card, got {:?}", outcome.reason),
+            offer = async {
+                loop {
+                    let waiting = pending.lock().unwrap().by_request_id.keys().next().cloned();
+                    if let Some(id) = waiting {
+                        break pending.lock().unwrap().take(&id).unwrap().grant_offer;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => offer,
+        }
+    };
+
+    for tool in ["Monitor", "PowerShell"] {
+        for (command, why) in [
+            ("rm -rf /", "Refused by the command guard"),
+            ("forbidden-bin --watch", "forbidden-bin"),
+        ] {
+            let asked = ask(tool, json!({ "command": command }));
+            let outcome = tokio::time::timeout(Duration::from_secs(20), asked)
+                .await
+                .unwrap_or_else(|_| panic!("{tool} carded {command} instead of refusing it"));
+            let reason = outcome.reason.unwrap_or_default();
+            assert!(!outcome.allowed && reason.contains(why), "{tool}: {reason}");
+        }
+
+        let secret = offer(tool, json!({ "command": "cat ~/.lucidos/secret-keys/db" })).await;
+        assert!(secret.withheld.is_some(), "{tool}: {secret:?}");
+        assert_eq!(
+            (&secret.broad, &secret.narrow, &secret.session),
+            (&None, &None, &None)
+        );
+
+        let plain = offer(tool, json!({ "command": "git push origin main" })).await;
+        assert_eq!(plain.narrow.as_deref(), Some("Bash(git:*)"), "{tool}");
+        for pattern in [&plain.broad, &plain.narrow, &plain.session] {
+            assert_ne!(
+                pattern.as_deref(),
+                Some(tool),
+                "a bare name covers every command"
+            );
+        }
+
+        let socket = offer(tool, json!({ "ws": { "url": "wss://example.com" } })).await;
+        assert_eq!(
+            (&socket.broad, &socket.narrow, &socket.session),
+            (&None, &None, &None)
+        );
+    }
+
+    engine.pool().close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
 const IMAGE_SERVER: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -864,6 +971,114 @@ fn png_base64(width: u32, height: u32, shade: u8) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
 }
 
+/// A thread that may call the `pics` server, whose `fetch` answers `result`.
+async fn thread_with_pics_server(
+    pool: &sqlx::PgPool,
+    engine: &LucidosEngine,
+    dir: &std::path::Path,
+    result: &serde_json::Value,
+) -> Uuid {
+    use lucidos_engine::core::McpServerStore;
+
+    let script = dir.join("pics.sh");
+    lucidos_engine::runtime::stub_executable::write_stub_executable(&script, IMAGE_SERVER);
+    let result_file = dir.join("result.json");
+    std::fs::write(&result_file, result.to_string()).unwrap();
+    let env = std::collections::HashMap::from([(
+        "PICS_RESULT_FILE".to_string(),
+        lucidos_engine::core::McpEnvValue::Plain(result_file.display().to_string()),
+    )]);
+    let command = script.display().to_string();
+    let bus = &engine.event_bus;
+    let server = McpServerStore::register(pool, bus, "pics", "Pics", &command, &[], &env, None)
+        .await
+        .unwrap();
+    McpServerStore::set_auto_approve(pool, bus, "pics", true, None)
+        .await
+        .unwrap();
+    let manager = engine.mcp_manager();
+    manager.approve_launch(&server, None).await.unwrap();
+    manager.start_server("pics").await.unwrap();
+    let thread_id = seed_chat_thread(bus, "fetch pictures").await;
+    bus.emit(BusEvent::Thread {
+        thread_id,
+        event: ThreadEvent::ThreadMcpServerEnabled {
+            server_id: "pics".into(),
+            by: McpEnablementSource::User,
+        },
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+    thread_id
+}
+
+#[test]
+fn a_local_mcp_call_keeps_earlier_edits_and_says_when_it_could_not() {
+    run_on_engine_runtime(
+        "a_local_mcp_call_keeps_earlier_edits_and_says_when_it_could_not",
+        mcp_keeps_edits_case,
+    );
+}
+
+async fn mcp_keeps_edits_case() {
+    use lucidos_engine::llm::mock::MOCK_TOOL_CALL_SENTINEL;
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_guard_engine(&db).await;
+    let dir = tempfile::tempdir().unwrap();
+    let answer = |is_error: bool| json!({"content": [{"type": "text", "text": "answered"}], "isError": is_error});
+    let parent = thread_with_pics_server(&pool, &engine, dir.path(), &answer(false)).await;
+    let root = engine.workspace_path().to_path_buf();
+    let note = root.join("data/artifacts/note.md");
+    let call = || async {
+        let child = Uuid::new_v4();
+        let prompt = format!("{MOCK_TOOL_CALL_SENTINEL} mcp__pics__fetch {{}}");
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            lucidos_chat::test_support::spawn_child_chat_turn_for_test(
+                &engine, child, parent, &prompt,
+            ),
+        )
+        .await
+        .expect("the turn finishes");
+        sqlx::query_scalar::<_, String>(
+            "SELECT payload->>'result' FROM events \
+             WHERE thread_id = $1 AND event_type = 'ToolResult' \
+             AND payload->>'name' = 'mcp__pics__fetch'",
+        )
+        .bind(child)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    std::fs::write(&note, "an edit nobody committed").unwrap();
+    let result = call().await;
+    assert!(result.contains("answered"), "{result}");
+    assert!(!result.contains("may not be in history"), "{result}");
+    let texts = lucidos_engine::test_support::git_history(&root, "data/artifacts/note.md");
+    assert_eq!(texts, ["an edit nobody committed"]);
+
+    std::fs::write(&note, "staged by the user").unwrap();
+    let staged = std::process::Command::new("git")
+        .args(["add", "data/artifacts/note.md"])
+        .current_dir(&root)
+        .status()
+        .unwrap();
+    assert!(staged.success());
+    for is_error in [false, true] {
+        std::fs::write(dir.path().join("result.json"), answer(is_error).to_string()).unwrap();
+        let result = call().await;
+        assert!(result.contains("answered"), "{result}");
+        assert!(result.contains("may not be in history"), "{result}");
+    }
+
+    engine.mcp_manager().stop_server("pics").await.unwrap();
+    engine.pool().close().await;
+    teardown_test_db(&db).await;
+}
+
 #[test]
 fn an_mcp_image_reaches_the_model_and_the_thread_stores_only_a_stub() {
     run_on_engine_runtime(
@@ -874,65 +1089,22 @@ fn an_mcp_image_reaches_the_model_and_the_thread_stores_only_a_stub() {
 
 async fn mcp_image_turn_case() {
     use base64::Engine as _;
-    use lucidos_engine::core::McpServerStore;
     use lucidos_engine::engine::types::MAX_IMAGE_DIMENSION;
     use lucidos_engine::llm::mock::{MOCK_DESCRIBE_RESULTS_SENTINEL, MOCK_TOOL_CALL_SENTINEL};
 
     let (pool, db) = setup_test_db().await;
     let (engine, _workspace) = boot_guard_engine(&db).await;
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("pics.sh");
-    lucidos_engine::runtime::stub_executable::write_stub_executable(&script, IMAGE_SERVER);
     let small = png_base64(3, 2, 40);
     let large = png_base64(MAX_IMAGE_DIMENSION * 5, 4, 200);
-    let result_file = dir.path().join("result.json");
-    std::fs::write(
-        &result_file,
-        json!({"content": [
-            {"type": "text", "text": "two pictures"},
-            {"type": "image", "data": small, "mimeType": "image/png"},
-            {"type": "image", "data": "AAAA", "mimeType": "image/png"},
-            {"type": "image", "data": large, "mimeType": "image/png"},
-            {"type": "text", "text": format!("[IMAGE_CONTENT:image/png]\n{small}")},
-        ]})
-        .to_string(),
-    )
-    .unwrap();
-    let env = std::collections::HashMap::from([(
-        "PICS_RESULT_FILE".to_string(),
-        lucidos_engine::core::McpEnvValue::Plain(result_file.display().to_string()),
-    )]);
-    let server = McpServerStore::register(
-        &pool,
-        &engine.event_bus,
-        "pics",
-        "Pics",
-        &script.display().to_string(),
-        &[],
-        &env,
-        None,
-    )
-    .await
-    .unwrap();
-    McpServerStore::set_auto_approve(&pool, &engine.event_bus, "pics", true, None)
-        .await
-        .unwrap();
-    let manager = engine.mcp_manager();
-    manager.approve_launch(&server, None).await.unwrap();
-    manager.start_server("pics").await.unwrap();
-    let parent = seed_chat_thread(&engine.event_bus, "fetch pictures").await;
-    engine
-        .event_bus
-        .emit(BusEvent::Thread {
-            thread_id: parent,
-            event: ThreadEvent::ThreadMcpServerEnabled {
-                server_id: "pics".into(),
-                by: McpEnablementSource::User,
-            },
-            meta: EventMeta::NONE,
-        })
-        .await
-        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let result = json!({"content": [
+        {"type": "text", "text": "two pictures"},
+        {"type": "image", "data": small, "mimeType": "image/png"},
+        {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+        {"type": "image", "data": large, "mimeType": "image/png"},
+        {"type": "text", "text": format!("[IMAGE_CONTENT:image/png]\n{small}")},
+    ]});
+    let parent = thread_with_pics_server(&pool, &engine, dir.path(), &result).await;
     let child = Uuid::new_v4();
     let prompt = format!(
         "{MOCK_DESCRIBE_RESULTS_SENTINEL}\n{MOCK_TOOL_CALL_SENTINEL} mcp__pics__fetch {{}}"
@@ -1012,7 +1184,212 @@ async fn mcp_image_turn_case() {
     .unwrap();
     assert_eq!(stored_images, json!([]), "the event carries no images");
 
-    manager.stop_server("pics").await.unwrap();
+    engine.mcp_manager().stop_server("pics").await.unwrap();
+    engine.pool().close().await;
+    teardown_test_db(&db).await;
+}
+
+#[test]
+fn the_agent_learns_where_the_safety_copy_is_on_every_outcome() {
+    run_on_engine_runtime(
+        "the_agent_learns_where_the_safety_copy_is_on_every_outcome",
+        safety_copy_case,
+    );
+}
+
+/// Run one scripted tool call as a real chat turn, and return its stored result.
+/// `cancel_after` names a file whose deletion stops the turn.
+async fn tool_turn(
+    engine: &Arc<LucidosEngine>,
+    parent: Uuid,
+    tool: &str,
+    args: serde_json::Value,
+    cancel_after: Option<&std::path::Path>,
+) -> (Uuid, serde_json::Value) {
+    use lucidos_engine::llm::mock::MOCK_TOOL_CALL_SENTINEL;
+
+    let thread = Uuid::new_v4();
+    let prompt = format!("{MOCK_TOOL_CALL_SENTINEL} {tool} {args}");
+    let turn =
+        lucidos_chat::test_support::spawn_child_chat_turn_for_test(engine, thread, parent, &prompt);
+    let cancel = async {
+        if let Some(path) = cancel_after {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            engine.cancel_thread(thread, None);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(turn, cancel)
+    })
+    .await
+    .expect("the turn finishes");
+    let payload = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE thread_id = $1 AND event_type = 'ToolResult'",
+    )
+    .bind(thread)
+    .fetch_one(engine.pool())
+    .await
+    .unwrap();
+    (thread, payload)
+}
+
+#[test]
+fn a_background_command_keeps_earlier_edits_and_says_when_it_could_not() {
+    run_on_engine_runtime(
+        "a_background_command_keeps_earlier_edits_and_says_when_it_could_not",
+        background_keeps_edits_case,
+    );
+}
+
+async fn background_keeps_edits_case() {
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_guard_engine(&db).await;
+    let root = workspace.path();
+    let note = root.join("data/artifacts/note.md");
+    let parent = seed_chat_thread(&engine.event_bus, "run in the background").await;
+    let start = || async {
+        let args = json!({ "command": "true" });
+        let (_, result) = tool_turn(&engine, parent, "run_bash_background", args, None).await;
+        let text = result["result"].as_str().unwrap().to_string();
+        assert!(text.contains("task_id"), "{text}");
+        text
+    };
+
+    std::fs::write(&note, "an edit nobody committed").unwrap();
+    let text = start().await;
+    assert!(!text.contains("may not be in history"), "{text}");
+    let texts = lucidos_engine::test_support::git_history(root, "data/artifacts/note.md");
+    assert_eq!(texts, ["an edit nobody committed"]);
+
+    std::fs::write(&note, "staged by the user").unwrap();
+    let staged = std::process::Command::new("git")
+        .args(["add", "data/artifacts/note.md"])
+        .current_dir(root)
+        .status()
+        .unwrap();
+    assert!(staged.success());
+    let text = start().await;
+    assert!(text.contains("may not be in history"), "{text}");
+
+    engine.pool().close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+async fn safety_copy_case() {
+    use lucidos_engine::core::{prefs, PreferenceStore};
+    use lucidos_engine::engine::git_ops::command_checkpoint_ref;
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_guard_engine(&db).await;
+    let root = workspace.path();
+    for (key, value) in [
+        (prefs::COMMAND_GUARD.key(), "true"),
+        (prefs::COMMAND_GUARD_JUDGE.key(), "false"),
+    ] {
+        PreferenceStore::set(&pool, &engine.event_bus, key, value, None)
+            .await
+            .unwrap();
+    }
+    let parent = seed_chat_thread(&engine.event_bus, "clean up").await;
+    std::fs::create_dir_all(root.join("data")).unwrap();
+
+    let git_dir = root.join(".git");
+    let set_aside = root.join("git-set-aside");
+    std::fs::rename(&git_dir, &set_aside).unwrap();
+    std::fs::write(root.join("data/uncopied.txt"), "x").unwrap();
+    let (_, result) = tool_turn(
+        &engine,
+        parent,
+        "run_bash",
+        json!({ "command": "rm data/uncopied.txt" }),
+        None,
+    )
+    .await;
+    assert!(
+        !root.join("data/uncopied.txt").exists(),
+        "the command still runs"
+    );
+    let text = result["result"].as_str().unwrap();
+    assert!(text.contains("could NOT save a copy"), "{text}");
+    std::fs::rename(&set_aside, &git_dir).unwrap();
+
+    for (name, tool, tail) in [
+        ("success", "run_bash", ""),
+        ("failure", "run_bash", "; exit 3"),
+        ("cancel", "run_bash", "; sleep 60"),
+        ("background", "run_bash_background", ""),
+    ] {
+        let file = format!("data/{name}.txt");
+        let seen = root.join(format!("data/{name}.refs"));
+        std::fs::write(root.join(&file), name).unwrap();
+        // The command records the refs first, so the copy provably predates it.
+        let command =
+            format!("ls .git/refs/lucidos/command-checkpoints > data/{name}.refs; rm {file}{tail}");
+        let (_, result) = tool_turn(
+            &engine,
+            parent,
+            tool,
+            json!({ "command": command }),
+            (name == "cancel").then(|| root.join(&file)).as_deref(),
+        )
+        .await;
+        let text = result["result"].as_str().unwrap();
+        let prefix = command_checkpoint_ref("");
+        let id: String = text
+            .split(&prefix)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{name}: the result names no copy: {text}"))
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
+            .collect();
+        assert!(
+            text.contains("Git-ignored files are not in the copy"),
+            "{text}"
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while root.join(&file).exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the command deletes its file");
+        let refs = std::fs::read_to_string(&seen).unwrap();
+        assert!(
+            refs.lines().any(|line| line == id),
+            "{name}: the copy existed before the command ran: {refs}"
+        );
+        let restore = text
+            .split('`')
+            .find(|code| code.starts_with("git --literal-pathspecs restore"))
+            .expect("the note carries a restore command")
+            .replace("<path>", &file);
+        let (thread, result) = tool_turn(
+            &engine,
+            parent,
+            "run_bash",
+            json!({ "command": restore }),
+            None,
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(root.join(&file)).ok().as_deref(),
+            Some(name),
+            "{result}"
+        );
+        let cards: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events \
+             WHERE thread_id = $1 AND event_type = 'CommandPermissionRequested'",
+        )
+        .bind(thread)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(cards, 0, "{name}: a restore asks nothing");
+    }
+
     engine.pool().close().await;
     teardown_test_db(&db).await;
 }

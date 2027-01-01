@@ -5,6 +5,47 @@ use std::process::Command;
 pub const LIFETIME: std::time::Duration = std::time::Duration::from_secs(900);
 pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+const RELEASED: &str = "released";
+const RESUMED: &str = "resumed";
+const GATEWAY_CLAIMED: &str = "gateway-claimed";
+
+/// How a disposable gateway takes its scope: fresh storage, or storage its
+/// previous supervisor released after a verified stop (ADR 0702 amendment).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    Fresh,
+    Resume,
+}
+
+impl Claim {
+    pub const ALL: [Self; 2] = [Self::Fresh, Self::Resume];
+
+    pub fn gateway_flag(self) -> &'static str {
+        match self {
+            Self::Fresh => "--disposable",
+            Self::Resume => "--disposable-resume",
+        }
+    }
+
+    pub fn service_flag(self) -> &'static str {
+        match self {
+            Self::Fresh => "--disposable-service",
+            Self::Resume => "--disposable-resume",
+        }
+    }
+
+    pub fn supervisor_flag(self) -> &'static str {
+        match self {
+            Self::Fresh => "--disposable-supervisor",
+            Self::Resume => "--disposable-resume-supervisor",
+        }
+    }
+}
+
+fn is_plain_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 #[derive(Clone, Debug)]
 pub struct Scope {
     root: PathBuf,
@@ -100,13 +141,79 @@ impl Scope {
             .map_err(io::Error::other)
     }
 
+    /// Reopen a scope whose previous supervisor released it after a verified
+    /// stop. The rename consumes the release, so exactly one resumer wins.
+    pub fn resume_supervisor(&self) -> io::Result<()> {
+        self.validate_storage()?;
+        if !is_plain_file(&self.root.join(RELEASED)) {
+            return Err(io::Error::other("disposable scope was not released"));
+        }
+        let released = std::fs::read_to_string(self.root.join(RELEASED))?;
+        if released.parse::<u32>().ok() != Some(self.supervisor_pid()?) {
+            return Err(io::Error::other(
+                "disposable release names another supervisor",
+            ));
+        }
+        std::fs::rename(self.root.join(RELEASED), self.root.join(RESUMED))
+            .map_err(|_| io::Error::other("disposable release was already consumed"))?;
+        match std::fs::remove_file(self.root.join(GATEWAY_CLAIMED)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let next = self.root.join("supervisor.pid.next");
+        std::fs::write(&next, std::process::id().to_string())?;
+        std::fs::rename(next, self.root.join("supervisor.pid"))
+    }
+
+    /// Record that this supervisor stopped its gateway, engines and Postgres
+    /// and verified their release. Only a released scope can be resumed.
+    pub fn release(&self) -> io::Result<()> {
+        use std::io::Write;
+        let pid = self.supervisor_pid()?;
+        if pid != std::process::id() {
+            return Err(io::Error::other(
+                "only the owning supervisor may release a disposable scope",
+            ));
+        }
+        match std::fs::remove_file(self.root.join(RESUMED)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.root.join(RELEASED))?;
+        write!(marker, "{pid}")
+    }
+
     pub fn claim_gateway(&self) -> io::Result<()> {
         self.require_fresh_storage()?;
+        self.mark_gateway_claimed()
+    }
+
+    pub fn claim_resumed_gateway(&self) -> io::Result<()> {
+        self.validate_storage()?;
+        if !is_plain_file(&self.root.join(RESUMED)) {
+            return Err(io::Error::other(
+                "disposable resume has no consumed release",
+            ));
+        }
+        self.mark_gateway_claimed()
+    }
+
+    pub fn claim(&self, claim: Claim) -> io::Result<()> {
+        match claim {
+            Claim::Fresh => self.claim_gateway(),
+            Claim::Resume => self.claim_resumed_gateway(),
+        }
+    }
+
+    fn mark_gateway_claimed(&self) -> io::Result<()> {
         self.supervisor_pid()?;
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(self.root.join("gateway-claimed"))?;
+            .open(self.root.join(GATEWAY_CLAIMED))?;
         Ok(())
     }
 

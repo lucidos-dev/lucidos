@@ -8,6 +8,7 @@ import {
   takePairingCodeFromUrl,
   takeUnspentPairingCodeFromUrl,
 } from '../../utils/pairingCodeSeed';
+import { inIosShell, takeIosShellPairingSecret } from '../../utils/iosShell';
 import { pairingCodeFromText } from '../../utils/pairingCodeText';
 import { suggestDeviceLabelHere } from '../../utils/deviceLabel';
 import {
@@ -24,6 +25,7 @@ import { handOverBootOwnership } from '../../utils/bootSplash';
 import { lazyComponent } from '../../utils/lazyComponent';
 import type { SessionApprovalKey } from '../../store/approvalKey';
 import { useUncoverOnPaint } from './useUncoverOnPaint';
+import { pickerSession, type PickerSession } from '../../store/pickerSession';
 
 const loadPairing = () => import('../../api/client/pairing');
 
@@ -37,8 +39,6 @@ const PairingApprovalSetup = lazyComponent<{ approvalKey: SessionApprovalKey; on
 
 const SESSION_URL = '/~/api/v1/auth/session';
 
-type SessionState = 'checking' | 'paired' | 'unpaired' | 'unreachable';
-
 interface SessionBody {
   paired: boolean;
 }
@@ -46,7 +46,7 @@ interface SessionBody {
 const reloadPage = () => window.location.reload();
 
 export function PairingGate({ children, reload = reloadPage }: { children: ComponentChildren; reload?: () => void }) {
-  const [state, setState] = useState<SessionState>('checking');
+  const [state, setState] = useState<PickerSession>('checking');
   const onPaired = useCallback(() => {
     releasePairingLaunch();
     setState('paired');
@@ -72,6 +72,7 @@ export function PairingGate({ children, reload = reloadPage }: { children: Compo
   }, []);
 
   useEffect(() => {
+    pickerSession.value = state;
     if (state === 'unpaired') handOverBootOwnership();
   }, [state]);
 
@@ -158,7 +159,16 @@ function UnpairedScreen({ onPaired, notice }: { onPaired: () => void; notice?: s
   if (branch === 'install' && !pairHere) {
     return <InstallFirst onPairHere={() => setPairHere(true)} />;
   }
+  if (inIosShell()) return <IosShellPairing onPaired={onPaired} />;
   return <PairingForm onPaired={onPaired} notice={notice} />;
+}
+
+function IosShellPairing({ onPaired }: { onPaired: () => void }) {
+  const [asked, setAsked] = useState<{ secret: string | null } | null>(null);
+  useEffect(() => {
+    void takeIosShellPairingSecret().then((secret) => setAsked({ secret }));
+  }, []);
+  return asked && <PairingForm onPaired={onPaired} launchSecret={asked.secret} />;
 }
 
 export type InstallPlatform = 'ios' | 'android' | 'other';
@@ -305,8 +315,12 @@ export function onPhoneCodeSource(standalone: boolean): string | null {
   );
 }
 
-function PairingForm({ onPaired, notice }: { onPaired: () => void; notice?: string | null }) {
-  const [scanned] = useState(() => takeUnspentPairingCodeFromUrl());
+function PairingForm({ onPaired, notice, launchSecret }: {
+  onPaired: () => void;
+  notice?: string | null;
+  launchSecret?: string | null;
+}) {
+  const [scanned] = useState(() => launchSecret ?? takeUnspentPairingCodeFromUrl());
   const [onPhoneSource] = useState(() => onPhoneCodeSource(isStandalone()));
   const [code, setCode] = useState(scanned && !isPairingSecret(scanned) ? scanned : '');
   const [secretText, setSecretText] = useState('');

@@ -91,6 +91,7 @@ async fn command_permission_request_waits_then_resolution_clears() {
             allowed: true,
             reason: None,
             persist_scope: None,
+            unsaved_scope: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::Chat),
@@ -165,6 +166,7 @@ async fn startup_skips_already_resolved_command_permission() {
             allowed: true,
             reason: None,
             persist_scope: None,
+            unsaved_scope: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::Chat),

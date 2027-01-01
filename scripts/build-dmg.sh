@@ -151,7 +151,8 @@
 # .app to package).
 #
 # Usage:
-#   ./scripts/build-dmg.sh                 # build an unsigned local .dmg (no events)
+#   ./scripts/build-dmg.sh                 # local .dmg (requires updater key)
+#   ./scripts/build-dmg.sh --local-qa      # Developer ID app only, no updater key
 #   ./scripts/build-dmg.sh --check         # validate the staged resource contract
 #   ./scripts/build-dmg.sh --emit-tarball  # also emit the headless .tar.gz + .sha256
 #   APPLE_SIGNING_IDENTITY="Developer ID Application: …" \
@@ -198,6 +199,22 @@
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOCAL_QA=0
+for arg in "$@"; do
+    if [ "$arg" = --local-qa ]; then LOCAL_QA=1; fi
+done
+if [ "$LOCAL_QA" = 1 ]; then
+    # Reject conflicts before even looking up GitHub credentials.
+    for arg in "$@"; do
+        case "$arg" in
+            --local-qa|--check|--help|-h) ;;
+            *) echo "--local-qa cannot be combined with $arg" >&2; exit 1 ;;
+        esac
+    done
+    # shellcheck source=scripts/lib/packaged_app_signature.sh
+    source "$SCRIPT_DIR/lib/packaged_app_signature.sh"
+    packaged_drop_release_credentials
+fi
 # shellcheck source=scripts/lib/github_auth.sh
 source "$SCRIPT_DIR/lib/github_auth.sh"
 # Only upload modes need GitHub credentials. Resolve before build side effects.
@@ -533,19 +550,29 @@ release_version() {
 # The full --config payload handed to `cargo tauri build`: the resource map, plus
 # a version override when RELEASE is present.
 tauri_build_config_json() {
-    local ver
+    local ver version='' updater=''
     ver="$(release_version)"
-    if [ -n "$ver" ]; then
-        printf '%s' "{\"version\":\"$ver\",\"bundle\":{\"resources\":{$(resource_map_json)}}}"
+    if [ -n "$ver" ]; then version="\"version\":\"$ver\","; fi
+    if [ "$LOCAL_QA" = 1 ]; then updater='"createUpdaterArtifacts":false,'; fi
+    printf '{%s"bundle":{%s"resources":{%s}}}' "$version" "$updater" "$(resource_map_json)"
+}
+
+preflight_updater() {
+    RESOURCES_CONFIG="$(tauri_build_config_json)"
+    if tauri_updater_key_required "$APP_DIR/tauri.conf.json" "$RESOURCES_CONFIG"; then
+        [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || die "Tauri needs TAURI_SIGNING_PRIVATE_KEY for updater artifacts. Use --local-qa for a signed app without them."
     else
-        resource_config_json
+        [ "$?" = 1 ] || die 'cannot determine Tauri updater configuration'
     fi
 }
 
 usage() {
     cat <<'EOF'
 Usage:
-  ./scripts/build-dmg.sh                 # build an unsigned local .dmg (no events)
+  ./scripts/build-dmg.sh                 # local .dmg (requires updater key)
+  ./scripts/build-dmg.sh --local-qa      # APPLE_SIGNING_IDENTITY required; app only
+                                         # no updater, notarization, staging or upload
+  ./scripts/build-dmg.sh --local-qa --check  # preflight without building
   ./scripts/build-dmg.sh --check         # validate the staged resource contract
   ./scripts/build-dmg.sh --emit-tarball  # also emit the headless .tar.gz + .sha256
   APPLE_SIGNING_IDENTITY="Developer ID Application: …" \
@@ -2379,6 +2406,7 @@ print_build_report() {
 DO_CHECK=0
 while [ $# -gt 0 ]; do
     case "$1" in
+        --local-qa)        shift ;;
         --check)           DO_CHECK=1; shift ;;
         -h|--help)         usage; exit 0 ;;
         --release)         RELEASE_MODE=1; DO_BUILD=1; DO_ATTACH=1; shift ;;
@@ -2410,6 +2438,12 @@ done
 
 release_pg_major_guard "$PG_VERSION" || exit 1
 
+if [ "$LOCAL_QA" = 1 ]; then
+    [ -n "${APPLE_SIGNING_IDENTITY:-}" ] || die '--local-qa requires APPLE_SIGNING_IDENTITY (Developer ID Application)'
+    QA_COMMIT=$(git -C "$REPO_ROOT" rev-parse HEAD) || die 'cannot determine QA source commit'
+    preflight_updater
+    echo 'Local QA: Developer ID app only, no updater artifacts or notarization.'
+fi
 if [ "$DO_CHECK" = "1" ]; then
     check_resource_contract
     exit 0
@@ -2498,9 +2532,8 @@ if [ "$RELEASE_MODE" = "1" ]; then
 fi
 
 # The notarize resume handle is keyed by version, so it resolves as soon as the
-# version does. Empty only for an unsigned local build with no RELEASE file, where
-# nothing notarizes and release_notarize_clear is a no-op.
-if [ -n "$EFFECTIVE_VERSION" ]; then
+# version does. Local QA never reads or writes a handle.
+if [ "$LOCAL_QA" = 0 ] && [ -n "$EFFECTIVE_VERSION" ]; then
     NOTARIZE_STATE_FILE="$(release_notarize_state_path "$REPO_ROOT" "$EFFECTIVE_VERSION")"
 fi
 
@@ -2515,9 +2548,11 @@ trap on_err ERR
 # signed .app.tar.gz.sig. If only the legacy TAURI_SIGNING_PRIVATE_KEY is set
 # (contents, or a path Tauri auto-detects), it is left untouched. A PATH that
 # doesn't resolve to a readable, non-empty file fails loud here. Harmless when
-# neither var is set (unsigned local build).
-resolve_tauri_signing_private_key \
-    || die "could not load the Tauri updater key from TAURI_SIGNING_PRIVATE_KEY_PATH (see the error above)"
+# neither var is set. The merged config decides whether a key is required.
+if [ "$LOCAL_QA" = 0 ]; then
+    resolve_tauri_signing_private_key \
+        || die "could not load the Tauri updater key from TAURI_SIGNING_PRIVATE_KEY_PATH (see the error above)"
+fi
 
 # Release mode relies solely on auto-injected creds — assert before any work so a
 # missing var fails loud instead of silently skipping notarization.
@@ -2562,6 +2597,7 @@ if [ "$DO_BUILD" = "1" ] && [ -n "$NOTARIZE_STATE_FILE" ] && [ -f "$NOTARIZE_STA
     printf '%s\n' "$RESUME_REFUSAL" | sed 's/^/      /'
 fi
 
+if [ "$LOCAL_QA" = 0 ]; then preflight_updater; fi
 command -v cargo >/dev/null || die "cargo not found — install Rust (https://rustup.rs)."
 if ! cargo tauri --version >/dev/null 2>&1; then
     die "tauri CLI not found. Install it:  cargo install tauri-cli --locked"
@@ -2622,9 +2658,9 @@ resource_contract_assert_staged "$STAGE" \
 
 # ── 5. tauri build ──────────────────────────────────────────────────────────
 step "Running cargo tauri build (app)"
-# Inject the resource map at build time (kept out of the committed tauri.conf.json
-# so normal `cargo check` / dev builds aren't tied to staged artifacts).
-RESOURCES_CONFIG="$(tauri_build_config_json)"
+if [ "$LOCAL_QA" = 1 ]; then
+    rm -rf "$BUNDLE_DIR/macos/"*.app "$BUNDLE_DIR/macos/"*.app.tar.gz{,.sig}
+fi
 # Trailing `-- --locked` is forwarded to the inner `cargo build` so the release
 # bundle is built strictly from the committed Cargo.lock (fail-closed on any
 # manifest↔lock drift), matching every other build path.
@@ -2635,7 +2671,9 @@ TAURI_BUILD_ARGS=(tauri build --bundles "app" --config "$RESOURCES_CONFIG" -- --
 # unset, but we set it explicitly so the path stays robust if Tauri ever tightens
 # this. (Harmless for the no-password key this repo ships; see context in
 # docs/desktop-app.md § Shipping.)
-export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+if [ "$LOCAL_QA" = 0 ]; then
+    export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+fi
 
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
     # Tauri's macOS codesign skips loose Mach-O Resources (the ~200 relocatable
@@ -2656,27 +2694,30 @@ else
     (cd "$APP_DIR" && cargo "${TAURI_BUILD_ARGS[@]}")
 fi
 
-dmg_volume_prepare_directory "$BUNDLE_DIR/dmg" \
-    || die "could not clear previous DMG build outputs"
+if [ "$LOCAL_QA" = 1 ]; then
+    for artifact in "$BUNDLE_DIR/macos/"*.app.tar.gz{,.sig}; do
+        if [ -e "$artifact" ] || [ -L "$artifact" ]; then die "unexpected QA updater artifact: $artifact"; fi
+    done
+else
+    dmg_volume_prepare_directory "$BUNDLE_DIR/dmg" \
+        || die "could not clear previous DMG build outputs"
+fi
 
 APP_PATH="$(/usr/bin/find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' 2>/dev/null | head -1 || true)"
 [ -n "$APP_PATH" ] || die "no .app produced under $BUNDLE_DIR/macos"
-# The DMG is assembled from the final app after signing and stapling.
-DMG_PATH="$(dmg_volume_app_path "$BUNDLE_DIR/dmg" "$APP_PATH")" \
-    || die "could not compute the DMG output path"
-
-# Version-stamp guard (post-build half). The computed artifact name
-# must carry EFFECTIVE_VERSION so a stamping failure can't ship
-# a misnamed asset (the v0.10.1 "DMG built as 0.10.0 while the tag is v0.10.1"
-# class of bug). Only enforced when a version is known (always, in release mode).
-if [ -n "$EFFECTIVE_VERSION" ]; then
-    case "$(basename "$DMG_PATH")" in
-        *"_${EFFECTIVE_VERSION}_"*) ;;
-        *) die "version-stamp guard: produced DMG '$(basename "$DMG_PATH")' does not carry version '$EFFECTIVE_VERSION'. The build did not stamp the release version into the artifact name." ;;
-    esac
+if [ "$LOCAL_QA" = 1 ]; then
+    end_step build 'Built local QA app.'
+else
+    DMG_PATH="$(dmg_volume_app_path "$BUNDLE_DIR/dmg" "$APP_PATH")" \
+        || die "could not compute the DMG output path"
+    if [ -n "$EFFECTIVE_VERSION" ]; then
+        case "$(basename "$DMG_PATH")" in
+            *"_${EFFECTIVE_VERSION}_"*) ;;
+            *) die "version-stamp guard: produced DMG '$(basename "$DMG_PATH")' does not carry version '$EFFECTIVE_VERSION'. The build did not stamp the release version into the artifact name." ;;
+        esac
+    fi
+    end_step build "Built .app and updater artifacts; DMG assembly follows signing."
 fi
-
-end_step build "Built .app and updater artifacts; DMG assembly follows signing."
 
 # ── 5b. sign (env-gated) ────────────────────────────────────────────────────
 # sign_app_bundle <app> <identity> [<codesign-arg>…]: sign every Mach-O file in
@@ -2895,11 +2936,17 @@ BUNDLE_SIGNED_WITH=""
 CODESIGN_STEP_SUMMARY=""
 
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-    begin_step codesign "Signing gateway + engine + app + bundled Postgres tree with Developer ID, then repacking the updater payload from the signed bundle."
+    begin_step codesign "Signing gateway + engine + app + bundled Postgres tree with Developer ID."
     step "Codesigning bundled gateway + engine + app"
     # --options runtime (hardened runtime) and --timestamp (a secure timestamp
     # from Apple's TSA) are both REQUIRED for notarization.
     sign_app_bundle "$APP_PATH" "$APPLE_SIGNING_IDENTITY" --options runtime --timestamp
+    if [ "$LOCAL_QA" = 1 ]; then
+        packaged_app_signature_assert "$APP_PATH" "$QA_COMMIT" "$REPO_ROOT" || die 'QA signature verification failed'
+        end_step codesign 'Signed and verified local QA app.'
+        echo "Local QA complete: $APP_PATH (no DMG, updater artifacts, notarization or upload)"
+        exit 0
+    fi
     BUNDLE_SIGNED_WITH="$APPLE_SIGNING_IDENTITY"
     CODESIGN_STEP_SUMMARY="Codesigned the bundle (gateway + engine + app + ~200 loose Postgres Mach-O files) with Developer ID, and repacked the updater payload from it."
 elif lucidos_signing_identity_ready; then

@@ -8,13 +8,14 @@ import { isChosenByPreference } from '../windowPeers';
 import type { ApplyEstimates, Change, LandingLane } from '../../api/client';
 
 import { threadMap, focusedThreadId, changes, appliedChanges, setAsideChanges, applyingChangeIds, landingLane, applyAllInProgress, applyAllBatch, applyAllCanceling, APPLY_ALL_SUMMARY_TOAST_KEY, applyEstimates, applyPhases, standingApplyThreadIds, generatedTitleIds, codingAgentSessionVersion, setFocusedThread, removingQueuedMessageIds, queuedMessageRemovalKey, UNREAD_HOLD_EVENT_TYPES } from '../store';
-import { snapshotsVersion, backgroundModelsVersion, chatModels, findChangeById, memoryRebuildProgress, summaryTreesVersion, backupProgress, backupStatusVersion, backupPreferencesVersion, backupRecipientVersion, intelligenceLadderVersion, recommendedCleanupProgress, diskUsageVersion, promptFootprintVersion, responseStylesVersion, recoveryProgress, showToast, dismissToast, repoSource, TOAST_AUTO_DISMISS_MS } from '../store';
+import { snapshotsVersion, backgroundModelsVersion, chatModels, findChangeById, summaryTreesVersion, backupProgress, backupStatusVersion, backupPreferencesVersion, backupRecipientVersion, intelligenceLadderVersion, recommendedCleanupProgress, diskUsageVersion, promptFootprintVersion, responseStylesVersion, recoveryProgress, showToast, dismissToast, repoSource, TOAST_AUTO_DISMISS_MS } from '../store';
 import { describeRecommendedCleanupOutcome } from '../../utils/recommendedCleanup';
 import { isFormRequest } from '../thread-events/thread-event-types';
 import { rereadLoadedDashboards } from './dashboards';
 import { liftRowIntent, overlayRowIntent } from '../rowIntents';
 import { handleEvent, isChannelDefiningEvent, isSummaryCurrent, makeOptimisticThreadState, PENDING_TITLE_PLACEHOLDER, type ThreadAggregate, type ThreadMeta, type ThreadEvent, type TransientEvent } from '../thread-events';
 import { bumpThreadEvents } from '../threadActivity';
+import { refreshReactions } from '../reactions';
 import { settleDeliveredUnsentMessage } from './sendSettlement';
 import { noteImageLanded } from '../landedImages';
 import type { ThreadChannel } from '../store';
@@ -51,6 +52,8 @@ import { changeToastMessage } from './changeToast';
 import { changeHeadline, changeNamingFromEvents } from '../changeHeadline';
 import { batchSummary, clearApplyPhase, isBatchMember, openApplyPhase, setApplyPhase } from './applyProgress';
 import { handleLaneFrame, laneWithChangeQueued, laneWithoutWaiting, setLandingLaneFromServer } from './landingLane';
+import { handleMemoryRebuildEnded, handleMemoryRebuildProgress } from './memoryRebuild';
+import { clearChangeApplyActive, markChangeApplyActive } from '../changeApplyState';
 import { repairGapState } from '../eventGap';
 import { syncClientUpdateFromBuild } from './client-update';
 import { loadPreferences, refreshActiveTheme } from './preferences';
@@ -224,6 +227,8 @@ export function handleThreadEvent(data: Record<string, unknown>, envelopeId?: st
     console.warn(`[SSE] persisted event ${event.type} (seq=${seq}) missing aggregate — backend bug`);
   }
 
+  if (event.type === 'ReactionAdded') refreshReactions(threadId, eventId);
+  if (event.type === 'ReactionRemoved') refreshReactions(threadId);
   if (event.type === 'ThreadArchived' || event.type === 'ThreadUnarchived') void syncPendingFormRequests();
 
   const map = threadMap.value;
@@ -390,7 +395,8 @@ export function handleThreadEvent(data: Record<string, unknown>, envelopeId?: st
   }
 
   if (event.type === 'ChangeApplied' || event.type === 'ChangeApplyFailed'
-      || event.type === 'ChangeQueued' || event.type === 'ChangeUnqueued') {
+      || event.type === 'ChangeQueued' || event.type === 'ChangeUnqueued'
+      || event.type === 'ChangeApplyRequested' || event.type === 'ChangeApplyAnswered') {
     noteSliceStreamUpdate('changes_state');
   }
   if (event.type === 'ChangeQueued' && event.change_id) {
@@ -416,7 +422,18 @@ export function handleThreadEvent(data: Record<string, unknown>, envelopeId?: st
     clearWipIfMatches((wipTid) => wipTid === threadId);
   }
 
-  if (event.type === 'ChangeApplied' || event.type === 'ChangeApplyFailed' || event.type === 'ChangeUnqueued') {
+  if (event.type === 'ChangeApplyRequested' && event.change_id) {
+    markChangeApplyActive(event.change_id, threadId);
+  }
+  if ((event.type === 'ChangeApplyAnswered'
+      || event.type === 'ChangeApplied'
+      || event.type === 'ChangeApplyFailed'
+      || event.type === 'ChangeDiscarded'
+      || event.type === 'ChangeUnqueued') && event.change_id) {
+    clearChangeApplyActive(event.change_id);
+  }
+
+  if (event.type === 'ChangeApplied' || event.type === 'ChangeApplyFailed' || event.type === 'ChangeDiscarded' || event.type === 'ChangeUnqueued') {
     if (event.change_id && applyingChangeIds.value.has(event.change_id)) {
       const next = new Set(applyingChangeIds.value);
       next.delete(event.change_id);
@@ -552,6 +569,7 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
       break;
 
     case 'UsersChanged':
+      refreshReactions();
       void loadReaderDevices();
       void loadGatewayUsers();
       void loadUsers();
@@ -603,16 +621,13 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
       handleFrontendRefreshStateChanged();
       break;
 
-    case 'MemoryRebuildProgress': {
-      const processed = (data.processed as number) ?? 0;
-      const total = (data.total as number) ?? 0;
-      const percent = (data.percent as number) ?? 0;
-      memoryRebuildProgress.value = { processed, total, percent };
-      if (processed >= total && total > 0) {
-        setTimeout(() => { memoryRebuildProgress.value = null; }, 2000);
-      }
+    case 'MemoryRebuildProgress':
+      handleMemoryRebuildProgress(data);
       break;
-    }
+
+    case 'MemoryRebuildEnded':
+      handleMemoryRebuildEnded(data);
+      break;
 
     case 'TreeBackfillProgressed':
       applyTreeBackfillProgress(data.progress as BackfillProgress);

@@ -1,10 +1,11 @@
 use std::fmt::Display;
 
+use lucidos_diagnostic_log::client::CLIENT_LOG_MAX_BATCH;
 use lucidos_engine::codegen_inputs::command_guard::{
     grants_nothing_heads, BENIGN_PREFIX_WORDS, GUARD_SHELLS, MAX_SHELL_LAYERS,
 };
 use lucidos_engine::codegen_inputs::{
-    summary_entry_kinds, SOURCE_COMMIT_FILE, VOICE_RESIDENT_SECTIONS,
+    summary_entry_kinds, SERVED_SDK_DIR, SOURCE_COMMIT_FILE, VOICE_RESIDENT_SECTIONS,
 };
 use lucidos_engine::core::apps::WidgetSize;
 use lucidos_engine::core::event_subscription::frames::{
@@ -15,7 +16,6 @@ use lucidos_engine::core::preference_catalog::MEMORY_MODULE_WHILE_UNSET;
 use lucidos_engine::core::proxy_timeout_bounds::CLIENT_WAIT_SECS;
 use lucidos_engine::core::store::FALLBACK_TITLE_MAX_CHARS;
 use lucidos_engine::core::subprocess_origin::{HEADER_DEVICE_ID, QUERY_SOCKET_TICKET};
-use lucidos_engine::diagnostic_log::CLIENT_LOG_MAX_BATCH;
 use lucidos_engine::engine::archive_policy::MAX_IDS;
 use lucidos_engine::engine::archive_policy::{PINNED_SUB_THREAD, SAME_FAMILY};
 use lucidos_engine::engine::continuation_reason::TURN_RUNNING_REASON;
@@ -23,11 +23,13 @@ use lucidos_engine::engine::continuation_reason::{
     AUTO_RECOVERY_AFTER_HANG_REASON, AUTO_RESUME_AFTER_API_ERROR_REASON,
     AUTO_RESUME_AFTER_SWITCH_REASON, BUILD_REQUESTED_REASON, EFFORT_RESTART_REASON,
     ENGINE_RESTART_INTERRUPT_REASON, HANDOFF_REQUESTED_REASON, HARDEN_REQUESTED_REASON,
-    PERMISSION_CARD_ANSWERED_REASON, PLAN_REQUESTED_REASON, REPORTS_REQUESTED_REASON,
-    USER_CLICKED_CONTINUE_REASON,
+    LANE_MODEL_RETRY_REASON, PERMISSION_CARD_ANSWERED_REASON, PLAN_REQUESTED_REASON,
+    REPORTS_REQUESTED_REASON, USER_CLICKED_CONTINUE_REASON,
 };
 use lucidos_engine::engine::permission::Action;
+use lucidos_engine::engine::ports::landing::{FAILED_BATCH_REFUSAL_PREFIX, LANDED_BATCH_REFUSAL};
 use lucidos_engine::engine::side_question_policy::SIDE_QUESTION_TIMEOUT;
+use lucidos_engine::engine::terminal::input::{INPUT_FRAME_BYTES, INPUT_QUEUE_BYTES};
 use lucidos_engine::engine::terminal::lifecycle::DISABLED_REASON as TERMINAL_DISABLED_REASON;
 use lucidos_engine::engine::terminal::suggestion::BUSY_REASON as TERMINAL_BUSY_REASON;
 use lucidos_engine::engine::thread_events::{
@@ -89,7 +91,14 @@ pub(super) fn render() -> String {
         lucidos_gateway_stamp::workspace_client::VERSION,
     );
 
-    ts.from("api/internal.rs");
+    ts.from("../../lucidos-gateway-constants/src/lib.rs");
+    ts.renamed(
+        "SIGIL",
+        "GATEWAY_SIGIL",
+        quoted(&lucidos_gateway_constants::SIGIL.to_string()),
+    );
+
+    ts.from("../../lucidos-diagnostic-log/src/client.rs");
     ts.export("CLIENT_LOG_MAX_BATCH", CLIENT_LOG_MAX_BATCH);
     ts.from("api/history.rs");
     let keepalive_ms = SSE_KEEPALIVE_INTERVAL.as_millis();
@@ -141,6 +150,17 @@ pub(super) fn render() -> String {
         "TERMINAL_DISABLED_REASON",
         quoted(TERMINAL_DISABLED_REASON),
     );
+    ts.from("engine/terminal/input.rs");
+    ts.renamed(
+        "INPUT_FRAME_BYTES",
+        "TERMINAL_INPUT_FRAME_BYTES",
+        INPUT_FRAME_BYTES,
+    );
+    ts.renamed(
+        "INPUT_QUEUE_BYTES",
+        "TERMINAL_INPUT_QUEUE_BYTES",
+        INPUT_QUEUE_BYTES,
+    );
     ts.from("engine/terminal/suggestion.rs");
     ts.renamed(
         "BUSY_REASON",
@@ -152,11 +172,18 @@ pub(super) fn render() -> String {
         "MEMORY_MODULE_WHILE_UNSET",
         format!("{} as const", quoted(MEMORY_MODULE_WHILE_UNSET)),
     );
-    ts.from("api/frontend_snapshot.rs");
+    ts.from("codegen_inputs.rs");
+    ts.export("SERVED_SDK_DIR", quoted(SERVED_SDK_DIR));
     ts.export("SOURCE_COMMIT_FILE", quoted(SOURCE_COMMIT_FILE));
     ts.from("engine/chat/rung.rs");
     ts.export("TURN_RUNNING_REASON", quoted(TURN_RUNNING_REASON));
 
+    ts.from("engine/ports/landing.rs");
+    ts.export(
+        "FAILED_BATCH_REFUSAL_PREFIX",
+        quoted(FAILED_BATCH_REFUSAL_PREFIX),
+    );
+    ts.export("LANDED_BATCH_REFUSAL", quoted(LANDED_BATCH_REFUSAL));
     ts.from("engine/command_guard.rs");
     ts.export("GUARD_SHELLS", list(GUARD_SHELLS));
     ts.export("BENIGN_PREFIX_WORDS", list(BENIGN_PREFIX_WORDS));
@@ -187,6 +214,7 @@ pub(super) fn render() -> String {
         ("BUILD_REQUESTED_REASON", BUILD_REQUESTED_REASON),
         ("HANDOFF_REQUESTED_REASON", HANDOFF_REQUESTED_REASON),
         ("REPORTS_REQUESTED_REASON", REPORTS_REQUESTED_REASON),
+        ("LANE_MODEL_RETRY_REASON", LANE_MODEL_RETRY_REASON),
         ("EFFORT_RESTART_REASON", EFFORT_RESTART_REASON),
         (
             "PERMISSION_CARD_ANSWERED_REASON",

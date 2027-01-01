@@ -264,6 +264,7 @@ async fn an_open_permission_prompt_holds_the_slot() {
             allowed: true,
             reason: None,
             persist_scope: None,
+            unsaved_scope: None,
         },
         meta: EventMeta::NONE,
     })
@@ -300,6 +301,7 @@ fn mcp_resolution(request_id: &str) -> ThreadEvent {
         allowed: false,
         reason: Some("auto-denied".into()),
         persist_scope: None,
+        unsaved_scope: None,
     }
 }
 

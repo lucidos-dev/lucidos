@@ -54,7 +54,7 @@ async fn switching_a_tool_on_an_unknown_server_is_404() {
 
     let resp = client
         .patch(format!("{}/api/v1/mcp/servers/{}/disabled-tools", api, id))
-        .json(&json!({ "wire_name": "mcp__x__y", "disabled": true }))
+        .json(&json!({ "tool_name": "y", "disabled": true }))
         .send()
         .await
         .expect("patch failed");

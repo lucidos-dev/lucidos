@@ -13,6 +13,7 @@ async fn test_valid_request_event_id_accepted() {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "fix this".into(),
@@ -88,6 +89,7 @@ async fn test_automated_prompt_creates_valid_origin() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "initial".into(),
@@ -180,6 +182,7 @@ async fn empty_coding_agent_prompt_sent_does_not_flip_status_to_running() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do the thing".into(),
@@ -359,6 +362,7 @@ async fn cc_follow_up_after_exit_resumes_via_db() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "follow-up message".into(),

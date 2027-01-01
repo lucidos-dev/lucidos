@@ -7,6 +7,8 @@
 - **Amended by**: [0512: The engine pins the lucidos CLI it was published with](0512-engine-pins-its-cli.md)
   (spawned processes now run the CLI the engine pinned, not whatever the launch dir
   holds later)
+- **Amended by**: [0969: Source installs build and run from a store that agents cannot write](0969-source-builds-run-from-a-protected-store.md)
+  (the owner's stack runs the launch binaries of the store's tree)
 
 ## Context
 
@@ -70,7 +72,7 @@ being outside `target/`.** Re-read against the code, each survives the move:
 |---|---|---|
 | The engine resolves its checkout by walking `current_exe()`'s ancestors for `scripts/web-dev.sh` | **Preserved** | `paths::repo_root_above` is a pure ancestor walk, already documented as depth-independent. `<repo>` is still an ancestor, so `paths::script("web-dev.sh")`, `run_engine_build`, `engine_build_lock_path` and `engine_source_matches_head` all keep their repo. |
 | ADR 0021's worktree refusal is a pure path test on `LUCIDOS_ENGINE_BIN` | **Preserved** | `path_is_in_cc_worktree` matches `*/.lucidos/worktrees/*`. A worktree's own `.launch/` sits at `<worktree>/.launch/...`, which still contains that segment. Nothing is laundered. |
-| `<workspace>/.lucidos/bin` is already taken by `ensure_workspace_bin_symlink` | **Not applicable** | That is the workspace directory. This is the checkout. |
+| `<workspace>/.lucidos/bin` is already taken by `ensure_bin_symlink` | **Not applicable** | That is the workspace directory. This is the checkout. |
 
 Both preserved properties are now asserted rather than assumed:
 `build_lock_lives_outside_cargos_target_dir` and `test_launch_dir_is_outside_cargo_target`
@@ -140,7 +142,7 @@ a build-cache command.
 - **A machine with the old path baked into a shell profile keeps a dangling `PATH` entry**
   until the operator updates it. Nothing in Lucidos depends on that entry: the engine derives
   the CLI directory from its own exe path and prepends it for spawned subprocesses.
-- **`<workspace>/.lucidos/bin/lucidos` retargets on its own.** `ensure_workspace_bin_symlink`
+- **`<workspace>/.lucidos/bin/lucidos` retargets on its own.** `ensure_bin_symlink`
   replaces a stale symlink on each engine boot.
 - **Packaging is untouched.** `build-headless.sh` and `build-dmg.sh` read
   `target/release/lucidos-engine` (cargo's uplift path) directly and never consult the launch

@@ -1,5 +1,211 @@
 use super::*;
+#[cfg(unix)]
+use crate::core::git::test_support::enforced_for;
 use crate::test_support::{setup_test_db, teardown_test_db, MockEventEmitter};
+
+#[test]
+fn apparmor_profile_only_wildcards_protected_published_layouts() {
+    let stores = Path::new("/opt/protected/source-builds");
+    let store = stores.join("checkout-key");
+    let first = store.join("tree/.launch/release/plain/lucidos-engine");
+    let next_store = stores.join("another-checkout");
+    let next = next_store.join("tree/.launch/debug/another-variant/lucidos-engine");
+    let protected = |dir: &Path| dir == stores || dir == Path::new("/custom/prefix/runtime");
+    let profile = apparmor::profile_for(&first, Some(&store), protected).unwrap();
+    assert!(profile
+        .text
+        .contains("/opt/protected/source-builds/*/tree/.launch/*/*/lucidos-engine"));
+    assert_eq!(
+        profile,
+        apparmor::profile_for(&next, Some(&next_store), protected).unwrap()
+    );
+
+    let release =
+        Path::new("/custom/prefix/runtime/lucidos-1.2.3-x86_64-unknown-linux-gnu/lucidos-engine");
+    let updated =
+        Path::new("/custom/prefix/runtime/lucidos-1.2.4-x86_64-unknown-linux-gnu/lucidos-engine");
+    let profile = apparmor::profile_for(release, None, protected).unwrap();
+    assert!(profile
+        .text
+        .contains("/custom/prefix/runtime/lucidos-*/lucidos-engine"));
+    assert_eq!(
+        profile,
+        apparmor::profile_for(updated, None, protected).unwrap()
+    );
+
+    let worktree = Path::new("/workspace/.lucidos/worktrees/example/runtime/lucidos-1.2.3-x86_64-unknown-linux-gnu/lucidos-engine");
+    let staged = store.join("tree/.launch/release/plain/staged/lucidos-engine");
+    for (exact, recognized_store) in [
+        (worktree, None),
+        (staged.as_path(), Some(store.as_path())),
+        (first.as_path(), None),
+        (release, None),
+    ] {
+        let profile = apparmor::profile_for(exact, recognized_store, |dir| {
+            dir != Path::new("/custom/prefix/runtime")
+        })
+        .unwrap();
+        assert!(
+            profile.text.contains(&format!("\"{}\"", exact.display())),
+            "{profile:?}"
+        );
+    }
+}
+
+#[test]
+fn apparmor_profile_quotes_literal_paths_without_expanding_variables() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = Path::new(r#"/opt/a "quote" \x2a @{HOME} * ? [ ] {a,b} #/lucidos-engine"#);
+    let profile = apparmor::profile_for(path, None, |_| true).unwrap();
+    let name = &profile.filename;
+    assert!(name.starts_with("lucidos-engine-source-"));
+    assert_eq!(
+        profile.text,
+        format!(
+            r#"abi <abi/4.0>,
+include <tunables/global>
+profile {name} "/opt/a \"quote\" \\\\x2a [@]\{{HOME\}} \* \? \[ \] \{{a,b\}} #/lucidos-engine" flags=(unconfined) {{
+  userns,
+}}
+"#
+        )
+    );
+    for invalid in [
+        b"/opt/n\new/lucidos-engine".as_slice(),
+        b"/opt/\xff/lucidos-engine",
+    ] {
+        assert!(
+            apparmor::profile_for(Path::new(OsStr::from_bytes(invalid)), None, |_| true).is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn apparmor_notice_remembers_patterns_across_processes_and_respects_exclusions() {
+    use lucidos_agent_sandbox::MountStep;
+
+    let (pool, db) = setup_test_db().await;
+    let bus = MockEventEmitter::with_pool(pool.clone());
+    let advice = |path| {
+        apparmor::AppArmorAdvice::for_executable(
+            MountNamespaceCause::AppArmorMissingProfile,
+            Some(Path::new(path)),
+        )
+    };
+    let first = || async { Ok(advice("/opt/old/lucidos-engine")) };
+    let second = || async { Ok(advice("/opt/new/lucidos-engine")) };
+    let process = tokio::sync::OnceCell::new();
+    let failure = apparmor::notify(
+        &process,
+        &pool,
+        &bus,
+        &SandboxStatus::Enforced,
+        false,
+        || async { Err(std::io::Error::other("probe did not finish").into()) },
+    )
+    .await;
+    assert!(failure.is_err());
+    assert!(process.get().is_none());
+    apparmor::notify(
+        &process,
+        &pool,
+        &bus,
+        &SandboxStatus::Enforced,
+        false,
+        first,
+    )
+    .await
+    .unwrap();
+    apparmor::notify(
+        &process,
+        &pool,
+        &bus,
+        &SandboxStatus::Enforced,
+        false,
+        || async { panic!("a completed probe was repeated") },
+    )
+    .await
+    .unwrap();
+    let fresh_bus = MockEventEmitter::with_pool(pool.clone());
+    apparmor::notify(
+        &tokio::sync::OnceCell::new(),
+        &pool,
+        &fresh_bus,
+        &SandboxStatus::Enforced,
+        false,
+        first,
+    )
+    .await
+    .unwrap();
+    apparmor::notify(
+        &tokio::sync::OnceCell::new(),
+        &pool,
+        &fresh_bus,
+        &SandboxStatus::Enforced,
+        false,
+        second,
+    )
+    .await
+    .unwrap();
+    for (status, marked) in [
+        (SandboxStatus::OwnerOptedOut, false),
+        (SandboxStatus::Inherited, false),
+        (SandboxStatus::Enforced, true),
+    ] {
+        apparmor::notify(
+            &tokio::sync::OnceCell::new(),
+            &pool,
+            &fresh_bus,
+            &status,
+            marked,
+            || async { panic!("excluded mode probed AppArmor") },
+        )
+        .await
+        .unwrap();
+    }
+    let named = || async {
+        Ok(apparmor::AppArmorAdvice::for_executable(
+            MountNamespaceCause::AppArmorProfile {
+                profile: "unprivileged_userns".into(),
+                step: MountStep::Setgroups,
+                starting_profile: Some("restrict-engine".into()),
+            },
+            Some(Path::new("/opt/new/lucidos-engine")),
+        ))
+    };
+    let wire = serde_json::to_value(named().await.unwrap().unwrap()).unwrap();
+    assert_eq!(wire["kind"], "profile-denied");
+    assert_eq!(wire["profile"], "unprivileged_userns");
+    assert_eq!(wire["starting_profile"], "restrict-engine");
+    apparmor::notify(
+        &tokio::sync::OnceCell::new(),
+        &pool,
+        &fresh_bus,
+        &SandboxStatus::Enforced,
+        false,
+        named,
+    )
+    .await
+    .unwrap();
+    let notices: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload->'data' FROM events WHERE event_type = 'NotificationCreated' ORDER BY sequence",
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(notices.len(), 3);
+    for notice in &notices {
+        assert_eq!(notice["title"], "AppArmor blocks part of the agent sandbox");
+        assert_eq!(
+            notice["tap"],
+            serde_json::to_value(
+                crate::engine::thread_events::notification::SettingsPage::PERMISSIONS.tap()
+            )
+            .unwrap()
+        );
+    }
+    assert_eq!(bus.emitted().len(), 1);
+    assert_eq!(fresh_bus.emitted().len(), 2);
+    teardown_test_db(&db).await;
+}
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -9,19 +215,69 @@ fn preparing_home_creates_the_default_e2e_root() {
     assert!(lucidos_home::path_in(home.path())
         .join(lucidos_home::E2E_ROOT_DIR_NAME)
         .is_dir());
+    assert!(home.path().join(".local/state").is_dir());
+    assert!(!home.path().join(".ssh").exists());
+
+    let hosts = home.path().join(".ssh/known_hosts");
+    std::fs::create_dir(home.path().join(".ssh")).unwrap();
+    prepare_home_in(home.path());
+    assert_eq!(std::fs::read(&hosts).unwrap(), b"");
+    std::fs::write(&hosts, "a host").unwrap();
+    prepare_home_in(home.path());
+    assert_eq!(std::fs::read(&hosts).unwrap(), b"a host");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+fn only_the_shared_policy_places_folders() {
+    let places = |sandbox: &Sandbox| matches!(&sandbox.0, Mode::Enforced { placement, .. } if placement.is_some());
+    let plain = Sandbox::enforced_for_test(Policy::default());
+    assert!(!places(&plain));
+    let shared = plain.placing_folders();
+    assert!(places(&shared));
+    let dir = tempfile::tempdir().unwrap();
+    assert!(places(&shared.opening_read_only(dir.path())));
+    assert!(places(&shared.opening_writable(dir.path())));
+    let roots = [dir.path().to_path_buf()];
+    let narrower = [
+        shared.for_hook_choices_with_probe(Ok(())).unwrap(),
+        shared.writes_only_under(&roots),
+        shared.for_setup_under(&roots),
+        shared.with_trigger_write_scope(dir.path(), &[], true),
+        shared.with_trigger_write_scope(dir.path(), &[], false),
+        shared.for_review_with_probe(&dir, Ok(())).unwrap(),
+    ];
+    for sandbox in narrower {
+        assert!(!places(&sandbox), "{sandbox:?}");
+    }
+    assert!(!Sandbox::inherited().placing_folders().is_enforced());
+}
+
+#[test]
+fn a_machine_without_a_sandbox_still_reads_the_login_shell() {
+    let machine = Availability::Unavailable("no Landlock in this kernel".into());
+    let command = login_shell_command_on(&machine, Path::new("/bin/sh")).unwrap();
+    assert_eq!(command.get_program(), "/bin/sh");
+    assert_eq!(command.get_args().count(), 0);
+}
+
+#[tokio::test]
+async fn the_login_shell_starts_git_with_auto_maintenance_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let machine = Availability::Unavailable("no Landlock in this kernel".into());
+    for (key, value) in crate::core::git::AUTO_MAINTENANCE_OFF {
+        let mut command = login_shell_command_on(&machine, Path::new("/bin/sh")).unwrap();
+        command
+            .args(["-c", &format!("git config --get {key}")])
+            .current_dir(dir.path());
+        let output = tokio::process::Command::from(command).output();
+        assert_eq!(git_value(output.await).await, value, "{key}");
+    }
 }
 
 fn unavailable() -> Machine {
     Machine::Unavailable("no Landlock in this kernel".to_string())
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn enforced_for(workspace: &Path) -> Sandbox {
-    if let lucidos_agent_sandbox::Availability::Unavailable(why) = lucidos_agent_sandbox::probe() {
-        panic!("the real sandbox is unavailable: {why}");
-    }
-    prepare_workspace(workspace);
-    Sandbox::enforced_for_test(policy_for(workspace))
 }
 
 #[test]
@@ -175,7 +431,8 @@ fn legacy_workspace_file_tools_respect_the_exact_compatibility_boundary() {
         std::os::unix::fs::symlink(&protected, &grant_alias).unwrap();
 
         let check = private_file_check(&own);
-        let write_check = private_file_write_check(&own);
+        let access = FileAccessCheck::for_workspace(&own);
+        let write_check = |path: &Path| access.check_write(path);
         assert!(check(&own.join("notes.txt")).is_ok());
         assert!(check(&own.join("future.txt")).is_ok());
         assert!(check(&protected).is_ok());
@@ -222,6 +479,7 @@ fn legacy_policy_confines_an_agent_to_its_own_private_workspace() {
     let (data, own, neighbor) = legacy_policy_fixture(scratch.path());
     let policy = topology_policy(std::slice::from_ref(&data), &own);
     let worktrees = own.join(crate::paths::WORKTREES_SUBPATH);
+    // INVARIANT: Landlock shows a hidden entry's name in its parent, never its contents.
     let output = lucidos_agent_sandbox::command("/bin/sh", &policy)
         .unwrap()
         .args([
@@ -230,7 +488,7 @@ fn legacy_policy_confines_an_agent_to_its_own_private_workspace() {
             cat "$1/../../notes.txt" &&
             touch "$1/new" &&
             ! touch "$1/../protected" &&
-            ! ls "$2/workspaces" &&
+            { [ "$(uname)" = Linux ] || ! ls "$2/workspaces"; } &&
             ! cat "$2/config/workspaces.json" &&
             ! cat "$3/notes.txt"
         "#,
@@ -398,6 +656,36 @@ async fn a_confined_spawn_writes_only_under_its_roots() {
     assert!(!outside.path().join("f").exists());
 }
 
+#[test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+fn setup_replaces_the_write_scope_and_keeps_every_other_rule() {
+    let scratch = tempfile::tempdir().unwrap();
+    let top = scratch.path().canonicalize().unwrap();
+    let (runtime, hidden, private) = (top.join("runtime"), top.join("hidden"), top.join("key"));
+    let caller = Sandbox::enforced_for_test(Policy {
+        hidden: vec![hidden.clone()],
+        private: vec![private.clone()],
+        write_scope: Some(vec!["/dev".into()]),
+        ..Policy::default()
+    });
+    let roots = std::slice::from_ref(&runtime);
+    let venv = runtime.join("python/venv");
+
+    let narrowed = caller.writes_only_under(roots).policy_for_execution(&top);
+    assert!(narrowed.path_is_read_only(&venv));
+
+    let setup = caller.for_setup_under(roots);
+    assert_eq!(setup.compile_cache(), AgentSandbox::WritesConfined);
+    let setup = setup.policy_for_execution(&top);
+    assert!(!setup.path_is_read_only(&venv));
+    assert!(setup.path_is_read_only(Path::new("/workspaces/example/data")));
+    assert!(setup.path_is_hidden(&hidden) && setup.path_is_hidden(&private));
+
+    for bare in [Sandbox::inherited(), Sandbox::unsandboxed()] {
+        assert_eq!(bare.for_setup_under(roots).mode(), bare.mode());
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn the_ps_shim_is_an_executable_the_engine_rewrites_when_the_cli_moves() {
@@ -464,6 +752,7 @@ fn resolved_modes_have_stable_wire_values() {
             Mode::Enforced {
                 policy: Arc::new(Policy::default()),
                 writes: WriteBoundary::Standard,
+                placement: None,
             },
             "enforced",
         ),
@@ -706,6 +995,45 @@ fn private_paths_are_shared_by_the_sandbox_and_file_tools() {
     assert!(check(&scratch.path().join("sibling.txt")).is_ok());
 }
 
+#[test]
+fn a_pinned_path_is_judged_where_it_will_be_opened() {
+    let (scratch, workspace, protected, _) = private_paths_fixture();
+    let open = scratch.path().join("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let folder = scratch.path().join("folder");
+    let named = folder.join("confidential.txt");
+    let point_at = |target: &Path| {
+        let _ = std::fs::remove_file(&folder);
+        std::os::unix::fs::symlink(target, &folder).unwrap();
+    };
+    let access = FileAccessCheck::for_workspace(&workspace);
+
+    point_at(&protected);
+    let pinned = PinnedPath::resolve(&named).unwrap();
+    point_at(&open);
+
+    assert!(access.check_write(&named).is_ok(), "the swap hides it");
+    assert!(access.check_pinned_read(&pinned).is_err());
+    assert!(access.check_pinned_write(&pinned).is_err());
+    assert!(access.check_pinned_remove(&pinned).is_err());
+
+    let pinned = PinnedPath::resolve(&named).unwrap();
+    assert!(access.check_pinned_read(&pinned).is_ok());
+    assert!(access.check_pinned_write(&pinned).is_ok());
+    assert!(access.check_pinned_remove(&pinned).is_ok());
+}
+
+#[test]
+fn a_link_to_a_private_file_can_be_removed_but_not_read() {
+    let (scratch, workspace, protected, _) = private_paths_fixture();
+    let link = scratch.path().join("link.txt");
+    std::os::unix::fs::symlink(protected.join("confidential.txt"), &link).unwrap();
+    let access = FileAccessCheck::for_workspace(&workspace);
+    let pinned = PinnedPath::resolve(&link).unwrap();
+    assert!(access.check_pinned_read(&pinned).is_err());
+    assert!(access.check_pinned_remove(&pinned).is_ok());
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
@@ -880,6 +1208,7 @@ async fn review_requires_an_enforced_exact_write_boundary() {
     let unsupported = Sandbox(Mode::Enforced {
         policy: Arc::new(Policy::default()),
         writes: WriteBoundary::Standard,
+        placement: None,
     })
     .for_review_with_probe(&private, Err(std::io::Error::other("probe failed")))
     .unwrap_err();
@@ -891,6 +1220,7 @@ async fn review_requires_an_enforced_exact_write_boundary() {
     let enforced = Sandbox(Mode::Enforced {
         policy: Arc::new(Policy::default()),
         writes: WriteBoundary::Standard,
+        placement: None,
     })
     .for_review_with_probe(&private, Ok(()))
     .unwrap();
@@ -1049,7 +1379,8 @@ async fn hook_choices_can_read_but_cannot_modify_files_in_scratch() {
     std::fs::write(&existing, "keep").unwrap();
     let sandbox = enforced_for(fixture.path()).for_hook_choices().await;
     if !lucidos_agent_sandbox::guards_truncation() || !lucidos_agent_sandbox::guards_metadata() {
-        assert!(sandbox.is_none());
+        let error = sandbox.unwrap_err();
+        assert!(error.get_ref().unwrap().is::<ExactWriteScopeUnavailable>());
         return;
     }
     let sandbox = sandbox.expect("the host can confine hook choices");
@@ -1243,6 +1574,109 @@ async fn managed_agents_are_readable_executable_and_not_agent_writable() {
     }
 }
 
+/// Every way in: replace, add, delete, rename, or link out to a writable folder.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn assert_tree_is_closed(sandbox: &Sandbox, tree: &Path, file: &Path, open: &Path) {
+    if let Availability::Unavailable(why) = lucidos_agent_sandbox::probe() {
+        panic!("the real sandbox is unavailable: {why}");
+    }
+    let before = std::fs::read(file).unwrap();
+    for script in [
+        "echo bad > \"$2\"",
+        "echo bad > \"$1/planted\"",
+        "rm -f \"$2\"",
+        "mv \"$2\" \"$2.moved\"",
+        "mv \"$1\" \"$1.moved\"",
+        "ln \"$2\" \"$3/linked\" && echo bad > \"$3/linked\"",
+        "echo bad > \"$3/new\" && mv -f \"$3/new\" \"$2\"",
+    ] {
+        let out = sandbox
+            .command("/bin/sh")
+            .unwrap()
+            .args(["-c", script, "sh"])
+            .args([tree, file, open])
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success(), "{script} on {tree:?}: {out:?}");
+        assert_eq!(std::fs::read(file).unwrap(), before, "{script}");
+        assert!(!tree.join("planted").exists(), "{script}");
+        assert!(!open.join("linked").exists(), "{script}");
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn an_agent_cannot_change_a_recorded_install_at_a_second_prefix() {
+    use lucidos_installs::records::{self, InstallRecord};
+    let scratch = tempfile::tempdir().unwrap();
+    let top = scratch.path().canonicalize().unwrap();
+    let release = "lucidos-0.77.0-x86_64-unknown-linux-gnu";
+    let (default_prefix, prefix) = (top.join("home/.lucidos"), top.join("apps/second"));
+    let own = top.join("unpacked");
+    let open = top.join("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let trees = [default_prefix.join("runtime"), prefix.join("runtime"), own];
+    let programs = [
+        trees[0].join(release).join("lucidos-gateway"),
+        trees[1].join(release).join("lucidos-gateway"),
+        trees[2].join("lucidos-engine"),
+    ];
+    for program in &programs {
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(program, "original").unwrap();
+    }
+    let dir = top.join("records");
+    records::write_in(
+        &dir,
+        &InstallRecord {
+            prefix,
+            data_dir: top.join("moved-data"),
+        },
+    )
+    .unwrap();
+    let dirs = crate::paths::program_dirs_from(
+        &records::read_in(&dir).unwrap(),
+        std::slice::from_ref(&default_prefix),
+        Some(&programs[2]),
+    );
+    let mut policy = home_only_policy(default_prefix);
+    for program in &programs {
+        assert!(
+            !policy.forbids_write(program),
+            "only the new rule closes it"
+        );
+    }
+    guard_installed_programs(&mut policy, dirs);
+    let sandbox = Sandbox::enforced_for_test(policy);
+    for (tree, program) in trees.iter().zip(&programs) {
+        assert_tree_is_closed(&sandbox, tree, program, &open).await;
+    }
+}
+
+/// The policy names only the private subtree, as every shipped release does.
+/// So an agent that an older engine started cannot reach the source store.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn an_agent_of_an_older_release_cannot_change_the_source_store() {
+    let scratch = tempfile::tempdir().unwrap();
+    let top = scratch.path().canonicalize().unwrap();
+    let private = lucidos_home::private::path_in(&top.join("home/.lucidos"));
+    let store = private.join("source-builds/checkout-id");
+    let program = store.join("tree/.launch/dev/default/lucidos-engine");
+    let open = top.join("open");
+    std::fs::create_dir_all(&open).unwrap();
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(&program, "original").unwrap();
+    let sandbox = Sandbox::enforced_for_test(Policy {
+        hidden: vec![private],
+        ..Policy::default()
+    });
+    assert_tree_is_closed(&sandbox, &store, &program, &open).await;
+}
+
 #[test]
 fn an_agent_cannot_write_or_remove_the_verdict_serial_floor() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1269,6 +1703,7 @@ fn frontend_preview_socket_dir_is_not_agent_writable_until_explicitly_opened() {
     let base_sandbox = Sandbox(Mode::Enforced {
         policy: Arc::new(base_policy),
         writes: WriteBoundary::Standard,
+        placement: None,
     });
     let preview_sandbox = base_sandbox.opening_writable(&preview_dir);
     assert!(
@@ -1285,4 +1720,74 @@ fn frontend_preview_socket_dir_is_not_agent_writable_until_explicitly_opened() {
             .contains(&preview_dir),
         "opening_writable must allow writes inside the preview socket directory"
     );
+}
+
+async fn git_value(output: std::io::Result<std::process::Output>) -> String {
+    let output = output.expect("git runs");
+    assert!(output.status.success(), "git config failed");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[tokio::test]
+async fn every_sandbox_mode_starts_git_with_auto_maintenance_off() {
+    let dir = tempfile::tempdir().unwrap();
+    for sandbox in [Sandbox::unsandboxed(), Sandbox::inherited()] {
+        for (key, value) in crate::core::git::AUTO_MAINTENANCE_OFF {
+            let mut cmd = sandbox.command("git").unwrap();
+            cmd.args(["config", "--get", key]).current_dir(dir.path());
+            assert_eq!(git_value(cmd.output().await).await, value, "command: {key}");
+        }
+    }
+}
+
+#[test]
+fn topology_policy_grants_writable_subpaths_only_for_the_active_workspace() {
+    let scratch = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(scratch.path()).unwrap();
+    let data = top.join("gateway");
+    let config = data.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+
+    let active = top.join("workspaces/active");
+    std::fs::create_dir_all(active.join(".lucidos")).unwrap();
+
+    let mut entries = vec![serde_json::json!({
+        "id": "active",
+        "dir": active.to_string_lossy(),
+    })];
+    let mut inactive_paths = Vec::new();
+    for i in 0..200 {
+        let ws = top.join(format!("workspaces/inactive-{i}"));
+        entries.push(serde_json::json!({
+            "id": format!("inactive-{i}"),
+            "dir": ws.to_string_lossy(),
+        }));
+        inactive_paths.push(ws);
+    }
+    std::fs::write(
+        config.join("workspaces.json"),
+        serde_json::json!({ "workspaces": entries }).to_string(),
+    )
+    .unwrap();
+
+    let policy = topology_policy(&[data], &active);
+    assert_eq!(policy.read_only.len(), 201);
+    assert!(policy.read_only.contains(&active.join(".lucidos")));
+    assert_eq!(
+        policy.writable_within_read_only.len(),
+        AGENT_WRITABLE_SUBPATHS.len()
+    );
+    for subpath in AGENT_WRITABLE_SUBPATHS {
+        assert!(policy
+            .writable_within_read_only
+            .contains(&active.join(subpath)));
+        assert!(!policy.forbids_write(&active.join(subpath).join("probe")));
+    }
+    for ws in &inactive_paths {
+        assert!(policy.read_only.contains(&ws.join(".lucidos")));
+        for subpath in AGENT_WRITABLE_SUBPATHS {
+            assert!(!policy.writable_within_read_only.contains(&ws.join(subpath)));
+        }
+    }
+    assert!(policy.forbids_write(&inactive_paths[0].join(".lucidos/tmp/probe")));
 }

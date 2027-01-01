@@ -411,3 +411,122 @@ async fn a_stop_cancelled_startup_ends_the_turn_except_at_shutdown() {
     engine.pool().close().await;
     crate::test_support::teardown_test_db(&db).await;
 }
+
+#[tokio::test]
+async fn an_agent_cancel_during_startup_stamps_the_actor_and_does_not_mark_stopped_child() {
+    use super::SpawnClaimExt;
+    use crate::engine::thread_events::{ActorMode, EventMeta, MessageOrigin, ThreadEvent};
+    if !crate::test_support::in_engine_child(
+        "engine::agent_session::spawn_claim::tests::an_agent_cancel_during_startup_stamps_the_actor_and_does_not_mark_stopped_child",
+    )
+    .await
+    {
+        return;
+    }
+    let (_pool, db) = crate::test_support::setup_test_db().await;
+    let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+    let parent = Uuid::new_v4();
+    let child = Uuid::new_v4();
+    let agent_origin = MessageOrigin::Api {
+        user_agent: Some("lucidos-cli".into()),
+        mode: ActorMode::Agent,
+        source_thread_id: Some(parent),
+        emitting_trigger_id: None,
+    };
+
+    engine
+        .event_bus
+        .emit(crate::engine::event_bus::BusEvent::Thread {
+            thread_id: parent,
+            event: ThreadEvent::MessageReceived {
+                provider: None,
+                reaction_event_id: None,
+                voice_session_id: None,
+                wake_mode: None,
+                text: "parent".into(),
+                user_image_hashes: vec![],
+                device_id: None,
+                image_description: None,
+                parent_thread_id: None,
+                spawning_event_id: None,
+                mode: ActorMode::Human,
+                model: None,
+                reasoning_effort: None,
+                origin: None,
+            },
+            meta: EventMeta::NONE,
+        })
+        .await
+        .unwrap();
+    engine
+        .event_bus
+        .emit(crate::engine::event_bus::BusEvent::Thread {
+            thread_id: child,
+            event: ThreadEvent::MessageReceived {
+                provider: None,
+                reaction_event_id: None,
+                voice_session_id: None,
+                wake_mode: None,
+                text: "child".into(),
+                user_image_hashes: vec![],
+                device_id: None,
+                image_description: None,
+                parent_thread_id: Some(parent),
+                spawning_event_id: None,
+                mode: ActorMode::Agent,
+                model: None,
+                reasoning_effort: None,
+                origin: Some(agent_origin.clone()),
+            },
+            meta: EventMeta::NONE,
+        })
+        .await
+        .unwrap();
+
+    let _reg = engine
+        .try_register_thread(child)
+        .expect("child thread registration");
+    let claim = engine
+        .claim_thread_for_spawn(child, None)
+        .await
+        .unwrap()
+        .expect("child spawn claim");
+    assert!(
+        engine.cancel_thread(child, Some(agent_origin.clone())),
+        "cancel_thread must cancel the registered child"
+    );
+
+    engine
+        .settle_canceled_startup(&claim, Uuid::new_v4(), &EventMeta::NONE)
+        .await;
+
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE thread_id = $1 AND event_type = 'ResponseCanceled' \
+         ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(child)
+    .fetch_one(engine.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        payload["actor"]["kind"], "api",
+        "ResponseCanceled must carry the agent actor from cancel_thread"
+    );
+    assert_eq!(payload["actor"]["mode"], "agent");
+    assert_eq!(payload["actor"]["source_thread_id"], parent.to_string());
+
+    let is_stopped_child: bool =
+        sqlx::query_scalar("SELECT is_stopped_child FROM thread_summaries WHERE thread_id = $1")
+            .bind(child)
+            .fetch_one(engine.pool())
+            .await
+            .unwrap();
+    assert!(
+        !is_stopped_child,
+        "an agent-canceled child must NOT be marked is_stopped_child under ADR 0252"
+    );
+
+    drop(claim);
+    engine.pool().close().await;
+    crate::test_support::teardown_test_db(&db).await;
+}

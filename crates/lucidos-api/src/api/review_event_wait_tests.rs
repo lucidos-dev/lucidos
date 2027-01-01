@@ -10,11 +10,18 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::{router, ReviewSpawnResponse, DEFAULT_MAX_REVIEW_ROUNDS};
-use crate::api::permission_requests::test_fixtures::permission_test_state;
+use crate::api::permission_requests::test_fixtures::{
+    agent_headers, agent_post_request, permission_test_state,
+};
 use crate::core::repositories::RepositoryStore;
 use crate::engine::LucidosEngine;
 use crate::runtime::review_roster::ReviewTier;
 use crate::runtime::CodingAgent;
+
+fn spawn_request(body: &serde_json::Value) -> Request<Body> {
+    let parent = body["parent_thread_id"].as_str().unwrap().parse().unwrap();
+    agent_post_request("/review/spawn", agent_headers(Some(parent)), body)
+}
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
@@ -99,19 +106,10 @@ pub async fn review_spawn_returns_409_at_round_cap_unless_max_rounds_raises_it(
     }
 
     async fn post_spawn(app: &Router, payload: serde_json::Value) -> StatusCode {
-        Box::pin(
-            app.clone().oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/review/spawn")
-                    .header("content-type", "application/json")
-                    .body(Body::from(payload.to_string()))
-                    .unwrap(),
-            ),
-        )
-        .await
-        .unwrap()
-        .status()
+        Box::pin(app.clone().oneshot(spawn_request(&payload)))
+            .await
+            .unwrap()
+            .status()
     }
 
     let status = post_spawn(
@@ -218,18 +216,7 @@ pub async fn review_spawn_resolves_external_repo_commits_and_reports_roster(
         "head": head,
         "tier": "deep",
     });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/review/spawn")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(spawn_request(&body)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
@@ -277,17 +264,7 @@ pub async fn review_spawn_resolves_external_repo_commits_and_reports_roster(
         "head": head,
         "families": ["codex"],
     });
-    let explicit_resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/review/spawn")
-                .header("content-type", "application/json")
-                .body(Body::from(explicit_body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let explicit_resp = app.oneshot(spawn_request(&explicit_body)).await.unwrap();
     assert_eq!(explicit_resp.status(), StatusCode::OK);
     let explicit_bytes = axum::body::to_bytes(explicit_resp.into_body(), usize::MAX)
         .await
@@ -304,7 +281,7 @@ pub async fn review_spawn_resolves_external_repo_commits_and_reports_roster(
     );
 }
 
-pub async fn review_spawn_enforces_tier_floor_upward_override_and_clean_delta_skip(
+pub async fn review_spawn_enforces_tier_floor_upward_override_and_review_coverage(
     engine: Arc<LucidosEngine>,
     workspace_path: PathBuf,
 ) {
@@ -338,17 +315,7 @@ pub async fn review_spawn_enforces_tier_floor_upward_override_and_clean_delta_sk
     let post = |payload: serde_json::Value| {
         let app = app.clone();
         async move {
-            let resp = app
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/review/spawn")
-                        .header("content-type", "application/json")
-                        .body(Body::from(payload.to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let resp = app.oneshot(spawn_request(&payload)).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
             let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
                 .await
@@ -448,14 +415,14 @@ pub async fn review_spawn_enforces_tier_floor_upward_override_and_clean_delta_sk
     .await
     .unwrap();
 
-    let skip_resp = post(serde_json::json!({
+    let delta = post(serde_json::json!({
         "parent_thread_id": p_skip.to_string(),
         "base": base,
         "head": head_doc,
         "scope": "delta",
     }))
     .await;
-    assert!(skip_resp.skipped);
-    assert!(skip_resp.spawned.is_empty());
-    assert!(skip_resp.skip_reason.is_some());
+    assert!(!delta.skipped, "docs delta: {:?}", delta.skip_reason);
+    assert!(delta.spawned.len() <= 1);
+    assert!(delta.skip_reason.is_none());
 }

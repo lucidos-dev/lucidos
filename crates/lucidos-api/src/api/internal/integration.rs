@@ -341,7 +341,7 @@ mod tests {
             .is_none());
         assert!(state
             .engine
-            .reviewed_heads(&format!("claude-code/{parent}"))
+            .reviewed_heads(&repo, &format!("claude-code/{parent}"))
             .await
             .unwrap()
             .is_empty());

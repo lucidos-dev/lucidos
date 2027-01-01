@@ -1,14 +1,14 @@
-import { blobPreviewUrl, postCommandCheckpointUndo } from '../../api/client';
+import { blobPreviewUrl } from '../../api/client';
 import { CONTINUE_GUARD_MS, continueStoppedThread } from './continueStoppedThread';
 import type { Change } from '../../api/client';
 import { ensureChangeLoaded, revertChange } from '../../store/actions/chat-changes';
 import { changeCommitList, knownChangeHeadline } from '../../store/changeHeadline';
-import { HELD_MESSAGE_NOTE, HELD_MESSAGE_RESUME_NOTE } from '../../store/exchange-status';
+import { AWAITING_READ_STEP, HELD_MESSAGE_NOTE, HELD_MESSAGE_RESUME_NOTE } from '../../store/exchange-status';
 import { ensureEventTargetResolved, eventHasTarget, jumpableEventId, showEventWhereItLives } from '../../store/actions/event-navigation';
 import { viewChangeDiff } from '../../store/actions/repositories';
-import { engineBuildDeferred, engineUnbuiltHead, checkpointDiffModal, contextViewer, eventConditionDoor, eventConditionPopoverOpenFor, findChangeById, lazyChanges, openImagePopupFromGroup, openSubAgentGroups, showToast, stepDetailModal, toggleEventConditionPopover, toggleSubAgentGroup } from '../../store/store';
+import { engineBuildDeferred, engineUnbuiltHead, contextViewer, eventConditionDoor, eventConditionPopoverOpenFor, findChangeById, lazyChanges, openImagePopupFromGroup, openSubAgentGroups, stepDetailModal, toggleEventConditionPopover, toggleSubAgentGroup } from '../../store/store';
 import { prefetchStepDetail } from '../../store/stepDetailCache';
-import { CONTINUATION_PERMISSION_CARD_ANSWERED_REASON, LUCIDOS_AGENT_LABEL, PERMISSION_CARD_ANSWERED_NOTE_PREFIX, awaitedSubject, continuationCause, displayedWaitDeadline, plainEventName, responseAbortedState, starterEngineReason, groupSubscriptions, isRedirectCancel, isThinking, resumeEngineNote, stepStatus, subscriptionFilterNote, triggerRetrySummary } from '../../store/thread-events';
+import { CONTINUATION_PERMISSION_CARD_ANSWERED_REASON, LUCIDOS_AGENT_LABEL, PERMISSION_CARD_ANSWERED_NOTE_PREFIX, awaitedSubject, continuationCause, displayedWaitDeadline, originMode, plainEventName, responseAbortedState, starterEngineReason, groupSubscriptions, isRedirectCancel, isThinking, resumeEngineNote, stepStatus, subscriptionFilterNote, triggerRetrySummary, unattestedCallerLabel } from '../../store/thread-events';
 import { threadLink } from './ChildCompletionRow';
 import { LucidosGlyph } from '../shared/LucidosMark';
 import { BlobImage } from '../shared/BlobImage';
@@ -22,7 +22,6 @@ import type { FreshSessionReason } from '../../generated/thread-event-wire';
 import type { CodingAgent } from '../../api/types';
 import { HEARING_YOU } from '../../voice/callState';
 import { describeAbortCause, describeCancelCause, describeContinuationReason, describeEngineReason, describeWatchedEvents } from '../../utils/engineEventExplainers';
-import { errorDetail } from '../../utils/errorDetail';
 import { formatFileCount } from '../../utils/formatFileCount';
 import { formatMessageTimestamp, formatShortDate, formatShortTime, isSameDayInUserTz } from '../../utils/formatTime';
 import { renderMarkdown } from '../../utils/renderMarkdown';
@@ -201,6 +200,51 @@ const CANCEL_STATE: Partial<Record<CancelCause, string>> = {
   hold: 'Stopped by a hold',
 };
 
+function responseCanceledState(
+  actor: MessageOrigin | undefined,
+  cause: CancelCause | undefined,
+): string | undefined {
+  if (cause === 'user_stop' && actor) {
+    switch (actor.kind) {
+      case 'unattested_caller': {
+        const who = actor.claimed_workspace
+          ? `a caller claiming to be workspace "${actor.claimed_workspace}"`
+          : unattestedCallerLabel(actor)
+              .replace(/^A /, 'a ')
+              .replace(/^An /, 'an ');
+        return `Stopped by ${who}`;
+      }
+      case 'engine':
+      case 'system':
+      case 'event_hook':
+        return 'Stopped by Lucidos';
+      case 'webhook':
+        return 'Stopped by a webhook';
+      case 'agent':
+      case 'owning_agent':
+        return 'Stopped by agent';
+      case 'device':
+      case 'saved_draft':
+        return 'You stopped it';
+      case 'api': {
+        const mode = originMode(actor);
+        if (mode === 'agent') return 'Stopped by agent';
+        if (mode === 'engine') return 'Stopped by an API caller';
+        return 'You stopped it';
+      }
+      case 'workspace': {
+        const mode = originMode(actor);
+        if (mode === 'agent') return 'Stopped by agent';
+        if (mode === 'engine') return 'Stopped by another workspace';
+        return 'You stopped it';
+      }
+      case 'thread_link':
+        return originMode(actor) === 'human' ? 'You stopped it' : 'Stopped by agent';
+    }
+  }
+  return cause ? CANCEL_STATE[cause] : undefined;
+}
+
 interface BoundaryStarter {
   type: string;
   origin?: MessageOrigin;
@@ -272,7 +316,11 @@ function boundaryCardParts(
     case 'ResponseAborted':
       return { state: responseAbortedState(ev.actor, ev.cause as AbortCause), tone: 'halted' as const, why: describeAbortCause(ev.cause as AbortCause) };
     case 'ResponseCanceled':
-      return { state: CANCEL_STATE[ev.cause as CancelCause], tone: isRedirectCancel(ev.cause as CancelCause) ? 'lapsed' as const : 'halted' as const, why: describeCancelCause(ev.cause as CancelCause) };
+      return {
+        state: responseCanceledState(ev.actor, ev.cause as CancelCause),
+        tone: isRedirectCancel(ev.cause as CancelCause) ? 'lapsed' as const : 'halted' as const,
+        why: describeCancelCause(ev.cause as CancelCause, ev.actor),
+      };
     case 'EventWaitCanceled':
       return { state: 'You stopped it', tone: 'halted' as const, fact };
     case 'McpConsentRequested':
@@ -869,7 +917,13 @@ const NAMED_STEP_OUTCOMES: ReadonlySet<StepOutcome> = new Set<StepOutcome>([
   'denied',
 ]);
 
-export function stepRowText(event: Extract<ResponseEvent, { type: 'step' }>): { description: string; detail: string } {
+export function stepRowText(
+  event: Extract<ResponseEvent, { type: 'step' }>,
+  awaitingRead = false,
+): { description: string; detail: string } {
+  if (awaitingRead && isThinking(event) && event.outcome === 'pending') {
+    return { description: AWAITING_READ_STEP, detail: '' };
+  }
   const thinkingTail = isThinking(event) && event.thinkingText
     ? lastLinePreview(event.thinkingText)
     : '';
@@ -877,15 +931,16 @@ export function stepRowText(event: Extract<ResponseEvent, { type: 'step' }>): { 
 }
 
 export function InlineStep(
-  { event, rowRef, fold, anchored = true }: {
+  { event, rowRef, fold, anchored = true, awaitingRead = false }: {
     event: Extract<ResponseEvent, { type: 'step' }>;
     rowRef?: (el: HTMLDivElement | null) => void;
     fold?: StepFold;
     anchored?: boolean;
+    awaitingRead?: boolean;
   },
 ) {
   const { label, className } = stepStatus(event.outcome);
-  const { description, detail: detailText } = stepRowText(event);
+  const { description, detail: detailText } = stepRowText(event, awaitingRead);
 
   const isPending = event.outcome === 'pending';
 
@@ -916,7 +971,7 @@ export function InlineStep(
         class="step-main"
         data-role="step-main"
         onPointerDown={() => prefetchStepDetail(event)}
-        onClick={() => { stepDetailModal.value = event; }}
+        onClick={() => { stepDetailModal.value = description === event.description ? event : { ...event, description }; }}
       >
         {!fold && <span class="step-icon"><StepOutcomeIcon outcome={event.outcome} /></span>}
         <span class={`step-description${isPending ? ' running-shimmer' : ''}`}>{highlightEllipsis(description)}</span>
@@ -1223,60 +1278,4 @@ function waitMoment(iso: string | undefined): string | undefined {
   return isSameDayInUserTz(at, new Date())
     ? formatShortTime(at)
     : `${formatShortDate(at)} ${formatShortTime(at)}`;
-}
-
-export function checkpointUndoScope(restores: number, removes: number): string | null {
-  const parts: string[] = [];
-  if (restores > 0) parts.push(`restore ${formatFileCount(restores)}`);
-  if (removes > 0) parts.push(`remove ${formatFileCount(removes)} this step created`);
-  return parts.length > 0 ? `Undo will ${parts.join(' and ')}.` : null;
-}
-
-export function CheckpointCard({ event }: { event: Extract<ResponseEvent, { type: 'checkpoint' }> }) {
-  const pending = useSignal(false);
-  const onUndo = async () => {
-    if (pending.value || event.reverted) return;
-    pending.value = true;
-    try {
-      await postCommandCheckpointUndo(event.checkpoint_id);
-    } catch (e) {
-      showToast('Undo failed: ' + errorDetail(e), 'error');
-    } finally {
-      pending.value = false;
-    }
-  };
-  const scope = checkpointUndoScope(event.restores, event.removes);
-  return (
-    <div class="step-note-card checkpoint-card" data-role="checkpoint-card" data-find-row={event.seq}>
-      <span class="step-note-icon" aria-hidden="true">{'⎌'}</span>
-      <div class="step-note-body">
-        <div class="step-note-summary">{event.summary}</div>
-        <code class="step-note-detail">{event.command}</code>
-        {scope && <div class="checkpoint-scope">{scope}</div>}
-      </div>
-      <div class="checkpoint-actions">
-        <button
-          type="button"
-          class="action-btn"
-          data-role="checkpoint-diff"
-          onClick={() => { checkpointDiffModal.value = event; }}
-        >
-          Diff
-        </button>
-        {event.reverted ? (
-          <span class="checkpoint-reverted">Reverted ✓</span>
-        ) : (
-          <button
-            type="button"
-            class="action-btn action-btn-danger"
-            data-role="checkpoint-undo"
-            disabled={pending.value}
-            onClick={onUndo}
-          >
-            {pending.value ? 'Undoing…' : 'Undo'}
-          </button>
-        )}
-      </div>
-    </div>
-  );
 }

@@ -226,7 +226,10 @@ URI works. The rules live in `oauth-providers.md` § Web redirect URI.
 - **A phone, an iPad, or a laptop opening a remote address** needs two things.
   The gateway address must be https (one of the routes above). The credential
   needs a registered **web redirect URI** on a Web client, with its secret.
-  Without them, Connect refuses at once and names the fix.
+  Without them, Connect refuses at once and names the fix. Any https hostname and
+  port works, on any VPN or reverse proxy.
+- **A remote workspace opened from a phone** also needs a current Lucidos on both
+  computers: the one the phone opens, and the one that runs the workspace.
 - **An SSH port-forward to a remote gateway is unsupported.** The browser looks
   local to the remote gateway, which then offers a loopback redirect that lands
   on the wrong computer. Open the remote workspace through this computer's own
@@ -318,6 +321,7 @@ takes effect for the next turn once any running turn finishes.
 | `tailscale serve status` says "No serve config" but the URL works | Route C is in play. Not a problem. Probe the port. |
 | Anything needing a live socket fails, while pages load | A hop is dropping the WebSocket upgrade. Probe `/<slug>/api/v1/ws-echo`, which upgrades and echoes what you send it. A `101` means every hop carried it. |
 | Account Connect refuses on a phone, asking for https or a web redirect URI | The browser is not on a computer running Lucidos. See § Connecting accounts from another device. |
+| Account Connect refuses on a phone and speaks of "this device's address" | Each sentence names its own fix. See `oauth-providers.md` § Web redirect URI. |
 
 ## Diagnostic evidence
 

@@ -1,3 +1,4 @@
+use super::agent_sandbox::SandboxedCommand;
 use super::{spawn_env, AgentBinaryStatus};
 
 pub const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -133,7 +134,9 @@ async fn probe_agent_version(
         label,
         binary,
         timeout,
-        &mut tokio::process::Command::new(binary),
+        &mut super::agent_sandbox::Sandbox::unsandboxed()
+            .command(binary)
+            .unwrap(),
     )
     .await
 }
@@ -162,6 +165,9 @@ pub async fn probe_agent_version_in(
     if sandbox.is_active() {
         cmd.env(super::agent_sandbox::SANDBOXED_ENV, "1");
     }
+    cmd.envs(lucidos_store::core::git::git_config_vars(
+        lucidos_store::core::git::AUTO_MAINTENANCE_OFF,
+    ));
     probe_agent_version_command(label, binary, timeout, &mut cmd).await
 }
 
@@ -169,7 +175,7 @@ pub async fn probe_agent_version_command(
     label: &str,
     binary: &std::path::Path,
     timeout: std::time::Duration,
-    cmd: &mut tokio::process::Command,
+    cmd: &mut SandboxedCommand,
 ) -> Option<String> {
     let shown = binary.display();
     cmd.arg("--version")

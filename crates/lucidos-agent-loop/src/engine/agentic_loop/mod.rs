@@ -101,6 +101,7 @@ pub async fn run_coding_agent_for_test(
             &crate::engine::thread_events::EventMeta::NONE,
             &crate::tokio_util::sync::CancellationToken::new(),
             &crate::core::ResolvedModelSelection::default(),
+            &[],
         )
         .await
         .expect("run_coding_agent is handled by the special tool dispatcher")
@@ -114,10 +115,14 @@ pub async fn ask_prepared_batch_for_test(
     id: &str,
 ) -> String {
     let args = serde_json::json!({"questions": [{"question": id}]});
-    let prepared =
-        crate::engine::permission::prepare::prepared_ask(engine.pool(), thread, &args["questions"])
-            .await
-            .expect("prepared test card resolves");
+    let prepared = crate::engine::permission::prepare::prepared_ask(
+        engine.pool(),
+        thread,
+        tool,
+        &args["questions"],
+    )
+    .await
+    .expect("prepared test card resolves");
     engine
         .handle_chat_ask_user_question(
             thread,
@@ -140,8 +145,9 @@ pub async fn emit_tool_called_for_test(
     tool_call: &crate::llm::provider::ToolCall,
     step: usize,
     max: usize,
+    round_masks: &[String],
 ) -> Option<uuid::Uuid> {
     engine
-        .emit_tool_called(thread_id, meta, tool_call, step, max)
+        .emit_tool_called(thread_id, meta, tool_call, step, max, round_masks)
         .await
 }

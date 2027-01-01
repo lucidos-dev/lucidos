@@ -4,6 +4,7 @@ mod lander_lock;
 mod landing;
 mod landing_check;
 mod lane_thread;
+mod model_outage;
 mod recovery;
 mod remote;
 mod snapshot;
@@ -86,3 +87,5 @@ pub(crate) async fn landing_merge_of(
 #[cfg(test)]
 #[path = "lane_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod trust_tests;

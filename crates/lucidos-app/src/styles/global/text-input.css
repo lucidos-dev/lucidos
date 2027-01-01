@@ -14,6 +14,7 @@
 .prompt-input,
 .file-editor-textarea,
 .pairing-input {
+    min-height: var(--touch-row-height, auto);
     background: var(--bg-secondary);
     border: 1px solid var(--border-color);
     border-radius: calc(var(--radius-control) * 0.75);
@@ -62,4 +63,24 @@
     border-color: transparent;
     outline: 0.125rem solid transparent;
     box-shadow: var(--focus-ring);
+}
+
+@media (pointer: coarse) {
+    .text-input:where(:not(textarea)),
+    .settings-text-input,
+    .form-group input:where(:not([type="checkbox"], .dropdown-input)),
+    .repo-add-input,
+    .oauth-provider-input,
+    .allowlist-row-input,
+    .device-name-input,
+    .style-editor-instruction,
+    .app-store-marketplace-name-input,
+    .trigger-group-name-input,
+    .dir-picker-path-input,
+    .panel-url-input,
+    .prompt-input,
+    .pairing-input {
+        min-height: var(--touch-control-height);
+        font-size: var(--font-size-md);
+    }
 }

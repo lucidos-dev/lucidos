@@ -20,11 +20,12 @@ fn publish_build(engine_bin: &Path, id: &str) {
     std::fs::set_permissions(engine_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A gateway with a stopped `eval` and a running `dev` whose engine does not
-/// answer.
+/// A packaged gateway with a stopped `eval` and a running `dev` whose engine
+/// does not answer. Its engine binary needs no store.
 async fn gateway_with_stopped_and_running() -> (GatewayState, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let state = GatewayState::for_tests_with_static_dir(Some(dir.path().to_path_buf()));
+    let state = GatewayState::for_tests_with_static_dir(Some(dir.path().to_path_buf()))
+        .packaged_for_tests();
     std::fs::create_dir_all(state.engine_bin().parent().unwrap()).unwrap();
     state.register_for_test(workspace("eval", dir.path()));
     state
@@ -49,6 +50,19 @@ async fn a_new_build_changes_no_stopped_workspace() {
         !state.running_engine_addresses().await.contains_key("eval"),
         "listing a new build started a stopped workspace"
     );
+}
+
+#[tokio::test]
+async fn a_source_gateway_asks_no_engine_that_agents_can_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("lucidos-engine");
+    publish_build(&engine, "src-new");
+
+    assert_eq!(
+        binary_build_id(&engine, true).await.as_deref(),
+        Some("src-new")
+    );
+    assert_eq!(binary_build_id(&engine, false).await, None);
 }
 
 #[tokio::test]

@@ -1094,6 +1094,7 @@ async fn boot_floor_withdraws_only_the_switch_promises_it_did_not_keep() {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "do the thing".into(),
@@ -1345,6 +1346,7 @@ async fn a_stray_cancel_during_teardown_costs_the_switch_its_auto_resume() {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "so go?".into(),
@@ -2214,6 +2216,7 @@ mod coding_agent_switch_resume {
             Some(crate::engine::agent_recovery::AUTO_RESUME_AFTER_SWITCH_REASON),
         )
         .await
+        .unwrap()
         .expect("auto-resume must carry the unread ChildThreadCompleted block");
         assert_eq!(owed.event_ids, vec![child_completed_id]);
         assert!(
@@ -2223,6 +2226,64 @@ mod coding_agent_switch_resume {
             owed.text
         );
 
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn a_switch_keeps_the_message_sent_before_an_older_runs_late_failure() {
+        use crate::engine::event_bus::late_failure::FailedRun;
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        start_cc_session(&bus, thread_id, "claude-code/late-failure", None).await;
+        let send = |event: ThreadEvent| {
+            let bus = bus.clone();
+            async move {
+                bus.emit(BusEvent::Thread {
+                    thread_id,
+                    event,
+                    meta: cc_meta(None),
+                })
+                .await
+                .expect("emit succeeds")
+                .expect("persisted")
+                .event_id
+            }
+        };
+        let old = send(message_received("old")).await;
+        send(ThreadEvent::CodingAgentInputRead {
+            input_event_id: old,
+            started_turn: true,
+            verbatim: false,
+        })
+        .await;
+        let new = send(message_received("new")).await;
+        let failure = ThreadEvent::ResponseFailed {
+            error: "the old run failed".into(),
+            spend_cap: None,
+            agent_exit: None,
+            provider_error: None,
+        };
+        let meta = EventMeta {
+            request_event_id: Some(old),
+            ..cc_meta(None)
+        };
+        assert!(bus
+            .emit_run_failure(thread_id, failure, meta, FailedRun::answering(old))
+            .await
+            .unwrap());
+        emit_teardown_abort(&bus, thread_id, device()).await;
+
+        let owed = crate::engine::undelivered_input::resume_input(
+            &pool,
+            thread_id,
+            Some(crate::engine::agent_recovery::AUTO_RESUME_AFTER_SWITCH_REASON),
+        )
+        .await
+        .unwrap()
+        .expect("the resume carries the unread message");
+        assert_eq!(owed.event_ids, vec![new]);
         pool.close().await;
         teardown_test_db(&db_name).await;
     }

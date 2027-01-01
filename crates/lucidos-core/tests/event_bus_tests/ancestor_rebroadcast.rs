@@ -14,6 +14,7 @@ async fn descendant_flip_broadcasts_ancestor_aggregate() {
         thread_id: grandparent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "root".into(),
@@ -39,6 +40,7 @@ async fn descendant_flip_broadcasts_ancestor_aggregate() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "mid".into(),
@@ -79,6 +81,7 @@ async fn descendant_flip_broadcasts_ancestor_aggregate() {
         thread_id: grandchild_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "cc task".into(),
@@ -119,6 +122,7 @@ async fn descendant_flip_broadcasts_ancestor_aggregate() {
         thread_id: grandchild_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "wake".into(),
@@ -199,6 +203,7 @@ async fn no_blocking_flip_does_not_rebroadcast_ancestors() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "ping".into(),
@@ -273,6 +278,7 @@ async fn per_token_streaming_does_not_sample_blocking() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "ping".into(),

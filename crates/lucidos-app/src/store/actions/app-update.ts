@@ -52,7 +52,7 @@ export type UpdateCheckVerdict =
 function offerAppUpdate(version: string): void {
   if (thisDeviceIsMobile()) return;
   const route = updateRoute(true);
-  const follow = () => { void followUpdateRoute(route, version); };
+  const follow = () => followUpdateRoute(route, version);
   const action: ToastAction = route === 'install'
     ? { label: 'Update & restart', variant: 'confirm', onClick: follow }
     : route === 'relay'

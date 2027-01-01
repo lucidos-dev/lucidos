@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use super::legacy::{self, LegacyCard, LegacyPick};
+use super::item_text::{tool_card_text, ItemText};
+use super::legacy::{self, LegacyCard, LegacyLane, LegacyPick};
 use super::{
     prepare::prepare_request, Action, GrantBreadth, Holder, Lifetime, PermissionCardText,
     PermissionChoice, PermissionRequest, PickedBy, RequestCard, RequestOption, Resolution,
@@ -22,6 +23,12 @@ pub type Triggers = std::sync::RwLock<HashMap<String, TriggerConfig>>;
 const SHOWN_DIGEST_CHARS: usize = 12;
 
 pub const MAX_BATCH_ITEMS: usize = 20;
+
+/// The most text one card or trigger grant may add to a batch.
+pub const MAX_ITEM_CHARS: usize = 4_000;
+
+/// The most text a whole batch may show.
+pub const MAX_BATCH_CHARS: usize = 20_000;
 
 const QUESTION_EXCERPT_CHARS: usize = 120;
 
@@ -479,61 +486,81 @@ pub async fn word_batch(
 ) -> Result<String, BatchError> {
     let mut lines = Vec::with_capacity(batch.items.len());
     for (index, item) in batch.items.iter().enumerate() {
-        let line = match item {
+        let position = index + 1;
+        let refused = |why: String| BatchError::Refused(format!("Item {position}: {why}"));
+        let mut too_long = None;
+        let text: ItemText = match item {
             BatchItem::CardAnswer {
                 thread_id,
                 tool_use_id,
                 option_label,
                 plan,
                 ..
-            } => {
-                word_card_answer(pool, *thread_id, tool_use_id, option_label, plan.as_ref()).await?
-            }
+            } => word_card_answer(pool, *thread_id, tool_use_id, option_label, plan.as_ref())
+                .await?
+                .into(),
             BatchItem::PermissionCardAnswer {
                 thread_id,
+                lane,
                 request_id,
+                pick,
                 option_label,
-                ..
-            } => word_tool_card_answer(pool, *thread_id, request_id, option_label).await?,
+            } => {
+                too_long = Some(
+                    "that card shows too much text for a batch. Leave it to a tap on that card \
+                     in its own thread."
+                        .to_string(),
+                );
+                word_tool_card_answer(pool, *thread_id, *lane, request_id, *pick, option_label)
+                    .await?
+                    .ok_or_else(|| refused(format!("card {request_id} is no longer open.")))?
+            }
             BatchItem::TriggerGrant {
                 trigger_id,
                 definition_digest,
                 side_effects,
                 coding_agents,
-            } => word_trigger_grant(
-                triggers,
-                trigger_id,
-                definition_digest,
-                side_effects,
-                *coding_agents,
-            ),
+            } => {
+                too_long = Some(
+                    "that trigger's intent is too long for a batch. Ask the owner to turn on \
+                     **Allow coding agents** in the trigger's settings instead."
+                        .to_string(),
+                );
+                word_trigger_grant(
+                    triggers,
+                    trigger_id,
+                    definition_digest,
+                    side_effects,
+                    *coding_agents,
+                )
+            }
             BatchItem::TriggerProgramGrant { pattern, .. } => {
-                format!("Grant {pattern} and run the trigger again")
+                format!("Grant {pattern} and run the trigger again").into()
             }
             BatchItem::TriggerCommandGrant { covering, .. } if !covering.is_empty() => {
-                format!("Grant {} and resume the run", covering.join(", "))
+                format!("Grant {} and resume the run", covering.join(", ")).into()
             }
-            BatchItem::TriggerCommandGrant { .. } => {
-                "Allow the command once and resume the run".into()
-            }
+            BatchItem::TriggerCommandGrant { .. } => "Allow the command once and resume the run"
+                .to_string()
+                .into(),
             BatchItem::TriggerModelRetry { model, .. } => {
-                format!("Try {model} again and resume the run")
+                format!("Try {model} again and resume the run").into()
             }
             BatchItem::TriggerFolderGrant { grant, .. } => {
                 let folder = grant["folder"].as_str().unwrap_or("the requested folder");
-                format!("Allow writes to {folder} and run the trigger again")
+                format!("Allow writes to {folder} and run the trigger again").into()
             }
             BatchItem::ReviewedTriggerProgramGrant { pattern, .. } => {
-                format!("Grant {pattern} for future runs")
+                format!("Grant {pattern} for future runs").into()
             }
             BatchItem::ReviewedTriggerProgramGrants { patterns, .. } => {
-                format!("Grant {} for future runs", patterns.join(", "))
+                format!("Grant {} for future runs", patterns.join(", ")).into()
             }
             BatchItem::WorkspaceClassification {
                 workspaces,
                 origin,
                 evidence,
-            } => word_classification(workspaces, *origin, evidence),
+            } => word_classification(workspaces, *origin, evidence).into(),
             BatchItem::WorkspaceDeletion { workspaces } => {
                 let names = workspaces
                     .iter()
@@ -542,10 +569,24 @@ pub async fn word_batch(
                 format!(
                     "Move to Trash: {}. The broker keeps no database backup for a workspace it deletes.",
                     names.join(", ")
-                )
+                ).into()
             }
         };
-        lines.push(format!("{}. {line}", index + 1));
+        let line = text.listed(position);
+        if let Some(why) = too_long.filter(|_| line.chars().count() > MAX_ITEM_CHARS) {
+            return Err(refused(format!(
+                "{why} The limit is {MAX_ITEM_CHARS} characters."
+            )));
+        }
+        lines.push(line);
+    }
+    let listed = lines.join("\n");
+    let shown = listed.chars().count();
+    if shown > MAX_BATCH_CHARS {
+        return Err(BatchError::Refused(format!(
+            "This batch shows {shown} characters, and a batch shows at most {MAX_BATCH_CHARS}. \
+             Split it."
+        )));
     }
     let all = |kind: fn(&BatchItem) -> bool| batch.items.iter().all(kind);
     let noun = if all(BatchItem::answers_a_card) {
@@ -564,7 +605,7 @@ pub async fn word_batch(
             "Lucidos checks each one again as it runs, and skips any whose card, plan, trigger \
              or workspace changed.",
         )
-        .paragraph(&lines.join("\n"))
+        .paragraph(&listed)
         .finish(None))
 }
 
@@ -671,20 +712,37 @@ async fn word_card_answer(
 async fn word_tool_card_answer(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
+    lane: LegacyLane,
     request_id: &str,
+    pick: LegacyPick,
     option_label: &str,
-) -> Result<String, BatchError> {
-    let title = thread_title(pool, thread_id).await?;
-    let question = legacy::open_cards(pool, thread_id)
+) -> Result<Option<ItemText>, BatchError> {
+    let Some(card) = legacy::open_cards(pool, thread_id)
         .await
         .map_err(unreadable)?
         .into_iter()
-        .find(|c| c.request_id == request_id)
-        .map(|c| excerpt(&c.question))
-        .unwrap_or_default();
-    Ok(format!(
-        "**{title}**: answer the permission card \"{question}\" with **{option_label}**."
-    ))
+        .find(|c| c.lane == lane && c.request_id == request_id)
+    else {
+        return Ok(None);
+    };
+    let request: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE aggregate_id = $1 AND event_type = $2 \
+         AND payload->>'request_id' = $3 ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(thread_id.to_string())
+    .bind(lane.requested_event())
+    .bind(request_id)
+    .fetch_one(pool)
+    .await
+    .map_err(unreadable)?;
+    let title = thread_title(pool, thread_id).await?;
+    Ok(Some(tool_card_text(
+        &title,
+        option_label,
+        pick,
+        &card,
+        &request,
+    )))
 }
 
 fn word_trigger_grant(
@@ -693,7 +751,7 @@ fn word_trigger_grant(
     definition_digest: &str,
     side_effects: &[SideEffectCategory],
     coding_agents: bool,
-) -> String {
+) -> ItemText {
     let shown = &definition_digest[..definition_digest.len().min(SHOWN_DIGEST_CHARS)];
     let mut grants: Vec<&str> = Vec::new();
     if coding_agents {
@@ -706,20 +764,26 @@ fn word_trigger_grant(
         .collect::<Vec<_>>()
         .join(", ");
     let Some(config) = find_trigger(triggers, trigger_id) else {
-        return format!("A trigger that no longer exists: grant {grants}.");
+        return format!("A trigger that no longer exists: grant {grants}.").into();
     };
-    let runs = match &config.run {
-        TriggerRun::Intent { intent } => format!("runs \"{}\"", excerpt(intent)),
-        TriggerRun::Script { path } => format!("runs the script `{path}`"),
+    let (runs, intent) = match &config.run {
+        TriggerRun::Intent { intent } => ("runs this intent".to_string(), intent.clone()),
+        TriggerRun::Script { path } => (
+            format!("runs the script {}", super::inline_code(path)),
+            String::new(),
+        ),
     };
     let servers = if config.mcp_servers.is_empty() {
         "It uses no MCP servers.".to_string()
     } else {
         format!("MCP servers: {}.", config.mcp_servers.join(", "))
     };
-    format!(
-        "Trigger **{}** (definition `{shown}`), which {runs}: grant {grants}. {servers}",
-        config.name.trim()
+    ItemText::with_payload(
+        format!(
+            "Trigger **{}** (definition `{shown}`), which {runs}: grant {grants}. {servers}",
+            config.name.trim()
+        ),
+        intent,
     )
 }
 

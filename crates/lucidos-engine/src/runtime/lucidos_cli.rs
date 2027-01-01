@@ -10,6 +10,7 @@ pub use lucidos_agent_runtime::runtime::lucidos_cli::*;
 /// - **App and external repos:** the engine owns it and writes `engine_copy`,
 ///   then hides a tracked stale copy (`hide_phantom_tracked_skill`).
 pub async fn place_lucidos_cli_skill(
+    workspace: &Path,
     cwd: &Path,
     kind: crate::engine::thread_events::CodingAgentKind,
     engine_copy: &str,
@@ -20,7 +21,7 @@ pub async fn place_lucidos_cli_skill(
     match kind {
         CodingAgentKind::Lucidos => {}
         CodingAgentKind::App | CodingAgentKind::External => {
-            if let Err(e) = write_lucidos_cli_skill(cwd, engine_copy) {
+            if let Err(e) = write_lucidos_cli_skill(workspace, cwd, engine_copy) {
                 crate::log_legacy!(
                     "[LucidosCLI] failed to install lucidos-cli skill into {}: {}",
                     cwd.display(),

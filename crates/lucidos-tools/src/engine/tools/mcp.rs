@@ -1,4 +1,5 @@
 use super::super::LucidosEngine;
+use crate::core::McpLaunchLine;
 use crate::engine::command_guard;
 use crate::engine::thread_events::{EventMeta, McpEnablementSource};
 use crate::engine::tool_arguments::McpSetupRequest;
@@ -6,7 +7,7 @@ use crate::mcp::McpStopOutcome;
 
 pub fn launch_audit_line(
     engine: &LucidosEngine,
-    line: Option<&str>,
+    line: Option<&McpLaunchLine>,
     approved: bool,
     root: &std::path::Path,
 ) -> String {
@@ -17,7 +18,7 @@ pub fn launch_audit_line(
     let verdict = command_guard::static_classify(
         engine,
         crate::llm::tool_names::RUN_BASH,
-        &serde_json::json!({ "command": line }),
+        &serde_json::json!({ "command": line.full() }),
         command_guard::CommandSite::Workspace(root),
     );
     let verdict = match verdict {
@@ -32,7 +33,10 @@ pub fn launch_audit_line(
             format!("may perform {}", category.reason())
         }
     };
-    format!("  Launch ({approved}, static check: {verdict}): {line}\n")
+    format!(
+        "  Launch ({approved}, static check: {verdict}): {}\n",
+        line.shown()
+    )
 }
 
 #[easy_ext::ext(McpExt)]
@@ -87,7 +91,7 @@ pub(crate) impl LucidosEngine {
                     ));
                     output.push_str(&launch_audit_line(
                         self,
-                        s.launch_line.as_deref(),
+                        s.launch_line.as_ref(),
                         s.launch_approved,
                         self.workspace_path(),
                     ));

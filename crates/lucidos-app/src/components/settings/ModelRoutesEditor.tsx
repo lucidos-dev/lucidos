@@ -61,30 +61,32 @@ export function ModelRoutesEditor({ model, onClose }: { model: ModelInfo; onClos
               update(i, { contextWindow: (e.currentTarget as HTMLInputElement).value })
             }
           />
-          <button
-            class="icon-btn"
-            aria-label={`Try ${providerLabel(draft.provider)} earlier`}
-            disabled={i === 0}
-            onClick={() => setDrafts(moved(drafts, i, -1))}
-          >
-            <ChevronUpIcon size="1rem" />
-          </button>
-          <button
-            class="icon-btn"
-            aria-label={`Try ${providerLabel(draft.provider)} later`}
-            disabled={i === drafts.length - 1}
-            onClick={() => setDrafts(moved(drafts, i, 1))}
-          >
-            <ChevronDownIcon size="1rem" />
-          </button>
-          <button
-            class="icon-btn"
-            aria-label={`Remove the ${providerLabel(draft.provider)} route`}
-            disabled={drafts.length === 1}
-            onClick={() => setDrafts(drafts.filter((_, j) => j !== i))}
-          >
-            <TrashIcon />
-          </button>
+          <div class="model-route-moves">
+            <button
+              class="icon-btn"
+              aria-label={`Try ${providerLabel(draft.provider)} earlier`}
+              disabled={i === 0}
+              onClick={() => setDrafts(moved(drafts, i, -1))}
+            >
+              <ChevronUpIcon size="1rem" />
+            </button>
+            <button
+              class="icon-btn"
+              aria-label={`Try ${providerLabel(draft.provider)} later`}
+              disabled={i === drafts.length - 1}
+              onClick={() => setDrafts(moved(drafts, i, 1))}
+            >
+              <ChevronDownIcon size="1rem" />
+            </button>
+            <button
+              class="icon-btn"
+              aria-label={`Remove the ${providerLabel(draft.provider)} route`}
+              disabled={drafts.length === 1}
+              onClick={() => setDrafts(drafts.filter((_, j) => j !== i))}
+            >
+              <TrashIcon />
+            </button>
+          </div>
         </div>
       ))}
       <div class="settings-row">

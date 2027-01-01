@@ -6,7 +6,136 @@ use lucidos_gateway_base::auth;
 use lucidos_gateway_base::registry::Workspace;
 use lucidos_gateway_storage::cleanup_actions::*;
 use lucidos_gateway_storage::postgres;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn peer_service(state: &GatewayState, data: &str) -> PathBuf {
+    let unit = state
+        .app_data()
+        .join("install-home/Library/LaunchAgents/com.lucidos.gateway.peer.plist");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, format!("<key>LUCIDOS_GATEWAY_DATA</key>\n{data}\n")).unwrap();
+    unit
+}
+
+async fn finished_review(state: &GatewayState) -> lucidos_gateway_storage::cleanup::Review {
+    state.storage().cleanup_review.lock().unwrap().invalidate();
+    state.cleanup_review();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let review = state
+                .storage()
+                .cleanup_review
+                .lock()
+                .unwrap()
+                .report
+                .clone();
+            if review.scanned_at.is_some() {
+                return review;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn confirm_folder(state: &GatewayState, batch_id: &str, directory: &Path) -> MemberResult {
+    let bytes = lucidos_gateway_storage::cleanup::allocated_bytes(directory).unwrap();
+    let members = vec![FrozenMember {
+        id: lucidos_gateway_storage::cleanup::folder_id(directory),
+        fingerprint: lucidos_gateway_storage::cleanup::folder_fingerprint(directory, false, bytes)
+            .unwrap(),
+        resource: FrozenResource::Folder {
+            directory: directory.to_owned(),
+        },
+        retained_branches: vec![],
+    }];
+    let batch = Batch {
+        id: batch_id.into(),
+        phrase: batch_confirmation_phrase(&members).unwrap(),
+        members,
+        results: vec![],
+        actor: None,
+        audits: Default::default(),
+    };
+    let root = batch_root(state.app_data(), &batch.id).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    save(&batch, &root).unwrap();
+    let mut done = state
+        .confirm_cleanup_with_observation(&batch.id, &batch.phrase, "device", |_| {
+            std::future::ready(Err("a folder has no database".into()))
+        })
+        .await
+        .unwrap();
+    done.results.remove(0)
+}
+
+#[tokio::test]
+async fn a_fixture_cleanup_scan_reads_no_machine_cluster() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = GatewayState::for_tests_with_static_dir(Some(temp.path().to_owned()));
+    let review = finished_review(&state).await;
+    assert!(review.rows.iter().all(|row| row.database.is_none()));
+    assert!(
+        review
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("Database discovery unavailable")),
+        "{:?}",
+        review.warnings
+    );
+}
+
+#[tokio::test]
+async fn an_absent_peer_registry_keeps_its_workspaces_out_of_cleanup() {
+    for mountpoint_exists in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let state = GatewayState::for_tests_with_static_dir(Some(temp.path().to_owned()));
+        let root = temp.path().canonicalize().unwrap().join("workspaces");
+        let (own, theirs) = (root.join("own"), root.join("theirs"));
+        for dir in [&own, &theirs] {
+            std::fs::create_dir_all(dir.join(".lucidos")).unwrap();
+            std::fs::create_dir_all(dir.join("data")).unwrap();
+        }
+        let mut workspace = Workspace::gateway_provisioned("own".into(), "Own".into(), 9100);
+        workspace.dir = own.to_string_lossy().into_owned();
+        state
+            .registry_mutex()
+            .lock()
+            .unwrap()
+            .workspaces
+            .push(workspace);
+        let peer = temp.path().join("unmounted");
+        if mountpoint_exists {
+            std::fs::create_dir(&peer).unwrap();
+        }
+        peer_service(&state, &format!("<string>{}</string>", peer.display()));
+
+        let review = finished_review(&state).await;
+        assert!(review.rows.iter().all(|row| row.workspace.is_some()));
+        assert!(review.registered_databases.is_none());
+        assert!(
+            review
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(peer.to_str().unwrap())),
+            "{:?}",
+            review.warnings
+        );
+        let refused = confirm_folder(&state, "batch-absent", &theirs).await;
+        assert_eq!(refused.status, "skipped");
+        assert!(refused.detail.unwrap().contains(peer.to_str().unwrap()));
+        assert!(theirs.join("data").is_dir());
+
+        std::fs::create_dir_all(peer.join("config")).unwrap();
+        std::fs::write(peer.join("config/workspaces.json"), r#"{"workspaces":[]}"#).unwrap();
+        let review = finished_review(&state).await;
+        assert!(review.rows.iter().any(|row| row.directory == theirs));
+        let deleted = confirm_folder(&state, "batch-known", &theirs).await;
+        assert_eq!(deleted.status, "deleted", "{:?}", deleted.detail);
+        assert!(!theirs.exists());
+    }
+}
 
 #[tokio::test]
 async fn owner_retry_reuses_interrupted_journal_and_original_audit() {
@@ -400,6 +529,7 @@ async fn gated_workspace_delete_freezes_without_review_and_skips_a_changed_membe
             &backend,
             id,
             state.app_data(),
+            state.app_data(),
             postgres::DatabaseStartup::Restore,
         )
         .await
@@ -745,6 +875,60 @@ async fn changed_member_is_skipped_without_database_access_and_result_is_durable
     assert_eq!(events[0]["actor"]["device_id"], "test-device");
     assert_eq!(state.registry_mutex().lock().unwrap().workspaces.len(), 1);
 }
+#[tokio::test]
+async fn an_unrelated_damaged_trash_entry_never_blocks_a_confirmed_batch() {
+    use lucidos_gateway_base::cleanup_audit::{Actor, Audit};
+    use lucidos_gateway_storage::trash::{Entry, Phase};
+    let temp = tempfile::tempdir().unwrap();
+    let state = GatewayState::for_tests_with_static_dir(Some(temp.path().to_owned()));
+    let actor = Actor::Device {
+        device_id: "device".into(),
+    };
+    let source = temp.path().join("unrelated");
+    std::fs::create_dir(&source).unwrap();
+    let audit = Audit::begin(state.app_data(), "unrelated", actor).unwrap();
+    let (mut entry, journal) =
+        Entry::prepare_folder(&state.app_data().join("deleted"), source).unwrap();
+    entry.audit = Some(audit);
+    entry.move_folder(&journal).unwrap();
+    entry.phase = Phase::Completed;
+    entry.save(&journal).unwrap();
+    for event in std::fs::read_dir(state.app_data().join("cleanup-events")).unwrap() {
+        let path = event.unwrap().path();
+        if path.to_str().unwrap().ends_with("-WorkspaceDeleted.json") {
+            std::fs::write(path, b"{}").unwrap();
+        }
+    }
+    let root = batch_root(state.app_data(), "batch-test").unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let batch = Batch {
+        id: "batch-test".into(),
+        phrase: "Delete Scratch".into(),
+        members: vec![FrozenMember {
+            id: "scratch".into(),
+            fingerprint: "old".into(),
+            resource: FrozenResource::registered(Workspace::gateway_provisioned(
+                "scratch".into(),
+                "Scratch".into(),
+                9100,
+            )),
+            retained_branches: vec![],
+        }],
+        results: vec![],
+        actor: None,
+        audits: Default::default(),
+    };
+    save(&batch, &root).unwrap();
+    let result = state
+        .confirm_cleanup("batch-test", "Delete Scratch", "device")
+        .await
+        .unwrap();
+    assert_eq!(
+        result.results[0].detail.as_deref(),
+        Some("workspace is no longer registered")
+    );
+}
+
 #[tokio::test]
 async fn batch_routes_reject_local_and_agent_credentials_without_writes() {
     use tower::ServiceExt as _;

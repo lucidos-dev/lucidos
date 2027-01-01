@@ -21,6 +21,24 @@ const SAFE_PREFERENCE_KEYS: &[&str] = &[
     prefs::IMAGE_MODEL.key(),
 ];
 
+const COMPACT_PREFERENCE_KEYS: &[&str] = &[
+    prefs::TIMEZONE.key(),
+    prefs::LANGUAGE.key(),
+    prefs::THEME_MODE.key(),
+    prefs::UI_SCALE.key(),
+    prefs::TERMINAL_ENABLED.key(),
+];
+
+const DEVICE_LABEL_PREFIX: &str = "- label: ";
+const DEVICE_DETAILS_PREFIX: &str = "- details: ";
+const CONTEXT_HEADER: &str = "[USER DEVICE & PREFERENCES]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceContextFormat {
+    Full,
+    Compact,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DeviceContext {
     #[doc(hidden)]
@@ -34,7 +52,7 @@ pub struct DeviceContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextFingerprint(String);
+pub struct ContextFingerprint(DeviceContextFormat, String);
 
 impl DeviceContext {
     pub fn render(&self) -> String {
@@ -45,7 +63,7 @@ impl DeviceContext {
             return String::new();
         }
 
-        let mut out = String::from("[USER DEVICE & PREFERENCES]\n");
+        let mut out = format!("{CONTEXT_HEADER}\n");
         if !self.device_lines.is_empty() {
             out.push_str("Last used device (when this context was built):\n");
             out.push_str(&self.device_lines.join("\n"));
@@ -83,6 +101,43 @@ impl DeviceContext {
         out
     }
 
+    fn render_compact(&self) -> Option<String> {
+        let label = self.device_fact(DEVICE_LABEL_PREFIX);
+        let preferences: Vec<String> = self
+            .preference_lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("- ")?.split_once(": "))
+            .filter(|(key, _)| COMPACT_PREFERENCE_KEYS.contains(key))
+            .map(|(key, value)| format!("{key}={}", one_line(value)))
+            .collect();
+        if label.is_none() && preferences.is_empty() {
+            return None;
+        }
+
+        let mut device = label.map_or_else(|| "unavailable".to_string(), one_line);
+        // DeviceStore formats tooltip details as "<browser or app> on <OS>".
+        if let Some((_, os)) = self
+            .device_fact(DEVICE_DETAILS_PREFIX)
+            .and_then(|details| details.rsplit_once(" on "))
+        {
+            device.push_str(&format!(" ({})", one_line(os)));
+        }
+        let preferences = if preferences.is_empty() {
+            "unavailable".to_string()
+        } else {
+            preferences.join("; ")
+        };
+        Some(format!(
+            "{CONTEXT_HEADER} Device: {device}\nPreferences: {preferences}"
+        ))
+    }
+
+    fn device_fact(&self, prefix: &str) -> Option<&str> {
+        self.device_lines
+            .iter()
+            .find_map(|line| line.strip_prefix(prefix))
+    }
+
     #[doc(hidden)]
     pub fn fingerprint(&self) -> ContextFingerprint {
         let mut known: Vec<(&str, &str, Option<&str>)> = self
@@ -98,9 +153,14 @@ impl DeviceContext {
             known,
         );
         ContextFingerprint(
+            DeviceContextFormat::Full,
             serde_json::to_string(&facts).expect("strings and booleans always serialize"),
         )
     }
+}
+
+fn one_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub struct DeviceBlock {
@@ -128,11 +188,37 @@ impl SentDeviceContexts {
         unread: &[ContextFingerprint],
         context: &DeviceContext,
     ) -> Option<DeviceBlock> {
-        let text = context.render();
-        if text.is_empty() {
-            return None;
-        }
-        let fingerprint = context.fingerprint();
+        self.block_for_format(
+            thread_id,
+            conversation,
+            unread,
+            context,
+            DeviceContextFormat::Full,
+        )
+    }
+
+    pub fn block_for_format(
+        &self,
+        thread_id: Uuid,
+        conversation: Option<&str>,
+        unread: &[ContextFingerprint],
+        context: &DeviceContext,
+        format: DeviceContextFormat,
+    ) -> Option<DeviceBlock> {
+        let (text, fingerprint) = match format {
+            DeviceContextFormat::Full => {
+                let text = context.render();
+                if text.is_empty() {
+                    return None;
+                }
+                (text, context.fingerprint())
+            }
+            DeviceContextFormat::Compact => {
+                let text = context.render_compact()?;
+                let fingerprint = ContextFingerprint(format, text.clone());
+                (text, fingerprint)
+            }
+        };
         let held = self.entries().get(&thread_id).is_some_and(|sent| {
             Some(sent.conversation.as_str()) == conversation && sent.fingerprint == fingerprint
         }) && unread.iter().all(|queued| *queued == fingerprint);
@@ -321,9 +407,12 @@ pub async fn build_device_lines(pool: &PgPool, device_id: Option<&str>) -> Vec<S
         None => DeviceStore::friendly_name(pool, device_id).await,
     };
     let (label, details) = split_device_label_details(&raw);
-    let mut lines = vec![format!("- id: {device_id}"), format!("- label: {label}")];
+    let mut lines = vec![
+        format!("- id: {device_id}"),
+        format!("{DEVICE_LABEL_PREFIX}{label}"),
+    ];
     if let Some(details) = details {
-        lines.push(format!("- details: {details}"));
+        lines.push(format!("{DEVICE_DETAILS_PREFIX}{details}"));
     }
     lines
 }

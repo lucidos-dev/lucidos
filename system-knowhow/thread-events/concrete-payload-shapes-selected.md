@@ -247,6 +247,22 @@ dropped output, unrecognised stop) still emit `ResponseFailed`. The split is
 provider-agnostic: see `classify_empty_completion` / `normalize_finish_reason`
 in `crates/lucidos-agent-loop/src/engine/agentic_loop/helpers.rs`.
 
+### `SupersededRunFailed`
+
+```json
+{ "type": "SupersededRunFailed", "data": { "error": "the agent process exited", "request_event_id": "<the failed run's starter>" } }
+```
+
+A coding-agent run can fail while the user presses Continue or sends a message.
+Its failure is then stored after the newer run's start, as this event.
+
+- **A trigger on `ResponseFailed` does not fire for it.** Subscribe to
+  `SupersededRunFailed` too when every failed run matters.
+- **The newer run ends the thread's turn itself**, with its own terminator.
+- **Removing the last waiting message ends the thread instead.** With no run live
+  or owed, the engine adds a `ResponseFailed` with the same error and
+  `request_event_id`. Both events then describe one failure.
+
 ### `ResponseCanceled` / `ResponseAborted` / `ResponseFailed`
 
 ```json

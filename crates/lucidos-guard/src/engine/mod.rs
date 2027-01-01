@@ -32,11 +32,14 @@ pub mod judge_recheck;
 pub mod mcp_permission;
 pub mod permission;
 pub mod trusted_repo_scripts;
+pub(crate) mod unposted_card;
 
 pub use command_guard::SideEffectCategory;
 pub use command_judge::{classify_for_eval as classify_command_for_eval, EvalVerdict};
 
 #[cfg(test)]
 mod event_bus_command_permission_tests;
+#[cfg(test)]
+mod script_trust_recheck_tests;
 #[cfg(test)]
 mod shell_label_tests;

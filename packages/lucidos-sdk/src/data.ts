@@ -7,6 +7,8 @@ import { parseAppId } from './scroll';
 export interface WriteResult {
   success: boolean;
   commit?: string;
+  previous_version_kept?: false;
+  note?: string;
 }
 
 export interface UploadResult {

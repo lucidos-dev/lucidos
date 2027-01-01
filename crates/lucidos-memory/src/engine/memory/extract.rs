@@ -127,7 +127,7 @@ impl MemoryRuntime {
         content: &str,
         context: Option<&str>,
         event_id: Uuid,
-    ) -> Option<bool> {
+    ) -> Option<IndexOutcome> {
         if content.trim().is_empty() {
             return None;
         }
@@ -142,7 +142,7 @@ impl MemoryRuntime {
         &self,
         event: &EventRow,
         deferred_deletes: &std::sync::Mutex<Vec<Uuid>>,
-    ) -> Option<bool> {
+    ) -> Option<IndexOutcome> {
         if let Some(content) = memory_content_for_event(event) {
             if !content.trim().is_empty() {
                 let source = MemorySource::Event { id: event.id };
@@ -170,9 +170,9 @@ impl MemoryRuntime {
         content: &str,
         src_created_at: DateTime<Utc>,
         context: Option<&str>,
-    ) -> bool {
+    ) {
         self.index_memory_inner_impl(source, content, src_created_at, context, None)
-            .await
+            .await;
     }
 
     pub(crate) async fn index_artifact_memory(
@@ -182,7 +182,7 @@ impl MemoryRuntime {
         commit: &str,
         src_created_at: DateTime<Utc>,
         context: Option<&str>,
-    ) -> bool {
+    ) -> IndexOutcome {
         self.index_artifact_memory_impl(path, content, commit, src_created_at, context, None)
             .await
     }
@@ -195,7 +195,7 @@ impl MemoryRuntime {
         src_created_at: DateTime<Utc>,
         context: Option<&str>,
         deferred_deletes: &std::sync::Mutex<Vec<Uuid>>,
-    ) -> bool {
+    ) -> IndexOutcome {
         self.index_artifact_memory_impl(
             path,
             content,
@@ -215,9 +215,9 @@ impl MemoryRuntime {
         src_created_at: DateTime<Utc>,
         context: Option<&str>,
         deferred_deletes: Option<&std::sync::Mutex<Vec<Uuid>>>,
-    ) -> bool {
+    ) -> IndexOutcome {
         if should_skip_artifact_for_memory(path) {
-            return false;
+            return IndexOutcome::Stored;
         }
         let truncated: String = content.chars().take(4000).collect();
         let formatted = format!("File: {}\n\n{}", path, truncated);
@@ -264,9 +264,9 @@ impl MemoryRuntime {
         src_created_at: DateTime<Utc>,
         context: Option<&str>,
         deferred_deletes: Option<&std::sync::Mutex<Vec<Uuid>>>,
-    ) -> bool {
+    ) -> IndexOutcome {
         let Some(ref index) = self.index else {
-            return false;
+            return IndexOutcome::NotStored;
         };
 
         let verbose = !self.host.rebuilding_memory().load(Ordering::SeqCst);
@@ -278,7 +278,7 @@ impl MemoryRuntime {
                     "Embedding model not ready yet — skipping memory indexing (recovered by a rebuild)"
                 );
             }
-            return false;
+            return IndexOutcome::NotStored;
         }
 
         let is_artifact = matches!(source, MemorySource::Artifact { .. });
@@ -315,12 +315,12 @@ impl MemoryRuntime {
         .await;
         let facts: Vec<ExtractedFact> = match outcome {
             Extraction::Facts(f) => f,
-            Extraction::Nothing => return false,
+            Extraction::Nothing => return IndexOutcome::Stored,
             Extraction::Failed(_) if is_artifact => {
                 if verbose {
                     log_legacy!(@Memory, "No facts extracted from artifact, skipping fallback");
                 }
-                return false;
+                return IndexOutcome::NotStored;
             }
             Extraction::Failed(_) => match crate::memory::fallback_fact(content, "General") {
                 Some(f) => {
@@ -331,7 +331,7 @@ impl MemoryRuntime {
                     if verbose {
                         log_legacy!(@Memory, "Extraction failed; fallback content not storable, skipping");
                     }
-                    return false;
+                    return IndexOutcome::NotStored;
                 }
             },
         };
@@ -343,7 +343,7 @@ impl MemoryRuntime {
                 if verbose {
                     log_legacy!(@Memory, "Failed to generate embeddings: {}", e);
                 }
-                return used_fallback;
+                return IndexOutcome::NotStored;
             }
         };
 
@@ -410,10 +410,8 @@ impl MemoryRuntime {
             })
             .collect();
 
-        let mut all_delete_ids: Vec<Uuid> = Vec::new();
-        let mut to_insert: Vec<(usize, Uuid)> = Vec::new();
+        let mut to_insert: Vec<(usize, Uuid, Vec<Uuid>)> = Vec::new();
         let mut skipped = 0u32;
-        let mut superseded = 0u32;
 
         for (i, action) in actions.into_iter().enumerate() {
             match action {
@@ -421,23 +419,10 @@ impl MemoryRuntime {
                     skipped += 1;
                 }
                 DedupAction::Supersede(old_ids) => {
-                    superseded += old_ids.len() as u32;
-                    all_delete_ids.extend(old_ids);
-                    to_insert.push((i, Uuid::new_v4()));
+                    to_insert.push((i, Uuid::new_v4(), old_ids));
                 }
                 DedupAction::Insert => {
-                    to_insert.push((i, Uuid::new_v4()));
-                }
-            }
-        }
-
-        // INVARIANT: Batch-delete superseded entries (or defer during rebuild to avoid deadlocks)
-        if !all_delete_ids.is_empty() {
-            if let Some(deferred) = deferred_deletes {
-                deferred.lock().unwrap().extend(all_delete_ids);
-            } else if let Err(e) = index.delete_many(&all_delete_ids).await {
-                if verbose {
-                    log_legacy!(@Memory, "Failed to delete superseded entries: {}", e);
+                    to_insert.push((i, Uuid::new_v4(), Vec::new()));
                 }
             }
         }
@@ -446,7 +431,7 @@ impl MemoryRuntime {
         for chunk in to_insert.chunks(DB_CONCURRENCY) {
             let chunk_futures: Vec<_> = chunk
                 .iter()
-                .map(|(i, fact_id)| {
+                .map(|(i, fact_id, _)| {
                     let fact = &facts[*i];
                     let embedding = &embeddings[*i];
                     index.index_entry(
@@ -467,12 +452,16 @@ impl MemoryRuntime {
         }
 
         let mut inserted = 0u32;
-        for result in insert_results {
+        let mut lost = 0u32;
+        let mut superseded_ids: Vec<Uuid> = Vec::new();
+        for ((_, _, old_ids), result) in to_insert.into_iter().zip(insert_results) {
             match result {
                 Ok(()) => {
                     inserted += 1;
+                    superseded_ids.extend(old_ids);
                 }
                 Err(e) => {
+                    lost += 1;
                     if verbose {
                         log_legacy!(@Memory, "Failed to index fact: {}", e);
                     }
@@ -480,16 +469,44 @@ impl MemoryRuntime {
             }
         }
 
-        if skipped > 0 || superseded > 0 {
-            log_legacy!(@Memory, "Dedup: {} skipped, {} superseded, {} inserted", skipped, superseded, inserted);
+        if skipped > 0 || !superseded_ids.is_empty() {
+            log_legacy!(@Memory, "Dedup: {} skipped, {} superseded, {} inserted", skipped, superseded_ids.len(), inserted);
         }
 
-        used_fallback
+        // INVARIANT: An entry goes only once the fact replacing it is written. A rebuild
+        // defers the delete, so concurrent items cannot deadlock on the same rows.
+        if !superseded_ids.is_empty() {
+            if let Some(deferred) = deferred_deletes {
+                deferred.lock().unwrap().extend(superseded_ids);
+            } else if let Err(e) = index.delete_many(&superseded_ids).await {
+                if verbose {
+                    log_legacy!(@Memory, "Failed to delete superseded entries: {}", e);
+                }
+            }
+        }
+
+        match (used_fallback || lost > 0, inserted > 0) {
+            (false, _) => IndexOutcome::Stored,
+            (true, true) => IndexOutcome::PartlyStored,
+            (true, false) => IndexOutcome::NotStored,
+        }
     }
 }
 
+/// INVARIANT: What indexing one source left behind. A rebuild skips a source that has any
+/// entry, so only a full rebuild repairs `PartlyStored`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexOutcome {
+    /// Every fact is stored, or the source holds none.
+    Stored,
+    /// Kept as raw text, or without some of its facts.
+    PartlyStored,
+    /// The source has facts to keep, and none was written.
+    NotStored,
+}
+
 #[derive(Debug)]
-enum Extraction {
+pub(super) enum Extraction {
     Facts(Vec<ExtractedFact>),
     Nothing,
     Failed(&'static str),
@@ -525,7 +542,7 @@ async fn report_extraction(
     outcome
 }
 
-async fn resample_extraction<F, Fut>(verbose: bool, mut attempt_call: F) -> Extraction
+pub(super) async fn resample_extraction<F, Fut>(verbose: bool, mut attempt_call: F) -> Extraction
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<

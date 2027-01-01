@@ -542,3 +542,111 @@ async fn a_web_callback_does_not_tell_a_workspace_that_exists_from_one_that_does
     assert_eq!(answers[0], answers[1]);
     assert_eq!(answers[0].0, StatusCode::NOT_FOUND);
 }
+
+fn browser_request(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut req = Request::post(uri);
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    req.body(Body::empty()).unwrap()
+}
+
+#[test]
+fn an_origin_counts_only_from_one_same_origin_browser_request() {
+    const HOST: (&str, &str) = ("host", "lucidos.corp.example:8443");
+    const ORIGIN: (&str, &str) = ("origin", "https://lucidos.corp.example:8443");
+    const SAME: (&str, &str) = ("sec-fetch-site", "same-origin");
+    let read = |headers: &[(&str, &str)]| {
+        BrowserOrigin::of_request(&browser_request("/dev/", headers)).map(|o| o.0)
+    };
+    for accepted in [
+        &[HOST, ORIGIN, SAME][..],
+        &[("host", "127.0.0.1:5251"), ORIGIN, SAME],
+        &[HOST, ORIGIN],
+    ] {
+        assert_eq!(read(accepted).as_deref(), Some(ORIGIN.1), "{accepted:?}");
+    }
+    for (origin, host) in [
+        ("http://192.168.1.20", "192.168.1.20"),
+        ("https://host.example", "host.example"),
+        ("https://host.example", "host.example:443"),
+        ("https://[fd7a::1]:8443", "[fd7a::1]:8443"),
+    ] {
+        let headers = [("host", host), ("origin", origin)];
+        assert_eq!(read(&headers).as_deref(), Some(origin));
+    }
+    for refused in [
+        &[HOST, SAME][..],
+        &[ORIGIN],
+        &[HOST, ORIGIN, ("sec-fetch-site", "cross-site")],
+        &[HOST, ORIGIN, ("sec-fetch-site", "same-site")],
+        &[HOST, ORIGIN, ("sec-fetch-site", "none")],
+        &[HOST, ORIGIN, SAME, SAME],
+        &[HOST, ORIGIN, ORIGIN, SAME],
+        &[("host", "lucidos.corp.example"), ORIGIN],
+        &[HOST, HOST, ORIGIN],
+        &[HOST, ("origin", "http://lucidos.corp.example:8443/")],
+    ] {
+        assert_eq!(read(refused), None, "{refused:?}");
+    }
+    for malformed in [
+        "null",
+        "",
+        "https://",
+        "file:///etc/passwd",
+        "chrome-extension://abc",
+        "https://host.example/",
+        "https://host.example/path",
+        "https://host.example?q",
+        "https://host.example#f",
+        "https://user@host.example",
+        "https://user:pw@host.example",
+        "https:\\\\host.example",
+        "https://a.example https://b.example",
+        "https://a.example, https://b.example",
+    ] {
+        assert_eq!(read(&[("origin", malformed), SAME]), None, "{malformed}");
+    }
+}
+
+#[test]
+fn an_http2_request_is_matched_by_its_uri_authority() {
+    let origin = [("origin", "https://lucidos.corp.example:8443")];
+    let read = |uri: &str| BrowserOrigin::of_request(&browser_request(uri, &origin));
+    assert!(read("https://lucidos.corp.example:8443/dev/").is_some());
+    assert_eq!(read("https://other.example:8443/dev/"), None);
+}
+
+#[tokio::test]
+async fn a_direct_phone_reaches_its_engine_with_a_stamped_origin_and_never_as_local() {
+    const ORIGIN: &str = "https://lucidos.corp.example:8443";
+    let (state, _dir, seen) = workspace_gateway();
+    let key = || StampKey::read_handover("cd".repeat(32).as_bytes()).unwrap();
+    state.set_stamp_key_for_test("dev", key());
+    let headers = [
+        ("host", "lucidos.corp.example:8443"),
+        ("origin", ORIGIN),
+        (HEADER_BROWSER_ORIGIN, "https://evil.example"),
+        (HEADER_BROWSER_ORIGIN_STAMP, "forged"),
+    ];
+    device_request(&state, Some(peer(LAN_PEER)), &headers).await;
+    assert_eq!(last_stamp(&seen), None);
+    let seen = seen.lock().unwrap();
+    let (_, headers) = seen.last().unwrap();
+    assert_eq!(
+        only_value(headers, &HeaderName::from_static(HEADER_BROWSER_ORIGIN)),
+        Some(ORIGIN)
+    );
+    let stamp = only_value(
+        headers,
+        &HeaderName::from_static(HEADER_BROWSER_ORIGIN_STAMP),
+    );
+    assert!(key().verify_now(
+        stamp.unwrap(),
+        Claim::BrowserOrigin {
+            workspace_id: "dev",
+            device_id: "device-1",
+            origin: ORIGIN,
+        }
+    ));
+}

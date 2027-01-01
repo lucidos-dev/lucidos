@@ -454,9 +454,9 @@ fn open_decision_block(decision: &OpenDecision) -> String {
             super::permission_request_read_back(words_answer).to_string(),
         ),
     };
-    // INVARIANT: The prompt itself is never cut, unlike the turns above it. A truncated
-    // question is a different question, and the talker is about to state it as
-    // the one being asked.
+    // INVARIANT: The prompt is never cut here, unlike the turns above it. A truncated
+    // question is a different question, and the talker states it as the one asked.
+    // `OpenDecision` cuts long commands itself, and a cut batch says so in its text.
     format!(
         "\nWaiting on them: {}. {}\n{}{}",
         waiting,
@@ -1014,6 +1014,7 @@ mod tests {
                 crate::engine::open_question::OpenRequest {
                     awaited,
                     words_answer,
+                    batch: false,
                 },
             ))
         };

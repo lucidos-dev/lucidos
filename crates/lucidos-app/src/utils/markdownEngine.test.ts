@@ -17,6 +17,7 @@ vi.mock('./basePath', async () => {
       return base.workspaceId === null ? null : (actual.parseWorkspaceRoute(base.workspaceId)?.gateway ?? null);
     },
     API: '/myws/api/v1',
+    IS_PICKER: false,
   };
 });
 
@@ -992,8 +993,9 @@ describe('authored form controls, image maps and the top layer', () => {
     it.each(['popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor'])(
       'drops the %s attribute',
       (attr) => {
-        const html = render(`<div ${attr}="x">a</div><span ${attr}>b</span>`);
-        expect(html).not.toMatch(new RegExp(`\\s${attr}=`, 'i'));
+        const body = parse(render(`<div ${attr}="x">a</div><span ${attr}>b</span>`));
+        expect(body.querySelector('span')).not.toBeNull();
+        expect(body.querySelector(`[${attr}]`)).toBeNull();
       },
     );
 

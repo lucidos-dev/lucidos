@@ -196,3 +196,153 @@ async fn a_lagging_clone_fetches_origin_for_the_prerequisites() {
     assert_eq!(restore_bundles(&out).await.unwrap(), Vec::<String>::new());
     assert_eq!(branch_tip(&target, "change").await, Some(tip));
 }
+
+#[tokio::test]
+async fn a_refused_git_names_the_reason_and_every_branch() {
+    use lucidos_store::core::git::with_git_sandbox;
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let repo = repo_at(&tmp.path().join("repo")).await;
+    pending_branch(&repo, "change-one").await;
+    pending_branch(&repo, "change-two").await;
+    let out = tmp.path().join(ARCHIVE_DIR);
+    let rows = [row(&repo, "change-one"), row(&repo, "change-two")];
+    assert!(write_bundles(&workspace, &rows, &out).await.unwrap());
+
+    let problems = with_git_sandbox(
+        |_| Err("no sandbox on this machine".to_string()),
+        restore_bundles(&out),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    for (problem, branch) in problems.iter().zip(["change-one", "change-two"]) {
+        assert!(problem.contains(branch), "{problem}");
+        assert!(problem.contains("no sandbox on this machine"), "{problem}");
+        assert!(!problem.contains("no git repository"), "{problem}");
+    }
+}
+
+#[tokio::test]
+async fn a_bundle_outside_the_archive_folder_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let repo = repo_at(&tmp.path().join("repo")).await;
+    pending_branch(&repo, "change").await;
+    let out = tmp.path().join(ARCHIVE_DIR);
+    assert!(write_bundles(&workspace, &[row(&repo, "change")], &out)
+        .await
+        .unwrap());
+    git(&repo, &["branch", "-D", "change"]).await;
+    let outside = tmp.path().join("outside.bundle");
+    std::fs::rename(out.join("0.bundle"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, out.join("linked.bundle")).unwrap();
+    let manifest = std::fs::read(out.join(MANIFEST)).unwrap();
+
+    for name in [
+        "../outside.bundle",
+        outside.to_str().unwrap(),
+        "linked.bundle",
+    ] {
+        let mut manifest: Manifest = serde_json::from_slice(&manifest).unwrap();
+        manifest.repos[0].bundle = name.to_string();
+        std::fs::write(out.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let problems = restore_bundles(&out).await.unwrap();
+        assert_eq!(problems.len(), 1, "{name}: {problems:?}");
+        assert_eq!(branch_tip(&repo, "change").await, None, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_linked_archive_folder_or_manifest_is_refused() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let repo = repo_at(&tmp.path().join("repo")).await;
+    pending_branch(&repo, "change").await;
+    let outside = tmp.path().join("outside");
+    assert!(write_bundles(&workspace, &[row(&repo, "change")], &outside)
+        .await
+        .unwrap());
+    git(&repo, &["branch", "-D", "change"]).await;
+
+    let linked = tmp.path().join(ARCHIVE_DIR);
+    symlink(&outside, &linked).unwrap();
+    let half = tmp.path().join("half");
+    std::fs::create_dir(&half).unwrap();
+    std::fs::copy(outside.join("0.bundle"), half.join("0.bundle")).unwrap();
+    symlink(outside.join(MANIFEST), half.join(MANIFEST)).unwrap();
+
+    for dir in [linked, half] {
+        let refused = restore_bundles(&dir).await;
+        assert!(refused.is_err(), "{}: {refused:?}", dir.display());
+        assert_eq!(branch_tip(&repo, "change").await, None);
+    }
+}
+
+/// A sandbox for `workspace` that hides `scratch`, as the private folder is
+/// hidden from an agent.
+fn hiding(workspace: &Path, scratch: &Path) -> lucidos_store::core::agent_sandbox::Sandbox {
+    use lucidos_store::core::{agent_sandbox, git::test_support::enforced_for};
+    enforced_for(workspace);
+    let mut policy = agent_sandbox::policy_for(workspace);
+    policy.hidden.push(scratch.to_path_buf());
+    agent_sandbox::Sandbox::enforced_for_test(policy)
+}
+
+/// A hook that runs during the restore's fetch and tries to read all of
+/// `scratch`. It keeps what it could read in the returned file.
+fn plant_scratch_reader(repo: &Path, scratch: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let seen = repo.join(".git/seen");
+    let hook = repo.join(".git/hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho ran >> '{seen}'\nfor f in backup.tar.zst lucidos_backup.dump staging/data/note.md {ARCHIVE_DIR}/{MANIFEST}; do cat '{scratch}'/$f >> '{seen}' 2>&1; echo changed >> '{scratch}'/$f; done\nexit 0\n",
+        seen = seen.display(),
+        scratch = scratch.display(),
+    );
+    std::fs::write(&hook, script).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    seen
+}
+
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn a_confined_backup_and_restore_show_git_only_the_bundles() {
+    use lucidos_store::core::git::{test_support::PlantedRepo, with_git_sandbox};
+    let planted = PlantedRepo::new().await;
+    let (repo, workspace) = (planted.repo.as_path(), planted.workspace.as_path());
+    let tip = pending_branch(repo, "change").await;
+    let scratch = workspace.with_file_name("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    for name in ["backup.tar.zst", "lucidos_backup.dump"] {
+        std::fs::write(scratch.join(name), "private bytes").unwrap();
+    }
+    let sandbox = hiding(workspace, &scratch);
+    let out = scratch.join(ARCHIVE_DIR);
+    let seen = with_git_sandbox(move |_| Ok(sandbox.clone()), async {
+        assert!(write_bundles(workspace, &[row(repo, "change")], &out)
+            .await
+            .unwrap());
+        git(repo, &["branch", "-D", "change"]).await;
+        let seen = plant_scratch_reader(repo, &scratch);
+        assert_eq!(restore_bundles(&out).await.unwrap(), Vec::<String>::new());
+        seen
+    })
+    .await;
+
+    assert_eq!(branch_tip(repo, "change").await, Some(tip));
+    let seen = std::fs::read_to_string(seen).unwrap();
+    assert!(seen.contains("ran"), "the hook never ran: {seen}");
+    assert!(seen.contains("repo_root"), "the bundles were shut: {seen}");
+    assert!(!seen.contains("private bytes"), "{seen}");
+    for name in ["backup.tar.zst", "lucidos_backup.dump"] {
+        let kept = std::fs::read_to_string(scratch.join(name)).unwrap();
+        assert_eq!(kept, "private bytes");
+    }
+}

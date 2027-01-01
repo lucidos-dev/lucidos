@@ -25,12 +25,13 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-FRONTEND_DIR="$PROJECT_DIR/crates/lucidos-app"
 SCRIPT_NAME="web-dev.sh"
 
 source "$SCRIPT_DIR/lib/ports.sh"
 source "$SCRIPT_DIR/lib/workspace.sh"
 source "$SCRIPT_DIR/lib/preflight.sh"
+
+FRONTEND_DIR="$(frontend_source_dir)" || exit 1
 
 cd "$PROJECT_DIR"
 
@@ -62,6 +63,9 @@ if [ -z "$ENGINE_BUILD_ONLY" ]; then
 fi
 
 check_prereqs "${ENGINE_BUILD_ONLY:+build-only}"
+# A checkout's own scripts and binaries never run the owner's stack: the launch
+# continues in the store's build tree.
+launch_from_source_store "$@" || exit 1
 resolve_workspace
 
 # --engine-build (ADR: new-version-available/switch flow): rebuild the on-disk
@@ -87,7 +91,11 @@ fi
 
 allocate_ports "$WORKSPACE"
 detect_tls
-setup_postgres
+if [ -n "${LUCIDOS_NO_GATEWAY:-}" ]; then
+    setup_postgres
+else
+    setup_postgres gateway
+fi
 build_or_find_engine
 generate_build_outputs
 kill_stale_processes

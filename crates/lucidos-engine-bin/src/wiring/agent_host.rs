@@ -525,19 +525,6 @@ impl AgentHost for EngineAgentHost {
             .await
     }
 
-    async fn settle_unclaimed_running_thread(
-        &self,
-        engine: &LucidosEngine,
-        thread_id: Uuid,
-        actor: Option<MessageOrigin>,
-        terminal: SettleTerminal,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        lucidos_engine::engine::ports::agent_session::settle_unclaimed_running_thread(
-            engine, thread_id, actor, terminal,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn run_direct_agent(
         &self,

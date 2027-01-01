@@ -144,6 +144,14 @@ fn other_system_events_not_persisted() {
         percent: 0
     }
     .is_persisted());
+    assert!(SystemEvent::MemoryRebuildEnded {
+        outcome: crate::engine::thread_events::MemoryRebuildOutcome::Failed,
+        reason: None,
+        partly_stored: 0,
+        not_stored: 0,
+        actor: None,
+    }
+    .is_persisted());
     assert!(!SystemEvent::TreeBackfillProgressed {
         progress: Default::default()
     }

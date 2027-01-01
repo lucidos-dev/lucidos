@@ -81,6 +81,14 @@ fn start_spawn_request_consumer(
                             }
                         };
 
+                        // INVARIANT: Check the owner's Stop before claiming or routing. A
+                        // stopped thread takes no automatic turn and no live input.
+                        if held_by_stop(&engine, thread_id, event_id).await {
+                            return;
+                        }
+
+                        let is_lane_retry = continue_reason.as_deref()
+                            == Some(kernel::continuation_reason::LANE_MODEL_RETRY_REASON);
                         let mut claim = loop {
                             let claim = if parked_attempt.is_some() {
                                 engine.claim_thread_for_parked_start(thread_id).await
@@ -93,7 +101,15 @@ fn start_spawn_request_consumer(
                                 // INVARIANT: A live run already took the thread. A parked
                                 // start may only re-enter through the spawn gate.
                                 Ok(None) if parked_attempt.is_some() => return,
+                                // INVARIANT: A live run already works on the landing, and it
+                                // reports its own end. The retry adds nothing to it.
+                                Ok(None) if is_lane_retry => return,
                                 Ok(None) => {
+                                    // INVARIANT: Check the Stop before routing too. The claim
+                                    // may have waited on a hold that passed to a live run.
+                                    if held_by_stop(&engine, thread_id, event_id).await {
+                                        return;
+                                    }
                                     let input = engine
                                         .agent_host()
                                         .continue_input_for_reason(
@@ -120,6 +136,12 @@ fn start_spawn_request_consumer(
                             }
                         };
 
+                        // INVARIANT: Check the Stop again once claimed. A Stop recorded while
+                        // the claim waited on the prior session's teardown still holds it.
+                        if claim.is_ok() && held_by_stop(&engine, thread_id, event_id).await {
+                            return;
+                        }
+
                         let parked_source = match parked_attempt {
                             Some(attempt_id) => kernel::undelivered_input::parked_start_source(
                                 engine.pool(),
@@ -136,6 +158,38 @@ fn start_spawn_request_consumer(
                             .and_then(|source| source.as_ref())
                             .and_then(|source| source.reason.as_deref())
                             .or(continue_reason.as_deref());
+
+                        // INVARIANT: Continue resumes the backend session with nonempty input.
+                        // An `answered_after_idle` run carries its answer. Otherwise use the
+                        // continue message unless unread input or the original review replaces it.
+                        // Retry failed starts with the unread message and its images.
+                        // The first read settles every input whose ID it carries.
+                        let mut undelivered = match &parked_source {
+                            Ok(Some(source)) => source.input.clone(),
+                            Ok(None) => {
+                                match kernel::undelivered_input::resume_input(
+                                    engine.pool(),
+                                    thread_id,
+                                    input_reason,
+                                )
+                                .await
+                                {
+                                    Ok(input) => input,
+                                    // INVARIANT: Start no run without the unread messages. The
+                                    // lane's wait is still armed and asks again.
+                                    Err(e) => {
+                                        crate::log_legacy!(
+                                            "[SpawnConsumer] Continue thread={} event={} starts nothing: unread messages could not be read: {}",
+                                            thread_id,
+                                            event_id,
+                                            e
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(_) => None,
+                        };
 
                         if claim.is_ok()
                             && kernel::continuation_reason::continue_should_open_resume_exchange(
@@ -158,6 +212,7 @@ fn start_spawn_request_consumer(
                                                    kernel::thread_events::EventChannel::CODING_AGENT,
                                                ),
                                                actor: continue_actor.clone(),
+                                               request_event_id: Some(event_id),
                                                ..kernel::thread_events::EventMeta::NONE
                                            },
                                        },
@@ -220,28 +275,11 @@ fn start_spawn_request_consumer(
                         let request_id = uuid::Uuid::new_v4();
                         let cancel_token =
                             lucidos_engine::tokio_util::sync::CancellationToken::new();
-                        // INVARIANT: Continue resumes the backend session with nonempty input.
-                        // An `answered_after_idle` run carries its answer. Otherwise use the
-                        // continue message unless unread input or the original review replaces it.
-                        // Retry failed starts with the unread message and its images.
-                        // The first read settles every input whose ID it carries.
-                        let mut undelivered = match &parked_source {
-                            Ok(Some(source)) => source.input.clone(),
-                            Ok(None) => {
-                                kernel::undelivered_input::resume_input(
-                                    engine.pool(),
-                                    thread_id,
-                                    input_reason,
-                                )
-                                .await
-                            }
-                            Err(_) => None,
-                        };
                         let parked = parked_source.as_ref().ok().and_then(Option::as_ref);
                         let parked_model = parked.and_then(|source| source.model_override.clone());
                         let parked_reasoning_effort =
                             parked.and_then(|source| source.reasoning_effort_override.clone());
-                        if parked_attempt.is_some() && input_reason.is_some() {
+                        if is_lane_retry || (parked_attempt.is_some() && input_reason.is_some()) {
                             if let Some(input) = &mut undelivered {
                                 let instruction = engine
                                     .agent_host()
@@ -408,11 +446,20 @@ fn start_spawn_request_consumer(
                         if let (true, Err(error), Ok(_)) = (settle, &result, &claim) {
                             kernel::failure_terminator::ensure_run_failure_terminator_emitted(
                                 &engine.event_bus,
-                                engine.pool(),
                                 thread_id,
                                 event_id,
                                 Some(kernel::thread_events::EventChannel::CODING_AGENT),
                                 error.as_ref(),
+                            )
+                            .await;
+                        }
+                        if let (true, Ok(_), Err(error)) = (is_lane_retry, &claim, &continue_images)
+                        {
+                            fail_unstarted_lane_turn(
+                                &engine,
+                                thread_id,
+                                event_id,
+                                &error.to_string(),
                             )
                             .await;
                         }
@@ -458,17 +505,18 @@ fn start_spawn_request_consumer(
                             // The settlement rechecks status and skips a thread with a terminal.
                             // Attribute it to the triggering device. Use `StaleSettle` so
                             // recovery never treats it as a user-initiated switch.
+                            // A newer run keeps the thread, so the settle writes nothing over it.
                             let settle_actor = continue_actor
                                 .clone()
                                 .unwrap_or_else(kernel::thread_events::MessageOrigin::system);
-                            match engine.agent_host().settle_unclaimed_running_thread(
-&engine,
-                                       thread_id,
-                                       Some(settle_actor),
-                                       kernel::agent_host::SettleTerminal::StuckProjection,
-                                   )
-                                   .await
-                               {
+                            match kernel::ports::agent_session::settle_failed_continuation(
+                                &engine,
+                                thread_id,
+                                settle_actor,
+                                event_id,
+                            )
+                            .await
+                            {
                                    Ok(true) => crate::log_legacy!(
                                        "[SpawnConsumer] Settled thread {} left `running` by a failed continuation",
                                        thread_id
@@ -499,6 +547,63 @@ fn start_spawn_request_consumer(
         }
         crate::log_legacy!("[SpawnConsumer] channel closed — consumer exiting");
     });
+}
+
+/// INVARIANT: No run started, so no run tells the lane. An unreadable attachment stays
+/// unreadable, so without this the lane would retry it for ever.
+async fn fail_unstarted_lane_turn(
+    engine: &LucidosEngine,
+    thread_id: uuid::Uuid,
+    event_id: uuid::Uuid,
+    error: &str,
+) {
+    match engine
+        .lane_duty_for_run(engine.repo_root(), thread_id, event_id)
+        .await
+    {
+        Ok(Some(duty)) => engine.report_lane_thread_end(
+            duty.batch_id,
+            thread_id,
+            kernel::ports::landing::LaneThreadEnd::of_unstarted_turn(error),
+        ),
+        Ok(None) => {}
+        Err(e) => crate::log_legacy!(
+            "[SpawnConsumer] could not find the lane batch of thread {}: {}",
+            thread_id,
+            e
+        ),
+    }
+}
+
+/// Settles a continuation over the owner's standing Stop. `true` means drop the request.
+async fn held_by_stop(engine: &LucidosEngine, thread_id: Uuid, event_id: Uuid) -> bool {
+    match kernel::ports::agent_session::settle_continuation_over_stop(
+        engine.pool(),
+        &engine.event_bus,
+        thread_id,
+    )
+    .await
+    {
+        Ok(held) => {
+            if held {
+                crate::log_legacy!(
+                    "[SpawnConsumer] Continue thread={} event={} dropped: the owner's Stop stands",
+                    thread_id,
+                    event_id
+                );
+            }
+            held
+        }
+        Err(e) => {
+            crate::log_legacy!(
+                "[SpawnConsumer] Continue thread={} event={} dropped over a Stop, settle failed: {}",
+                thread_id,
+                event_id,
+                e
+            );
+            true
+        }
+    }
 }
 
 /// INVARIANT: Only recovery can carry an open merge pairing. An answered

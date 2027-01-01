@@ -147,6 +147,7 @@ async fn emit_orphan_turn(bus: &EventBus, thread_id: Uuid) {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "stuck request".into(),
@@ -181,6 +182,7 @@ async fn emit_orphan_tool_call(bus: &EventBus, thread_id: Uuid) {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "trigger a tool".into(),
@@ -824,6 +826,7 @@ mod switch_resume {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "do the thing".into(),

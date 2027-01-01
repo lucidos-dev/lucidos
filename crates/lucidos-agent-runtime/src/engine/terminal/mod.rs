@@ -8,25 +8,30 @@
 //! file or the log. Output lives only in each terminal's in-memory ring.
 
 pub mod environment;
+pub mod input;
 pub mod ring;
 pub mod sidecar;
 pub mod suggestion;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::future::Future;
+use std::io::Read;
 use std::os::fd::OwnedFd;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use tokio::sync::{broadcast, Mutex, Notify};
 use uuid::Uuid;
 
 use crate::engine::event_bus::{BusEvent, EventEmitter};
 use crate::engine::thread_events::{EventMeta, MessageOrigin, TerminalExitCause, ThreadEvent};
 use crate::runtime::pty::{self, Size};
+use input::{Input, InputQueue, InputRefusal, PtyPort, CTRL_C};
 use ring::Ring;
 
 pub const WORKSPACE_CAP: usize = 8;
@@ -74,22 +79,23 @@ pub struct OpenSpec {
 pub enum OpenError {
     CapReached,
     Disabled,
+    EngineStopping,
     Spawn(std::io::Error),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TypeError {
-    /// A program other than the shell holds the foreground.
+    /// A program other than the shell holds the foreground, or input waits.
     Busy,
     Refused(suggestion::Refusal),
-    Write(String),
 }
 
 pub struct Terminal {
     pub id: Uuid,
     pub thread_id: Uuid,
     pid: u32,
-    master: OwnedFd,
+    master: Arc<OwnedFd>,
+    input: Arc<InputQueue<PtyPort>>,
     ring: std::sync::Mutex<Ring>,
     output: broadcast::Sender<Output>,
     attachments: AtomicUsize,
@@ -170,9 +176,32 @@ impl Terminal {
         }
     }
 
-    pub fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let mut master = std::fs::File::from(self.master.try_clone()?);
-        master.write_all(bytes)
+    /// Queue input for the shell, all of it or none. Never waits for the shell.
+    ///
+    /// A Ctrl-C that the terminal takes as an interrupt never waits behind
+    /// other input: it drops that input first.
+    pub fn write(&self, bytes: &[u8]) -> Result<(), InputRefusal> {
+        if bytes == [CTRL_C] && pty::interrupts_on(&self.master, CTRL_C) {
+            self.input.interrupt();
+            return Ok(());
+        }
+        self.input.push(bytes)
+    }
+
+    /// Queue what one socket received. A paste a Ctrl-C came after is
+    /// refused, whichever attachment sent the Ctrl-C.
+    pub fn write_input(&self, input: Input) -> Result<(), InputRefusal> {
+        match input {
+            Input::Typed(bytes) => self.write(&bytes),
+            Input::Pasted { bytes, interrupts } => {
+                self.input.push_unless_interrupted(&bytes, interrupts)
+            }
+        }
+    }
+
+    /// How many Ctrl-Cs the terminal has taken as an interrupt.
+    pub fn interrupts(&self) -> u64 {
+        self.input.interrupts()
     }
 
     pub fn size(&self) -> Size {
@@ -221,8 +250,9 @@ impl Terminal {
             return Err(TypeError::Busy);
         }
         let bytes = suggestion::typed_bytes(command, self.bracketed_paste.load(Ordering::SeqCst));
-        self.write(&bytes)
-            .map_err(|e| TypeError::Write(e.to_string()))
+        self.input
+            .push_when_idle(&bytes)
+            .map_err(|_| TypeError::Busy)
     }
 
     fn detached_for(&self) -> Option<Duration> {
@@ -262,6 +292,10 @@ impl Terminal {
         let _ = self.output.send(Output::Exited(exit));
     }
 
+    fn is_ending(&self) -> bool {
+        self.ending.lock().unwrap().is_some()
+    }
+
     fn has_exited(&self) -> bool {
         self.exit.lock().unwrap().is_some()
     }
@@ -281,14 +315,39 @@ impl Terminal {
 }
 
 enum Slot {
-    /// A shell spawning, with any end requested before it could be published.
-    Opening(Arc<Notify>, Option<TerminalExitCause>),
+    Opening(Opening),
     Live(Arc<Terminal>),
+}
+
+impl Slot {
+    fn shell(&self) -> Option<&Arc<Terminal>> {
+        match self {
+            Slot::Opening(opening) => opening.shell.as_ref(),
+            Slot::Live(terminal) => Some(terminal),
+        }
+    }
+}
+
+/// A terminal that is not published yet.
+#[derive(Default)]
+struct Opening {
+    settled: Arc<Notify>,
+    /// Set as soon as the shell runs, so every end reaches it from then on.
+    shell: Option<Arc<Terminal>>,
+    /// An end requested before the shell ran.
+    requested_end: Option<TerminalExitCause>,
+}
+
+#[derive(Default)]
+struct Slots {
+    by_thread: HashMap<Uuid, Slot>,
+    /// Set by an engine stop: no shell starts from then on.
+    closed: bool,
 }
 
 #[derive(Clone)]
 pub struct TerminalRegistry {
-    slots: Arc<Mutex<HashMap<Uuid, Slot>>>,
+    slots: Arc<Mutex<Slots>>,
     /// Sessions whose sweep waits out the end grace. Teardown sweeps them at
     /// once, since an engine stop cancels the wait.
     graced: Arc<std::sync::Mutex<HashSet<u32>>>,
@@ -317,38 +376,32 @@ impl Default for TerminalRegistry {
 impl TerminalRegistry {
     pub fn new() -> TerminalRegistry {
         TerminalRegistry {
-            slots: Arc::new(Mutex::new(HashMap::new())),
+            slots: Arc::default(),
             graced: Arc::default(),
         }
     }
 
     pub async fn get(&self, thread_id: Uuid) -> Option<Arc<Terminal>> {
-        match self.slots.lock().await.get(&thread_id) {
+        match self.slots.lock().await.by_thread.get(&thread_id) {
             Some(Slot::Live(terminal)) => Some(terminal.clone()),
             _ => None,
         }
     }
 
     pub async fn has_live(&self, thread_id: Uuid) -> bool {
-        self.slots.lock().await.contains_key(&thread_id)
+        self.slots.lock().await.by_thread.contains_key(&thread_id)
     }
 
-    pub async fn live(&self) -> Vec<Arc<Terminal>> {
-        self.slots
-            .lock()
-            .await
-            .values()
-            .filter_map(|slot| match slot {
-                Slot::Live(terminal) => Some(terminal.clone()),
-                Slot::Opening(..) => None,
-            })
-            .collect()
+    /// Whether no terminal is live or opening.
+    pub async fn is_empty(&self) -> bool {
+        self.slots.lock().await.by_thread.is_empty()
     }
 
     /// Open the thread's terminal, or return the one it already has.
     ///
-    /// `switch_on` is re-read after the spawn, under the registry lock, so a
-    /// flip during the spawn ends the new shell instead of leaving it live.
+    /// The open runs as its own task, so a caller that goes away never stops
+    /// it halfway. `switch_on` is re-read after the spawn, so a flip during
+    /// the spawn ends the new shell instead of leaving it live.
     pub async fn open<F, Fut>(
         &self,
         bus: &(impl EventEmitter + Clone + 'static),
@@ -357,76 +410,121 @@ impl TerminalRegistry {
         switch_on: F,
     ) -> Result<Arc<Terminal>, OpenError>
     where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = bool>,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
     {
         loop {
             let mut slots = self.slots.lock().await;
-            match slots.get(&spec.thread_id) {
+            if slots.closed {
+                return Err(OpenError::EngineStopping);
+            }
+            match slots.by_thread.get(&spec.thread_id) {
                 Some(Slot::Live(terminal)) => return Ok(terminal.clone()),
-                Some(Slot::Opening(notify, _)) => {
-                    let notified = notify.clone().notified_owned();
+                Some(Slot::Opening(opening)) => {
+                    let settled = opening.settled.clone().notified_owned();
                     drop(slots);
-                    notified.await;
+                    settled.await;
                     continue;
                 }
                 None => {}
             }
-            if slots.len() >= WORKSPACE_CAP {
+            if slots.by_thread.len() >= WORKSPACE_CAP {
                 return Err(OpenError::CapReached);
             }
-            let notify = Arc::new(Notify::new());
-            slots.insert(spec.thread_id, Slot::Opening(notify.clone(), None));
+            slots
+                .by_thread
+                .insert(spec.thread_id, Slot::Opening(Opening::default()));
+            // INVARIANT: No await between the insert and this spawn. The task
+            // is what settles the slot, whatever happens to the caller.
+            let open = tokio::spawn(self.clone().run_open(
+                bus.clone(),
+                workspace.to_owned(),
+                spec,
+                switch_on,
+            ));
             drop(slots);
-            let result = self.spawn(bus, workspace, &spec, &switch_on).await;
-            let mut slots = self.slots.lock().await;
-            let requested_end = match slots.remove(&spec.thread_id) {
-                Some(Slot::Opening(_, cause)) => cause,
-                _ => None,
-            };
-            if let Ok(terminal) = &result {
-                if let Some(cause) = requested_end {
-                    self.end_terminal(terminal, cause, true);
-                } else if !terminal.has_exited() {
-                    slots.insert(spec.thread_id, Slot::Live(terminal.clone()));
-                }
-            }
-            drop(slots);
-            notify.notify_waiters();
-            return result;
+            return open
+                .await
+                .unwrap_or_else(|e| Err(OpenError::Spawn(std::io::Error::other(e))));
         }
     }
 
-    async fn spawn<F, Fut>(
-        &self,
-        bus: &(impl EventEmitter + Clone + 'static),
-        workspace: &Path,
-        spec: &OpenSpec,
-        switch_on: &F,
+    /// Start the shell, then settle its slot, even when the start panics.
+    async fn run_open<F, Fut>(
+        self,
+        bus: impl EventEmitter + Clone + 'static,
+        workspace: PathBuf,
+        spec: OpenSpec,
+        switch_on: F,
     ) -> Result<Arc<Terminal>, OpenError>
     where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = bool>,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        let thread_id = spec.thread_id;
+        let start = self.start_shell(bus, workspace, spec, switch_on);
+        let started = AssertUnwindSafe(start)
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(OpenError::Spawn(std::io::Error::other("the open panicked"))));
+        let mut slots = self.slots.lock().await;
+        let opening = match slots.by_thread.remove(&thread_id) {
+            Some(Slot::Opening(opening)) => opening,
+            _ => unreachable!("only its own open settles an opening slot"),
+        };
+        match &started {
+            Ok(terminal) if !terminal.is_ending() && !terminal.has_exited() => {
+                slots
+                    .by_thread
+                    .insert(thread_id, Slot::Live(terminal.clone()));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                if let Some(shell) = &opening.shell {
+                    self.end_terminal(shell, TerminalExitCause::Killed, true);
+                }
+            }
+        }
+        let closed = slots.closed;
+        drop(slots);
+        opening.settled.notify_waiters();
+        if closed {
+            return Err(OpenError::EngineStopping);
+        }
+        started
+    }
+
+    async fn start_shell<F, Fut>(
+        &self,
+        bus: impl EventEmitter + Clone + 'static,
+        workspace: PathBuf,
+        spec: OpenSpec,
+        switch_on: F,
+    ) -> Result<Arc<Terminal>, OpenError>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
     {
         let id = Uuid::new_v4();
-        let mut env = spec.env.clone();
+        let mut env = spec.env;
         env.push((environment::TERMINAL_ID_VAR.into(), id.to_string().into()));
         let shell = pty::spawn_shell(pty::ShellSpec {
             program: pty::login_shell(),
-            cwd: spec.cwd.clone(),
+            cwd: spec.cwd,
             env,
             size: spec.size,
         })
         .map_err(OpenError::Spawn)?;
         let pid = shell.child.id();
-        sidecar::write_sidecar(workspace, id, spec.thread_id, pid);
-        let reader = shell.master.try_clone().map_err(OpenError::Spawn)?;
+        sidecar::write_sidecar(&workspace, id, spec.thread_id, pid);
+        let master = Arc::new(shell.master);
         let (output, _) = broadcast::channel(BROADCAST_CHUNKS);
         let terminal = Arc::new(Terminal {
             id,
             thread_id: spec.thread_id,
             pid,
-            master: shell.master,
+            input: InputQueue::new(PtyPort(master.clone())),
+            master,
             ring: std::sync::Mutex::new(Ring::new(RING_BYTES)),
             output,
             attachments: AtomicUsize::new(0),
@@ -437,25 +535,41 @@ impl TerminalRegistry {
             exit: std::sync::Mutex::new(None),
             opened: Instant::now(),
         });
-        start_reader(terminal.clone(), reader);
-        self.watch_exit(
-            bus.clone(),
-            workspace.to_owned(),
-            terminal.clone(),
-            shell.child,
-        );
+        self.watch_exit(bus.clone(), workspace, terminal.clone(), shell.child);
+        self.adopt_opening_shell(&terminal).await;
         emit(
-            bus,
+            &bus,
             spec.thread_id,
             ThreadEvent::TerminalOpened { terminal_id: id },
-            spec.actor.clone(),
+            spec.actor,
         )
         .await;
+        start_reader(terminal.clone())
+            .and_then(|()| terminal.input.start_writer())
+            .map_err(OpenError::Spawn)?;
         if !switch_on().await {
             self.end_terminal(&terminal, TerminalExitCause::Disabled, true);
             return Err(OpenError::Disabled);
         }
         Ok(terminal)
+    }
+
+    /// Record the running shell in its slot, and carry out an end that was
+    /// requested before it ran.
+    async fn adopt_opening_shell(&self, terminal: &Arc<Terminal>) {
+        let mut slots = self.slots.lock().await;
+        let grace = !slots.closed;
+        let Some(Slot::Opening(opening)) = slots.by_thread.get_mut(&terminal.thread_id) else {
+            unreachable!("an opening slot stays until its own open settles it");
+        };
+        opening.shell = Some(terminal.clone());
+        let sweep = opening
+            .requested_end
+            .and_then(|cause| self.end_terminal(terminal, cause, grace));
+        drop(slots);
+        if let Some(sweep) = sweep {
+            log_failed_sweep(sweep.await);
+        }
     }
 
     fn watch_exit(
@@ -477,6 +591,7 @@ impl TerminalRegistry {
                 }
                 _ => None,
             };
+            terminal.input.close();
             let cause = terminal
                 .ending
                 .lock()
@@ -485,9 +600,9 @@ impl TerminalRegistry {
             {
                 let mut slots = slots.lock().await;
                 terminal.record_exit(Exit { cause, exit_code });
-                if matches!(slots.get(&terminal.thread_id), Some(Slot::Live(live)) if live.id == terminal.id)
+                if matches!(slots.by_thread.get(&terminal.thread_id), Some(Slot::Live(live)) if live.id == terminal.id)
                 {
-                    slots.remove(&terminal.thread_id);
+                    slots.by_thread.remove(&terminal.thread_id);
                 }
             }
             sidecar::remove_sidecar(&workspace, terminal.id);
@@ -540,15 +655,11 @@ impl TerminalRegistry {
         None
     }
 
-    /// End the thread's terminal. One still opening ends once it spawns.
+    /// End the thread's terminal. One still opening ends once its shell runs.
     pub async fn end(&self, thread_id: Uuid, cause: TerminalExitCause) -> bool {
-        match self.slots.lock().await.get_mut(&thread_id) {
-            Some(Slot::Live(terminal)) => {
-                self.end_terminal(terminal, cause, true);
-                true
-            }
-            Some(Slot::Opening(_, requested)) => {
-                requested.get_or_insert(cause);
+        match self.slots.lock().await.by_thread.get_mut(&thread_id) {
+            Some(slot) => {
+                self.end_slot(slot, cause, true);
                 true
             }
             None => false,
@@ -556,21 +667,40 @@ impl TerminalRegistry {
     }
 
     pub async fn end_all(&self, cause: TerminalExitCause) {
-        for terminal in self.live().await {
-            self.end_terminal(&terminal, cause, true);
+        for slot in self.slots.lock().await.by_thread.values_mut() {
+            self.end_slot(slot, cause, true);
         }
     }
 
+    fn end_slot(
+        &self,
+        slot: &mut Slot,
+        cause: TerminalExitCause,
+        grace: bool,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if let Some(shell) = slot.shell() {
+            return self.end_terminal(shell, cause, grace);
+        }
+        if let Slot::Opening(opening) = slot {
+            opening.requested_end.get_or_insert(cause);
+        }
+        None
+    }
+
     /// End every terminal for an engine stop with no grace, waiting up to
-    /// `wait` for sweeps to finish and exits to record.
+    /// `wait` for sweeps to finish and exits to record. No terminal opens
+    /// from then on.
     pub async fn teardown(&self, wait: Duration) -> usize {
-        let live = self.live().await;
-        let mut sweeps: Vec<_> = live
-            .iter()
-            .filter_map(|terminal| {
-                self.end_terminal(terminal, TerminalExitCause::EngineStopped, false)
-            })
-            .collect();
+        let (count, mut sweeps) = {
+            let mut slots = self.slots.lock().await;
+            slots.closed = true;
+            let sweeps: Vec<_> = slots
+                .by_thread
+                .values_mut()
+                .filter_map(|slot| self.end_slot(slot, TerminalExitCause::EngineStopped, false))
+                .collect();
+            (slots.by_thread.len(), sweeps)
+        };
         let graced: Vec<u32> = self.graced.lock().unwrap().drain().collect();
         sweeps.extend(graced.into_iter().map(sweep_session));
         let deadline = Instant::now() + wait;
@@ -583,23 +713,26 @@ impl TerminalRegistry {
                 }
             }
         }
-        while Instant::now() < deadline && !self.slots.lock().await.is_empty() {
+        while Instant::now() < deadline && !self.is_empty().await {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        live.len()
+        count
     }
 
     /// End detached terminals past their idle limits.
     pub async fn reap_idle(&self) -> usize {
         let mut ended = 0;
-        for terminal in self.live().await {
+        for slot in self.slots.lock().await.by_thread.values() {
+            let Some(terminal) = slot.shell() else {
+                continue;
+            };
             let Some(detached) = terminal.detached_for() else {
                 continue;
             };
             if detached >= DETACHED_LIMIT
                 || (detached >= DETACHED_AT_PROMPT_LIMIT && terminal.shell_in_foreground())
             {
-                self.end_terminal(&terminal, TerminalExitCause::IdleTimeout, true);
+                self.end_terminal(terminal, TerminalExitCause::IdleTimeout, true);
                 ended += 1;
             }
         }
@@ -607,8 +740,9 @@ impl TerminalRegistry {
     }
 }
 
-fn start_reader(terminal: Arc<Terminal>, master: OwnedFd) {
-    let spawned = std::thread::Builder::new()
+fn start_reader(terminal: Arc<Terminal>) -> std::io::Result<()> {
+    let master = terminal.master.try_clone()?;
+    std::thread::Builder::new()
         .name("terminal-reader".into())
         .stack_size(256 * 1024)
         .spawn(move || {
@@ -623,13 +757,8 @@ fn start_reader(terminal: Arc<Terminal>, master: OwnedFd) {
                     Err(_) => break,
                 }
             }
-        });
-    if let Err(e) = spawned {
-        crate::log!(
-            "[Terminal] could not start the reader thread: {}",
-            lucidos_diagnostic_log::private(e.to_string())
-        );
-    }
+        })?;
+    Ok(())
 }
 
 pub async fn emit(

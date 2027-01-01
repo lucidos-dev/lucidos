@@ -22,6 +22,8 @@ github.com/owner/my-plugin
 
 Install URL: `https://github.com/owner/my-plugin` or `https://github.com/owner/my-plugin.git`. The engine shallow-clones the default branch.
 
+A repository on this machine installs too, as an absolute path or a `file://` URL ending in `.git`. One that keeps its files in a private folder is refused. See `system-knowhow/agent-sandbox.md` § Private paths.
+
 Pick this when the plugin is a standalone project with its own README, issue tracker, and release cadence.
 
 ### 2. Monorepo with subpath: GitHub tree URL
@@ -186,12 +188,21 @@ The confirm matches against the paths it actually deleted, with the same functio
 
 A version that fails to parse (`compare_versions` with garbage on either side) counts as needing an update. The engine prefers attempting the install over silently doing nothing on corrupted data.
 
+## Linked folders
+
+Install, update and uninstall never write or delete through a link that leaves the top-level `data/` folder a path belongs to. A link from `data/knowhow/demo` to a folder elsewhere on the disk is the usual case. The refusal names the path, and nothing is written or deleted. Remove the link, then try again.
+
+- The check runs at staging and again at confirm.
+- It covers every file the plugin writes or removes, its saved copies and its stored pictures. **Send changes to author** checks its patch the same way.
+- Linking the whole `data/` folder to another place is fine.
+
 ## Uninstall semantics
 
 Uninstall stages a confirmation panel, just like install, and deletes nothing until the user confirms. The `plugins(action="uninstall", id)` tool (`prepare_uninstall_plugin`) and the Plugins panel's **Uninstall** button (`stage_uninstall_request`) open the same panel. Staging:
 
 - Resolves `id` (or the manifest `name`, or an owned `apps/<dir>` folder) and reads the newest `PluginInstalled` record.
 - Splits the recorded files into `files_present` and `files_missing`, and lists both in the panel. A recorded path outside the eight content dirs counts as missing, so the panel never offers it for deletion.
+- Refuses when a present file or the plugin's pictures lead out of `data/` through a link (see "Linked folders").
 - Expires after 1 hour, like an install.
 
 For plugins with event hooks, only the owner can confirm. If an install

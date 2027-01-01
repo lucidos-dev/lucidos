@@ -45,6 +45,14 @@ Every existing dependent must be a tier-7 leaf, `lucidos-engine-bin`, or a
 front-door crate. Wiring all API leaves and `lucidos-gateway` upfront preserves
 the `gained dependents` ratchet for follow-up endpoint conversions.
 
+**Amendment (2026-12-23).** `lucidos-turn-markers` may reach 160,000 dependent
+lines on admission. It must stay dependency-free at tier `-3`. Its only
+allowed dependents are `lucidos-agent-session`, `lucidos-cli`, and
+`lucidos-engine-bin`.
+
+The three dependents together exceeded the general cap. Putting the parser in an existing support crate would make parser edits rebuild
+more of the workspace. The general cap stays unchanged.
+
 ## Context
 
 Phases 6 and 7 formed a stack of three engine libraries. Their largest

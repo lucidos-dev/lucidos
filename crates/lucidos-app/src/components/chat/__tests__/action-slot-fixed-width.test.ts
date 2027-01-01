@@ -15,8 +15,8 @@ const prompt = read('../PromptInput.tsx');
 const banner = read('../WaitingBanner.tsx');
 
 const compactRules = (css: string) =>
-  [...css.matchAll(/(?:^|\n)((?:\[data-composer-compact\][^{}]*?)) \{([^}]*)\}/g)]
-    .map((m) => `${m[1].split('[data-composer-compact] ').join('')} {${m[2]}}`).join('\n');
+  [...css.matchAll(/(?:^|\n)((?:\[data-composer-compact="all"\][^{}]*?)) \{([^}]*)\}/g)]
+    .map((m) => `${m[1].split('[data-composer-compact="all"] ').join('')} {${m[2]}}`).join('\n');
 
 describe('the action slot keeps one width per face set', () => {
   it('sizes the desktop button from one token, beside the round size', () => {
@@ -34,8 +34,12 @@ describe('the action slot keeps one width per face set', () => {
   it('dresses every control that stands in the slot as one', () => {
     expect(prompt).toContain("'action-btn send-cancel-morph action-slot'");
     expect(prompt.match(/class="action-btn action-btn-(confirm|danger) action-slot"/g)?.length).toBe(3);
-    expect(prompt).toContain('sendButton ?? (bannerActions && <ActionSlot occupant={bannerActions.slot} compact={composerCompact} />)');
+    expect(prompt).toContain("sendButton ?? (bannerActions && <ActionSlot occupant={bannerActions.slot} compact={composerCompact === 'all'} />)");
   });
+});
+
+it('keeps the word while only the picker is compact', () => {
+  expect(hostCss).not.toContain('[data-composer-compact] ');
 });
 
 it('keeps the face rules out of the phone media query', () => {

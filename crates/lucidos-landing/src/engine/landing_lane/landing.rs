@@ -1,8 +1,10 @@
 use super::landing_check::LandingCheckScope;
 use crate::engine::git_ops::{
-    branch_head_sha, ff_main_to_locked, git_answer, git_cmd, landing_base, push_to_origin_main,
-    BaseRefusal, GitAnswer, LandingBase, LandingOrder, MainLocks, PushOutcome, ORIGIN_MAIN,
+    branch_head_sha, check_landing_writes, ff_main_to_locked, git_answer, git_cmd, landing_base,
+    push_to_origin_main, BaseRefusal, GitAnswer, LandingBase, LandingOrder, MainLocks, PushOutcome,
+    ORIGIN_MAIN,
 };
+use crate::engine::source_trust::{announce_landing, AnnouncedMove, Approval};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -31,6 +33,8 @@ pub(crate) enum LandingStep {
     /// INVARIANT: It merged cleanly, but the repository's landing check failed the
     /// merge, so it resolves in a lane batch like a conflict.
     CheckFailed(String),
+    /// It writes a path the sandbox protects, so it can never land here.
+    Refused(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +86,9 @@ async fn land_one(
     let Some(tree) = merged_tree(repo_root, tip, snapshot).await else {
         return LandingStep::SetAside;
     };
+    if let Err(why) = check_landing_writes(repo_root, tip, &tree).await {
+        return LandingStep::Refused(format!("Cannot merge: {why}"));
+    }
     let commit = git_cmd(
         &[
             "commit-tree",
@@ -190,7 +197,10 @@ impl Publication {
 #[derive(Debug)]
 pub(crate) enum CleanPass {
     Published(Publication),
-    WaitingForOrigin(String),
+    WaitingForOrigin {
+        reason: String,
+        attempted_pushes: Vec<(String, Vec<Uuid>)>,
+    },
 }
 
 pub(super) const MAX_PUSH_ATTEMPTS: usize = 3;
@@ -207,6 +217,7 @@ pub(crate) async fn publish_clean_pass(
         .lock_merge_named("landing_lane:publish_clean_pass")
         .await;
     let mut rejected = String::new();
+    let mut attempted_pushes = Vec::new();
     for _ in 0..MAX_PUSH_ATTEMPTS {
         let order = if remote.is_empty() {
             order
@@ -216,48 +227,126 @@ pub(crate) async fn publish_clean_pass(
         let base = match landing_base(repo_root, order).await {
             Ok(base) => base,
             Err(BaseRefusal::MainUnreadable(e)) => return Err(e),
-            Err(BaseRefusal::Origin(why)) => return Ok(CleanPass::WaitingForOrigin(why)),
+            Err(BaseRefusal::Origin(why)) => {
+                return Ok(CleanPass::WaitingForOrigin {
+                    reason: why,
+                    attempted_pushes,
+                })
+            }
         };
         let chain = build_landing_chain(repo_root, check, &base.base, inputs).await;
+        let landed_ids: Vec<Uuid> = chain
+            .steps
+            .iter()
+            .filter_map(|(id, step)| {
+                matches!(step, LandingStep::Landed(_) | LandingStep::AlreadyOnMain(_))
+                    .then_some(*id)
+            })
+            .collect();
         let landed: Vec<_> = remote
             .iter()
             .copied()
-            .filter(|member| {
-                chain.steps.iter().any(|(id, step)| {
-                    *id == member.change_id
-                        && matches!(step, LandingStep::Landed(_) | LandingStep::AlreadyOnMain(_))
-                })
-            })
+            .filter(|member| landed_ids.contains(&member.change_id))
             .collect();
+        let announced = announce_chain(repo_root, &base.base, &chain, inputs, remote).await;
         if !landed.is_empty() {
-            if let Err(error) = super::remote::land(repo_root, &chain.tip, &landed).await {
-                rejected = error;
-                continue;
+            match super::remote::land(repo_root, &chain.tip, &landed).await {
+                super::remote::RemoteLandOutcome::Landed => {}
+                super::remote::RemoteLandOutcome::PreflightFailed(error) => {
+                    announced.withdraw().await;
+                    return Ok(CleanPass::WaitingForOrigin {
+                        reason: format!("could not push to origin: {error}"),
+                        attempted_pushes,
+                    });
+                }
+                super::remote::RemoteLandOutcome::Rejected(error) => {
+                    announced.withdraw().await;
+                    rejected = error;
+                    continue;
+                }
+                super::remote::RemoteLandOutcome::Refused(error) => {
+                    return Ok(CleanPass::WaitingForOrigin {
+                        reason: format!("could not push to origin: {error}"),
+                        attempted_pushes,
+                    });
+                }
+                super::remote::RemoteLandOutcome::PushAmbiguous(error) => {
+                    // INVARIANT: The announced move and push stay recorded because origin
+                    // may already hold this commit.
+                    attempted_pushes.push((chain.tip.clone(), landed_ids));
+                    return Ok(CleanPass::WaitingForOrigin {
+                        reason: format!("could not push to origin: {error}"),
+                        attempted_pushes,
+                    });
+                }
             }
         } else if base.origin.needs_push(&chain.tip) {
             match push_to_origin_main(repo_root, &chain.tip).await {
                 PushOutcome::Pushed => {}
                 PushOutcome::Rejected(e) => {
+                    announced.withdraw().await;
                     rejected = e;
                     continue;
                 }
+                PushOutcome::Refused(e) => {
+                    return Ok(CleanPass::WaitingForOrigin {
+                        reason: format!("could not push to origin: {e}"),
+                        attempted_pushes,
+                    })
+                }
                 PushOutcome::Failed(e) => {
-                    return Ok(CleanPass::WaitingForOrigin(format!(
-                        "could not push to origin: {e}"
-                    )))
+                    attempted_pushes.push((chain.tip.clone(), landed_ids));
+                    return Ok(CleanPass::WaitingForOrigin {
+                        reason: format!("could not push to origin: {e}"),
+                        attempted_pushes,
+                    });
                 }
             }
         }
         let failed = move_local_main(locks, repo_root, &base, &chain.tip).await;
+        if failed.is_some() {
+            announced.withdraw().await;
+        }
         return Ok(CleanPass::Published(Publication {
             base: base.base,
             chain,
             failed,
         }));
     }
-    Ok(CleanPass::WaitingForOrigin(format!(
-        "origin/main kept moving, and {MAX_PUSH_ATTEMPTS} pushes in a row were refused: {rejected}"
-    )))
+    Ok(CleanPass::WaitingForOrigin {
+        reason: format!(
+            "origin/main kept moving, and {MAX_PUSH_ATTEMPTS} pushes in a row were refused: {rejected}"
+        ),
+        attempted_pushes,
+    })
+}
+
+async fn announce_chain(
+    repo_root: &Path,
+    base: &str,
+    chain: &LandingChain,
+    inputs: &[LandingInput],
+    remote: &[&super::LaneMember],
+) -> AnnouncedMove {
+    let landed: Vec<Approval<'_>> = inputs
+        .iter()
+        .zip(&chain.steps)
+        .filter(|(_, (_, step))| matches!(step, LandingStep::Landed(_)))
+        .map(|(input, _)| approval(&input.snapshot_sha, remote))
+        .collect();
+    announce_landing(repo_root, base, &chain.tip, &landed).await
+}
+
+/// The Apply behind `snapshot`: another host accepted it when it came from
+/// origin's queue.
+pub(super) fn approval<'a>(snapshot: &'a str, remote: &[&super::LaneMember]) -> Approval<'a> {
+    Approval {
+        snapshot,
+        queued_as: remote
+            .iter()
+            .find(|member| member.snapshot_sha == snapshot)
+            .map(|member| member.change_id),
+    }
 }
 
 pub(super) async fn move_local_main(
@@ -339,7 +428,9 @@ impl CleanPass {
     pub(crate) fn published(self) -> Publication {
         match self {
             CleanPass::Published(publication) => publication,
-            CleanPass::WaitingForOrigin(why) => panic!("the pass waits for origin: {why}"),
+            CleanPass::WaitingForOrigin { reason, .. } => {
+                panic!("the pass waits for origin: {reason}")
+            }
         }
     }
 }

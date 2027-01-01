@@ -12,6 +12,7 @@ function digest(text: string): string {
 export function inlineFormKey(form: InlineForm): string {
   switch (form.type) {
     case 'credential':
+      if (form.origin) return `credential:origin:${digest(form.origin.guide.address)}`;
       if (form.editing) return `credential:edit:${form.editing}`;
       return `credential:new:${form.request?.service ?? ''}`;
     case 'app-edit': return `app-edit:${form.appId}`;

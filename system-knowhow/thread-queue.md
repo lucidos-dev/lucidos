@@ -33,6 +33,7 @@ The command and its answer stay outside agent prompt history.
 Provider spend-cap holds gate model sends, separately from Thread Queue admission.
 A refused turn still ends with `ResponseFailed` and releases its running occupancy.
 Optional spend-cap details on that event do not keep a queue slot occupied.
+A `SupersededRunFailed` releases nothing, because the newer run still holds the thread's slot.
 
 The owner-authorized Software Factory trigger starts a main repair (ADR 0464).
 The repair does not read this queue's occupancy or change its capacity or priority policy.
@@ -153,8 +154,10 @@ event IS the policy. Defaults in parentheses:
   `run_thread` past it is refused, and a finished child frees its slot. A child
   follow-up is never refused. Must be ≥ 1.
 
-  Not a pool cap: admission never reads it, only the spawn's recursion guard
-  does. See `system-knowhow/orchestrating-sub-threads.md` § Limits you will
+  The panel labels it *Max concurrent workers per parent thread*. It is not a
+  pool cap: admission never reads it, only the `run_thread` recursion guard
+  does. Raising it leaves `max_concurrent_total` and the per-kind caps in force,
+  so extra children may queue. See `system-knowhow/orchestrating-sub-threads.md` § Limits you will
   actually hit.
 
 **Cron coalescing (cron kind only).** A cron fire carries no distinct payload
@@ -185,6 +188,8 @@ new user responses. `max_queued_per_trigger`, `max_event_trigger_depth` and
 
 ## Ordering
 
+A reaction to the latest visible agent reply can queue a turn without a new typed message. The queue uses the reaction ID as the entry ID. At delivery, an open card turns the wake into passive context. The reaction never answers the card. Removing a reaction does not queue a turn.
+
 A freed slot is filled in three passes: **(1)** background reclaims up to
 `reserved_background` first, **(2)** user-initiated waiters take priority (FIFO),
 **(3)** background fills whatever capacity remains. Within background, FIFO is:
@@ -212,6 +217,10 @@ Boot recovery keys `ThreadQueued` provenance lookups on `aggregate = 'thread_que
 and `aggregate_id = entry_id`, so large histories do not scan `events`.
 Missing provenance also refuses recovery. Later requeue events cannot renew archived authority.
 Cancellation persists through `ThreadQueueDropped`; fresh entries remain eligible on subsequent boots. Dropping a queued sub-thread before it starts records its canceled report on the parent in the same transaction. It files or wakes according to its wake mode and batch. Its title is not a link because the thread never existed. Cleanup of snapshot-restored history does not send a fresh report.
+
+Deleting a thread also drops the waiting trigger runs that its events started, with
+`ThreadQueueDropped`. Their queue records hold a copy of the deleted event. A run
+that already started carries on in its own thread.
 
 Queue orchestration lives in `crates/lucidos-event-wait/src/engine/thread_queue/`.
 The persisted lane and admission types live with core thread events.

@@ -203,8 +203,8 @@ fn knowhow_pins() -> Vec<Pin> {
         ),
         pin(
             "system-knowhow/orchestrating-sub-threads.md",
-            "**At most ",
-            " children running at the same time.**",
+            "**A cap on children running at the same time, ",
+            " by default.**",
             DEFAULT_MAX_CONCURRENT_CHILDREN_PER_THREAD,
         ),
         pin(

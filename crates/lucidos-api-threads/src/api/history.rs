@@ -237,6 +237,7 @@ pub(super) async fn health(State(state): State<AppState>) -> (StatusCode, Json<s
     let latest_tauri_app_version = read_app_version();
     let database = state.engine.database_health();
     let agent_sandbox_unavailable = crate::runtime::agent_sandbox::unavailable_reason().await;
+    let sandbox_metadata = crate::runtime::agent_sandbox::metadata_report().await;
     let body = Json(serde_json::json!({
         "status": status,
         "workspace_client": lucidos_gateway_stamp::workspace_client::ClientContract::engine_with_owner_approval(
@@ -268,8 +269,10 @@ pub(super) async fn health(State(state): State<AppState>) -> (StatusCode, Json<s
         "agent_sandbox_unavailable": agent_sandbox_unavailable,
         "agent_sandbox_truncation_unguarded":
             crate::runtime::agent_sandbox::truncation_unguarded().await,
-        "agent_sandbox_metadata_unguarded":
-            crate::runtime::agent_sandbox::metadata_unguarded().await,
+        "agent_sandbox_metadata_unguarded": sandbox_metadata.unguarded,
+        "agent_sandbox_apparmor": sandbox_metadata.apparmor,
+        "agent_sandbox_docker_reachable":
+            crate::runtime::agent_sandbox::docker_reachable().await,
     }));
     (code, body)
 }
@@ -291,7 +294,7 @@ fn read_version_file(path: &std::path::Path) -> String {
 }
 
 fn read_engine_version() -> String {
-    let path = crate::paths::repo_root()
+    let path = crate::paths::build_tree()
         .ok()
         .map(|r| r.join("crates/lucidos-engine/VERSION"))
         .unwrap_or_default();
@@ -299,7 +302,7 @@ fn read_engine_version() -> String {
 }
 
 fn read_app_version() -> String {
-    let path = crate::paths::repo_root()
+    let path = crate::paths::build_tree()
         .ok()
         .map(|r| r.join("crates/lucidos-app/VERSION"))
         .unwrap_or_default();
@@ -448,12 +451,11 @@ pub(super) async fn read_engine_version_status(
 async fn engine_build_log(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let output = read_build_log(
-        &state
-            .workspace_path
-            .join(crate::engine::engine_version::ENGINE_BUILD_LOG_PATH),
-    )
-    .await?;
+    let path = state.engine.engine_build_log_path().await.ok_or((
+        StatusCode::NOT_FOUND,
+        "This engine builds nothing.".to_string(),
+    ))?;
+    let output = read_build_log(&path).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], output))
 }
 
@@ -726,17 +728,73 @@ pub(super) enum RebuildMode {
 pub(super) struct RebuildQuery {
     #[serde(default)]
     mode: RebuildMode,
+    /// The commit of `main` that the owner reviewed and accepts.
+    trust: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OriginAccessRequest {
+    address: String,
+    value: String,
+}
+
+async fn engine_origin_access(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: Result<Json<OriginAccessRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<serde_json::Value>, super::error::ApiError> {
+    use super::error::ApiError;
+    let engine = &state.engine;
+    let actor = super::actor::require_owner_device(
+        &headers,
+        &state.pool,
+        &engine.event_bus,
+        None,
+        "set up origin access",
+    )
+    .await?;
+    let Json(request) =
+        body.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Expected an address and token."))?;
+    let unavailable = || {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Protected builds are unavailable.",
+        )
+    };
+    let boot = engine.boot_port().ok_or_else(unavailable)?;
+    let landing = engine.landing_service().ok_or_else(unavailable)?;
+    let trusted = landing
+        .save_origin_access(&request.address, &request.value, actor)
+        .await
+        .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
+    if trusted {
+        boot.build_after_review(engine).await;
+    }
+    Ok(Json(serde_json::json!({"trusted": trusted})))
 }
 
 pub(super) async fn engine_rebuild(
     State(state): State<AppState>,
     Query(query): Query<RebuildQuery>,
-) -> StatusCode {
+    headers: axum::http::HeaderMap,
+) -> Result<StatusCode, super::error::ApiError> {
+    if let Some(commit) = query.trust {
+        let engine = &state.engine;
+        let act = "trust commits of main";
+        let actor =
+            super::actor::require_owner_device(&headers, &state.pool, &engine.event_bus, None, act)
+                .await?;
+        engine
+            .trust_and_build(&commit, actor)
+            .await
+            .map_err(|why| super::error::ApiError::new(StatusCode::CONFLICT, why))?;
+        return Ok(StatusCode::ACCEPTED);
+    }
     match query.mode {
         RebuildMode::Join => state.engine.join_or_start_background_rebuild(),
         RebuildMode::Restart => state.engine.restart_background_rebuild(),
     }
-    StatusCode::ACCEPTED
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn restart_via_gateway(
@@ -792,6 +850,14 @@ fn restart_via_launchd() -> Result<StatusCode, (StatusCode, Json<serde_json::Val
     }
 }
 
+pub(super) fn history_content_unavailable(error: impl std::fmt::Display) -> (StatusCode, String) {
+    log_legacy!("[History] Withheld history content: {}", error);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "History content unavailable".into(),
+    )
+}
+
 pub(super) async fn get_history(
     State(state): State<AppState>,
     Query(query): Query<EventQuery>,
@@ -811,6 +877,7 @@ pub(super) async fn get_history(
         .await
     {
         Ok(snapshot) => Ok(Json(snapshot)),
+        Err(e) if e.is::<sqlx::Error>() => Err(history_content_unavailable(e)),
         Err(e) => Err((StatusCode::NOT_FOUND, format!("Error: {}", e))),
     }
 }
@@ -1295,6 +1362,7 @@ pub(super) fn router() -> Router<AppState> {
         .route("/restart", post(restart_engine))
         .route("/engine/version-status", get(engine_version_status))
         .route("/engine/changelog", get(engine_changelog))
+        .route("/engine/origin-access", post(engine_origin_access))
         .route("/engine/rebuild", post(engine_rebuild))
         .route("/engine/build-log", get(engine_build_log))
         .route("/engine/build-watch/ack", post(engine_build_watch_ack))
@@ -1333,6 +1401,10 @@ pub(super) fn router() -> Router<AppState> {
 #[cfg(test)]
 #[path = "history_diagnostic_log_tests.rs"]
 mod diagnostic_log_tests;
+
+#[cfg(test)]
+#[path = "history_oauth_tests.rs"]
+mod oauth_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1835,8 +1907,6 @@ mod tests {
                 thread_ids: vec![uuid::Uuid::new_v4()],
                 event_count: 1,
                 memory_count: 0,
-                worktrees_removed: 0,
-                widgets_removed: 0,
                 actor,
             }
         }

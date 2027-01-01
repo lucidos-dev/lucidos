@@ -4,6 +4,8 @@
 
 **Date**: 2026-12-12
 
+**Amended by**: [0944](0944-exact-review-coverage.md). The engine also checks review coverage of that commit before accepting a marker from a caller.
+
 ## Context
 
 A branch gained commits after its first hardening run. While the second run waited for reviews, the engine proposed the change and Apply landed the newer work. The old harden marker and the proposal's `hardened` flag both passed a gate that did not name the commit being checked.

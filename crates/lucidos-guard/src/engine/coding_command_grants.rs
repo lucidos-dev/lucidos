@@ -1,10 +1,28 @@
+use std::path::Path;
+
 use crate::engine::command_guard::TrustedHeads;
 use crate::engine::thread_events::AllowScope;
 use crate::runtime::{CanonicalTool, GuardToolRegistry};
 
 pub use lucidos_core::ports::guard::UNIVERSAL_PROTECTED_PATH_MARKERS;
 
-const SESSION_PATH_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
+/// INVARIANT: The one path a single-file write request names. The worktree
+/// fast path and the thread grant both read it here, so they judge the same file.
+/// A request whose file and notebook paths differ has no single target.
+pub(crate) fn single_write_target(input: &serde_json::Value) -> Option<&str> {
+    let named = |key: &str| {
+        input
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|path| !path.is_empty())
+    };
+    let file = named("file_path").or_else(|| named("path"));
+    let notebook = named("notebook_path");
+    match (file, notebook) {
+        (Some(file), Some(notebook)) if file != notebook => None,
+        _ => file.or(notebook).or_else(|| named("grant_root")),
+    }
+}
 
 pub fn derive_allow_pattern_for_tool(
     tool_name: &str,
@@ -34,17 +52,13 @@ pub fn derive_allow_pattern_for_tool(
         AllowScope::Broad => Some(persisted_tool.to_string()),
         AllowScope::Narrow => narrow_subscope(persisted_tool, canonical, input, trusted),
         AllowScope::Session => {
-            if SESSION_PATH_TOOLS.contains(&tool_name) {
-                let path_key = if tool_name == "NotebookEdit" {
-                    "notebook_path"
-                } else {
-                    "file_path"
-                };
-                let path = input.get(path_key).and_then(|v| v.as_str())?;
-                if path.is_empty() {
-                    return None;
-                }
-                return Some(format!("{}({})", tool_name, path));
+            // INVARIANT: A file write is granted by absolute path or not at all. A
+            // relative path names another file once the agent's cwd moves.
+            if matches!(canonical, CanonicalTool::FileWrite) {
+                let path = single_write_target(input)?;
+                return Path::new(path)
+                    .is_absolute()
+                    .then(|| format!("{tool_name}({path})"));
             }
             // INVARIANT: A multi-file patch approval covers a patch outside the
             // agent's sandbox. Each approval gets its own card. A patch can

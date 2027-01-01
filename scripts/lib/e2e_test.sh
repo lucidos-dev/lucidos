@@ -1557,6 +1557,27 @@ test_the_e2e_database_alone_skips_the_commit_flush() {
     esac
 }
 
+test_e2e_workspace_env_isolates_origin_without_changing_workspace_origin() {
+    echo "test: e2e_workspace_env exports LUCIDOS_E2E_ISOLATE_ORIGIN=1 and leaves LUCIDOS_WORKSPACE_ORIGIN alone"
+    local got
+    got="$(
+        unset LUCIDOS_WORKSPACE_ORIGIN LUCIDOS_E2E_ISOLATE_ORIGIN
+        e2e_root_fits_socket() { return 0; }
+        e2e_root_writable() { return 0; }
+        resolve_workspace() { :; }
+        allocate_ports() { :; }
+        e2e_pg_port() { echo 55432; }
+        serve_plain_loopback() { :; }
+        e2e_workspace_env
+        printf '%s|%s' "${LUCIDOS_E2E_ISOLATE_ORIGIN:-}" "${LUCIDOS_WORKSPACE_ORIGIN:-unset}"
+    )"
+    if [ "$got" = "1|unset" ]; then
+        pass "origin isolated without setting LUCIDOS_WORKSPACE_ORIGIN"
+    else
+        fail "expected 1|unset, got '$got'"
+    fi
+}
+
 test_only_the_start_of_a_run_asks_for_a_fresh_workspace() {
     echo "test: a run asks for a fresh workspace once, at its start, and never under --no-reset"
     local n
@@ -1632,6 +1653,7 @@ test_tree_reset_refuses_a_running_engine
 test_tree_reset_refuses_a_workspace_that_is_not_disposable
 test_the_fresh_reset_runs_between_the_engine_stop_and_the_boot
 test_the_e2e_database_alone_skips_the_commit_flush
+test_e2e_workspace_env_isolates_origin_without_changing_workspace_origin
 test_only_the_start_of_a_run_asks_for_a_fresh_workspace
 test_the_debug_switch_reads_zero_as_off
 test_a_run_reads_only_the_e2e_roots_secrets_and_cluster

@@ -6,6 +6,7 @@ import { signal, type ReadonlySignal, type Signal } from '@preact/signals';
 import { USER_ACTION_EVENTS } from '../utils/userAction';
 
 import {
+  consumeSettledDeepLink,
   deepLinkHasResolved,
   EVENT_RESOLVE_DEADLINE_MS,
   classifyScroll,
@@ -236,6 +237,19 @@ export function attachScrollMemory(
     stopRestore();
   };
 
+  const acceptSettledDeepLink = (atEdge: boolean) => {
+    reportRestore('deep-link');
+    stopRestore(false);
+    if (followsLiveEdge && atEdge) {
+      const from: FollowResumeFrom = deepLinkHasResolved() ? 'in-place' : 'live-edge';
+      const recorded = readSaved();
+      if (recorded === null) applyFollowSeed(el, from);
+      else replayRecordedFollow(recorded, from);
+    }
+    recordDeepLinkLanding();
+    settleRestore();
+  };
+
   const standDownForDeepLink = () => {
     reportRestore('deep-link');
     stopRestore(false);
@@ -245,6 +259,7 @@ export function attachScrollMemory(
       else replayRecordedFollow(recorded, 'in-place');
     }
     if (deepLinkHasResolved()) {
+      consumeSettledDeepLink(el);
       recordDeepLinkLanding();
       settleRestore();
       return;
@@ -409,8 +424,10 @@ export function attachScrollMemory(
     };
   };
 
+  const settledDeepLink = consumeSettledDeepLink(el);
   const placesFromRecord = saved !== null && saved.kind !== 'live-edge';
-  if (placesFromRecord && openIsOurs() && placementHeld?.peek()) holdPlacement(placementHeld);
+  if (settledDeepLink) acceptSettledDeepLink(settledDeepLink.atEdge);
+  else if (placesFromRecord && openIsOurs() && placementHeld?.peek()) holdPlacement(placementHeld);
   else placeOpening();
 
   const watchContent = () => {
@@ -436,7 +453,9 @@ export function attachScrollMemory(
   });
 
   const unsubscribeDeepLinkResolved = onDeepLinkResolved(() => {
+    if (isCurrent && !isCurrent()) return;
     if (openIsOurs()) return;
+    consumeSettledDeepLink(el);
     if (!restore.waiting() && deadlineTimer !== null) stopRestore();
     recordDeepLinkLanding();
     settleRestore();

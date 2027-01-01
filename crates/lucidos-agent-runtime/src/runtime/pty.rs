@@ -45,14 +45,13 @@ pub struct Shell {
 /// call, so a concurrent spawn never inherits either end.
 pub fn open(size: Size) -> io::Result<(OwnedFd, OwnedFd)> {
     use rustix::fs::{open, Mode, OFlags};
-    use rustix::pty::{grantpt, ptsname, unlockpt};
+    use rustix::pty::{grantpt, unlockpt};
 
     let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
     let master = open(c"/dev/ptmx", flags, Mode::empty())?;
     grantpt(&master)?;
     unlockpt(&master)?;
-    let name = ptsname(&master, Vec::new())?;
-    let slave = open(name.as_c_str(), flags, Mode::empty())?;
+    let slave = shell_side(&master)?;
     resize(&slave, size)?;
     Ok((master, slave))
 }
@@ -68,6 +67,38 @@ pub fn resize(fd: &impl AsFd, size: Size) -> io::Result<()> {
         },
     )?;
     Ok(())
+}
+
+/// Drop the input that waits in the terminal and that no program has read. It
+/// also frees a write to `master` that waits for room.
+///
+/// INVARIANT: The flush goes through the shell's side, since one through the
+/// master frees nothing. That side is open only briefly: held open, it would
+/// hide the end of the shell from the reader.
+pub fn flush_input(master: &impl AsFd) -> io::Result<()> {
+    rustix::termios::tcflush(&shell_side(master)?, rustix::termios::QueueSelector::IFlush)?;
+    Ok(())
+}
+
+/// Whether the terminal turns `key` into an interrupt now, rather than handing
+/// it to the program as a key. An unknown answer counts as a key.
+pub fn interrupts_on(master: &impl AsFd, key: u8) -> bool {
+    use rustix::termios::{tcgetattr, LocalModes, SpecialCodeIndex};
+
+    shell_side(master)
+        .and_then(|side| Ok(tcgetattr(&side)?))
+        .is_ok_and(|modes| {
+            modes.local_modes.contains(LocalModes::ISIG)
+                && modes.special_codes[SpecialCodeIndex::VINTR] == key
+        })
+}
+
+fn shell_side(master: &impl AsFd) -> io::Result<OwnedFd> {
+    use rustix::fs::{open, Mode, OFlags};
+
+    let name = rustix::pty::ptsname(master, Vec::new())?;
+    let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+    Ok(open(name.as_c_str(), flags, Mode::empty())?)
 }
 
 /// The user's login shell from the account database, never a hardcoded one.
@@ -279,9 +310,48 @@ pub fn signal_group(group: u32, signal: libc::c_int) {
     }
 }
 
+/// A refused probe still names a live process.
+#[cfg(test)]
 pub fn is_alive(pid: u32) -> bool {
     // SAFETY: signal 0 probes for existence and delivers nothing.
-    pid > 0 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+    pid > 0
+        && (unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+            || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+/// When `pid` started, as text that no later process with the same id shares.
+/// Linux counts from the boot, so the boot id goes with it.
+#[cfg(target_os = "linux")]
+pub fn start_mark(pid: u32) -> Option<String> {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    Some(format!("{} {}", boot.trim(), stat_start_ticks(&stat)?))
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_mark(pid: u32) -> Option<String> {
+    let info = bsd_info(pid).ok()?;
+    Some(format!(
+        "{}.{:06}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn start_mark(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Field 22 of the stat line. The state after the command name is field 3.
+#[cfg(any(target_os = "linux", test))]
+fn stat_start_ticks(stat: &[u8]) -> Option<u64> {
+    let close = stat.iter().rposition(|&byte| byte == b')')?;
+    std::str::from_utf8(&stat[close + 1..])
+        .ok()?
+        .split_ascii_whitespace()
+        .nth(22 - 3)?
+        .parse()
+        .ok()
 }
 
 /// A record that vanished means dead. Any other failure to read it means
@@ -339,9 +409,9 @@ fn stat_state(stat: &[u8]) -> Proc {
 }
 
 #[cfg(target_os = "macos")]
-fn process_state(pid: u32) -> Proc {
+fn bsd_info(pid: u32) -> io::Result<libc::proc_bsdinfo> {
     // SAFETY: proc_pidinfo fills at most `size` bytes of the struct we own.
-    let status = unsafe {
+    unsafe {
         let mut info: libc::proc_bsdinfo = std::mem::zeroed();
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
         let written = libc::proc_pidinfo(
@@ -352,11 +422,19 @@ fn process_state(pid: u32) -> Proc {
             size,
         );
         if written < size {
-            return gone_or_running(&std::io::Error::last_os_error());
+            return Err(io::Error::last_os_error());
         }
-        info.pbi_status
+        Ok(info)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_state(pid: u32) -> Proc {
+    let info = match bsd_info(pid) {
+        Ok(info) => info,
+        Err(e) => return gone_or_running(&e),
     };
-    match status {
+    match info.pbi_status {
         libc::SSTOP => Proc::Stopped,
         libc::SZOMB => Proc::Dead,
         _ => Proc::Running,

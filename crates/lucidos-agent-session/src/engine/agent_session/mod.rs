@@ -2,6 +2,7 @@ pub mod apply_now;
 pub mod background_task;
 pub(crate) mod child_reports;
 pub mod coding_agent_kind;
+mod commit_message;
 pub mod confinement_run;
 mod continuity;
 pub mod external_edits;

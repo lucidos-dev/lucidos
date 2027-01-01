@@ -344,7 +344,8 @@ jobs:
           # is published), so the source gate must opt in with --dev. It detects
           # the existing checkout (fetch_repo) and uses it instead of cloning;
           # mock mode (no provider creds) is the credential-less first-run path.
-          nohup bash ./install.sh --dev > "$RUNNER_TEMP/install.log" 2>&1 &
+          # Trust the checkout from this job explicitly. nohup has no terminal.
+          nohup bash ./install.sh --dev --yes > "$RUNNER_TEMP/install.log" 2>&1 &
           echo "INSTALL_PID=$!" >> "$GITHUB_ENV"
           echo "Installer started (pid $!). Log: $RUNNER_TEMP/install.log"
 
@@ -356,7 +357,7 @@ jobs:
 
           # --- wait for the installer to write the ports file (stack starting) ---
           echo "Waiting for ports file: $ports_file"
-          for i in $(seq 1 600); do            # up to 10 min just to START serving
+          for _ in $(seq 1 600); do            # up to 10 min just to START serving
             [ -f "$ports_file" ] && break
             if ! kill -0 "${INSTALL_PID:-0}" 2>/dev/null; then
               echo "::error::installer exited before writing a ports file"
@@ -662,7 +663,8 @@ jobs:
             fi
             exit 1
           fi
-          DMG="$(ls "$RUNNER_TEMP/dmg"/*.dmg | head -1)"
+          images=("$RUNNER_TEMP/dmg"/*.dmg)
+          DMG="${images[0]}"
           [ -f "$DMG" ] || { echo "::error::no .dmg asset on $TAG"; exit 1; }
           echo "DMG=$DMG" >> "$GITHUB_ENV"
           echo "Downloaded: $DMG ($(du -h "$DMG" | cut -f1))"
@@ -732,7 +734,9 @@ jobs:
           # `set -e` (a DMG that attaches but carries no .app does exactly that),
           # and each one of those aborts would otherwise leave the volume mounted.
           echo "MNT=$MNT" >> "$GITHUB_ENV"
-          APP="$(ls -d "$MNT"/*.app | head -1)"
+          apps=("$MNT"/*.app)
+          APP="${apps[0]}"
+          [ -d "$APP" ] || { echo "::error::no .app on the disk image"; exit 1; }
           echo "Mounted app: $APP"
           echo "APP=$APP" >> "$GITHUB_ENV"
           # Verify the .app itself is signed + accepted.
@@ -827,7 +831,7 @@ jobs:
             echo "----- service agent in the launchd domain -----"
             launchctl print "gui/$(id -u)/com.lucidos.engine" 2>&1 | head -40 || true
             echo "----- lucidos processes -----"
-            ps -Ao pid=,command= | grep -i lucidos | grep -v grep || echo "(none)"
+            ps -Ao pid=,command= | awk 'tolower($0) ~ /[l]ucidos/ { print; seen=1 } END { exit !seen }' || echo "(none)"
             for logfile in engine-service.err.log engine-service.out.log client-login.err.log; do
               echo "----- $logfile (tail) -----"
               tail -n 120 "$app_data/logs/$logfile" 2>/dev/null || echo "(absent)"
@@ -1200,7 +1204,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export LUCIDOS_VERSION="$(tr -d ' \t\r\n' < RELEASE)"
+          export LUCIDOS_VERSION
+          LUCIDOS_VERSION="$(tr -d ' \t\r\n' < RELEASE)"
           export LUCIDOS_RELEASE_BASE_URL="file://$GITHUB_WORKSPACE/dist/headless"
           mkdir -p "$LUCIDOS_PREFIX"
           echo "base url: $LUCIDOS_RELEASE_BASE_URL"
@@ -1308,7 +1313,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export LUCIDOS_VERSION="$(tr -d ' \t\r\n' < RELEASE)"
+          export LUCIDOS_VERSION
+          LUCIDOS_VERSION="$(tr -d ' \t\r\n' < RELEASE)"
           export LUCIDOS_RELEASE_BASE_URL="file://$GITHUB_WORKSPACE/dist/headless"
           certs="$RUNNER_TEMP/tls"; mkdir -p "$certs"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' \

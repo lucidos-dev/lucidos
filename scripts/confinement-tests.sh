@@ -5,18 +5,19 @@
 # the ordinary suites never meet them, and each fails when the sandbox cannot
 # apply rather than skipping.
 #
-# A seatbelt never nests on macOS, so a coding-agent session inside the agent
-# sandbox cannot run them in place. The route is picked by a real seatbelt
-# trial, never by LUCIDOS_AGENT_SANDBOXED:
-#   - Linux, or a macOS trial that applies: run here. Landlock nests. A
-#     kernel without Landlock routes to GitHub Linux through e2e GitHub mode.
-#     An unavailable route or missing verdict exits 75, never a pass.
-#   - macOS trial refused inside a coding-agent thread: ask the engine to run
-#     this script outside the session sandbox, under the owner's
-#     run-confinement-tests permission (`lucidos confinement-tests run`). With
-#     --hold-secs 0, a passing run at the clean HEAD of this thread stands in
-#     for the permission.
-#   - macOS trial refused anywhere else: fail and say why.
+# These tests need a sandbox of their own, which a coding-agent session inside
+# the agent sandbox cannot give them. A seatbelt never nests on macOS. On Linux
+# only the outermost start gets a supervisor for its connects. A real check
+# picks the route, never LUCIDOS_AGENT_SANDBOXED:
+#   - Outside a sandbox: run here. That is Linux with no supervisor above, or a
+#     macOS trial that applies. A Linux kernel without Landlock routes to
+#     GitHub Linux through e2e GitHub mode. An unavailable route or missing
+#     verdict exits 75, never a pass.
+#   - Inside one, in a coding-agent thread: ask the engine to run this script
+#     outside the session sandbox, under the owner's run-confinement-tests
+#     permission (`lucidos confinement-tests run`). With --hold-secs 0, a
+#     passing run at the clean HEAD of this thread stands in for the permission.
+#   - Inside one, anywhere else: fail and say why.
 #
 # Usage:
 #   ./scripts/confinement-tests.sh                 # pick the route by the trial
@@ -38,12 +39,21 @@ UNAVAILABLE="the real sandbox is unavailable"
 
 run_tests() {
     local slot=("$ROOT/scripts/with-build-slot.sh" --label "confinement tests" --)
-    "${slot[@]}" cargo test --locked -p lucidos-agent-sandbox --test enforced -- --ignored &&
+    "${slot[@]}" cargo test --locked -p lucidos-agent-sandbox -p lucidos-engine-bin \
+        --test enforced --test launcher_filter --test placed_folders --test login_shell -- --ignored &&
         "$ROOT/scripts/test-engine.sh" -- -- --ignored \
             runtime::python::sandbox_regression_tests core::agent_sandbox::tests:: runtime::agent_sandbox_boundary_tests:: \
+            runtime::agent_sandbox_startup_tests:: \
             runtime::browser::session::tests::the_agent_browser_ \
+            engine::source_run_tests:: \
             engine::agent_permission::tests::live_session_uses_spawn_policy_after_preference_changes \
-            claude_code::build_command_tests::migrated_profile_survives_confined_auth_and_turn_launches
+            claude_code::build_command_tests::migrated_profile_survives_confined_auth_and_turn_launches \
+            core::git::sandbox_tests:: git_sandbox_tests:: tests::git_sandbox_confines_ \
+            engine::worktree_provision::tests::confined_ \
+            runtime::compile_mode::tests::confined_ \
+            ::confined_clone_ \
+            core::backup::pending_bundles::tests::a_confined_backup_ \
+            engine::change_ops::tests::confined_ engine::source_trust::tests::confined_
 }
 
 # Exits 75 when the sandbox could not apply here: nothing was tested.
@@ -87,6 +97,28 @@ run_here_at() {
 # Whether this process may apply a seatbelt of its own.
 seatbelt_applies() {
     sandbox-exec -p '(version 1)(allow default)' /usr/bin/true > /dev/null 2>&1
+}
+
+# Whether the sandbox's supervisor runs above this process on Linux. It keeps
+# this name in every release (NAME in the sandbox crate's helper).
+supervisor_above() {
+    local pid=$$ parent name
+    while [ "${pid:-0}" -gt 1 ]; do
+        read -r parent name < <(ps -o ppid= -o comm= -p "$pid") || return 1
+        [ "$name" != "lucidos-confine" ] || return 0
+        pid="$parent"
+    done
+    return 1
+}
+
+# Runs the tests outside the session's sandbox, for a reason that $1 names.
+run_outside() {
+    if [ -z "${LUCIDOS_THREAD_ID:-}" ]; then
+        echo "[confinement] $1, and no Lucidos thread can run the tests outside it" >&2
+        exit 1
+    fi
+    echo "[confinement] $1, so the engine runs the tests outside the session sandbox"
+    exec lucidos confinement-tests run ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
 }
 
 usage() {
@@ -149,6 +181,9 @@ run_github() {
 
 case "$(uname -s)" in
     Linux)
+        if supervisor_above; then
+            run_outside "this process runs inside an agent sandbox, whose supervisor would answer for the tests' own"
+        fi
         status=0
         run_here || status=$?
         if [ -n "$SANDBOX_UNAVAILABLE" ]; then
@@ -160,12 +195,8 @@ case "$(uname -s)" in
     Darwin)
         if seatbelt_applies; then
             run_here
-        elif [ -n "${LUCIDOS_THREAD_ID:-}" ]; then
-            echo "[confinement] this process cannot apply a seatbelt, so the engine runs the tests outside the session sandbox"
-            exec lucidos confinement-tests run ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
         else
-            echo "[confinement] this process cannot apply a seatbelt (it already runs inside one), and no Lucidos thread can run the tests outside it" >&2
-            exit 1
+            run_outside "this process cannot apply a seatbelt, since it already runs inside one"
         fi
         ;;
     *)

@@ -42,13 +42,17 @@ REFUSALS = {
     "ChangeProposed": {
         "plan_only_code": (
             "Lucidos held this change because approval for later covers plan files alone. "
-            "Remove the code changes or mark the plan again and ask for implementation "
-            "approval."
+            "Remove the code changes, or mark the plan again and ask for implementation "
+            "approval. A re-ask is a new proposal: prepare its card with "
+            "`factory_evidence.py plan-card`, the option-bound approval recipe in the "
+            "`implementation-plan` skill."
         ),
         "awaiting_approval": (
             "Lucidos did not propose this branch's change. Its implementation plan still "
             "awaits the user's approval, so Apply would refuse it. Ask for approval with "
-            "your question tool, `Approve` first. Once the user approves, run `lucidos "
+            "your question tool, `Approve` first. Prepare the card with "
+            "`factory_evidence.py plan-card`, the option-bound approval recipe in the "
+            "`implementation-plan` skill. Once the user approves, run `lucidos "
             "planned approve` and end your turn: Lucidos then proposes the change. If "
             "nobody can be asked (an unattended run), do not ask: end your turn with the "
             "`BLOCKED ON PLAN DECISION:` line the `implementation-plan` skill describes."
@@ -56,8 +60,10 @@ REFUSALS = {
         "changed": (
             "Lucidos held this change because the committed plan changed after approval. "
             "Restore the approved plan text and commit it to reuse the existing approval. "
-            "If the plan needs to change, mark the revised plan and ask for approval. "
-            "Once the plan gate clears, end your turn to propose the change."
+            "If the plan needs to change, mark the revised plan and ask for approval. A "
+            "re-ask is a new proposal: prepare its card with `factory_evidence.py "
+            "plan-card`, the option-bound approval recipe in the `implementation-plan` "
+            "skill. Once the plan gate clears, end your turn to propose the change."
         ),
         "unreadable": (
             "Lucidos could not verify the implementation plan. Check the branch and "
@@ -261,19 +267,30 @@ def parse_pg_env(url_text):
     return pg_env
 
 
+class SourceFailure(Exception):
+    """A read that failed at its source. Only the category leaves this process."""
+
+    def __init__(self, category):
+        super().__init__(category)
+        self.category = category
+
+
 def load_evidence(repo, branch):
     # libpq takes credentials through its environment, never argv. Discard
     # inherited libpq overrides so only LUCIDOS_DATABASE_URL governs connection.
-    env = {key: val for key, val in os.environ.items()
-           if not key.startswith("PG") and key != "LUCIDOS_DATABASE_URL"}
-    env.update(parse_pg_env(os.environ["LUCIDOS_DATABASE_URL"]))
-    result = subprocess.run(
-        ["psql", "-XqwAt", "-v", "ON_ERROR_STOP=1", "-v", f"repo={repo}",
-         "-v", f"branch={branch}", "-f", "-"],
-        env=env, input=EVIDENCE_SQL, text=True, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, check=True, timeout=7,
-    )
-    return json.loads(result.stdout)
+    try:
+        env = {key: val for key, val in os.environ.items()
+               if not key.startswith("PG") and key != "LUCIDOS_DATABASE_URL"}
+        env.update(parse_pg_env(os.environ["LUCIDOS_DATABASE_URL"]))
+        result = subprocess.run(
+            ["psql", "-XqwAt", "-v", "ON_ERROR_STOP=1", "-v", f"repo={repo}",
+             "-v", f"branch={branch}", "-f", "-"],
+            env=env, input=EVIDENCE_SQL, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, check=True, timeout=7,
+        )
+        return json.loads(result.stdout)
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError):
+        raise SourceFailure("database") from None
 
 
 def is_oid(value):
@@ -300,18 +317,22 @@ def plan_version(blob):
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
-def committed_plan(repo, sha, path):
-    if not is_oid(sha) or not relative_path(path):
-        raise ValueError("Invalid plan lookup")
+def git_object(repo, *args):
     # Do not read the live branch or the working-tree file, or follow symlinks.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
-
-    def git(*args):
+    try:
         return subprocess.run(["git", "-C", repo, *args], env=env, check=True, timeout=5,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise SourceFailure("git") from None
 
-    entry = git("--literal-pathspecs", "ls-tree", "-z", sha, "--", path)
+
+def plan_blob(repo, sha, path):
+    """Return the plan's Git blob id at `sha`, as the legacy `PlanProposed` records it."""
+    if not is_oid(sha) or not relative_path(path):
+        raise ValueError("Invalid plan lookup")
+    entry = git_object(repo, "--literal-pathspecs", "ls-tree", "-z", sha, "--", path)
     if not entry:
         return None
     header = entry.split(b"\t", 1)[0].decode("ascii", errors="replace").split()
@@ -320,8 +341,15 @@ def committed_plan(repo, sha, path):
     mode, kind, oid = header
     if mode not in ("100644", "100755") or kind != "blob" or not is_oid(oid):
         return INVALID_PLAN
+    return oid
+
+
+def committed_plan(repo, sha, path):
+    oid = plan_blob(repo, sha, path)
+    if not oid:
+        return oid
     try:
-        return plan_version(git("cat-file", "blob", oid))
+        return plan_version(git_object(repo, "cat-file", "blob", oid))
     except UnicodeDecodeError:
         return INVALID_PLAN
 
@@ -345,7 +373,8 @@ def marker_verdict(marker, files):
     return verdict({"coding_agent_kind": "lucidos", "plan_marker": marker, "landing_files": files})
 
 
-def plan_hold(rows, events, repo, sha, files, read_plan):
+def plan_hold(rows, events, repo, sha, files, read_plan, selected):
+    """Return the hold, if any. Append each evidence event it relied on to `selected`."""
     proposals = [e for e in events if e["event_type"] == PLAN_PROPOSED and agent(e)]
     if not proposals:
         # An attested approval without its proposal cannot lower the gate.
@@ -364,6 +393,7 @@ def plan_hold(rows, events, repo, sha, files, read_plan):
                                "file_bound": legacy.get("files")}, files)
 
     latest = proposals[-1]
+    selected.append(latest)
     payload = latest["payload"]
     kind = payload.get("kind")
     if kind in ("acknowledged_simple", "bounded_security_fix"):
@@ -431,12 +461,15 @@ def plan_hold(rows, events, repo, sha, files, read_plan):
     approvals = list(by_answer.values())
     # Like consume_plan_marker, an older Apply consumes an already-approved plan
     # but preserves a pending proposal recorded for the next round.
-    if any(e["sequence"] <= rows["applied"] or e["card_answered_sequence"] <= rows["applied"]
-           for e in approvals):
+    consumed = [e for e in approvals
+                if e["sequence"] <= rows["applied"] or e["card_answered_sequence"] <= rows["applied"]]
+    if consumed:
+        selected.append(consumed[-1])
         return "missing"
     if not approvals:
         return "awaiting_approval"
     chosen = max(approvals, key=lambda e: (e["card_answered_sequence"], e["sequence"]))
+    selected.append(chosen)
     approval = chosen["payload"]
     binding = plan_binding(approval)
     path, version = binding
@@ -464,9 +497,24 @@ def certificate(rows, events):
         return legacy.get("head_sha"), legacy.get("tier"), None
     latest = certs[-1]
     if latest["sequence"] <= rows["applied"]:
-        return None, None, None
+        return None, None, latest
     payload = latest["payload"]
-    return payload.get("commit_sha"), payload.get("tier"), latest["id"]
+    return payload.get("commit_sha"), payload.get("tier"), latest
+
+
+EVIDENCE_ROLES = {PLAN_PROPOSED: "proposal", PLAN_APPROVED: "approval",
+                  HARDENING_PASSED: "certificate", HARDENING_CARRIED: "certificate"}
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def traced(answer, selected=(), failure=None):
+    """Attach the engine's typed trace: evidence event IDs and a failure category only."""
+    evidence = [{"role": EVIDENCE_ROLES[e["event_type"]], "event_id": e["id"]}
+                for e in selected
+                if isinstance(e.get("id"), str) and UUID.fullmatch(e["id"])]
+    trace = {**({"evidence": evidence} if evidence else {}),
+             **({"failure": failure} if failure else {})}
+    return {**answer, "trace": trace} if trace else answer
 
 
 def refuse(event_type, reason, label=None, prompt=None):
@@ -506,22 +554,26 @@ def evaluate(request, evidence=load_evidence, read_plan=committed_plan):
     if (not isinstance(root, str) or not os.path.isabs(root) or not isinstance(branch, str)
             or not branch or not is_oid(sha) or (not batch and not string_list(files))):
         return refuse(event_type, "Software Factory could not verify the exact change snapshot.")
+    selected = []
     try:
         repo = os.path.realpath(root)
         rows = evidence(repo, branch)
         events = sorted((e for e in rows["events"] if e["payload"].get("repo_root") == repo
                          and e["payload"].get("branch_name") == branch), key=lambda e: e["sequence"])
         if not batch:
-            hold = plan_hold(rows, events, repo, sha, files, read_plan)
+            hold = plan_hold(rows, events, repo, sha, files, read_plan, selected)
             if hold:
                 reason = REFUSALS[PROPOSAL if event_type == PROPOSAL else APPLY][hold]
-                return refuse(event_type, reason, "Resolve plan" if event_type == PROPOSAL else None,
-                              reason if event_type == PROPOSAL else None)
+                return traced(refuse(event_type, reason,
+                                     "Resolve plan" if event_type == PROPOSAL else None,
+                                     reason if event_type == PROPOSAL else None), selected)
             if files and all(path.startswith("docs/plans/") for path in files):
-                return ALLOW
-        certified_sha, tier, source_event = certificate(rows, events)
+                return traced(ALLOW, selected)
+        certified_sha, tier, source = certificate(rows, events)
+        if source is not None:
+            selected.append(source)
         if certified_sha == sha and tier == "full":
-            return ALLOW
+            return traced(ALLOW, selected)
         catch_up = payload.get("catch_up")
         members = payload.get("member_snapshots")
         if batch and isinstance(members, list) and members and isinstance(catch_up, dict):
@@ -529,16 +581,20 @@ def evaluate(request, evidence=load_evidence, read_plan=committed_plan):
             if (is_oid(before) and is_oid(base) and len({sha, base, before}) == 3
                     and catch_up.get("disjoint_paths") is True and catch_up.get("main_check_covered") is True
                     and certified_sha == before and tier == "full"):
-                return {**ALLOW, "events": [{"event_type": HARDENING_CARRIED, "payload": {
+                return traced({**ALLOW, "events": [{"event_type": HARDENING_CARRIED, "payload": {
                     "repo_root": repo, "branch_name": branch, "commit_sha": sha, "tier": "full",
-                    "before_sha": before, "base_sha": base, "source_event_id": source_event,
+                    "before_sha": before, "base_sha": base,
+                    "source_event_id": source["id"] if source else None,
                     "summary": "Carried full hardening across a covered, disjoint lane catch-up.",
-                }}]}
-    except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError, subprocess.SubprocessError):
-        # libpq/git details may contain sensitive values. Never forward them.
-        return refuse(event_type, "Software Factory could not read or verify policy evidence.")
-    return refuse(event_type, "This exact snapshot needs a full hardening certificate.", "Harden",
-                  "/harden" if event_type != LANE or batch else None)
+                }}]}, selected)
+    except (SourceFailure, KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError,
+            subprocess.SubprocessError) as failure:
+        # libpq/git details may contain sensitive values. Forward only the category.
+        category = failure.category if isinstance(failure, SourceFailure) else "evidence"
+        return traced(refuse(event_type, "Software Factory could not read or verify policy evidence."),
+                      selected, category)
+    return traced(refuse(event_type, "This exact snapshot needs a full hardening certificate.",
+                         "Harden", "/harden" if event_type != LANE or batch else None), selected)
 
 
 def main():

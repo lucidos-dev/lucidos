@@ -142,3 +142,29 @@ raw access for the recipient, which is the self-grant this decision forbids.
 
 **A separate OS user, or a network sandbox that blocks direct egress.** Needs
 privileges a one-click install does not have (ADR 0645).
+
+## Amendment, 2026-12-29: an app's grant ends with the app
+
+Plan: `docs/plans/2026-12-29-app-token-grants-and-secret-by-url.md`.
+
+A grant matched on provider and app id alone. A later app with the same id
+read the token without asking.
+
+1. **A grant is for the app that existed when the owner allowed it.** Deleting,
+   restoring or replacing the app ends the grant, and the next app asks again.
+   A plugin update keeps the grant only while that plugin owns the app.
+2. **The check at use decides, from stored events.** It refuses a grant older
+   than the app's last stored removal. A late cleanup cannot leak a token.
+3. **A cleanup task revokes and closes cards.** It also covers a folder removed
+   by hand, which stores no event. An unreadable apps folder revokes nothing.
+4. **A revert ends the grant when its change touched the manifest.** The stored
+   rows do not say whether the revert removed the app, so asking again is safe.
+5. **A URL lookup sends only header types.** A `secret` with a base URL was sent
+   as a header, though Settings showed it as not sent. Base URLs on a `secret`
+   still limit where a signer may use it (ADR 0161).
+
+**Rejected: a grant bound to the app's content.** Every edit would ask again,
+and ADR 0144 already accepts that an agent may edit an app's files.
+
+**Known limit.** A script that swaps an app folder while the engine runs leaves
+no event, so the grant survives. That is the same power as editing the files.

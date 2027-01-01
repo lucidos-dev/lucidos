@@ -80,6 +80,7 @@ pub fn menu(action: Action) -> Option<Menu> {
         | Action::RestoreWorkspace
         | Action::GrantDeviceSession
         | Action::RestoreSnapshot
+        | Action::RepairOAuthHistory
         | Action::TransferHostLogs
         | Action::SendDiagnosticBundle
         | Action::ControlGateway
@@ -247,6 +248,7 @@ mod tests {
             Action::DismissSideQuestion,
             Action::Apply,
             Action::RestoreSnapshot,
+            Action::RepairOAuthHistory,
             Action::CreateWorkspace,
             Action::StopWorkspace,
             Action::StartWorkspace,
@@ -300,6 +302,7 @@ mod tests {
                 | Action::DismissSideQuestion
                 | Action::Apply
                 | Action::RestoreSnapshot
+                | Action::RepairOAuthHistory
                 | Action::CreateWorkspace
                 | Action::StopWorkspace
                 | Action::StartWorkspace
@@ -398,6 +401,7 @@ mod tests {
                 | Action::RestoreWorkspace
                 | Action::GrantDeviceSession
                 | Action::RestoreSnapshot
+                | Action::RepairOAuthHistory
                 | Action::TransferHostLogs
                 | Action::SendDiagnosticBundle
                 | Action::ControlGateway

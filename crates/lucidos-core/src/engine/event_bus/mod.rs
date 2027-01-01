@@ -17,6 +17,8 @@ type ThreadMutation =
     Box<dyn for<'a> FnOnce(&'a mut sqlx::PgConnection) -> MutationFuture<'a> + Send>;
 
 enum ThreadAppendEffect<'a> {
+    Reaction(&'a mut reactions::Change),
+    DeliverReaction(Uuid, &'a mut reactions::Delivery),
     RetireAgentQuestions {
         answer: AnswerKind,
         tool_use_ids: &'a mut Vec<String>,
@@ -31,6 +33,10 @@ enum ThreadAppendEffect<'a> {
         parked: Option<parked_hook_start::ParkedHookDisposition>,
     },
     ParkHookStart(Box<ParkHookStart>),
+    /// Append only while the owner's Stop still stands, read under the append lock.
+    WhileStopped,
+    /// Settle where a run's failure lands, read under the append lock.
+    RunCheck(late_failure::RunCheck),
 }
 
 use async_trait::async_trait;
@@ -141,8 +147,23 @@ fn turn_boundary_event_types() -> impl Iterator<Item = &'static str> {
 const STARTED_INPUT_SQL: &str =
     "(e.event_type <> 'CodingAgentInputRead' OR e.payload->>'started_turn' = 'true')";
 
+/// INVARIANT: SQL for "event `e` was not taken back". A message taken back
+/// before it was read runs no turn, and neither does the prompt that forwarded it.
+const NOT_TAKEN_BACK_SQL: &str = "NOT EXISTS (SELECT 1 FROM events taken \
+     WHERE taken.thread_id = e.thread_id AND taken.event_type = 'QueuedMessageRemoved' \
+       AND taken.payload->>'removed_message_id' IN (e.id::text, e.payload->>'input_event_id'))";
+
 /// SQL scalar for the newest durable turn start, ordered by event sequence.
 pub fn newest_turn_start_sequence_sql(thread: &str) -> String {
+    newest_turn_start_where_sql(thread, "TRUE")
+}
+
+/// [`newest_turn_start_sequence_sql`], skipping messages that were taken back.
+fn newest_kept_turn_start_sequence_sql(thread: &str) -> String {
+    newest_turn_start_where_sql(thread, NOT_TAKEN_BACK_SQL)
+}
+
+fn newest_turn_start_where_sql(thread: &str, condition: &str) -> String {
     let starts = quoted_list(
         TURN_START_EVENT_TYPES
             .iter()
@@ -157,7 +178,7 @@ pub fn newest_turn_start_sequence_sql(thread: &str) -> String {
     );
     format!(
         "(SELECT e.sequence FROM events e WHERE e.thread_id = {thread} \
-          AND e.event_type IN ({starts}) AND {STARTED_INPUT_SQL} \
+          AND e.event_type IN ({starts}) AND {STARTED_INPUT_SQL} AND {condition} \
           ORDER BY e.sequence DESC LIMIT 1)"
     )
 }
@@ -205,6 +226,19 @@ pub(super) fn turn_ended_as_redirect_sql(thread_id_text: &str) -> String {
                      AND e.event_type IN ({boundaries}) \
                    ORDER BY e.sequence DESC LIMIT 1), FALSE)"
     )
+}
+
+fn personal_reader_devices(
+    reader_devices: &[String],
+    actor: Option<&crate::engine::thread_events::MessageOrigin>,
+) -> Vec<String> {
+    let mut devices = reader_devices.to_vec();
+    if let Some(crate::engine::thread_events::MessageOrigin::Device { device_id }) = actor {
+        if !devices.contains(device_id) {
+            devices.push(device_id.clone());
+        }
+    }
+    devices
 }
 
 fn quoted_list<'a>(items: impl Iterator<Item = &'a str>) -> String {
@@ -260,9 +294,9 @@ pub(super) static CLEAR_CODING_AGENT_FLAGS: std::sync::LazyLock<String> =
 // ---------------------------------------------------------------------------
 
 pub use lucidos_events::engine::event_bus::{
-    system_trigger_chain_depth, thread_trigger_chain_depth, trigger_chain_depth, ArtifactWriter,
-    BusEvent, EmittedEvent, EventBusEmitter, EventEmitter, HistoricalReplay, SubThreadCardKind,
-    SystemEvent, THREAD_APPEND_LOCK_CLASS,
+    emit_system_unless_sent, system_trigger_chain_depth, thread_trigger_chain_depth,
+    trigger_chain_depth, ArtifactWriter, BusEvent, EmittedEvent, EventBusEmitter, EventEmitter,
+    HistoricalReplay, SubThreadCardKind, SystemEvent, THREAD_APPEND_LOCK_CLASS,
 };
 
 /// The chain depth an event belongs to, resolved from both carriers.
@@ -354,11 +388,14 @@ mod parked_hook_start;
 pub use hook_gate::{Asked, AskedLaneLanding, HookRefusal};
 pub use parked_hook_start::ParkHookStart;
 mod internal_faults;
+pub mod late_failure;
+mod oauth_redaction;
 mod ordinary_submission;
+pub mod reactions;
 pub mod spend_cap;
 pub mod turn_state;
 pub use append_horizon::committed_event_horizon;
-use append_horizon::Append;
+pub use append_horizon::Append;
 pub use draft_submission::PreparedDraftSubmission;
 pub use ordinary_submission::ordinary_message_id;
 pub use ordinary_submission::{
@@ -417,6 +454,24 @@ struct StagedThreadEvent {
     side_effects: Vec<BusEvent>,
     /// See [`projection::propagation::ArchiveInputSample`].
     archive_recount_anchors: Vec<Uuid>,
+}
+
+async fn public_aggregate<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    thread_id: Uuid,
+    masks: &[String],
+) -> Option<crate::core::store::ThreadAggregate> {
+    match crate::core::store::fetch_public_thread_aggregate(executor, thread_id, masks).await {
+        Ok(aggregate) => aggregate,
+        Err(error) => {
+            crate::log_legacy!(
+                "[EventBus] Withholding thread aggregate for {}: {}",
+                thread_id,
+                error
+            );
+            None
+        }
+    }
 }
 
 /// Wake-up signal the child→parent fan-in fires when a child thread reaches
@@ -915,6 +970,9 @@ impl EventBus {
         thread_id: Uuid,
         has_diff: bool,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let masks = crate::core::credentials::stored_oauth_values(&self.pool)
+            .await
+            .ok();
         let mut tx = self.pool.begin().await?;
         let result = sqlx::query(&format!(
             "UPDATE thread_summaries SET {} \
@@ -935,7 +993,10 @@ impl EventBus {
             return Ok(false);
         }
 
-        let aggregate = crate::core::store::fetch_thread_aggregate(&mut *tx, thread_id).await?;
+        let aggregate = match masks {
+            Some(masks) => public_aggregate(&mut *tx, thread_id, &masks).await,
+            None => None,
+        };
         tx.commit().await?;
         self.request_archive_recount(thread_id);
 
@@ -1069,6 +1130,9 @@ impl EventBus {
             created,
             broadcast,
         } = replay;
+        let payload = self
+            .redact_historical_payload(aggregate, event_type, payload)
+            .await?;
         let Append { mut tx, ticket } = self.begin_append().await?;
         let mut keys = Vec::from_iter(thread_id);
         if turn_state::contributes(event_type) {
@@ -1089,7 +1153,7 @@ impl EventBus {
         .bind(aggregate)
         .bind(aggregate_id)
         .bind(event_type)
-        .bind(payload)
+        .bind(payload.as_ref())
         .bind(thread_id)
         .bind(created)
         .fetch_optional(&mut *tx)
@@ -1129,7 +1193,7 @@ impl EventBus {
                     created: Utc::now(),
                     typed: BusEvent::System(SystemEvent::DomainEvent {
                         event_type: event_type.to_string(),
-                        payload: payload.clone(),
+                        payload: payload.into_owned(),
                         depth: 0,
                         transient: false,
                         actor: None,
@@ -1211,23 +1275,46 @@ impl EventBus {
     /// a wake the trigger asked for is the one direction that cannot recover.
     pub async fn emit_as_trigger(
         &self,
-        event: BusEvent,
+        mut event: BusEvent,
         emitting_trigger_id: Option<String>,
     ) -> Result<Option<EmitResult>, Box<dyn std::error::Error + Send + Sync>> {
         // Read before the first `.await`, so it is this caller's chain depth
         // and not something a later hop happens to be running under. Every
         // branch below stamps the same value onto its broadcast.
         let depth = emit_depth(&event);
+        if let BusEvent::System(event) = &mut event {
+            if !matches!(
+                event,
+                SystemEvent::InternalFaultRecorded { .. }
+                    | SystemEvent::DiagnosticBundleSent { .. }
+            ) {
+                self.redact_system_ingress(std::slice::from_mut(event))
+                    .await?;
+            }
+        }
         let event = match event {
             BusEvent::Thread {
                 thread_id,
-                event: te,
-                meta,
-            } if te.is_persisted() => {
-                let appended = self
-                    .append_thread_events(thread_id, vec![(te, meta)], depth, emitting_trigger_id)
-                    .await?;
-                return Ok(appended.and_then(|results| results.into_iter().next()));
+                event: mut te,
+                mut meta,
+            } => {
+                if te.is_persisted() {
+                    let appended = self
+                        .append_thread_events(
+                            thread_id,
+                            vec![(te, meta)],
+                            depth,
+                            emitting_trigger_id,
+                        )
+                        .await?;
+                    return Ok(appended.and_then(|results| results.into_iter().next()));
+                }
+                self.redact_transient_thread(&mut te, &mut meta).await?;
+                BusEvent::Thread {
+                    thread_id,
+                    event: te,
+                    meta,
+                }
             }
             BusEvent::System(
                 se @ (SystemEvent::InternalFaultRecorded { .. }
@@ -1291,7 +1378,7 @@ impl EventBus {
     /// delivery arrives from outside, so it wakes every subscriber.
     pub(crate) async fn append_webhook_delivery(
         &self,
-        event: SystemEvent,
+        mut event: SystemEvent,
         delivery: &crate::core::webhook_deliveries::DeliveryKey,
     ) -> Result<
         crate::core::webhook_deliveries::DeliveryOutcome,
@@ -1301,6 +1388,8 @@ impl EventBus {
         // Read before the first `.await`, as `emit` does.
         let depth = current_event_trigger_depth();
         let event_id = Uuid::new_v4();
+        self.redact_system_ingress(std::slice::from_mut(&mut event))
+            .await?;
         let mut append = self.begin_append().await?;
         if let Some(first) = DeliveryLedger::record(&mut append.tx, delivery, event_id).await? {
             append.tx.rollback().await?;
@@ -1319,13 +1408,15 @@ impl EventBus {
     pub async fn emit_system_once(
         &self,
         event_id: Uuid,
-        event: SystemEvent,
+        mut event: SystemEvent,
     ) -> Result<EmitResult, Box<dyn std::error::Error + Send + Sync>> {
         if !event.is_persisted() {
             return Err("durable_announcement_requires_persisted_event".into());
         }
         let depth = current_event_trigger_depth();
         let emitting_trigger_id = current_trigger_id();
+        self.redact_system_ingress(std::slice::from_mut(&mut event))
+            .await?;
         let mut append = self.begin_append().await?;
         // The horizon lock is already held. Serialize identical identities
         // across buses/processes before inspecting the committed event. Hash
@@ -1364,7 +1455,7 @@ impl EventBus {
     /// Commit a conditional mutation together with a durable system event.
     pub async fn emit_system_with_mutation<F>(
         &self,
-        event: SystemEvent,
+        mut event: SystemEvent,
         mutation: F,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     where
@@ -1373,6 +1464,8 @@ impl EventBus {
         if !event.is_persisted() {
             return Err("system mutation requires a persisted event".into());
         }
+        self.redact_system_ingress(std::slice::from_mut(&mut event))
+            .await?;
         let mut append = self.begin_append().await?;
         mutation(&mut append.tx).await?;
         self.append_system_event(
@@ -1550,6 +1643,27 @@ impl EventBus {
                 current_trigger_id(),
                 None,
                 Some(ThreadAppendEffect::Mutation(Box::new(mutation))),
+            )
+            .await?
+            .is_some())
+    }
+
+    /// Emit `event` only while the owner's Stop on `thread_id` still stands.
+    /// `Ok(false)` means a device Continue lifted it first, so nothing was written.
+    pub async fn emit_while_stopped(
+        &self,
+        thread_id: Uuid,
+        event: ThreadEvent,
+        meta: EventMeta,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self
+            .append_thread_events_with_question(
+                thread_id,
+                vec![(event, meta)],
+                thread_emit_depth(thread_id),
+                current_trigger_id(),
+                None,
+                Some(ThreadAppendEffect::WhileStopped),
             )
             .await?
             .is_some())
@@ -1842,12 +1956,44 @@ impl EventBus {
         )>,
         mut effect: Option<ThreadAppendEffect<'_>>,
     ) -> Result<Option<Vec<EmitResult>>, Box<dyn std::error::Error + Send + Sync>> {
+        let reaction = matches!(
+            effect,
+            Some(ThreadAppendEffect::Reaction(_) | ThreadAppendEffect::DeliverReaction(..))
+        );
+        let system_events = match &mut effect {
+            Some(
+                ThreadAppendEffect::QuestionOptionEvents(events)
+                | ThreadAppendEffect::HookReturned { events, .. },
+            ) => events.as_mut_slice(),
+            Some(
+                ThreadAppendEffect::TriggerWrite(event) | ThreadAppendEffect::QueueDrop(event),
+            ) => std::slice::from_mut(event.as_mut()),
+            _ => &mut [],
+        };
+        let masks = if reaction {
+            Some(lucidos_store::core::credentials::stored_oauth_values(self.pool()).await?)
+        } else {
+            self.prepare_thread_masks(&events, system_events, question.is_some())
+                .await?
+        };
         let Append { mut tx, ticket } = self.begin_append().await?;
 
         // === Phase: Serialize ===
         // Right after the in-flight lock and before any other statement:
         // Validate's row locks must never be held by a transaction waiting here.
         Self::lock_thread_append(&mut tx, thread_id).await?;
+        if let Some(ThreadAppendEffect::Reaction(change)) = &mut effect {
+            let Some(event) = change.prepare(&mut tx, thread_id).await? else {
+                return Ok(Some(Vec::new()));
+            };
+            events.push(event);
+        }
+        if let Some(ThreadAppendEffect::DeliverReaction(id, delivery)) = &mut effect {
+            let Some(event) = delivery.prepare(&mut tx, thread_id, *id).await? else {
+                return Ok(Some(Vec::new()));
+            };
+            events.push(event);
+        }
 
         if events
             .iter()
@@ -1878,7 +2024,24 @@ impl EventBus {
                     return Ok(None);
                 }
             }
+            Some(ThreadAppendEffect::WhileStopped) => {
+                // INVARIANT: A device Continue lifts the Stop under this same lock.
+                // Reading here means a settle never lands over the owner's new turn.
+                if !crate::core::store::thread_stop::stopped_before(&mut tx, thread_id, i64::MAX)
+                    .await?
+                {
+                    return Ok(None);
+                }
+            }
+            Some(ThreadAppendEffect::RunCheck(check)) => {
+                if !late_failure::admit(&mut tx, thread_id, check, &mut events).await? {
+                    return Ok(None);
+                }
+            }
             _ => {}
+        }
+        if let Some(owed) = Self::terminal_owed_by_removal(&mut tx, thread_id, &events).await? {
+            events.push(owed);
         }
 
         if let Some(ThreadAppendEffect::RetireAgentQuestions {
@@ -1920,7 +2083,7 @@ impl EventBus {
             .collect();
         let mut staged = Vec::with_capacity(events.len());
         let mut card_openings = Vec::new();
-        for (mut te, meta) in events {
+        for (mut te, mut meta) in events {
             let event_id = meta.event_id.unwrap_or_else(Uuid::new_v4);
 
             // === Phase: Validate ===
@@ -2057,15 +2220,34 @@ impl EventBus {
             // (ADR 0409). The thread append lock above orders it against
             // a new `ThreadReadRequested`. So this read drops a duplicate,
             // and a sighting older than a newer request.
-            if let ThreadEvent::ThreadReplySeen { seen_version, .. } = &te {
-                let row: Option<(bool, i64)> = sqlx::query_as(
-                    "SELECT read_requested, summary_version FROM thread_summaries \
-                     WHERE thread_id = $1",
+            if let ThreadEvent::ThreadReplySeen {
+                seen_version,
+                read_request_generation,
+                personal,
+                reader_devices,
+            } = &te
+            {
+                // INVARIANT: The summary_version arm serves clients that send
+                // no generation (docs/temporary-measures.md, "Read sightings
+                // without a read request generation").
+                let pending: Option<bool> = sqlx::query_scalar(
+                    "SELECT read_requested \
+                       AND CASE WHEN $2::bigint IS NULL THEN summary_version = $3 \
+                                ELSE read_request_generation = $2 END \
+                       AND NOT (reply_seen_devices && $4::text[]) \
+                     FROM thread_summaries WHERE thread_id = $1",
                 )
                 .bind(thread_id)
+                .bind(*read_request_generation)
+                .bind(*seen_version)
+                .bind(if *personal {
+                    personal_reader_devices(reader_devices, meta.actor.as_ref())
+                } else {
+                    Vec::new()
+                })
                 .fetch_optional(&mut *tx)
                 .await?;
-                if row != Some((true, *seen_version)) {
+                if pending != Some(true) {
                     tx.rollback().await?;
                     crate::log_legacy!(
                         "[EventBus] ThreadReplySeen dropped for {}: the request it \
@@ -2290,6 +2472,11 @@ impl EventBus {
             // INSERT into the events table. Assigns the bigserial sequence
             // that drives ordering for every downstream consumer (SSE
             // catch-up, history queries, projection backfills).
+            oauth_redaction::redact_thread_event(
+                &mut te,
+                &mut meta,
+                masks.as_deref().unwrap_or_default(),
+            )?;
             let seq = self
                 .persist(
                     &mut tx,
@@ -2352,29 +2539,13 @@ impl EventBus {
             // a subscriber sees exactly this event's post-state. A later event
             // in the same atomic emit is not projected yet. A failed fetch
             // logs and broadcasts without the aggregate.
-            let aggregate =
-                match crate::core::store::fetch_thread_aggregate(&mut *tx, thread_id).await {
-                    Ok(agg) => agg,
-                    Err(e) => {
-                        crate::log_legacy!(
-                            "[EventBus] Failed to fetch ThreadAggregate for {}: {}",
-                            thread_id,
-                            e
-                        );
-                        None
-                    }
-                };
             let mut ancestor_aggregates = Vec::with_capacity(affected_ancestors.len());
-            for ancestor_id in &affected_ancestors {
-                match crate::core::store::fetch_thread_aggregate(&mut *tx, *ancestor_id).await {
-                    Ok(Some(agg)) => ancestor_aggregates.push(agg),
-                    Ok(None) => {}
-                    Err(e) => {
-                        crate::log_legacy!(
-                            "[EventBus] Failed to fetch ancestor ThreadAggregate for {}: {}",
-                            ancestor_id,
-                            e
-                        );
+            let mut aggregate = None;
+            if let Some(masks) = masks.as_deref() {
+                aggregate = public_aggregate(&mut *tx, thread_id, masks).await;
+                for ancestor_id in affected_ancestors {
+                    if let Some(ancestor) = public_aggregate(&mut *tx, ancestor_id, masks).await {
+                        ancestor_aggregates.push(ancestor);
                     }
                 }
             }
@@ -2433,7 +2604,9 @@ impl EventBus {
                 }
             }
         }
+        drop(masks);
         let mutation = match effect {
+            Some(ThreadAppendEffect::Reaction(_) | ThreadAppendEffect::DeliverReaction(..)) => None,
             Some(
                 ThreadAppendEffect::TriggerWrite(event) | ThreadAppendEffect::QueueDrop(event),
             ) => {
@@ -2450,7 +2623,9 @@ impl EventBus {
             Some(ThreadAppendEffect::Mutation(mutation)) => Some(mutation),
             Some(
                 ThreadAppendEffect::ParkHookStart(_)
-                | ThreadAppendEffect::RetireAgentQuestions { .. },
+                | ThreadAppendEffect::RetireAgentQuestions { .. }
+                | ThreadAppendEffect::WhileStopped
+                | ThreadAppendEffect::RunCheck(_),
             )
             | None => None,
         };
@@ -2501,6 +2676,7 @@ impl EventBus {
                     ..
                 } => input.starter_id,
                 ThreadEvent::MessageReceived { .. }
+                | ThreadEvent::ReactionWakeFolded { .. }
                 | ThreadEvent::UserQuestionAnswered { .. }
                 | ThreadEvent::CodingAgentUserMessageSent { .. }
                 | ThreadEvent::PromptInjected { .. }
@@ -2838,7 +3014,7 @@ impl EventBusEmitter for EventBus {
 
     async fn emit_system_batch(
         &self,
-        events: Vec<SystemEvent>,
+        mut events: Vec<SystemEvent>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if events.len() == 1 {
             self.emit(BusEvent::System(
@@ -2852,6 +3028,7 @@ impl EventBusEmitter for EventBus {
         }
         let depth = current_event_trigger_depth();
         let trigger = current_trigger_id();
+        self.redact_system_ingress(&mut events).await?;
         let mut prepared = Vec::with_capacity(events.len());
         for event in events {
             prepared.push(self.with_notification_audience(event).await);
@@ -3001,5 +3178,9 @@ impl EventEmitter for MockEventBus {
 
 #[path = "../event_bus_projection.rs"]
 mod projection;
+#[doc(hidden)]
+pub use projection::propagation::{
+    hold_parent_recount_lock, reconcile_awaited_from, reconcile_parent_active_children_count,
+};
 #[doc(hidden)]
 pub use projection::{project_open_cards, write_thread_title};

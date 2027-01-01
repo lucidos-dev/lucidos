@@ -201,6 +201,10 @@ impl SettingsPage {
         path: "Settings → System → Disk Usage",
         view: "disk-usage",
     };
+    pub const ENVIRONMENT_VARIABLES: Self = Self {
+        path: "Settings → System → Environment Variables",
+        view: "environment-variables",
+    };
     pub const PROVIDERS: Self = Self {
         path: "Settings → Providers",
         view: "providers",
@@ -214,11 +218,12 @@ impl SettingsPage {
         view: "permissions",
     };
 
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ACCESS,
         Self::ACCOUNTS,
         Self::BACKUP,
         Self::DISK_USAGE,
+        Self::ENVIRONMENT_VARIABLES,
         Self::MEMORY,
         Self::PERMISSIONS,
         Self::PROVIDERS,

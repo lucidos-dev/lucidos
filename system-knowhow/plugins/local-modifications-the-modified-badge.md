@@ -15,7 +15,7 @@ What counts as a modification, per content type:
 
 - **Apps** (`apps/<id>/`): any edit, delete, or **added** file inside the plugin's app directory (a directory diff against the install commit). Build output never counts: a file under one of the build-output directories listed in "Plugin layout", or a `*.pyc` / `*.pyo` file.
 - **Knowhow / scripts / auth-modules**: an edit or delete of a file the plugin *recorded*. A brand-new file you drop into `knowhow/` (etc.) is *not* attributed to a plugin, since the user and other content share those roots.
-- **Triggers** (`triggers/<slug>/trigger.toml`): a change to the trigger's *definition*. `trigger.toml` is a gitignored, re-serialized projection (ADR 0019). It is compared semantically (ignoring `slug` / `plugin_id` / `group_id`), not byte-for-byte, so re-serialization after install never counts.
+- **Triggers** (`triggers/<slug>/trigger.toml`): a change to the trigger's *definition*, compared by meaning, not by bytes. `trigger.toml` is a gitignored projection (ADR 0019), so the shipped version comes from the event log. It is the first trigger event after `PluginInstalled` that carries the plugin's id. The comparison ignores what stays yours across an update: `slug`, `plugin_id`, `schedule`, `group_id` and both category grants. Without such an event the trigger never shows as modified. Neither does your own trigger in a folder of the same name.
 
 ### An update keeps your changes
 
@@ -27,11 +27,11 @@ The staged install panel lists the outcome for each edited file **before** you c
 |---|---|
 | `merged` | Writes the merged content. Your edit and upstream's both survive. |
 | `conflict` | Both sides changed the same lines. Writes upstream's version, and saves yours aside. |
-| `replaced` | Never mergeable: a trigger definition, a binary, or a file over 1 MB. Writes upstream's version, and saves yours aside. |
+| `replaced` | Never mergeable: a trigger definition, a binary, or a file over 1 MB. Also any file that cannot be shown to be as shipped, such as one git ignores. Writes upstream's version, and saves yours aside. |
 | `restored` | You had deleted the file and the new version still ships it, so it comes back. Nothing is saved aside, because a deletion has no content to keep. |
 | `removed` | The new version no longer ships the file. Saves yours aside, then deletes it. |
 
-**A `removed` file is never kept in place, whatever the Keep my edits control says.** A stale copy left behind keeps loading, which is the failure the removal exists to prevent. A dropped file counts as unedited only when the install commit holds its exact bytes. A legacy install record has no install commit, so no edit can be ruled out. Every dropped file it still has on disk is then treated as `removed`, and saved aside whole, without a patch.
+**A `removed` file is never kept in place, whatever the Keep my edits control says.** A stale copy left behind keeps loading, which is the failure the removal exists to prevent. A dropped file counts as unedited only when the install commit holds its exact bytes. A legacy install record has no install commit, so no edit can be ruled out. Every dropped file it still has on disk is then treated as `removed`, and saved aside whole, without a patch. A shipped file that differs from the new version is `replaced` and saved the same way.
 
 **A file already identical to the new version is not listed at all.** That is the common case after your own edit was accepted upstream. Those paths are written as shipped, with no row, no count, and nothing saved aside. The comparison is by content hash, so an oversized file is judged like any other.
 
@@ -41,21 +41,29 @@ The panel also carries one **Keep my edits** control, on by default. Clearing it
 
 **The panel never opens blind.** Staging reads every installed plugin's install commit from the event log. When that read fails, the engine cannot tell which files you edited. So staging refuses any install that would overwrite an existing file, and tells you to try again. A fresh install has nothing to lose and stages as usual.
 
-**An edit made after staging refuses the confirm.** The engine hashes every edited file, and every file it would remove, when it stages. If one of them changed by the time you confirm, the confirm refuses and asks you to run the update again. Nothing is overwritten or deleted on a judgment you did not see.
+**An edit made after staging refuses the confirm.** When it stages, the engine records every file the confirm would write or remove, edited or not. It also records which of those files do not exist yet. If one was edited, created or deleted by the time you confirm, the confirm refuses and asks you to run it again. A first install is checked the same way. Nothing is overwritten or deleted on a judgment you did not see, and a refused confirm leaves no saved copy behind.
+
+Each file is compared once more just before it is replaced or removed. An edit that lands in that short gap is saved aside, without a patch. It is reported as `replaced`, or as `removed` when the new version drops the file. An edit made to a trigger in the app while the confirm is finishing can still be replaced.
+
+A `trigger.toml` is compared by its definition, because the engine rewrites the file itself. Pausing a trigger does not refuse the confirm, and neither does changing its schedule, group or grants. An update keeps all of them. A trigger the update drops is compared by its exact bytes instead, so there a new schedule, group or category grant does refuse.
 
 **So does an install record that moved.** The confirm re-reads the install records. It refuses when this plugin's record changed, say a newer version was confirmed first. It also refuses when another plugin now records a path the update would remove.
 
 Installing one version twice is allowed, so a second save of the same version lands in `v<version>-2` rather than replacing the first. The engine never writes over a folder it already saved edits into.
 
-**A conflict gets no conflict markers.** These files are LLM context: `knowhow/*.md` loads into the agent's prompt as instructions. A file containing `<<<<<<<` is a corrupted instruction the engine acts on. So upstream's coherent version wins on disk, and yours is preserved beside it.
+**A conflict gets no conflict markers.** These files are LLM context: the agent loads `knowhow/*.md` into its prompt when relevant, and relies on it. A file containing `<<<<<<<` gives it corrupted knowhow. So upstream's coherent version wins on disk, and yours is preserved beside it.
 
-**`trigger.toml` is never text-merged.** The engine rewrites it after every install, so its bytes never match what the plugin shipped, and every update would conflict. A changed trigger definition reports as `replaced`, and the shipped definition wins.
+**`trigger.toml` is never text-merged.** The engine rewrites it after every install, so its bytes never match what the plugin shipped, and every update would conflict. A changed trigger definition reports as `replaced`, and the shipped definition wins. To get an edit back, read the saved copy and change the trigger itself. Editing a `trigger.toml` has no effect.
+
+**A trigger the new version drops is always listed.** One that still equals the shipped version appears under "Files to remove". Any other is `removed` and saved aside, and here a schedule, group or category grant counts as an edit. Program and folder permissions are not in `trigger.toml`, so the saved copy lacks them.
+
+A trigger whose slug was changed earlier is found by its plugin id. It is `removed` and saved, and the shipped one is registered again. A trigger you deleted comes back as `restored`.
 
 **The install commit stays a pristine copy of what the plugin shipped.** A merged path is recorded from upstream's bytes, not from the working tree (`core::commit_data_paths_with_overrides`). A second commit then records the merged tree plus any saved-aside copies. That lets a patch carry forward across updates. Otherwise the *next* update would read your patch as upstream's content, find no local modification, and drop it.
 
 ### Proposing your patch upstream
 
-Whenever the Modified badge is up, the plugin detail page offers **Send changes to author**. The install receipt offers it too, right after an update that kept a patch. `POST /api/v1/plugins/propose-upstream` with `{ "id": "<plugin-id>" }` does three things and stops:
+When the Modified badge is up, the plugin detail page offers **Send changes to author**. A changed trigger definition cannot be sent: the page says so, and hides the button when nothing else changed. The install receipt offers it too, right after an update that kept a patch. `POST /api/v1/plugins/propose-upstream` with `{ "id": "<plugin-id>" }` does three things and stops:
 
 1. Derives the diff from the install commit to the working tree, over the plugin's edited paths. Since the install commit is pristine, this is a patch against the version you are actually on.
 2. Writes it to `data/artifacts/plugin-local-changes/<plugin-id>/proposed-v<version>.patch`, commits it, and emits `ArtifactCreated`.

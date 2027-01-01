@@ -52,6 +52,7 @@ fn a_permission_request_is_read_back_but_never_picked() {
     let request = OpenRequest {
         awaited: false,
         words_answer: true,
+        batch: false,
     };
     let decision = OpenDecision::permission_request(
         "toolu_p0",
@@ -76,6 +77,54 @@ fn a_permission_request_is_read_back_but_never_picked() {
     assert_eq!(act, Act::Heard);
 }
 
+fn batch_prompt(question: &str) -> String {
+    let request = OpenRequest {
+        awaited: true,
+        words_answer: false,
+        batch: true,
+    };
+    OpenDecision::permission_request("toolu_b", question, &two_options(), request).prompt
+}
+
+#[test]
+fn a_batch_reads_each_long_block_cut_and_says_so() {
+    let item = |n: usize| {
+        format!(
+            "{n}. **Work {n}**: answer with **Allow once**. Note {n}.\n   ````\n   ```\n   {}\n   \
+             ````\n   \n   > **The agent's reason**\n   >\n   > {}\n   ",
+            "c".repeat(3_000),
+            "r".repeat(900),
+        )
+    };
+    let items: Vec<String> = (1..=20).map(item).collect();
+    let prompt = batch_prompt(&format!(
+        "**Run these 20 answers once?**\n\n{}\n",
+        items.join("\n")
+    ));
+    assert!(
+        prompt.chars().count() < 20 * 1_000,
+        "{}",
+        prompt.chars().count()
+    );
+    assert!(prompt.starts_with("**Run these 20 answers once?**"));
+    for n in 1..=20 {
+        assert!(prompt.contains(&format!(
+            "**Work {n}**: answer with **Allow once**. Note {n}."
+        )));
+    }
+    assert!(!prompt.contains(&"c".repeat(READ_ALOUD_CHARS + 1)));
+    assert!(!prompt.contains(&"r".repeat(READ_ALOUD_CHARS + 1)));
+    assert!(prompt.ends_with(BATCH_TEXT_IS_CUT), "{prompt}");
+}
+
+#[test]
+fn a_short_batch_is_read_whole() {
+    let question = "**Run this answer once?**\n\n1. **Work**: answer.\n   ```\n   make\n   ```";
+    let prompt = batch_prompt(question);
+    assert!(prompt.contains("make"));
+    assert!(!prompt.contains(BATCH_TEXT_IS_CUT));
+}
+
 #[test]
 fn a_prepared_permission_request_parks_the_doer_and_is_never_picked() {
     let options = vec![
@@ -85,6 +134,7 @@ fn a_prepared_permission_request_parks_the_doer_and_is_never_picked() {
     let request = OpenRequest {
         awaited: true,
         words_answer: false,
+        batch: false,
     };
     let decision = OpenDecision::permission_request(
         "toolu_p1",
@@ -453,6 +503,7 @@ fn git_offer() -> GrantOffer {
         narrow: Some("Bash(git:*)".to_string()),
         session: Some("Bash(git:*)".to_string()),
         withheld: None,
+        floor_concern: None,
     }
 }
 
@@ -470,6 +521,7 @@ fn a_command_answer(request_id: &str) -> ThreadEvent {
         allowed: true,
         reason: None,
         persist_scope: None,
+        unsaved_scope: None,
     }
 }
 
@@ -479,6 +531,7 @@ async fn a_turn_starts(bus: &EventBus, thread_id: Uuid) {
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "clean up the old releases".to_string(),

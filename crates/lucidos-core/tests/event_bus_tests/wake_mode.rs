@@ -29,6 +29,7 @@ async fn spawn_child(bus: &EventBus, parent_id: Uuid, wake_mode: WakeMode) -> Uu
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: Some(wake_mode),
             text: "child task".into(),
@@ -593,6 +594,7 @@ async fn queued_batch_sibling_in_thread_queue_holds_batch_open() {
         thread_id: queued_sibling,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: Some(WakeMode::WakeWhenAllDone),
             text: "Review diff".into(),

@@ -126,7 +126,7 @@ test.describe('Repo File Explorer', () => {
 
     await page.waitForTimeout(500);
     const hasRepoToggle = await page.evaluate(() => {
-      const toggles = document.querySelectorAll('.repo-view-toggle');
+      const toggles = document.querySelectorAll('.files-toolbar > .segmented-control[aria-label="Repository files view"]');
       return Array.from(toggles).some(el => {
         const rect = el.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0;
@@ -190,14 +190,14 @@ test.describe('Repo File Explorer — changes view', () => {
     await clickVisibleElement(page, '.change-selector-menu .dropdown-option', changeDescription);
 
     await page.waitForFunction(() => {
-      const toggles = document.querySelectorAll('.repo-view-toggle');
+      const toggles = document.querySelectorAll('.files-toolbar > .segmented-control[aria-label="Repository files view"]');
       return Array.from(toggles).some(el => {
         const rect = el.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0;
       });
     }, undefined, { timeout: 10_000 });
 
-    const changesBtn = page.locator('.repo-view-toggle .files-toolbar-btn.active:visible');
+    const changesBtn = page.locator('.files-toolbar > .segmented-control[aria-label="Repository files view"] .segmented-btn.active:visible');
     await expect(changesBtn).toContainText('Changes');
 
     await page.waitForFunction(() => {

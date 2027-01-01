@@ -10,17 +10,22 @@ use std::time::Duration;
 mod branch_name;
 mod checkpoint;
 mod commits;
+mod exclude;
+mod guarded;
 mod harden_marker;
 mod merge;
 mod origin;
 mod plan_approval;
 mod plan_marker;
 mod restart_detection;
+mod review_coverage;
 mod worktree;
 
 pub use branch_name::*;
 pub use checkpoint::*;
 pub use commits::*;
+pub use exclude::*;
+pub use guarded::{check_landing_writes, git_alone_cannot_write};
 pub use harden_marker::*;
 pub use merge::*;
 pub use origin::*;
@@ -35,12 +40,14 @@ pub use plan_approval::{
 };
 pub use plan_marker::*;
 pub use restart_detection::*;
+pub use review_coverage::*;
 pub use worktree::*;
 
 pub use crate::core::git::{
-    canonical_repo_root, git_cmd, git_cmd_env, git_cmd_env_timeout, git_cmd_kill_on_timeout,
-    git_common_dir, git_ran_ok, lucidos_identity_env, predict_merge_into_main, probe_merge,
-    MergeProbe, GIT_TIMEOUT,
+    canonical_repo_root, git_cmd, git_cmd_call, git_cmd_env, git_cmd_env_timeout,
+    git_cmd_kill_on_timeout, git_cmd_kill_on_timeout_with, git_common_dir, git_ran_ok,
+    lucidos_identity_env, predict_merge_into_main, probe_merge, MergeProbe, GIT_TIMEOUT,
+    WORKTREE_CHECKOUT_TIMEOUT,
 };
 
 /// INVARIANT: Answer to a yes/no question the engine asks git.

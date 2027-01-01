@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::core::secret_store::{GitHubCopilotOAuthToken, Secret};
 use crate::engine::event_bus::EventBus;
+use crate::engine::start_failure::ResumeFailed;
 use crate::engine::thread_events::billing_provider::{
     BillingAttribution, BillingEvidenceSource, BillingProvider,
 };
@@ -401,6 +402,48 @@ async fn fake_copilot_startup_timeout_and_cancellation_fail_cleanly() {
         "cancellation should abort promptly, took {:?}",
         started.elapsed()
     );
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_session_copilot_cannot_resume_is_reported_as_a_failed_resume() {
+    let (pool, db) = setup_test_db().await;
+    seed_copilot_account(&pool).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = |name: &str| {
+        let path = tmp.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let copilot_root = dir("copilot-root");
+    let env = FakeCopilotEnv {
+        worktree: dir("wt"),
+        workspace: dir("ws"),
+        thread_id: Uuid::new_v4(),
+        binary_override: fake_copilot_path().to_string_lossy().into_owned(),
+        user_env_vars: vec![(
+            "FAKE_COPILOT_RESUME_ERROR".to_string(),
+            "no such session".to_string(),
+        )],
+    };
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let runtime = CopilotRuntime::new(bus, crate::llm::model_registry_db::migrated_test_registry());
+
+    let err = runtime
+        .spawn_with_budget(
+            env.spawn_args(Some("fusion"), Some("high"), Some("pruned")),
+            CancellationToken::new(),
+            StartupBudget::STANDARD,
+            Some(&copilot_root),
+        )
+        .await
+        .err()
+        .expect("the resume fails");
+    assert!(err.is::<ResumeFailed>(), "{err}");
+    assert!(err.to_string().contains("no such session"), "{err}");
 
     pool.close().await;
     teardown_test_db(&db).await;

@@ -6,8 +6,9 @@ use super::frame_capability;
 use super::*;
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 
-use crate::core::contained_path::join_contained;
-use std::path::PathBuf;
+use crate::core::contained_path::{pin_contained, pin_under};
+use crate::core::data_access::{check_data_read, pin_data_read};
+use crate::core::pinned_path::PinnedPath;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct AppQuery {
@@ -25,7 +26,7 @@ async fn resolve_preview_root(
     state: &AppState,
     thread_id: &str,
     expected_app_id: &str,
-) -> Option<PathBuf> {
+) -> Option<PinnedPath> {
     let tid = uuid::Uuid::parse_str(thread_id).ok()?;
     let row: (Option<String>, Option<String>) = sqlx::query_as(
         "SELECT coding_agent_kind, coding_agent_folder \
@@ -52,12 +53,9 @@ async fn resolve_preview_root(
         return None;
     }
     let wt = state.engine.resolve_thread_app_worktree(tid).await?;
-    let data = crate::core::contained_path::join_contained(&wt, crate::core::DATA_DIR)?;
-    let app_root = crate::core::contained_path::join_data_contained(
-        &data,
-        &format!("apps/{expected_app_id}"),
-    )?;
-    if !app_root.exists() {
+    let data = pin_contained(&wt, crate::core::DATA_DIR)?;
+    let app_root = pin_under(&pin_under(&data, "apps")?, expected_app_id)?;
+    if !app_root.real().exists() {
         return None;
     }
     Some(app_root)
@@ -68,7 +66,7 @@ async fn app_file(
     app_id: &str,
     preview_thread_id: Option<&str>,
     file: &str,
-) -> Result<PathBuf, Response> {
+) -> Result<PinnedPath, Response> {
     let root = match preview_thread_id {
         Some(thread_id) => resolve_preview_root(state, thread_id, app_id)
             .await
@@ -81,10 +79,18 @@ async fn app_file(
             })?,
         None => state
             .app_manager
-            .contained_app_dir(app_id)
+            .pin_app_dir(app_id)
             .ok_or_else(|| refused_outside(file, std::path::Path::new("apps/")))?,
     };
-    join_contained(&root, file).ok_or_else(|| refused_outside(file, &root))
+    let path = pin_under(&root, file).ok_or_else(|| refused_outside(file, root.named()))?;
+    let shipped = preview_thread_id.is_none() && state.app_manager.is_built_in(app_id);
+    if !shipped {
+        check_data_read(&state.workspace_path, &path).map_err(|e| {
+            log_legacy!("[apps] refused {file:?} of {app_id}: {e}");
+            (StatusCode::NOT_FOUND, "File not found").into_response()
+        })?;
+    }
+    Ok(path)
 }
 
 fn refused_outside(file: &str, root: &std::path::Path) -> Response {
@@ -184,7 +190,7 @@ pub(super) async fn delete_app(
         .delete_app(&state.engine.event_bus, &query.id, actor)
         .await
     {
-        Ok(commit) => Json(serde_json::json!({ "commit": commit })).into_response(),
+        Ok(saved) => Json(saved.reply()).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -275,7 +281,7 @@ pub(super) async fn update_app(
         )
         .await
     {
-        Ok(commit) => Json(serde_json::json!({ "commit": commit })).into_response(),
+        Ok(saved) => Json(saved.reply()).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -341,7 +347,7 @@ pub(super) async fn write_app_source(
         .write_app_source(&state.engine.event_bus, &app_id, &files, actor)
         .await
     {
-        Ok(commit) => Json(serde_json::json!({ "commit": commit })).into_response(),
+        Ok(saved) => Json(saved.reply()).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -368,7 +374,7 @@ async fn serve_app_ui(
         Err(refused) => return refused,
     };
 
-    if !ui_path.exists() {
+    if !ui_path.real().exists() {
         return (StatusCode::NOT_FOUND, "App UI not found").into_response();
     }
 
@@ -391,7 +397,7 @@ async fn serve_app_ui(
         }
     }
 
-    match std::fs::read_to_string(&ui_path) {
+    match ui_path.read_to_string() {
         Ok(content) => {
             let html = match preview_thread_id {
                 Some(tid) => rewrite_for_thread_id(&content, tid),
@@ -486,7 +492,7 @@ pub(super) async fn serve_app_file(
 }
 
 async fn app_file_response(
-    full_path: &std::path::Path,
+    full_path: &PinnedPath,
     file_path: &str,
     download: Option<u8>,
     request_headers: &HeaderMap,
@@ -536,10 +542,14 @@ pub(super) async fn serve_app_artifact(
         return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
     }
 
-    let artifacts_root = state.workspace_path.join(crate::core::ARTIFACTS_DIR);
-    let Some(full_path) = join_contained(&artifacts_root, &artifact_path) else {
-        return refused_outside(&artifact_path, &artifacts_root);
-    };
+    let full_path =
+        match pin_data_read(&state.workspace_path, &format!("artifacts/{artifact_path}")) {
+            Ok(path) => path,
+            Err(e) => {
+                log_legacy!("[apps] refused {artifact_path:?}: {e}");
+                return (StatusCode::NOT_FOUND, "File not found").into_response();
+            }
+        };
 
     let ext = std::path::Path::new(&artifact_path)
         .extension()
@@ -547,7 +557,7 @@ pub(super) async fn serve_app_artifact(
         .unwrap_or("");
     let content_type = content_type_for_ext(ext);
 
-    match std::fs::read(&full_path) {
+    match full_path.read() {
         Ok(content) => super::file_response::sandbox_documents(
             (
                 [
@@ -559,79 +569,25 @@ pub(super) async fn serve_app_artifact(
                 .into_response(),
             content_type,
         ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if super::file_response::names_no_file(&e) => {
             (StatusCode::NOT_FOUND, "File not found").into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
-async fn git_log_for_path(
-    workspace: &std::path::Path,
-    path: &str,
-    limit: usize,
-    skip: usize,
-    include_paths: bool,
-) -> Result<(Vec<GitVersion>, bool), Box<dyn std::error::Error + Send + Sync>> {
-    let fetch_count = limit + 1;
-
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.current_dir(workspace)
-        .arg("log")
-        .arg(format!("--max-count={}", fetch_count))
-        .arg(format!("--skip={}", skip))
-        .arg("--format=%H%x00%s%x00%at%x00%an");
-
-    if include_paths {
-        cmd.arg("--name-only");
-    }
-
-    cmd.arg("--").arg(path);
-
-    let output = cmd.output().await?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("git log failed: {}", stderr).into());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut versions = Vec::new();
-
-    if include_paths {
-        for block in stdout.split("\n\n") {
-            let block = block.trim();
-            if block.is_empty() {
-                continue;
-            }
-            let mut lines = block.lines();
-            if let Some(header) = lines.next() {
-                if let Some(version) = parse_git_log_line(header) {
-                    let paths: Vec<String> = lines
-                        .filter(|l| !l.is_empty())
-                        .map(|l| l.to_string())
-                        .collect();
-                    versions.push(GitVersion {
-                        paths: if paths.is_empty() { None } else { Some(paths) },
-                        ..version
-                    });
-                }
-            }
-        }
-    } else {
-        for line in stdout.lines() {
-            if let Some(version) = parse_git_log_line(line) {
-                versions.push(version);
-            }
+/// One entry per commit: its header line, then the paths that `--name-only` lists.
+fn parse_git_log(stdout: &str) -> Vec<GitVersion> {
+    let mut versions: Vec<GitVersion> = Vec::new();
+    for line in stdout.lines().filter(|line| !line.is_empty()) {
+        if let Some(version) = parse_git_log_line(line) {
+            versions.push(version);
+        } else if let Some(version) = versions.last_mut() {
+            let paths = version.paths.get_or_insert_with(Vec::new);
+            paths.push(line.to_string());
         }
     }
-
-    let has_more = versions.len() > limit;
-    if has_more {
-        versions.pop();
-    }
-
-    Ok((versions, has_more))
+    versions
 }
 
 fn parse_git_log_line(line: &str) -> Option<GitVersion> {
@@ -654,7 +610,29 @@ pub(super) async fn get_git_history_with_paths(
     limit: usize,
     offset: usize,
 ) -> Result<(Vec<GitVersion>, bool), Box<dyn std::error::Error + Send + Sync>> {
-    git_log_for_path(workspace, prefix, limit, offset, true).await
+    let (count, skip) = (
+        format!("--max-count={}", limit + 1),
+        format!("--skip={offset}"),
+    );
+    let args = [
+        "log",
+        &count,
+        &skip,
+        "--format=%H%x00%s%x00%at%x00%an",
+        "--name-only",
+        "--no-show-signature",
+        "--",
+        prefix,
+    ];
+    let output = crate::core::git::git_cmd(&args, workspace).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git log failed: {stderr}").into());
+    }
+    let mut versions = parse_git_log(&String::from_utf8_lossy(&output.stdout));
+    let has_more = versions.len() > limit;
+    versions.truncate(limit);
+    Ok((versions, has_more))
 }
 
 /// INVARIANT: A page answers a capture request. Only the device the request names may
@@ -758,6 +736,38 @@ pub(super) fn ui_router() -> Router<AppState> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+    async fn git_sandbox_confines_a_fetch_during_the_history() {
+        use crate::core::git::{test_support, with_git_sandbox};
+        let planted = test_support::PlantedRepo::new().await;
+        planted.lose_to_planted_remote("HEAD^{tree}").await;
+        let sandbox = test_support::enforced_for(&planted.workspace);
+        planted.reset();
+        let history = with_git_sandbox(
+            move |_| Ok(sandbox.clone()),
+            get_git_history_with_paths(&planted.repo, ".", 5, 0),
+        );
+        assert!(history.await.is_err(), "the planted remote serves nothing");
+        planted.assert_ran_confined("remote");
+    }
+
+    #[tokio::test]
+    async fn the_history_names_a_path_as_the_disk_spells_it() {
+        let (_tmp, repo) = crate::core::git::test_support::make_test_repo().await;
+        std::fs::write(repo.join("bjørn.txt"), "x").unwrap();
+        for args in [&["add", "."][..], &["commit", "-m", "add"]] {
+            crate::core::git::git_ran_ok(args, &repo).await.unwrap();
+        }
+        let (versions, more) = get_git_history_with_paths(&repo, ".", 1, 0).await.unwrap();
+        assert!(more);
+        assert_eq!(
+            versions[0].paths.as_deref(),
+            Some(&["bjørn.txt".to_string()][..])
+        );
+    }
+
     #[test]
     fn no_app_can_hold_the_artifact_preview_subject() {
         assert!(!is_valid_id(
@@ -811,11 +821,23 @@ mod tests {
             let path = dir.path().join(name);
             std::fs::write(&path, "<test/>").unwrap();
 
-            let first = app_file_response(&path, name, None, &HeaderMap::new()).await;
+            let first = app_file_response(
+                &PinnedPath::resolve(&path).unwrap(),
+                name,
+                None,
+                &HeaderMap::new(),
+            )
+            .await;
             assert_eq!(first.status(), StatusCode::OK);
             let mut conditional = HeaderMap::new();
             conditional.insert(header::IF_NONE_MATCH, first.headers()[header::ETAG].clone());
-            let again = app_file_response(&path, name, None, &conditional).await;
+            let again = app_file_response(
+                &PinnedPath::resolve(&path).unwrap(),
+                name,
+                None,
+                &conditional,
+            )
+            .await;
             assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
             for response in [first, again] {
                 let headers = response.headers();
@@ -845,7 +867,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("app.js");
         std::fs::write(&path, "void 0;").unwrap();
-        let response = app_file_response(&path, "app.js", None, &HeaderMap::new()).await;
+        let response = app_file_response(
+            &PinnedPath::resolve(&path).unwrap(),
+            "app.js",
+            None,
+            &HeaderMap::new(),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(!response.headers().contains_key(header::CACHE_CONTROL));
         assert!(!response
@@ -892,7 +920,13 @@ mod tests {
         let path = dir.path().join("payload.txt");
         std::fs::write(&path, "x").unwrap();
 
-        let response = app_file_response(&path, "payload.txt", Some(1), &HeaderMap::new()).await;
+        let response = app_file_response(
+            &PinnedPath::resolve(&path).unwrap(),
+            "payload.txt",
+            Some(1),
+            &HeaderMap::new(),
+        )
+        .await;
         assert_eq!(
             response.headers().get(header::CONTENT_DISPOSITION),
             Some(&HeaderValue::from_static(

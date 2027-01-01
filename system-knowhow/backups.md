@@ -240,3 +240,29 @@ A restore puts each pending change branch back into its repository, at the same
 path. A branch that cannot come back, because that repository is missing or
 already holds newer work on it, does not stop the restore. The picker lists it
 as a warning, and the backup still holds it.
+
+## A workspace that stopped after a switch to another Docker
+
+This applies to a source install, where workspace databases live in Docker.
+Each Docker program, such as Docker Desktop or Colima, keeps its own data. After
+a switch, a workspace stops with "This workspace's data is in another Docker".
+Nothing was deleted.
+
+- **Go back:** switch to the earlier Docker and open the workspace again.
+- **Move for good:** in the earlier Docker, open the workspace and make a backup.
+  Switch Docker, then pick **Restore from backup** in the picker and enter a new
+  name.
+- **Move and keep the name:** in the earlier Docker, make the backup, then remove
+  the workspace. Switch Docker and restore the backup under the old name. This
+  works only when the new Docker has no database for that name. If the workspace
+  ever ran in the new Docker, use a new name instead.
+- **Remove it:** switch back to the earlier Docker first. Lucidos refuses to
+  remove a workspace whose data is in another Docker.
+
+"This workspace's database is missing from Docker" means that the Docker is the
+same, but the database is gone. Restore the latest backup under a new name.
+
+Both messages name a file, `<workspace>/.lucidos/database-migrated`. Deleting it
+makes Lucidos accept what the current Docker has, or start with an empty
+database. Suggest that only to a user who moved the data themselves, or who wants
+to start empty.

@@ -110,6 +110,17 @@ pub async fn pipeline_invalidate_for_retry(
     }
 }
 
+/// INVARIANT: After a single-attempt 401, drop every token an opted-in layer
+/// may have sent: a cache hit or one minted during the call. Send nothing
+/// again. A later separate call then authenticates afresh.
+pub async fn pipeline_invalidate_rejected(layers: &[Arc<dyn AuthLayer>]) {
+    for layer in layers {
+        if layer.retry_on_401() == RetryHint::InvalidateAndRetry {
+            layer.invalidate_cache().await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

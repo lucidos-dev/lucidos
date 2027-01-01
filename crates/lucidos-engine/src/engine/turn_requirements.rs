@@ -11,6 +11,7 @@ pub enum TurnEndRequirement {
     StartApprovedPlan,
     Reentry(ProposalHold),
     ProposalHook,
+    AutoCommitHookFailure,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub struct TurnEndState {
     pub session: Option<SessionFacts>,
     pub ceiling: Option<CeilingCrossing>,
     proposal_hook: Option<ProposalHookReentry>,
+    auto_commit_hook_failure: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +64,15 @@ impl TurnEndState {
             session: completed.then_some(facts),
             ceiling,
             proposal_hook: None,
+            auto_commit_hook_failure: None,
         }
+    }
+
+    pub fn with_auto_commit_hook_failure(mut self, reason: Option<String>) -> Self {
+        if self.session.is_some() {
+            self.auto_commit_hook_failure = reason;
+        }
+        self
     }
 
     pub fn with_proposal_hook(mut self, hook: Option<ProposalHookReentry>) -> Self {
@@ -85,6 +95,9 @@ impl TurnEndState {
         if let Some(crossing) = self.ceiling {
             unmet.push(TurnEndRequirement::CeilingHandoff(crossing));
         }
+        if self.auto_commit_hook_failure.is_some() {
+            unmet.push(TurnEndRequirement::AutoCommitHookFailure);
+        }
         if self
             .session
             .as_ref()
@@ -106,6 +119,7 @@ impl TurnEndState {
 pub enum DueReentry {
     Ceiling(CeilingCrossing),
     ApprovedPlan,
+    AutoCommitHookFailure(String),
     Hold(ProposalHold),
     ProposalHook {
         hook: ProposalHookReentry,
@@ -125,6 +139,7 @@ pub enum DueReentry {
 pub struct ReentryLedger {
     ceiling_sent: bool,
     approved_plan_sent: bool,
+    auto_commit_hook_failure_sent: bool,
     plan: Option<String>,
     hardening: Option<String>,
     proposal_hooks: std::collections::HashSet<(String, String)>,
@@ -181,6 +196,13 @@ impl ReentryLedger {
                     self.ceiling_sent = true;
                     DueReentry::Ceiling(crossing)
                 }),
+                TurnEndRequirement::AutoCommitHookFailure => {
+                    let reason = state.auto_commit_hook_failure.as_ref()?;
+                    (!self.auto_commit_hook_failure_sent).then(|| {
+                        self.auto_commit_hook_failure_sent = true;
+                        DueReentry::AutoCommitHookFailure(reason.clone())
+                    })
+                }
                 TurnEndRequirement::StartApprovedPlan => (!self.approved_plan_sent).then(|| {
                     self.approved_plan_sent = true;
                     DueReentry::ApprovedPlan
@@ -201,8 +223,14 @@ impl ReentryLedger {
             })
     }
 
+    /// INVARIANT: Reset on a new independent turn, not on an auto-commit repair turn.
+    pub fn reset_auto_commit_hook_failure(&mut self) {
+        self.auto_commit_hook_failure_sent = false;
+    }
+
     pub fn forget(&mut self, due: DueReentry) {
         match due {
+            DueReentry::AutoCommitHookFailure(_) => self.reset_auto_commit_hook_failure(),
             DueReentry::Ceiling(_) => self.ceiling_sent = false,
             DueReentry::ApprovedPlan => self.approved_plan_sent = false,
             DueReentry::ProposalHook { hook, head } => {
@@ -214,5 +242,53 @@ impl ReentryLedger {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idle(completed: bool, head: &str) -> TurnEndState {
+        TurnEndState::at_session_idle(
+            true,
+            completed,
+            SessionFacts {
+                head: Some(head.into()),
+                ..SessionFacts::default()
+            },
+            None,
+        )
+        .with_auto_commit_hook_failure(Some("hook refused".into()))
+    }
+
+    #[test]
+    fn auto_commit_reentry_is_due_once_even_when_the_repair_changes_head() {
+        let mut ledger = ReentryLedger::default();
+        let state = idle(true, "initial-head");
+        assert_eq!(state.unmet(), [TurnEndRequirement::AutoCommitHookFailure]);
+        assert_eq!(
+            ledger.take_due(&state),
+            Some(DueReentry::AutoCommitHookFailure("hook refused".into())),
+        );
+        assert_eq!(ledger.take_due(&idle(true, "repaired-head")), None);
+        ledger.reset_auto_commit_hook_failure();
+        assert!(ledger.take_due(&state).is_some());
+    }
+
+    #[test]
+    fn auto_commit_reentry_is_not_owed_after_an_incomplete_turn() {
+        let state = idle(false, "head");
+        assert!(state.unmet().is_empty());
+        assert_eq!(ReentryLedger::default().take_due(&state), None);
+    }
+
+    #[test]
+    fn an_undelivered_auto_commit_reentry_can_be_forgotten() {
+        let mut ledger = ReentryLedger::default();
+        let state = idle(true, "head");
+        let due = ledger.take_due(&state).unwrap();
+        ledger.forget(due.clone());
+        assert_eq!(ledger.take_due(&state), Some(due));
     }
 }

@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
 
 pub use crate::core::agent_sandbox::LUCIDOS_BIN_NAME;
+use lucidos_events::core::pinned_path::PinnedEntry;
+use lucidos_store::core::worktree_pin::pin_worktree_entry;
 
 static CLI_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     let exe = std::env::current_exe().ok();
@@ -12,10 +14,45 @@ static CLI_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
 static PINNED_CLI_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn lucidos_cli_dir() -> Option<&'static Path> {
-    PINNED_CLI_DIR
-        .get()
-        .map(PathBuf::as_path)
-        .or(CLI_DIR.as_deref())
+    cli_for_agents(
+        PINNED_CLI_DIR.get().map(PathBuf::as_path),
+        CLI_DIR.as_deref(),
+        is_in_a_store,
+    )
+}
+
+fn is_in_a_store(dir: &Path) -> bool {
+    lucidos_home::source_builds::store_holding(dir).is_some()
+}
+
+/// INVARIANT: Agents cannot see a source store, so a launch folder in one is no
+/// fallback for the pin.
+fn cli_for_agents<'a>(
+    pinned: Option<&'a Path>,
+    launched: Option<&'a Path>,
+    in_a_store: impl Fn(&Path) -> bool,
+) -> Option<&'a Path> {
+    pinned.or(launched.filter(|dir| !in_a_store(dir)))
+}
+
+/// INVARIANT: An agent start fails while the CLI exists only in a source store.
+/// Otherwise a `lucidos` that an agent put on `PATH` takes its place.
+pub fn require_cli_for_agents() -> Result<(), String> {
+    if CLI_DIR.is_some() && lucidos_cli_dir().is_none() {
+        return Err(
+            "The workspace has no copy of the Lucidos CLI, which agents need. \
+             Restart the workspace. The engine log says why the copy failed."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// The workspace's own pin of the CLI, which agents cannot write. `None`
+/// while nothing is pinned: the fallback of [`lucidos_cli_dir`] can sit in a
+/// folder that agents write.
+pub fn pinned_lucidos_cli() -> Option<PathBuf> {
+    Some(PINNED_CLI_DIR.get()?.join(LUCIDOS_BIN_NAME))
 }
 
 pub(crate) fn pinned_cli_dir(workspace: &Path) -> PathBuf {
@@ -131,40 +168,37 @@ pub(crate) fn find_lucidos_cli_dir(start: &Path) -> Option<PathBuf> {
     None
 }
 
+const WORKSPACE_BIN_SUBPATH: &str = ".lucidos/bin";
+
 pub(crate) fn workspace_bin_dir(workspace: &Path) -> PathBuf {
-    workspace.join(".lucidos").join("bin")
+    workspace.join(WORKSPACE_BIN_SUBPATH)
 }
 
-#[cfg(not(unix))]
-pub fn ensure_workspace_bin_symlink(_workspace: &Path, _cli_dir: Option<&Path>) -> Option<PathBuf> {
-    None
-}
-
-#[cfg(unix)]
-pub fn ensure_workspace_bin_symlink(workspace: &Path, cli_dir: Option<&Path>) -> Option<PathBuf> {
+/// Link the CLI into `folder`, which is the workspace itself or a worktree.
+pub fn ensure_bin_symlink(
+    workspace: &Path,
+    folder: &Path,
+    cli_dir: Option<&Path>,
+) -> Option<PathBuf> {
     let cli_dir = cli_dir?;
     let target = cli_dir.join(LUCIDOS_BIN_NAME);
     if !target.is_file() {
         return None;
     }
-    let bin_dir = workspace_bin_dir(workspace);
-    if let Err(e) = std::fs::create_dir_all(&bin_dir) {
-        crate::log_legacy!("[LucidosCLI] failed to create {}: {}", bin_dir.display(), e);
-        return None;
-    }
-    let link = bin_dir.join(LUCIDOS_BIN_NAME);
-    if let Ok(existing) = std::fs::read_link(&link) {
-        if existing == target {
-            return Some(bin_dir);
+    let bin_dir = workspace_bin_dir(folder);
+    let rel = Path::new(WORKSPACE_BIN_SUBPATH).join(LUCIDOS_BIN_NAME);
+    let placed = pin_worktree_entry(workspace, folder, &rel).and_then(|link| {
+        match link.open_entry() {
+            Ok(PinnedEntry::Link(existing)) if existing == target => return Ok(()),
+            Ok(PinnedEntry::File(_) | PinnedEntry::Folder) => return Ok(()),
+            _ => {}
         }
-        let _ = std::fs::remove_file(&link);
-    } else if link.exists() {
-        return Some(bin_dir);
-    }
-    if let Err(e) = std::os::unix::fs::symlink(&target, &link) {
+        link.place_symlink(&target)
+    });
+    if let Err(e) = placed {
         crate::log_legacy!(
             "[LucidosCLI] failed to symlink {} -> {}: {}",
-            link.display(),
+            bin_dir.join(LUCIDOS_BIN_NAME).display(),
             target.display(),
             e
         );
@@ -196,7 +230,7 @@ pub fn workspace_script_env_vars(
         workspace.display().to_string(),
     )];
     let mut prefixes: Vec<PathBuf> = Vec::new();
-    if let Some(bin_dir) = ensure_workspace_bin_symlink(workspace, cli_dir) {
+    if let Some(bin_dir) = ensure_bin_symlink(workspace, workspace, cli_dir) {
         prefixes.push(bin_dir);
     }
     prefixes.extend(ps_shim_dir.map(Path::to_path_buf));
@@ -218,19 +252,19 @@ pub const LUCIDOS_CLI_SKILL: &str = include_str!("../../../../.agents/skills/luc
 
 pub const LUCIDOS_CLI_SKILL_REL_PATH: &str = ".claude/skills/lucidos-cli/SKILL.md";
 
-pub fn write_lucidos_cli_skill(worktree: &Path, content: &str) -> std::io::Result<()> {
-    let skill_file = worktree.join(LUCIDOS_CLI_SKILL_REL_PATH);
-    let skill_dir = skill_file
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| worktree.to_path_buf());
-    if let Ok(existing) = std::fs::read_to_string(&skill_file) {
-        if existing == content {
-            return Ok(());
-        }
+pub fn write_lucidos_cli_skill(
+    workspace: &Path,
+    worktree: &Path,
+    content: &str,
+) -> std::io::Result<()> {
+    let skill = pin_worktree_entry(workspace, worktree, Path::new(LUCIDOS_CLI_SKILL_REL_PATH))?;
+    if skill
+        .read()
+        .is_ok_and(|existing| existing == content.as_bytes())
+    {
+        return Ok(());
     }
-    std::fs::create_dir_all(&skill_dir)?;
-    std::fs::write(skill_file, content)
+    skill.write_atomic_with_mode(content.as_bytes(), 0o644)
 }
 
 #[cfg(test)]

@@ -4,13 +4,13 @@ version.workspace = true
 edition.workspace = true
 
 [features]
+e2e-test-hooks = ["lucidos-engine/e2e-test-hooks"]
 test-support = ["lucidos-engine/test-support"]
 
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
 chrono = { version = "0.4", features = ["serde"] }
-dotenvy = "0.15"
 fs2 = "0.4"
 futures = "0.3"
 libc = "0.2"
@@ -26,6 +26,7 @@ lucidos-home = { path = "../lucidos-home" }
 lucidos-installs = { path = "../lucidos-installs" }
 lucidos-local-token = { path = "../lucidos-local-token", features = ["client"] }
 lucidos-owner-lock = { path = "../lucidos-owner-lock" }
+lucidos-source-store = { path = "../lucidos-source-store" }
 lucidos-store = { path = "../lucidos-store" }
 lucidos-update-channel = { path = "../lucidos-update-channel" }
 lucidos-wire-codegen = { path = "../lucidos-wire-codegen" }
@@ -43,6 +44,7 @@ toml = "0.8"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [dev-dependencies]
+lucidos-agent-sandbox = { path = "../lucidos-agent-sandbox" }
 lucidos-engine = { path = "../lucidos-engine", features = ["test-support"] }
 lucidos-core = { path = "../lucidos-core", features = ["test-support"] }
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }

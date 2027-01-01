@@ -10,11 +10,17 @@ export { addRestartGroup, clearRestartInFlight, RESTART_FAILURE_TOAST_KEY, RESTA
 import { applyChange as apiApply, discardChange as apiDiscard, setAsideChange as apiSetAside, bringBackChange as apiBringBack, cancelApplyAllChanges as apiCancelApplyAll, revertChange as apiRevert, fetchChanges as apiFetchChanges, getChangeById as apiGetChangeById, armStandingApply as apiArmStandingApply, disarmStandingApply as apiDisarmStandingApply, restartEngine, ApiError, isTransportError } from '../../api/client';
 import { isTauri } from '../../utils/platform';
 import { restartRestartsGateway } from '../enginePackaging';
+import { disarmAllRestoreGuards } from '../restoreGuard';
 import { invoke } from '../../utils/tauri';
 import { isNewerBuildId } from '../../utils/version';
 import { errorDetail, isAbortError } from '../../utils/errorDetail';
 import { reconcileApplyProgress, settledApplyPhases } from './applyProgress';
 import { setLandingLaneFromServer } from './landingLane';
+import {
+  clearSingleApplyInFlight,
+  markSingleApplyInFlight,
+  setServerApplyingChangeIds,
+} from '../changeApplyState';
 import type { Change } from '../../api/client';
 
 export const APPLY_NEW_VERSION_TOOLTIP =
@@ -57,6 +63,7 @@ export async function confirmAndRestartEngine(): Promise<void> {
     ? {
         label: 'Restart App',
         onClick: () => {
+          disarmAllRestoreGuards();
           invoke('restart_app').catch((e: unknown) => {
             showToast(`Failed to restart app: ${e}`, 'error');
           });
@@ -149,10 +156,39 @@ export async function reconcileChangesAfterTransportDrop(): Promise<boolean> {
   return reachedServer || isPageHidden();
 }
 
-export const changesStateSlice: SliceOf<'changes_state'> = {
-  begin: () => {},
+function reconcileApplyingChangeIds(
+  pending: readonly Change[],
+  batch: { change_ids: readonly string[]; resolved_change_ids: readonly string[] } | null | undefined,
+  serverApplying: readonly string[] | undefined,
+): void {
+  const current = applyingChangeIds.peek();
+  if (current.size === 0) return;
+  const pendingById = new Map(pending.map((c) => [c.id, c]));
+  const batchMembers = new Set<string>();
+  if (batch) {
+    const resolved = new Set(batch.resolved_change_ids);
+    for (const id of batch.change_ids) {
+      if (!resolved.has(id)) batchMembers.add(id);
+    }
+  }
+  const serverSet = serverApplying ? new Set(serverApplying) : null;
+  const phases = applyPhases.peek();
+  const next = new Set<string>();
+  for (const id of current) {
+    const change = pendingById.get(id);
+    if (!change) continue;
+    const inPhase = !!change.thread_id && phases.has(change.thread_id);
+    if (batchMembers.has(id) || serverSet?.has(id) || change.resolving_conflict || inPhase) {
+      next.add(id);
+    }
+  }
+  if (next.size !== current.size) applyingChangeIds.value = next;
+}
+
+export const changesStateSlice: SliceOf<'changes_state', number | undefined> = {
+  begin: () => sliceStreamRevision('changes_state'),
   apply:
-    (state) => {
+    (state, started) => {
       const applied = state.applied || [];
       const previousPending = loadedOr(changes.value, []);
       changes.value = { status: 'loaded', data: state.pending };
@@ -181,6 +217,11 @@ export const changesStateSlice: SliceOf<'changes_state'> = {
         : null;
       if (!state.apply_all_in_progress) applyAllCanceling.value = false;
       applyAllInProgress.value = state.apply_all_in_progress ?? false;
+      const freshForStream = started === undefined || started === sliceStreamRevision('changes_state');
+      if (freshForStream) {
+        const pendingIds = new Set(state.pending.map((c) => c.id));
+        setServerApplyingChangeIds(state.applying_change_ids, pendingIds);
+      }
       setLandingLaneFromServer(state.landing_lane);
       standingApplyThreadIds.value = new Set(state.standing_apply_thread_ids ?? []);
       if (state.apply_estimates) applyEstimates.value = state.apply_estimates;
@@ -201,6 +242,9 @@ export const changesStateSlice: SliceOf<'changes_state'> = {
           queueChangesHistoryRefresh();
         }
         revalidateLazyChanges();
+      }
+      if (freshForStream) {
+        reconcileApplyingChangeIds(state.pending, batch, state.applying_change_ids);
       }
       syncRestartState();
     },
@@ -233,6 +277,7 @@ const narrowChangesStateSlice: SliceOf<'changes_state', number> = {
 const historyLoader = sharedSliceLoader('changes_state', narrowChangesStateSlice, fetchChangesWithRetry);
 
 export async function applySingleChange(id: string): Promise<void> {
+  markSingleApplyInFlight(id);
   try {
     const result = await apiApply(id);
     if (result.status === 'applied' && result.version_build === 'deferred') {
@@ -252,6 +297,8 @@ export async function applySingleChange(id: string): Promise<void> {
       return;
     }
     showToast(errorDetail(e) || 'Failed to apply change', 'error');
+  } finally {
+    clearSingleApplyInFlight(id);
   }
 }
 

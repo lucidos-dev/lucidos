@@ -109,15 +109,22 @@ impl TechnicalLiteracy {
 }
 
 pub fn coding_agent_section(level: Option<TechnicalLiteracy>) -> String {
-    let Some(level) = level else {
-        return String::new();
+    let compact = |terms| {
+        format!(
+            "\n\nIn user-facing text, {terms} need no explanation; never name the literacy level."
+        )
     };
-    format!(
-        "\n\nUSER'S TECHNICAL LITERACY: this governs what you write TO the user \
-         (messages, questions, summaries). Code, commit messages and docs follow \
-         the repository's own conventions.\n{}",
-        level.rules()
-    )
+    match level {
+        None => String::new(),
+        Some(TechnicalLiteracy::NonTechnical) => format!(
+            "\n\nUSER'S TECHNICAL LITERACY: this governs what you write TO the user \
+             (messages, questions, summaries). Code, commit messages and docs follow \
+             the repository's own conventions.\n{}",
+            TechnicalLiteracy::NonTechnical.rules()
+        ),
+        Some(TechnicalLiteracy::Technical) => compact("technical terms"),
+        Some(TechnicalLiteracy::Developer) => compact("engineering terms, code and IDs"),
+    }
 }
 
 #[cfg(test)]
@@ -217,12 +224,28 @@ mod tests {
     }
 
     #[test]
-    fn the_coding_agent_section_carries_the_level_and_its_scope() {
-        for level in TechnicalLiteracy::ALL {
+    fn the_non_technical_coding_agent_section_keeps_its_full_guidance() {
+        let level = TechnicalLiteracy::NonTechnical;
+        let section = coding_agent_section(Some(level));
+        assert!(section.starts_with("\n\nUSER'S TECHNICAL LITERACY:"));
+        assert!(section.contains("commit messages"));
+        assert!(section.ends_with(&level.rules()));
+    }
+
+    #[test]
+    fn technical_coding_agent_sections_use_one_short_sentence_about_replies() {
+        for (level, terminology) in [
+            (TechnicalLiteracy::Technical, "technical terms"),
+            (TechnicalLiteracy::Developer, "engineering terms"),
+        ] {
             let section = coding_agent_section(Some(level));
-            assert!(section.starts_with("\n\nUSER'S TECHNICAL LITERACY:"));
-            assert!(section.contains("commit messages"));
-            assert!(section.ends_with(&level.rules()));
+            assert_eq!(section.trim().lines().count(), 1, "{section}");
+            assert_eq!(section.matches('.').count(), 1, "{section}");
+            assert!(section.len() <= 145, "{section}");
+            assert!(
+                section.contains(terminology) && section.contains("user-facing"),
+                "{section}"
+            );
         }
     }
 }

@@ -21,7 +21,7 @@ fn each_exception_follows_the_denial_it_carves_into() {
     let open = at("(allow file-read* file-write* (subpath \"/h/gw/workspaces\"))");
     let read_only = at("(deny file-write* (subpath \"/h/ws/.lucidos\"))");
     let writable = at("(allow file-write* (subpath \"/h/ws/.lucidos/worktrees\"))");
-    assert!(text.starts_with("(version 1)\n(allow default)\n"));
+    assert!(text.starts_with("(version 1)\n(allow default)\n(deny "));
     assert!(hidden < open && open < read_only && read_only < writable);
 }
 
@@ -31,6 +31,54 @@ fn a_hidden_root_refuses_unix_socket_connects() {
     assert!(text.contains(
         "(deny network-outbound (remote unix-socket (subpath \"/h/.lucidos/private\")))"
     ));
+}
+
+#[test]
+fn no_policy_lets_a_service_start_a_program() {
+    let text = profile(&Policy::default());
+    for operation in ["job-creation", "lsopen", "appleevent-send"] {
+        assert!(text.contains(&format!("(deny {operation})\n")), "{text}");
+        assert!(!text.contains(&format!("(allow {operation}")), "{text}");
+    }
+}
+
+#[test]
+fn a_refused_server_folder_leaves_the_folder_around_it_open() {
+    let server = PathBuf::from("/tmp/tmux-501");
+    let base = Policy {
+        refused_sockets: vec![server.clone()],
+        read_only: vec![server],
+        ..Policy::default()
+    };
+    let text = profile(&base.confine_writes(&[]));
+    let around = text
+        .lines()
+        .position(|line| {
+            line.starts_with("(allow file-write* ") && line.contains("(subpath \"/tmp\")")
+        })
+        .unwrap_or_else(|| panic!("no write rule opens /tmp: {text}"));
+    let server = text
+        .lines()
+        .position(|line| line == "(deny file-write* (subpath \"/tmp/tmux-501\"))")
+        .unwrap_or_else(|| panic!("no write rule closes the server folder: {text}"));
+    assert!(
+        text.contains("(deny network-outbound (remote unix-socket (subpath \"/tmp/tmux-501\")))"),
+        "{text}"
+    );
+    assert!(around < server, "{text}");
+    assert!(!text.contains("(remote unix-socket (subpath \"/tmp\"))"));
+}
+
+#[test]
+fn a_verified_socket_connects_inside_a_refused_folder() {
+    let text = profile(&Policy {
+        refused_sockets: vec!["/tmp/servers".into()],
+        connectable_sockets: vec!["/tmp/servers/db".into()],
+        ..Policy::default()
+    });
+    let refused = text.find("(subpath \"/tmp/servers\")").unwrap();
+    let verified = text.find("(path-literal \"/tmp/servers/db\")").unwrap();
+    assert!(refused < verified, "{text}");
 }
 
 #[test]
@@ -45,16 +93,34 @@ fn a_path_cannot_break_out_of_its_literal() {
 #[test]
 fn every_folder_above_a_fenced_root_is_fixed_in_place() {
     let text = profile(&policy());
+    let unlink_lines: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("(deny file-write-unlink "))
+        .collect();
+    assert_eq!(unlink_lines.len(), 1, "{text}");
+    let line = unlink_lines[0];
+    assert!(
+        line.starts_with("(deny file-write-unlink (require-any "),
+        "{line}"
+    );
     for ancestor in ["/h/.lucidos", "/h", "/h/ws"] {
         assert!(
-            text.contains(&format!(
-                "(deny file-write-unlink (literal \"{ancestor}\"))"
-            )),
-            "{ancestor}: {text}"
+            line.contains(&format!("(literal \"{ancestor}\")")),
+            "{ancestor}: {line}"
         );
     }
     assert!(!text.contains("(literal \"/\")"), "{text}");
     assert_eq!(text.matches("(literal \"/h\")").count(), 1, "{text}");
+
+    // Single-ancestor form stays ungrouped.
+    let single = profile(&Policy {
+        hidden: vec!["/h/secret".into()],
+        ..Policy::default()
+    });
+    assert!(
+        single.contains("(deny file-write-unlink (literal \"/h\"))\n"),
+        "{single}"
+    );
 }
 
 #[test]
@@ -230,5 +296,64 @@ fn nested_hidden_root_inside_reopened_folder_is_denied_after_the_reopen() {
             "(allow file-write* (require-all (subpath \"/h\") (require-not (require-any (require-all (subpath \"/h/gw\") (require-not (require-any (require-all (subpath \"/h/gw/workspaces\") (require-not (require-any (subpath \"/h/gw/workspaces/nested-gw\")))))))))))"
         ),
         "{text}"
+    );
+}
+
+#[test]
+fn write_rules_group_contiguous_depth_and_verdict_and_preserve_ordering() {
+    let policy = Policy {
+        read_only: vec![
+            "/h/a/.lucidos".into(),
+            "/h/b/.lucidos".into(),
+            "/h/deep/c/.lucidos".into(),
+        ],
+        writable_within_read_only: vec![
+            "/h/a/.lucidos/tmp".into(),
+            "/h/a/.lucidos/runtime".into(),
+            "/h/deep/c/.lucidos/worktrees".into(),
+        ],
+        ..Policy::default()
+    };
+    let text = profile(&policy);
+    let write_lines: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains(" file-write* "))
+        .collect();
+    assert_eq!(
+        write_lines,
+        vec![
+            "(deny file-write* (require-any (subpath \"/h/a/.lucidos\") (subpath \"/h/b/.lucidos\")))",
+            "(deny file-write* (subpath \"/h/deep/c/.lucidos\"))",
+            "(allow file-write* (require-any (subpath \"/h/a/.lucidos/tmp\") (subpath \"/h/a/.lucidos/runtime\")))",
+            "(allow file-write* (subpath \"/h/deep/c/.lucidos/worktrees\"))",
+        ]
+    );
+}
+
+#[test]
+fn two_hundred_workspace_policy_emits_compact_grouped_profile() {
+    let data = [PathBuf::from("/h/gateway")];
+    let active = PathBuf::from("/h/workspaces/active");
+    let mut workspaces = vec![active.clone()];
+    workspaces.extend((0..200).map(|i| PathBuf::from(format!("/h/workspaces/ws-{i}"))));
+    let writable = [
+        ".lucidos/worktrees",
+        ".lucidos/pi-sessions",
+        ".lucidos/copilot-sessions",
+        ".lucidos/runtime",
+        ".lucidos/tmp",
+        ".lucidos/exhaust",
+        ".lucidos/staging",
+    ];
+    let policy = Policy::for_topology_with_active(&data, &active, &workspaces, &writable);
+    let text = profile(&policy);
+    let rule_count = text
+        .lines()
+        .filter(|line| line.starts_with("(deny ") || line.starts_with("(allow "))
+        .count();
+    // (allow default) + 2 hidden rules + 1 grouped read_only deny + 1 grouped writable allow + 1 grouped unlink deny
+    assert!(
+        rule_count <= 10,
+        "expected compact grouped profile, got {rule_count} rules:\n{text}"
     );
 }

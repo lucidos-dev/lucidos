@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'preact/hooks';
 import { signal } from '@preact/signals';
 import { getMemoryStats, getMemoryEntries, getMemorySource, rebuildMemory, cancelMemoryRebuild } from '../../api/client';
 import { showToast, memoryRebuildProgress, memoryEntriesVersion } from '../../store/store';
+import { beginMemoryRebuild } from '../../store/actions/memoryRebuild';
 import { useDelayedFlag, useDelayedLoading } from '../../hooks/useDelayedLoading';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import { useVersionedRefresh } from '../../hooks/useVersionedRefresh';
@@ -381,10 +382,11 @@ export function MemoryInspector() {
   }
 
   async function handleRebuild() {
+    const undoStart = beginMemoryRebuild();
     try {
       await rebuildMemory(forceRebuild);
-      memoryRebuildProgress.value = { processed: 0, total: 0, percent: 0 };
     } catch (e) {
+      undoStart();
       showToast(`Failed to start rebuild: ${errorDetail(e)}`, 'error');
     }
   }

@@ -4,7 +4,6 @@ use lucidos_core::log_legacy;
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = std::env::args().skip(2).collect();
-    let _ = dotenvy::dotenv();
     let database_url = database_url();
     let database = boot::database_name(&database_url)?;
     let pool = sqlx::postgres::PgPoolOptions::new()

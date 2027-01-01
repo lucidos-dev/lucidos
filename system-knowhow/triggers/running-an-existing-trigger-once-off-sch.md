@@ -102,6 +102,8 @@ create/update, removed on delete, rebuilt from events on boot (ADR 0019).
 Runtime and identity fields (`id`, `last_run`, `last_run_status`, `paused`) are
 left out. It is **not version-controlled**: the engine adds
 `data/triggers/*/trigger.toml` to the workspace repo's local `.git/info/exclude`.
+A trigger folder that links out of `data/triggers` is skipped, so it gets no file.
+The file is replaced in one step, so a reader never sees half of it.
 
 Events are authoritative: the scheduler runs off the event-replayed config, and
 this file mirrors that config, never feeds it. Two rules follow:
@@ -130,7 +132,9 @@ trigger by declaring one, see `plugins.md`.
 
 The folder is named by the trigger's `slug`, never by its current `name`, so
 renaming moves nothing. The slug changes through an explicit `slug` via the CLI / HTTP
-API, or a delete-and-recreate. That relocates only `trigger.toml` to
+API, or a delete-and-recreate. A trigger a plugin installed keeps its slug: the
+API refuses the change, because plugin updates find the trigger by it. A changed
+slug relocates only `trigger.toml` to
 `data/triggers/<new-slug>/` and deletes the old copy. `scripts/`, `knowhow/`
 and the registered `run.path` all stay under the old slug. The tell: a
 `trigger.toml`-only folder beside a `scripts/`-only one.

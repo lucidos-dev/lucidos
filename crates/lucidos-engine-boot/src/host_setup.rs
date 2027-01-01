@@ -16,6 +16,7 @@ pub fn prepare() {
     }
 
     lucidos_core::core::user_path::augment_process_path();
+    lucidos_core::core::git::clear_inherited_repository();
 
     git_preflight();
     python_preflight();
@@ -75,5 +76,64 @@ fn python_preflight() {
             "[Startup] WARNING: `python3` not found ({e}) — the run_python tool will fail. \
              On macOS install the Command Line Tools: `xcode-select --install`"
         ),
+    }
+}
+
+#[cfg(test)]
+mod inherited_repository_tests {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const CHILD_USER_DIR: &str = "LUCIDOS_TEST_PREPARED_USER_DIR";
+
+    fn git_in(repo: &Path, args: &[&str]) -> bool {
+        let mut git = Command::new("git");
+        for var in lucidos_events::core::git::REPOSITORY_SELECTING_VARS {
+            git.env_remove(var);
+        }
+        let output = git.args(args).current_dir(repo).output().unwrap();
+        output.status.success()
+    }
+
+    fn has_commit(repo: &Path) -> bool {
+        git_in(repo, &["rev-parse", "--verify", "--quiet", "HEAD"])
+    }
+
+    #[test]
+    fn a_prepared_engine_commits_user_files_to_their_own_repo() {
+        if let Some(user_dir) = std::env::var_os(CHILD_USER_DIR) {
+            super::prepare();
+            lucidos_core::core::user_dir::ensure_git_init(&PathBuf::from(user_dir));
+            return;
+        }
+        let user_dir = tempfile::tempdir().unwrap();
+        let inherited = tempfile::tempdir().unwrap();
+        let inherited_git = inherited.path().join(".git");
+        assert!(git_in(inherited.path(), &["init", "--quiet"]));
+
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("host_setup::inherited_repository_tests::a_prepared_engine_commits_user_files_to_their_own_repo")
+            .env(CHILD_USER_DIR, user_dir.path())
+            .env("GIT_DIR", &inherited_git)
+            .env("GIT_INDEX_FILE", inherited_git.join("index"))
+            .envs(
+                ["AUTHOR", "COMMITTER"].into_iter().flat_map(|who| {
+                    [
+                        (format!("GIT_{who}_NAME"), "Test"),
+                        (format!("GIT_{who}_EMAIL"), "test@example.com"),
+                    ]
+                }),
+            )
+            .output()
+            .unwrap();
+
+        let report = String::from_utf8_lossy(&child.stdout);
+        assert!(report.contains("1 passed"), "the child ran: {report}");
+        assert!(has_commit(user_dir.path()), "the user files have no commit");
+        assert!(
+            !has_commit(inherited.path()),
+            "the inherited repository gained a commit"
+        );
     }
 }

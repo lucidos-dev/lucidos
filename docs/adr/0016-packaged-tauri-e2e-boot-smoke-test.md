@@ -62,15 +62,19 @@ is covered separately by pure-function unit tests in `crates/lucidos-app`
   explicit invocation fail on unsupported hosts rather than report an
   unexecuted test as successful.
 
+ADR 0943 defines the local QA build and the signature checks before launch.
+
 ### Proxy and Python assertions
 
 An explicit invocation fails on unsupported hosts or missing signing prerequisites
 before building. Coding-agent worktrees use the disposable role; the persistent
 gateway's worktree refusal remains unconditional. Each invocation rebuilds this
 checkout, requiring a Developer ID-signed hardened engine, and checks
-an approved script-handshake proxy request plus a credential-bearing Python
-script against a local fake upstream. Credential delivery lives behind
-`credential_helper` in `scripts/lib/stage_runtime_packaged_smoke.py`. Cheap
+an approved script-handshake proxy request plus a scheduled Python script
+against a local fake upstream. The handshake script receives its credential
+through `credential_helper` in `scripts/lib/stage_runtime_packaged_smoke.py`.
+The scheduled script holds no secret and calls through `LUCIDOS_PROXY_URL`
+(ADR 0698). Cheap
 negative checks run with `python3 scripts/lib/stage_runtime_packaged_smoke_test.py`;
 they do not certify packaged execution. Failed service logs are retained at
 `.lucidos/packaged-smoke-service.log` for diagnosis, and failed disposable scopes
@@ -83,6 +87,14 @@ must all be released before a passing scope is deleted. An optional embedding
 cache seed is copied into owned storage after the gateway's fresh-storage claim;
 it is never symlinked into host storage. Unit tests cannot certify these package
 assertions.
+
+**Later addition: browser legs over the packaged gateway.** The smoke now also
+points Playwright at the disposable package, the alternative this ADR left open.
+It drives a regular browser, not the WKWebView, so the reason above still holds
+for the native window. What it adds is a check that the picker is usable, not
+just served, and the eight user journeys through rendered UI. A HTML 200 with an
+unusable picker shipped in 0.70.1, and only a browser catches that. The
+disposable resume and the scope-local routes it needs are ADR 0931.
 
 ## Alternatives considered
 

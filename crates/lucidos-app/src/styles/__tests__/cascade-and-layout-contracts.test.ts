@@ -68,15 +68,25 @@ it('preserves tile order instead of backfilling gaps in the dashboard grid', () 
 });
 
 it('keeps disk categories distinct and memory importance on its ordered ramp', () => {
-  const backgrounds = (file: string, selectors: string[]) => selectors.map(s => baseRule(file, s).props.get('background'));
-  const disk = backgrounds('settings/disk-usage.css', Array.from({ length: 6 }, (_, i) => `.disk-usage-segment-c${i}`));
+  const values = (file: string, prop: string, selectors: string[]) => selectors.map(s => baseRule(file, s).props.get(prop));
+  const disk = values('settings/disk-usage.css', 'background', Array.from({ length: 6 }, (_, i) => `.disk-usage-segment-c${i}`));
   expect(disk[2]).toBe('var(--accent-yellow)');
   expect(disk.every(Boolean)).toBe(true);
   expect(new Set(disk).size).toBe(6);
-  expect(backgrounds('settings/memory-inspector.css', ['low', 'medium', 'high', 'critical']
+  expect(values('settings/memory-inspector.css', 'background-color', ['low', 'medium', 'high', 'critical']
     .map(level => `.memory-importance-segment.${level}`))).toEqual([
     'var(--text-muted)', 'var(--accent)', 'var(--accent-orange)', 'var(--accent-red)',
   ]);
+});
+
+it('sizes disk usage slices by bytes alone, so many worktrees cannot push free space out of the bar', () => {
+  const slices = rules('settings/disk-usage.css').filter(r => r.selector.includes('.disk-usage-segment'));
+  expect(slices.length).toBeGreaterThan(0);
+  for (const { props } of slices) {
+    for (const floor of ['min-width', 'width', 'flex', 'flex-basis', 'padding', 'margin', 'border']) {
+      expect(props.has(floor), floor).toBe(false);
+    }
+  }
 });
 
 it('keeps the URL copy hit target at the start of its grid cell, without stretching', () => {

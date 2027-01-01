@@ -5,14 +5,14 @@ use serde::{Deserialize, Serialize};
 pub enum WidgetSize {
     Small,
     Medium,
-    Tall,
     Large,
+    Tall,
     Xl,
 }
 
 impl WidgetSize {
     /// INVARIANT: Smallest first, the order the fallback walks.
-    pub const ALL: [Self; 5] = [Self::Small, Self::Medium, Self::Tall, Self::Large, Self::Xl];
+    pub const ALL: [Self; 5] = [Self::Small, Self::Medium, Self::Large, Self::Tall, Self::Xl];
 
     /// INVARIANT: What a widget that declares no sizes supports: small, medium and
     /// large, medium first because `default_of` starts a tile at the first.
@@ -59,8 +59,8 @@ pub enum TileSize {
     Quarter,
     Small,
     Medium,
-    Tall,
     Large,
+    Tall,
     Xl,
 }
 
@@ -69,8 +69,8 @@ impl TileSize {
         Self::Quarter,
         Self::Small,
         Self::Medium,
-        Self::Tall,
         Self::Large,
+        Self::Tall,
         Self::Xl,
     ];
 

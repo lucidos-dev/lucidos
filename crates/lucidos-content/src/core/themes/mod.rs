@@ -1125,14 +1125,14 @@ fn built_in(id: &str) -> Option<Theme> {
     BUILT_INS.iter().find(|theme| theme.id == id).cloned()
 }
 
-fn workspace_theme_path(data_dir: &Path, id: &str) -> std::path::PathBuf {
-    data_dir.join(THEMES_DIR).join(format!("{id}.json"))
-}
-
 pub const LEGACY_THEMES_DIR: &str = "looks";
 
 pub fn get(data_dir: &Path, id: &str) -> ThemeResult<Option<Theme>> {
     get_with(data_dir, id, &mut None)
+}
+
+fn theme_file(id: &str) -> String {
+    format!("{THEMES_DIR}/{id}.json")
 }
 
 fn get_with(
@@ -1144,7 +1144,9 @@ fn get_with(
     if let Some(theme) = built_in(id) {
         return Ok(Some(theme));
     }
-    let bytes = match std::fs::read(workspace_theme_path(data_dir, id)) {
+    let file = super::contained_path::pin_data_contained(data_dir, theme_file(id))
+        .ok_or_else(|| format!("{} links outside {THEMES_DIR}/", theme_file(id)))?;
+    let bytes = match file.read() {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),

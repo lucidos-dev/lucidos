@@ -1,7 +1,7 @@
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 
 use super::error::ApiError;
 use super::AppState;
@@ -27,8 +27,11 @@ async fn status(State(state): State<AppState>) -> Result<Json<ChatGptPlanStatus>
         .map_err(ApiError::db)
 }
 
-fn requesting_browser(headers: &HeaderMap) -> Option<BrowserContext> {
-    BrowserContext::from_headers(headers).or_else(|| {
+fn requesting_browser(
+    browser: Option<Extension<BrowserContext>>,
+    headers: &HeaderMap,
+) -> Option<BrowserContext> {
+    browser.map(|b| b.0).or_else(|| {
         headers
             .get(crate::core::subprocess_origin::HEADER_DEVICE_ID)
             .and_then(|v| v.to_str().ok())
@@ -38,10 +41,11 @@ fn requesting_browser(headers: &HeaderMap) -> Option<BrowserContext> {
 
 async fn sign_in(
     State(state): State<AppState>,
+    browser: Option<Extension<BrowserContext>>,
     headers: HeaderMap,
 ) -> Result<Json<StartedSignIn>, ApiError> {
     let actor = super::actor::require_user_actor(&headers, &state.pool, None).await?;
-    let route = CallbackRoute::for_browser(requesting_browser(&headers));
+    let route = CallbackRoute::for_browser(requesting_browser(browser, &headers));
     state
         .engine
         .workspace_providers

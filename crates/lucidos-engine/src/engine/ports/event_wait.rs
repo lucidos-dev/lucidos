@@ -763,6 +763,26 @@ impl Drop for UserSlotGuard {
     }
 }
 
+/// Queue entries that may not start while this lives. Dropping it discards the
+/// ones whose `thread_queue` row is gone and lets the rest start.
+pub struct WithheldEntries {
+    _release: UserSlotGuard,
+}
+
+impl WithheldEntries {
+    pub fn new(on_release: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            _release: UserSlotGuard::new(on_release),
+        }
+    }
+
+    pub fn none() -> Self {
+        Self {
+            _release: UserSlotGuard::noop(),
+        }
+    }
+}
+
 pub struct UserQueueEntry {
     pub id: Uuid,
     pub thread_id: Uuid,
@@ -815,7 +835,7 @@ pub fn resolve_message_images(
         .map(|hash| {
             let blob = resolve_blob(workspace_path, hash)
                 .ok_or_else(|| format!("Image {hash} is missing; the message was not sent."))?;
-            let bytes = std::fs::read(&blob.path)?;
+            let bytes = blob.path.read()?;
             let Some(sniffed) = sniff_image_mime(&bytes) else {
                 return Err(format!("Image {hash} is invalid; the message was not sent.").into());
             };
@@ -1223,7 +1243,7 @@ pub struct QuestionAsker {
     pub cc_session_id: String,
     pub channel: EventChannel,
     pub permission_request: Option<crate::engine::permission::PermissionRequest>,
-    pub prepared_card: Option<String>,
+    pub prepared_card: Option<crate::engine::permission::prepare::PreparedQuestion>,
 }
 
 fn pending_question_sql(filter: &str) -> String {
@@ -1333,19 +1353,24 @@ pub async fn lookup_active_question_tool_use_id(
     unwrap_tool_use_id_row(result, thread_id)
 }
 
-pub async fn is_engine_card(
+/// None for an ordinary question; Some(true) for a permission that never
+/// accepts the cookie-only rollback mode.
+pub async fn engine_card_strict_approval(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
     tool_use_id: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(&format!(
-        "SELECT EXISTS (SELECT 1 FROM events q \
-           WHERE q.aggregate_id = $1 AND q.event_type = 'UserQuestionAsked' \
-             AND q.payload->>'tool_use_id' = $2 AND {})",
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<bool>>(&format!(
+        "SELECT bool_or(COALESCE(q.payload->'permission_request'->'action' = $3, false)) \
+           FROM events q WHERE q.aggregate_id = $1 AND q.event_type = 'UserQuestionAsked' \
+             AND q.payload->>'tool_use_id' = $2 AND {}",
         crate::engine::permission::engine_card_sql("q"),
     ))
     .bind(thread_id.to_string())
     .bind(tool_use_id)
+    .bind(serde_json::json!(
+        crate::engine::permission::Action::RepairOAuthHistory
+    ))
     .fetch_one(pool)
     .await
 }
@@ -1436,7 +1461,7 @@ fn answer_image_lines(hashes: &[String], images: AnswerImages<'_>) -> Option<Str
                 |hash| match crate::core::blobs::resolve_blob(workspace, hash) {
                     Some(blob) => format!(
                         "[The user attached an image to this answer: {}. Open that file to see it.]",
-                        blob.path.display()
+                        blob.path.named().display()
                     ),
                     None => format!(
                         "[The user attached an image to this answer, but its file {hash} is gone.]"
@@ -1817,6 +1842,7 @@ pub mod aq_test_helpers {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: text.into(),
@@ -1936,6 +1962,7 @@ pub trait EventWaitPort: Send + Sync {
         entry_id: Uuid,
         actor: Option<MessageOrigin>,
     ) -> Result<(), String>;
+    fn queue_withhold(&self, entry_ids: &[Uuid]) -> WithheldEntries;
     async fn queue_drop_entry(
         &self,
         entry_id: Uuid,
@@ -2287,7 +2314,7 @@ impl BackgroundBashHandle {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ThreadQueueHandle {
     slot: PortSlot,
 }
@@ -2361,6 +2388,14 @@ impl ThreadQueueHandle {
             return Err(EVENT_WAIT_UNREGISTERED.into());
         };
         p.queue_run_now(entry_id, actor).await
+    }
+
+    /// Keep these entries from starting until the returned value is dropped.
+    pub fn withhold(&self, entry_ids: &[Uuid]) -> WithheldEntries {
+        match self.port() {
+            Some(p) => p.queue_withhold(entry_ids),
+            None => WithheldEntries::none(),
+        }
     }
 
     pub async fn drop_entry(

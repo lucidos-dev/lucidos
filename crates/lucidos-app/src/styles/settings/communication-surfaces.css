@@ -1,9 +1,6 @@
 
 .surfaces-sample-buttons {
-    display: flex;
-    flex-wrap: wrap;
     gap: var(--space-sm);
-    justify-content: flex-end;
 }
 
 .surfaces-banner-preview {
@@ -29,4 +26,11 @@
     flex: 1 1 18rem;
     max-width: 24rem;
     overflow: hidden;
+}
+
+@media (--phone-layout) {
+    .surfaces-sample-buttons {
+        row-gap: calc(2 * var(--compact-control-reach));
+        margin-top: var(--compact-control-reach);
+    }
 }

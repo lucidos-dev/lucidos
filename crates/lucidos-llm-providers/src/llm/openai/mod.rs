@@ -14,6 +14,7 @@ use crate::llm::api_usage::ApiUsage;
 use crate::llm::chatgpt_plan::served_models::ServedModels;
 use crate::llm::chatgpt_plan::{ChatGptPlanAccess, ChatGptPlanError, ChatGptPlanTokens};
 use crate::llm::model_registry::gpt_version;
+use crate::llm::openai_wire;
 use crate::llm::provider::{
     LlmProvider, LlmResponse, Message, ModelSelection, TokenCallback, ToolCall, ToolDefinition,
 };
@@ -232,7 +233,14 @@ impl OpenAiProvider {
     /// direct OpenAI keeps the GPT-5/codex → Responses split. The plan route
     /// serves the Responses API only.
     fn should_use_responses(&self, model: &str) -> bool {
-        self.plan_tokens().is_some() || (!self.force_chat_completions && uses_responses_api(model))
+        self.is_chatgpt_plan() || (!self.force_chat_completions && uses_responses_api(model))
+    }
+
+    fn uses_responses_affinity(&self) -> bool {
+        matches!(
+            self.provider_kind,
+            ProviderKind::OpenAi | ProviderKind::ChatGptPlan
+        )
     }
 
     /// The bearer for the next request: the API key, or the plan's current
@@ -510,10 +518,7 @@ impl LlmProvider for OpenAiProvider {
         }
     }
 
-    /// A beat goes to the endpoint its turn went to. [`prefill::send`] sets
-    /// the body's type, so only the caller headers go on here.
-    ///
-    /// [`prefill::send`]: crate::llm::prefill::send
+    /// A beat reuses its turn's endpoint and affinity.
     async fn prefill(
         &self,
         body: &crate::llm::prefill::PrefillBody,
@@ -523,16 +528,23 @@ impl LlmProvider for OpenAiProvider {
         if self.plan_tokens().is_some() {
             return Err(crate::llm::prefill::cannot_prefill(body.provider));
         }
-        let url = if self.should_use_responses(&body.wire_model) {
+        let responses = self.should_use_responses(&body.wire_model);
+        let url = if responses {
             &self.responses_url
         } else {
             &self.chat_url
         };
         let bearer = self.bearer().await?;
-        let builder = Self::with_headers(
+        let mut builder = Self::with_headers(
             self.streaming_client.post(url),
             self.caller_headers(bearer.as_deref()),
         );
+        if responses && self.uses_responses_affinity() {
+            let json = serde_json::from_slice(&body.body)?;
+            if let Some(key) = openai_wire::prompt_cache_key_of(&json) {
+                builder = openai_wire::apply_responses_affinity_headers(builder, key);
+            }
+        }
         let label = body
             .provider
             .as_ref()
@@ -554,40 +566,40 @@ fn plan_base_url_allowed(base_url: &str) -> bool {
     reqwest::Url::parse(base_url).is_ok_and(|url| crate::llm::chatgpt_plan::is_loopback_mock(&url))
 }
 
-/// The bodies a [`serve_recording`] server received, in order.
 #[cfg(test)]
-type RecordedBodies = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+type RecordedRequests = Arc<std::sync::Mutex<Vec<(reqwest::header::HeaderMap, serde_json::Value)>>>;
 
-/// An OpenAI-compatible server on `path` for the prefill tests. It answers a
-/// streamed request with `turn` and any other with `beat`, and records each
-/// body. Returns the base URL a provider takes.
+/// An OpenAI-compatible server on `path` for the prefill tests.
+/// It answers a streamed request with `turn` and any other with `beat`.
 #[cfg(test)]
 async fn serve_recording(
     path: &'static str,
     turn: &'static str,
     beat: &'static str,
-) -> (String, RecordedBodies) {
-    let bodies = RecordedBodies::default();
-    let record = bodies.clone();
+) -> (String, RecordedRequests) {
+    let requests = RecordedRequests::default();
+    let record = requests.clone();
     let app = axum::Router::new().route(
         path,
-        axum::routing::post(move |body: axum::body::Bytes| {
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let streamed = body["stream"] == true;
-            record.lock().unwrap().push(body);
-            async move {
-                if streamed {
-                    ([("content-type", "text/event-stream")], turn)
-                } else {
-                    ([("content-type", "application/json")], beat)
+        axum::routing::post(
+            move |headers: reqwest::header::HeaderMap, body: axum::body::Bytes| {
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let streamed = body["stream"] == true;
+                record.lock().unwrap().push((headers, body));
+                async move {
+                    if streamed {
+                        ([("content-type", "text/event-stream")], turn)
+                    } else {
+                        ([("content-type", "application/json")], beat)
+                    }
                 }
-            }
-        }),
+            },
+        ),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://{addr}/v1"), bodies)
+    (format!("http://{addr}/v1"), requests)
 }
 
 #[cfg(test)]

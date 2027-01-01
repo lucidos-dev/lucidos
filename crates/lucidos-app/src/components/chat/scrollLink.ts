@@ -20,6 +20,14 @@ const SCROLL_SETTLE_FALLBACK_MS = 1000;
 
 let cancelPendingResolution: (() => void) | undefined;
 let bootLandingFrame: number | null = null;
+let settledDeepLink: { el: HTMLElement; atEdge: boolean } | null = null;
+
+export function consumeSettledDeepLink(el: HTMLElement): { atEdge: boolean } | null {
+  if (!settledDeepLink || settledDeepLink.el !== el) return null;
+  const hit = { atEdge: settledDeepLink.atEdge };
+  settledDeepLink = null;
+  return hit;
+}
 
 function stopWatchingForBootLanding(): void {
   if (bootLandingFrame === null) return;
@@ -239,6 +247,7 @@ function scrollToSelectorAndPulse(
     }
     scrollPosition.transition({ type: 'link-landed', claim, atEdge: landsOnTheEdge });
     if (scrollPosition.claim() === claim) {
+      if (container) settledDeepLink = { el: container, atEdge: landsOnTheEdge };
       for (const listener of _deepLinkResolvedListeners) listener();
     }
     const pulseChild =
@@ -253,6 +262,7 @@ function scrollToSelectorAndPulse(
   };
 
   cancelPendingResolution = opts?.onSuperseded ? cancel : undefined;
+  settledDeepLink = null;
   stopWatchingForBootLanding();
   scrollPosition.transition({ type: 'claim-link', claim });
   previousResolution?.();
@@ -366,6 +376,7 @@ export function scrollToChangeAndPulse(changeId: string, opts?: DeepLinkOptions)
 
 export function clearPendingEventScroll(): void {
   cancelPendingResolution?.();
+  settledDeepLink = null;
   stopWatchingForBootLanding();
   scrollPosition.transition({ type: 'release-link' });
   deepLinkTarget.value = null;

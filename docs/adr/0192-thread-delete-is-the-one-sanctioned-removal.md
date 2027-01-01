@@ -55,6 +55,14 @@ One event survives the removal. `ThreadsDeleted` sits on aggregate `ops` with
 `aggregate_id` `global`, so no later thread sweep can reach it. It records ids
 and counts, never anything that was said.
 
+**The record commits in the same transaction as the removal.** An engine stop
+can then never leave rows gone with no record, or the id free to be reused. So
+it cannot count worktrees and widgets, which are cleaned up after the commit.
+Only the HTTP reply reports those. The record is published after that clean-up.
+
+The transaction holds the event append lock, so each lock wait in it is capped
+at 5 seconds. A delete that runs out answers `thread_history_busy`.
+
 ## Rationale
 
 **The user owns their data, and the engine owns its own honesty.** Those are two
@@ -97,7 +105,44 @@ A widget is git-tracked under `data/apps/`, but it belongs to the thread that
 made it, so keeping it would keep part of the thread. Reusable widgets and apps
 made from a widget belong to no thread and stay.
 
-**Four things are deliberately left behind.**
+**A system event that names a thread in `data.thread_id` belongs to it, and goes
+with it.** This covers its notifications, queue records, hook records, standing
+Apply records and command judge failures. The delete matches the field and not a
+list of types, so a new event type cannot be forgotten. A review verdict goes
+with the thread that asked for the review.
+
+**A trigger's copy of a deleted event goes too.** A fired trigger's queue record
+holds the whole event, so the delete follows `source_event_id` from every removed
+row until it finds nothing new. The copy is deleted, not blanked. The replay
+guard needs it only while the source event exists, and both go together. A copy
+whose source event stays, such as a domain event, stays as well.
+
+Work still waiting on a removed queue record never starts. The queue withholds it
+before the commit, then discards it once its `thread_queue` row is gone. A run
+that already started carries on.
+
+**Earlier deletes are cleaned up once, by a migration.** It takes the ids that a
+`ThreadsDeleted` record lists and drops each id a thread uses again. For the rest
+it removes the same records a delete removes now. A trigger copy whose source is
+already gone counts if any `thread_id` field in it names a listed id. Two kinds of
+leftover cannot be traced:
+
+- those of a delete whose record was lost to an engine stop,
+- a notification that names only a removed event and no thread.
+
+This is the one removal outside the delete route. It finishes deletes the owner
+already made, and starts none.
+
+**Eight things are deliberately left behind.**
+
+- Domain events. They are the workspace's own records, in the user's own shape.
+- A record that only mentions the thread, under a name such as
+  `writer_thread_id` or `fix_thread_id`. It holds an id and none of the text. A
+  test keeps the list of these fields.
+- `MemoryCorrected`. Every memory rebuild replays it, so removing it could bring
+  a wrong fact back.
+- The thread of a trigger run that the deleted thread started. Its first message
+  holds the event text. It is a separate thread, which the user can delete.
 
 - A surviving parent's own events still name the deleted child in their payloads,
   for example a `ChildThreadCompleted`. Those rows are the parent's record of

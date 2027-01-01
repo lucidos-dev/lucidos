@@ -97,7 +97,7 @@ fn select_releases(
 }
 
 fn checkout_changelog() -> Option<String> {
-    let path = crate::paths::repo_root().ok()?.join("CHANGELOG.md");
+    let path = crate::paths::build_tree().ok()?.join("CHANGELOG.md");
     std::fs::read_to_string(path).ok()
 }
 

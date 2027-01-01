@@ -17,7 +17,7 @@ Subscribe on the type and read `thread_ids` from the payload instead.
 
 | Event | When it fires | Volume | Persisted | Triggerable |
 |---|---|---|---|---|
-| `ThreadsDeleted` | The owner deleted a thread and every sub-thread under it, from the Lucidos UI. Carries `thread_ids` (the whole family, target first), `event_count`, `memory_count`, `worktrees_removed`, `widgets_removed` (the family's own non-reusable widgets, removed from `data/apps/` in one commit), optional `actor`. **No title, no message text, no summary**: it is the only record left, and it must not re-file what the delete removed. | lifecycle (rare) | yes | yes |
+| `ThreadsDeleted` | The owner deleted a thread and every sub-thread under it, from the Lucidos UI. Carries `thread_ids` (the whole family, target first), `event_count`, `memory_count`, optional `actor`. It commits together with the removal, so it cannot count the worktrees and widgets that are cleaned up afterwards. Records written by older versions also carry `worktrees_removed` and `widgets_removed`. **No title, no message text, no summary**: it is the only record left, and it must not re-file what the delete removed. | lifecycle (rare) | yes | yes |
 
 Deleting is not archiving. *Archive* moves a thread to the Archive section and
 changes nothing about retrievability. Delete removes the rows, and what Lucidos
@@ -33,6 +33,7 @@ A memory correction belongs to no thread, so `MemoryCorrected` is a
 |---|---|---|---|---|
 | `MemoryExtractionFailed` | Memory extraction exhausted retries or its deadline for one source. Carries `source`, `model` and `reason`: `call_failed`, `unreadable_reply` or `timed_out`. Recorded once per failed indexing operation, before raw-text fallback or artifact skipping. | per-failure | yes | yes |
 | `MemoryCorrected` | The agent corrected a long-term memory at the user's word, through the `memory` tool's `correct` or `correct_by_id` action. Carries `search_query`, `wrong_fact`, `removed` (each deleted entry's `summary`, `entities` and `source`), an optional `correction` (the fact that replaces it), and `recorded_at`. `lucidos memory correct-by-id` emits it too, with its caller as `actor`. Every memory rebuild replays it, which is what keeps a corrected fact from coming back. | per-action (rare) | yes | yes |
+| `MemoryRebuildEnded` | A memory rebuild ended. Carries `outcome` (`completed`, `canceled` or `failed`), `reason` for a failure, `partly_stored` (items kept as raw text or only in part), `not_stored` (items that stored nothing) and `actor` (who started it). Each started rebuild sends exactly one, after its last progress frame. | per-action (rare) | yes | yes |
 
 The Tree *memory module*'s one-time backfill reports on aggregate `memory`
 too. Settings → System → Memory draws its progress bar from these.

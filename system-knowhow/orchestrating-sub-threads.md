@@ -44,13 +44,15 @@ is `parent_thread_id == caller`, and you cannot state who you are. So:
 ## Limits you will actually hit
 
 - **Depth caps at 3.** Root is 0. A spawn that would make 4 is refused.
-- **At most 10 children running at the same time.** That is the default of the
-  *capacity policy*'s `max_concurrent_children_per_thread`, which the user sets
-  in Settings → System → Thread Queue. Only a *live child* counts: running,
-  waiting for an answer, paused for a resume, holding an event wait, or still
-  queued.
+- **A cap on children running at the same time, 10 by default.** The user sets
+  it in Settings → System → Thread Queue: open **Capacity policy**, then *Max
+  concurrent workers per parent thread*. `thread_queue` 'list' returns it as
+  `policy.max_concurrent_children_per_thread`. Work within that value. Never
+  assume 10, and never raise it unless the user asks.
+- **Only a *live child* counts.** It is running, waiting for an answer, paused
+  for a resume, holding an event wait, or still queued.
 - **A finished child frees its slot.** So does a failed one. An orchestrator
-  can keep spawning for as long as it runs, ten at a time.
+  can keep spawning for as long as it runs, up to the cap at a time.
 - **A follow-up is never refused at the cap.** Prefer it to a new spawn when a
   child that already ran can take the work. The revived child counts again
   while it runs.
@@ -255,11 +257,11 @@ Pass `wake_mode` to `run_thread` or `run_coding_agent`, or `--wake-mode` to
 |---|---|---|
 | `wake` | You need the result to continue: a pipeline step, a check you act on. | Wakes you with a `ChildThreadCompleted`. |
 | `wake-when-all-done` | You combine several results, such as a fan-out you merge. | Is filed while another child of the batch still works. The last one wakes you. |
-| `no-wake` | The user reads the result, and you may still want it next turn. If you will not, a top-thread is cheaper (see § Child or top-thread). | Is filed as a `ChildReportFiled`. Nothing re-opens, not even for a failure. |
+| `no-wake` | Nothing you do next waits for it, and you may still want it next turn. If you will not, a top-thread is cheaper (see § Child or top-thread). | Is filed as a `ChildReportFiled`. Nothing re-opens, not even for a failure. |
 
-- **Defaults.** A child of the home thread defaults to `no-wake`, since its
-  work is for the user and *Review* lists it. A child of any other thread
-  defaults to `wake`. The spawn result names the mode that applied.
+- **Defaults.** A child of the home thread defaults to `no-wake`, so Home stays
+  free for the user. A child of any other thread defaults to `wake`. The spawn
+  result names the mode that applied.
 - **A failure wakes you under `wake` and `wake-when-all-done`**: a `failure`, a
   `canceled` or `interrupted` card, an archive, a discard, and a turn the
   engine cut short. Under `no-wake` all of these are filed: the child shows
@@ -286,6 +288,18 @@ Pass `wake_mode` to `run_thread` or `run_coding_agent`, or `--wake-mode` to
   decision* instead: the child says, with `wake_parent` or
   `lucidos wake-parent yes|no`, or one background call decides. Any doubt
   wakes you.
+
+## Who reads a child's result
+
+**The wake mode says when you hear. The child's brief says who reads.** Name the
+reader in every child's prompt: "Report to me" or "The user reads this thread".
+With no reader named, an answer is listed in *Review*, one row per child. A
+`no-wake` report wakes nobody, so an answer the user waits for needs `wake`, or
+the prompt that names the user.
+
+Load `system-knowhow/orchestrating-sub-threads/who-reads-a-childs-result` before
+you spawn a batch. It pairs each reader with a wake mode, and holds the text for
+a batch brief and the results that still need a read.
 
 ## Reading a child's current state
 

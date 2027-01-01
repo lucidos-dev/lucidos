@@ -2,7 +2,7 @@
 import { currentWindowLabel } from './tauri';
 import { generateUuid } from './uuid';
 import { TAB_WINDOW_ID_KEY } from './windowIdKey';
-import { shellStorageKeys } from './workspaceStorage';
+import { removeScopedKeysMatching, shellStorageKeys } from './workspaceStorage';
 
 
 export const WINDOW_LAST_SEEN_KEY = 'lucidos-window-last-seen';
@@ -103,6 +103,16 @@ export function clearOwnWindowItem(key: string): void {
   try {
     noteKey(key);
     localStorage.setItem(ownKey(key), '');
+  } catch {  }
+}
+
+export function removeAllWindowItems(key: string): void {
+  try {
+    const prefix = `${key}${WINDOW_KEY_MARKER}`;
+    removeScopedKeysMatching(
+      localStorage,
+      (storedKey) => storedKey === key || storedKey.startsWith(prefix),
+    );
   } catch {  }
 }
 

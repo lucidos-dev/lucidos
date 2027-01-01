@@ -387,6 +387,7 @@ pub fn script_refusal_thread_events(
                 reasoning_effort: None,
                 provider: None,
                 origin: None,
+                reaction_event_id: None,
                 voice_session_id: None,
             },
             EventMeta {

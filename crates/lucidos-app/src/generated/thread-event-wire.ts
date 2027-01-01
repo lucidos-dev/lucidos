@@ -29,6 +29,7 @@ export type Action =
   | 'dismiss-side-question'
   | 'apply'
   | 'restore-snapshot'
+  | 'repair-oauth-history'
   | 'create-workspace'
   | 'stop-workspace'
   | 'start-workspace'
@@ -962,6 +963,9 @@ export interface GrantOffer {
   narrow?: string;
   session?: string;
   withheld?: OfferWithheld;
+  /** What the workspace floor matched, when `withheld` is
+   *  [`OfferWithheld::UnprovenWorkspaceDestruction`]. Absent on older cards. */
+  floor_concern?: string;
 }
 
 /** Why a session handed off. Absent on handoffs recorded before the field. */
@@ -1416,6 +1420,7 @@ export interface ProposalHookRefusal {
 export interface ProviderError {
   code: string;
   detail?: string;
+  status?: number;
 }
 
 export type ProviderKind =
@@ -1448,6 +1453,26 @@ export interface QuestionOption {
   quiet_reply?: string;
   emits?: OptionDomainEvent;
 }
+
+export type ReactionSide =
+  | 'message'
+  | 'reply';
+
+export interface ReactionTarget {
+  turn_event_id: string;
+  side: ReactionSide;
+}
+
+export type Reactor =
+  | {
+      type: 'human';
+      device_id: string;
+      user_id?: string;
+    }
+  | {
+      type: 'agent';
+      thread_id: string;
+    };
 
 /** One long-term memory the pre-turn recall injected into the turn's context,
  *  as the model saw it.
@@ -1654,8 +1679,8 @@ export type TileSize =
   | 'quarter'
   | 'small'
   | 'medium'
-  | 'tall'
   | 'large'
+  | 'tall'
   | 'xl';
 
 export interface TodoItem {
@@ -1794,13 +1819,71 @@ export interface WidgetEmbed {
 export type WidgetSize =
   | 'small'
   | 'medium'
-  | 'tall'
   | 'large'
+  | 'tall'
   | 'xl';
 
 export type ThreadEvent =
   | {
+      type: 'ReactionAdded';
+      target: ReactionTarget;
+      emoji: string;
+      reactor: Reactor;
+      wakes: boolean;
+      request_id: string;
+      reply_event_id?: string;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
+      type: 'ReactionJoined';
+      reaction_event_id: string;
+      request_id: string;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
+      type: 'ReactionContextAttached';
+      input_event_id: string;
+      reaction_event_ids: string[];
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
+      type: 'ReactionWakeFolded';
+      reaction_event_id: string;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
+      type: 'ReactionRemoved';
+      reaction_event_ids: string[];
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
       type: 'MessageReceived';
+      reaction_event_id?: string;
       text: string;
       user_image_hashes?: string[];
       device_id?: string;
@@ -2153,6 +2236,21 @@ export type ThreadEvent =
       /** Who initiated. Absent when an internal state machine acted. */
       actor?: MessageOrigin;
     }
+  /** A coding-agent run's failure, stored after a newer run was asked for.
+   *  Full reasoning is on the Rust variant. */
+  | {
+      type: 'SupersededRunFailed';
+      error: string;
+      spend_cap?: SpendCapNotice;
+      agent_exit?: CodingAgentExit;
+      provider_error?: ProviderError;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
   | {
       type: 'ContinuationStarted';
       branch?: string;
@@ -2340,6 +2438,17 @@ export type ThreadEvent =
       requested: string;
       served: string;
       coding_agent: CodingAgent;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  /** The engine could not commit the coding agent's worktree edits. */
+  | {
+      type: 'CodingAgentAutoCommitFailed';
+      reason: string;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -2687,12 +2796,17 @@ export type ThreadEvent =
   /** INVARIANT: The user saw the reply a read request pointed at: its end stayed on
    *  screen for the seen dwell. Clears `read_requested`, or with `personal`
    *  adds the actor's device to `reply_seen_devices`. Recorded only while
-   *  the thread's summary still reads `seen_version`, so a duplicate or a
-   *  sighting older than a newer request records nothing. */
+   *  the summary still holds the request the client saw: its
+   *  `read_request_generation` when sent, else its `seen_version`. So a
+   *  duplicate or a sighting older than a newer request records nothing.
+   *  A `personal` one also records nothing once any of `reader_devices`
+   *  has seen it, so one person's devices count once. */
   | {
       type: 'ThreadReplySeen';
       seen_version: number;
+      read_request_generation?: number;
       personal?: boolean;
+      reader_devices?: string[];
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -3776,6 +3890,8 @@ export type ThreadEvent =
       allowed: boolean;
       reason?: string;
       persist_scope?: AllowScope;
+      /** The lasting scope the owner picked, when saving it failed. */
+      unsaved_scope?: AllowScope;
       standing_deny?: string;
       /** The card whose standing grant allowed this one. */
       covered_by?: CoveringGrant;
@@ -3813,6 +3929,8 @@ export type ThreadEvent =
       allowed: boolean;
       reason?: string;
       persist_scope?: AllowScope;
+      /** The lasting scope the owner picked, when saving it failed. */
+      unsaved_scope?: AllowScope;
       standing_deny?: string;
       /** The card whose standing grant allowed this one. */
       covered_by?: CoveringGrant;
@@ -3844,38 +3962,8 @@ export type ThreadEvent =
       allowed: boolean;
       reason?: string;
       persist_scope?: AllowScope;
-      /** Links this event back to the request that opened the turn. */
-      request_event_id?: string;
-      /** Source channel. Always set on an origin event. */
-      channel?: EventChannel;
-      /** Who initiated. Absent when an internal state machine acted. */
-      actor?: MessageOrigin;
-    }
-  /** INVARIANT: The command guard bracketed a `ReversibleDanger` command (in-workspace
-   *  destruction) with a snapshot of the workspace's git-visible content: ADR
-   *  0002, Phase 4 and its counting addendum. The pre image lives on
-   *  `refs/lucidos/command-checkpoints/<checkpoint_id>` and the post image on
-   *  `refs/lucidos/command-post-images/<checkpoint_id>`; `command` is the
-   *  command that ran and `summary` is the one-line card text. Persisted so
-   *  the one-click Undo affordance and the card's diff viewer survive reload.
-   *  Full reasoning is on the Rust variant. */
-  | {
-      type: 'CommandCheckpointed';
-      checkpoint_id: string;
-      command: string;
-      summary: string;
-      restores?: number;
-      removes?: number;
-      /** Links this event back to the request that opened the turn. */
-      request_event_id?: string;
-      /** Source channel. Always set on an origin event. */
-      channel?: EventChannel;
-      /** Who initiated. Absent when an internal state machine acted. */
-      actor?: MessageOrigin;
-    }
-  | {
-      type: 'CommandCheckpointReverted';
-      checkpoint_id: string;
+      /** The lasting scope the owner picked, when saving it failed. */
+      unsaved_scope?: AllowScope;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -4514,6 +4602,11 @@ export type TransientEvent =
  *  `satisfies` annotation is what makes the runtime set below provably
  *  exhaustive over the union. */
 const THREAD_EVENT_TYPE_FLAGS = {
+  ReactionAdded: true,
+  ReactionJoined: true,
+  ReactionContextAttached: true,
+  ReactionWakeFolded: true,
+  ReactionRemoved: true,
   MessageReceived: true,
   QueuedMessageRemoved: true,
   MessageHeld: true,
@@ -4534,6 +4627,7 @@ const THREAD_EVENT_TYPE_FLAGS = {
   ResponseCanceled: true,
   ResponseAborted: true,
   ResponseFailed: true,
+  SupersededRunFailed: true,
   ContinuationStarted: true,
   SessionStarted: true,
   SessionEnded: true,
@@ -4547,6 +4641,7 @@ const THREAD_EVENT_TYPE_FLAGS = {
   SessionHandoffWithdrawn: true,
   CodingAgentCompacted: true,
   CodingAgentModelSubstituted: true,
+  CodingAgentAutoCommitFailed: true,
   CodingAgentTextStreamed: true,
   CodingAgentThoughtStreamed: true,
   CodingAgentToolCalled: true,
@@ -4660,8 +4755,6 @@ const THREAD_EVENT_TYPE_FLAGS = {
   CommandPermissionResolved: true,
   McpPermissionRequested: true,
   McpPermissionResolved: true,
-  CommandCheckpointed: true,
-  CommandCheckpointReverted: true,
   WorktreeCleaned: true,
   ChildThreadCompleted: true,
   ChildReportFiled: true,

@@ -205,6 +205,7 @@ pub struct ThreadAggregate {
     pub hold: Option<thread_hold::ThreadHoldSummary>,
     pub read_requested: bool,
     pub reply_seen_devices: Vec<String>,
+    pub read_request_generation: i64,
     pub apply_in_flight: bool,
     pub live_event_wait_count: i64,
     pub live_event_waits: Vec<EventWaitSummary>,

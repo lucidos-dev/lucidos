@@ -76,7 +76,7 @@ describe('event row contract', () => {
     expect(css).not.toMatch(/box-shadow:\s*inset/);
   });
 
-  it('is a card, and a lighter one than .step-note-card', () => {
+  it('is a card on the secondary fill, never the tertiary one', () => {
     const row = block('.event-row');
     expect(row).toContain('background: var(--bg-secondary)');
     expect(row).toContain('border-radius');

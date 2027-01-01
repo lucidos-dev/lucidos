@@ -69,7 +69,3 @@ impl DeliveryLedger {
         Ok(done.rows_affected())
     }
 }
-
-#[cfg(test)]
-#[path = "webhook_deliveries_tests.rs"]
-mod tests;

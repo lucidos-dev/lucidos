@@ -100,7 +100,7 @@ pub struct SpawnArgs<'a> {
     /// `LUCIDOS_SESSION_KIND=interactive`.
     pub interactive: bool,
     /// User-managed non-secret environment variables (`(NAME, value)` pairs from
-    /// `EnvironmentVariableStore::env_pairs`). Applied FIRST in
+    /// `EnvironmentVariableStore::spawn_pairs`). Applied FIRST in
     /// `runtime::spawn_env::apply_lucidos_env`, before every engine-owned var, so
     /// the engine always wins a collision (e.g. a user `LUCIDOS_REPO` is
     /// overridden by the spawn's repo context). Fetched by the spawn

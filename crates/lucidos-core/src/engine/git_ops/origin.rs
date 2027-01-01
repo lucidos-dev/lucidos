@@ -8,6 +8,9 @@ use std::time::Duration;
 
 pub const ORIGIN_MAIN: &str = "refs/remotes/origin/main";
 
+/// Ends a refspec that pushes to origin's `main`.
+const TO_MAIN: &str = ":refs/heads/main";
+
 const FETCH_TIMEOUT: Duration = Duration::from_secs(90);
 
 const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -63,7 +66,7 @@ pub async fn probe_origin_landing_queue(repo_root: &Path) -> Result<(), String> 
     Ok(())
 }
 
-pub async fn push_origin_refs(repo_root: &Path, updates: &[&str]) -> Result<(), String> {
+pub async fn push_origin_refs_outcome(repo_root: &Path, updates: &[&str]) -> PushOutcome {
     let mut args = vec![
         "push",
         "--atomic",
@@ -72,14 +75,14 @@ pub async fn push_origin_refs(repo_root: &Path, updates: &[&str]) -> Result<(), 
         "origin",
     ];
     args.extend(updates);
-    let output = run_remote(&args, repo_root, PUSH_TIMEOUT).await?;
-    if output.status.success() {
-        return Ok(());
+    classify_push_result(run_remote_checked(&args, repo_root, PUSH_TIMEOUT).await)
+}
+
+pub async fn push_origin_refs(repo_root: &Path, updates: &[&str]) -> Result<(), String> {
+    match push_origin_refs_outcome(repo_root, updates).await {
+        PushOutcome::Pushed => Ok(()),
+        PushOutcome::Rejected(e) | PushOutcome::Refused(e) | PushOutcome::Failed(e) => Err(e),
     }
-    Err(push_refusal(
-        &String::from_utf8_lossy(&output.stdout),
-        &String::from_utf8_lossy(&output.stderr),
-    ))
 }
 
 pub async fn list_origin_refs(
@@ -124,7 +127,11 @@ pub async fn fetch_origin_object(repo_root: &Path, oid: &str) -> Result<(), Stri
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushOutcome {
     Pushed,
+    /// Origin moved ahead (`non-fast-forward`, `fetch first`, `stale info`).
     Rejected(String),
+    /// Definite refusal before send or by remote hook. Origin did not accept the push.
+    Refused(String),
+    /// Transport drop, timeout, or unclassified failure where origin may hold the push.
     Failed(String),
 }
 
@@ -162,29 +169,50 @@ async fn origin_holds(repo_root: &Path, sha: &str) -> bool {
 
 async fn push_sha(repo_root: &Path, sha: &str) -> PushOutcome {
     let refspec = format!("{sha}:refs/heads/main");
-    match run_remote(
-        &["push", "--porcelain", "origin", &refspec],
-        repo_root,
-        PUSH_TIMEOUT,
-    )
-    .await
-    {
-        Ok(o) if o.status.success() => {
-            crate::ports::git::notify_main_landed();
-            PushOutcome::Pushed
-        }
+    let outcome = classify_push_result(
+        run_remote_checked(
+            &["push", "--porcelain", "origin", &refspec],
+            repo_root,
+            PUSH_TIMEOUT,
+        )
+        .await,
+    );
+    if matches!(outcome, PushOutcome::Pushed) {
+        crate::ports::git::notify_main_landed();
+    }
+    outcome
+}
+
+fn classify_push_result(result: Result<std::process::Output, RemoteExecError>) -> PushOutcome {
+    match result {
+        Ok(o) if o.status.success() => PushOutcome::Pushed,
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout);
             let stderr = String::from_utf8_lossy(&o.stderr);
             let reason = push_refusal(&stdout, &stderr);
             if push_was_rejected(&stdout, &stderr) {
                 PushOutcome::Rejected(reason)
+            } else if push_was_definitely_refused(&stdout, &stderr) {
+                PushOutcome::Refused(reason)
             } else {
                 PushOutcome::Failed(reason)
             }
         }
-        Err(e) => PushOutcome::Failed(e),
+        Err(RemoteExecError::PreflightRefused(e)) => PushOutcome::Refused(e),
+        Err(RemoteExecError::Command(e)) => PushOutcome::Failed(e),
     }
+}
+
+fn push_was_definitely_refused(stdout: &str, stderr: &str) -> bool {
+    if stdout.contains("[remote failure]") || stderr.contains("remote failed to report status") {
+        return false;
+    }
+    stdout.lines().any(|line| {
+        line.starts_with("!\t")
+            && (line.contains("[remote rejected]") || line.contains("[rejected]"))
+    }) || stderr.contains("remote rejected")
+        || stderr.contains("atomic push failed")
+        || stderr.contains("hook declined")
 }
 
 fn push_refusal(stdout: &str, stderr: &str) -> String {
@@ -414,13 +442,19 @@ async fn origin_is_ahead(repo_root: &Path, local: &str, tip: &str) -> Result<boo
 /// commits touch it. Any other checkout keeps its HEAD and tree, and only the
 /// ref moves.
 async fn fast_forward_main(
-    _held: &WorkspaceRepoLock,
+    held: &WorkspaceRepoLock,
     repo_root: &Path,
     from: &str,
     to: &str,
 ) -> Result<(), String> {
     let head = super::git_cmd(&["symbolic-ref", "-q", "HEAD"], repo_root).await?;
     let on_main = String::from_utf8_lossy(&head.stdout).trim() == "refs/heads/main";
+    if on_main && super::git_alone_cannot_write(repo_root, from, to).await? {
+        return super::ff_main_to_locked(held, repo_root, to, from)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string());
+    }
     let out = if on_main {
         git_cmd_await_lock_file(&["merge", "--ff-only", "--no-edit", to], repo_root).await?
     } else {
@@ -451,14 +485,116 @@ fn short(sha: &str) -> &str {
     &sha[..sha.floor_char_boundary(8)]
 }
 
+enum RemoteExecError {
+    PreflightRefused(String),
+    Command(String),
+}
+
 async fn run_remote(
     args: &[&str],
     repo_root: &Path,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
+    run_remote_checked(args, repo_root, timeout)
+        .await
+        .map_err(|err| match err {
+            RemoteExecError::PreflightRefused(e) | RemoteExecError::Command(e) => e,
+        })
+}
+
+async fn run_remote_checked(
+    args: &[&str],
+    repo_root: &Path,
+    timeout: Duration,
+) -> Result<std::process::Output, RemoteExecError> {
     let envs: Vec<(&str, &OsStr)> = NO_PROMPT
         .iter()
         .map(|(k, v)| (*k, OsStr::new(*v)))
         .collect();
-    git_cmd_env_timeout(args, repo_root, &envs, timeout).await
+    if args[0] == "push" {
+        for sha in args.iter().filter_map(|a| a.strip_suffix(TO_MAIN)) {
+            crate::ports::git::announce_main_push(repo_root, sha)
+                .await
+                .map_err(RemoteExecError::PreflightRefused)?;
+        }
+    }
+    git_cmd_env_timeout(args, repo_root, &envs, timeout)
+        .await
+        .map_err(RemoteExecError::Command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn exit_output(code: i32, stdout: &str, stderr: &str) -> std::process::Output {
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn classify_push_result_distinguishes_preflight_hook_refusal_movement_and_ambiguous_failures() {
+        assert!(matches!(
+            classify_push_result(Err(RemoteExecError::PreflightRefused(
+                "source trust refused".into()
+            ))),
+            PushOutcome::Refused(msg) if msg.contains("source trust refused")
+        ));
+        assert!(matches!(
+            classify_push_result(Err(RemoteExecError::Command("timed out".into()))),
+            PushOutcome::Failed(msg) if msg.contains("timed out")
+        ));
+        assert!(matches!(
+            classify_push_result(Ok(exit_output(
+                1,
+                "!\tabc:refs/heads/main\t[rejected] (non-fast-forward)\n",
+                ""
+            ))),
+            PushOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_push_result(Ok(exit_output(
+                1,
+                "!\t:refs/lucidos/queue/1\t[rejected] (stale info)\n",
+                ""
+            ))),
+            PushOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_push_result(Ok(exit_output(
+                1,
+                "!\tabc:refs/heads/main\t[remote rejected] (pre-receive hook declined)\n",
+                " ! [remote rejected] abc -> main (pre-receive hook declined)\n"
+            ))),
+            PushOutcome::Refused(_)
+        ));
+        assert!(matches!(
+            classify_push_result(Ok(exit_output(
+                1,
+                "",
+                "fatal: atomic push failed for ref refs/heads/main.\n"
+            ))),
+            PushOutcome::Refused(_)
+        ));
+        assert!(matches!(
+            classify_push_result(Ok(exit_output(
+                1,
+                "!\tabc:refs/heads/main\t[remote failure] (remote failed to report status)\n",
+                " ! [remote failure] abc -> main (remote failed to report status)\n"
+            ))),
+            PushOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            classify_push_result(Ok(exit_output(
+                128,
+                "",
+                "fatal: the remote end hung up unexpectedly\n"
+            ))),
+            PushOutcome::Failed(_)
+        ));
+    }
 }

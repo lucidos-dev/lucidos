@@ -205,6 +205,7 @@ fn a_knowhow_id_resolves_to_its_file_in_load_order() {
     std::fs::write(local.join("ops/nightly.md"), "x").unwrap();
     std::fs::write(apps.join("habit-tracker/knowhow/flow.md"), "x").unwrap();
     let dirs = KnowhowDirs {
+        access: crate::core::agent_sandbox::FileAccessCheck::for_workspace(tmp.path()),
         shared: None,
         local: local.clone(),
         apps: Some(apps.clone()),

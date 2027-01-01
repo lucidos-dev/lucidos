@@ -60,7 +60,3 @@ pub async fn ensure_home_thread(
         (Err(e), None) => Err(e),
     }
 }
-
-#[cfg(test)]
-#[path = "home_thread_tests.rs"]
-mod tests;

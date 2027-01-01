@@ -200,3 +200,60 @@ async fn concurrent_json_edits_to_one_file_all_land() {
         assert_eq!(doc[format!("key{i}")], i, "key{i} was lost: {content}");
     }
 }
+
+fn versions_in_history(path: &str) -> Vec<String> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(workspace_path())
+            .output()
+            .expect("git should run");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let (listed, commits) = git(&["log", "--format=%H", "--", path]);
+    assert!(listed, "git log failed for {path}");
+    commits
+        .lines()
+        .filter_map(|commit| {
+            let (exists, content) = git(&["show", &format!("{commit}:{path}")]);
+            exists.then_some(content)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_app_write_and_delete_keep_an_edit_nobody_committed() {
+    let client = user_client().await;
+    let _tree = crate::support::workspace_tree_lock().read().await;
+    let path = format!("{}.md", unique_marker("keep-edit"));
+    let url = format!("{}/api/v1/data/artifacts/{path}", base_url());
+    let in_repo = format!("data/artifacts/{path}");
+
+    let put = |body: &'static str| client.put(&url).body(body).send();
+    assert_eq!(put("first").await.unwrap().status(), 200);
+
+    write_file_to_disk(&path, "edited before the write");
+    let written = put("second").await.unwrap();
+    assert_eq!(written.status(), 200);
+    let reply: serde_json::Value = written.json().await.unwrap();
+    assert!(reply.get("previous_version_kept").is_none(), "{reply}");
+    assert_eq!(read_artifact(&client, &path).await, "second");
+
+    write_file_to_disk(&path, "edited before the delete");
+    let deleted = client.delete(&url).send().await.unwrap();
+    assert_eq!(deleted.status(), 200);
+    assert!(!workspace_path().join(&in_repo).exists());
+
+    assert_eq!(
+        versions_in_history(&in_repo),
+        [
+            "edited before the delete",
+            "second",
+            "edited before the write",
+            "first",
+        ]
+    );
+}

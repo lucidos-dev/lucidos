@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::io::BufReader;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::core::pinned_path::PinnedPath;
 use crate::engine::thread_events::QuestionOption;
 use crate::engine::LucidosEngine;
 
@@ -50,13 +51,13 @@ fn hint_for(dest: &str, size_of: &impl Fn(&str) -> Option<(u32, u32)>) -> Option
 #[doc(hidden)]
 pub fn measure_workspace_image(
     path: &str,
-    resolve: impl Fn(&str) -> Option<PathBuf>,
+    resolve: impl Fn(&str) -> Option<PinnedPath>,
 ) -> Option<(u32, u32)> {
     if !crate::core::is_known_data_prefix(path) || crate::core::is_path_traversal(path) {
         return None;
     }
-    let mut decoder = image::ImageReader::open(resolve(path)?)
-        .ok()?
+    let file = resolve(path)?.open().ok()?;
+    let mut decoder = image::ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .ok()?
         .into_decoder()
@@ -74,7 +75,9 @@ pub fn measure_workspace_image(
 impl LucidosEngine {
     pub fn with_image_size_hints(&self, markdown: &str) -> String {
         add_size_hints(markdown, |path| {
-            measure_workspace_image(path, |p| self.resolve_data_path(p).ok().map(|(_, abs)| abs))
+            measure_workspace_image(path, |p| {
+                self.resolve_data_path(p).ok().map(|(_, file)| file)
+            })
         })
     }
 

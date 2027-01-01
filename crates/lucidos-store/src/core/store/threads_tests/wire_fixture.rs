@@ -29,6 +29,7 @@ fn fixture_row() -> ThreadRow {
         hold: None,
         read_requested: true,
         reply_seen_devices: vec!["d1".into()],
+        read_request_generation: 4,
         apply_in_flight: true,
         live_event_wait_count: 1,
         live_event_waits: sqlx::types::Json(vec![EventWaitSummary {
@@ -79,9 +80,7 @@ fn fixture_row() -> ThreadRow {
 fn full_thread_summary_fixture(
     liveness: crate::engine::thread_events::liveness::ThreadLiveness,
 ) -> ThreadSummary {
-    let mut summary = EventStore::rows_to_thread_summaries(vec![fixture_row()])
-        .unwrap()
-        .remove(0);
+    let mut summary = row_to_thread_summary(fixture_row()).unwrap();
     summary.home = true;
     summary.pin_folder = Some("w48".into());
     summary.cache_keep_alive_status = Some(CacheKeepAliveStatus::Stopped {
@@ -121,9 +120,7 @@ const WAIT_JSON: &str = r#"[{"wait_id":"00000000-0000-0000-0000-000000000007","o
 
 #[test]
 fn thread_summary_serializes_to_the_pinned_bytes() {
-    let summary = EventStore::rows_to_thread_summaries(vec![fixture_row()])
-        .unwrap()
-        .remove(0);
+    let summary = row_to_thread_summary(fixture_row()).unwrap();
     let expected = format!(
         concat!(
             r#"{{"thread_id":"00000000-0000-0000-0000-000000000001","title":"Fixture thread","#,
@@ -133,7 +130,7 @@ fn thread_summary_serializes_to_the_pinned_bytes() {
             r#""section":"inbox","active_children_count":1,"awaited_children_count":2,"#,
             r#""awaited_by_parent":true,"#,
             r#""total_children_count":4,"live_event_wait_count":1,"live_event_waits":{waits},"#,
-            r#""blocking_descendant_count":5,"attention_descendant_count":6,"archivable_sub_thread_count":7,"is_stopped_child":true,"read_requested":true,"reply_seen_devices":["d1"],"apply_in_flight":true,"#,
+            r#""blocking_descendant_count":5,"attention_descendant_count":6,"archivable_sub_thread_count":7,"is_stopped_child":true,"read_requested":true,"reply_seen_devices":["d1"],"read_request_generation":4,"apply_in_flight":true,"#,
             r#""status":"waiting_for_user_answer","summary_version":42,"#,
             r#""coding_agent_change_state":{{"kind":"proposed","requires_restart":true}},"#,
             r#""coding_agent_is_external_repo":false,"coding_agent_integrated":true,"#,
@@ -164,7 +161,7 @@ fn thread_aggregate_serializes_to_the_pinned_bytes() {
             r#""status":"waiting_for_user_answer","summaryVersion":42,"activeChildrenCount":1,"#,
             r#""awaitedChildrenCount":2,"awaitedByParent":true,"#,
             r#""totalChildrenCount":4,"blockingDescendantCount":5,"attentionDescendantCount":6,"archivableSubThreadCount":7,"#,
-            r#""isStoppedChild":true,"readRequested":true,"replySeenDevices":["d1"],"applyInFlight":true,"liveEventWaitCount":1,"liveEventWaits":{waits},"#,
+            r#""isStoppedChild":true,"readRequested":true,"replySeenDevices":["d1"],"readRequestGeneration":4,"applyInFlight":true,"liveEventWaitCount":1,"liveEventWaits":{waits},"#,
             r#""cacheKeepAliveStatus":null,"#,
             r#""codingAgentChangeState":{{"kind":"proposed","requires_restart":true}},"#,
             r#""codingAgentIsExternalRepo":false,"codingAgentIntegrated":true,"isSaved":true,"#,
@@ -242,12 +239,11 @@ fn every_change_state_serializes_to_its_tagged_object() {
 
 #[test]
 fn only_the_home_threads_summary_carries_the_home_key() {
-    let summary = EventStore::rows_to_thread_summaries(vec![ThreadRow {
+    let summary = row_to_thread_summary(ThreadRow {
         is_home: true,
         ..fixture_row()
-    }])
-    .unwrap()
-    .remove(0);
+    })
+    .unwrap();
     let json = serde_json::to_string(&summary).unwrap();
     assert!(
         json.contains(r#""saved":true,"home":true,"section""#),
@@ -286,9 +282,7 @@ fn a_keep_alive_status_serializes_to_its_tagged_object() {
         ..fixture_row()
     };
     let expected = r#""cache_keep_alive_status":{"state":"stopped","at":"2026-01-02T05:00:00Z","beats":25,"cost_usd":0.5,"context_tokens":262000}"#;
-    let summary = EventStore::rows_to_thread_summaries(vec![row()])
-        .unwrap()
-        .remove(0);
+    let summary = row_to_thread_summary(row()).unwrap();
     let summary = serde_json::to_string(&summary).unwrap();
     assert!(summary.contains(expected), "{summary}");
     let aggregate = serde_json::to_string(&row_to_thread_aggregate(row()).unwrap()).unwrap();
@@ -312,9 +306,7 @@ fn a_hold_serializes_on_both_wires() {
         ..fixture_row()
     };
     let expected = r#""hold":{"reason":"lunch","root_thread_id":"00000000-0000-0000-0000-000000000002","placed_at":"2026-01-02T05:00:00Z","placed_by":{"kind":"device","device_id":"d1"}}"#;
-    let summary = EventStore::rows_to_thread_summaries(vec![row()])
-        .unwrap()
-        .remove(0);
+    let summary = row_to_thread_summary(row()).unwrap();
     let summary = serde_json::to_string(&summary).unwrap();
     assert!(summary.contains(expected), "{summary}");
     let aggregate = serde_json::to_string(&row_to_thread_aggregate(row()).unwrap()).unwrap();
@@ -328,9 +320,7 @@ fn a_pin_folder_serializes_on_both_wires_and_is_omitted_when_unset() {
         ..fixture_row()
     };
     let expected = r#""pin_folder":"w48""#;
-    let summary = EventStore::rows_to_thread_summaries(vec![filed()])
-        .unwrap()
-        .remove(0);
+    let summary = row_to_thread_summary(filed()).unwrap();
     let summary = serde_json::to_string(&summary).unwrap();
     assert!(summary.contains(expected), "{summary}");
     let aggregate = serde_json::to_string(&row_to_thread_aggregate(filed()).unwrap()).unwrap();
@@ -395,6 +385,7 @@ mod guard_tests {
             hold => "The hold the drawer section and composer strip draw; liveness carries its own",
             read_requested => "Reply review request",
             reply_seen_devices => "Per-device read state",
+            read_request_generation => "The read request a sighting names",
             apply_in_flight => "Change application",
             status => "liveness.status",
             summary_version => "Projection revision",

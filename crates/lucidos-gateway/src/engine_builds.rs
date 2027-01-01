@@ -81,7 +81,7 @@ static SWITCH_ALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The build list, read from the binary on disk and each running engine.
 pub async fn list(state: &GatewayState) -> EngineBuilds {
-    let newest = binary_build_id(state.engine_bin()).await;
+    let newest = binary_build_id(state.engine_bin(), state.packaged()).await;
     let engines = state.running_engine_addresses().await;
     let probes = engines.into_iter().map(|(id, engine)| async move {
         let build = running_build(&engine).await;
@@ -202,7 +202,10 @@ pub(crate) fn tally(
     outcome
 }
 
-async fn binary_build_id(engine_bin: &Path) -> Option<String> {
+async fn binary_build_id(engine_bin: &Path, packaged: bool) -> Option<String> {
+    if !lucidos_gateway_base::build_id::may_start(engine_bin, packaged) {
+        return None;
+    }
     let out = tokio::process::Command::new(engine_bin)
         .arg("--build-id")
         .output()

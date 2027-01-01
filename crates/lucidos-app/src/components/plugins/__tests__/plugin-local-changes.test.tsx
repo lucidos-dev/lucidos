@@ -109,6 +109,8 @@ describe('the receipt', () => {
     expect(body).toContain('Merged into the new version: knowhow/email-triage.md');
     expect(body).toContain('Could not merge: triggers/email-triage/intents/triage.md');
     expect(body).toContain('saved under');
+    expect(body).toContain('The README.md there explains how to re-apply them.');
+    expect(body).not.toContain('each with a patch');
     expect(body).toContain('brings them back');
   });
 

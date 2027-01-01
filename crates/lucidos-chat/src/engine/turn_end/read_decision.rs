@@ -6,8 +6,12 @@ use uuid::Uuid;
 
 use super::expected_wake_decision::TurnStart;
 use super::wake_decision::{OwedReport, TurnFinish, WakeDuty};
+use crate::engine::event_bus::Delivery;
 use crate::engine::model_call::AuxCapture;
-use crate::engine::read_request::{record_agent_read_decision, record_read_decision, ReadDecision};
+use crate::engine::read_request::{
+    coding_agent_turn_openers, record_agent_read_decision, record_read_decision, ReadDecision,
+    CODING_AGENT_READ_DECIDED_SQL,
+};
 use crate::engine::thread_events::{
     ActorMode, AnswerKind, ChildCompletionStatus, QuestionOption, SessionStart,
     EVENT_WAIT_REASON_KIND,
@@ -37,7 +41,9 @@ macro_rules! open_card_rule {
     };
 }
 #[cfg(test)]
-pub(crate) use crate::engine::ports::chat::{PARENT_ACTS_READ_RULE, PARENT_MAY_ACT_READ_RULE};
+pub(crate) use crate::engine::ports::chat::{
+    BRIEF_NAMES_READER_READ_RULE, PARENT_ACTS_READ_RULE, PARENT_MAY_ACT_READ_RULE,
+};
 
 pub(crate) const READ_DECISION_INSTRUCTIONS: &str = concat!(
     "Should the user read the agent's reply? \
@@ -57,6 +63,10 @@ pub(crate) const READ_DECISION_INSTRUCTIONS: &str = concat!(
     settles it. A scheduled report with no material change is a no, even when the trigger \
     asks for one each run. A material change, such as a sharp increase in spending or a new \
     charge, is a finding even inside a scheduled report.\n\n\
+    When a closing note says the thread's work is still in flight, an intermediate update is not \
+    worth reading. That holds even when it lists what the agent found, revised, or handed to the \
+    next step. It is worth reading only when it answers the user's question, or holds a failure, \
+    risk, or decision needed before work finishes.\n\n\
     When a closing note says the parent agent acts on this reply now, a routine result for it \
     is not worth the user's read. It is still worth reading when it holds ",
     must_see_criteria!(),
@@ -133,7 +143,8 @@ pub struct TurnRead {
     pub reply: String,
     pub change_replaces_read_request: bool,
     pub in_flight: InFlight,
-    pub report_wakes_parent: bool,
+    pub report_delivery: Option<Delivery>,
+    pub parent_words: ParentWords,
     pub pushed: Vec<PushedNotification>,
     pub user_wrote_in_turn: bool,
 }
@@ -147,12 +158,81 @@ impl TurnRead {
         self.opened_by_the_user() || self.user_wrote_in_turn
     }
 
-    fn parent_note(&self) -> Option<&'static str> {
-        (self.report_wakes_parent && !self.opened_by_the_user()).then_some(
-            "Closing note: this reply is the thread's report to the parent agent that started \
-             it. The parent agent acts on a waking report now and reads a filed repeat on its \
-             next turn.",
-        )
+    fn parent_note(&self) -> Option<String> {
+        match self.report_delivery? {
+            Delivery::Wake if !self.opened_by_the_user() => Some(WAKING_REPORT_NOTE.to_string()),
+            Delivery::File if !self.reply_is_the_users() => {
+                Some(self.parent_words.beside(FILED_REPORT_NOTE, &self.message))
+            }
+            Delivery::Wake | Delivery::File => None,
+        }
+    }
+}
+
+const WAKING_REPORT_NOTE: &str = "Closing note: this reply is the thread's report to the parent \
+    agent that started it. The parent agent acts on a waking report now and reads a filed repeat \
+    on its next turn.";
+
+pub(crate) const FILED_REPORT_NOTE: &str = concat!(
+    "Closing note: this reply is filed for the parent agent that started the thread. It wakes \
+     nobody, and that agent reads it on its next turn. The agent's brief says who reads the \
+     result, and its latest message on that wins. When the result is for that agent, or for a \
+     batch it reports on, a routine result is not worth the user's read. Nothing found is a \
+     routine result. When the user waits for this answer or reads this thread, or no reader is \
+     named, judge the reply as usual. Whoever reads it, it is worth reading when it holds ",
+    must_see_criteria!(),
+    ". A check that could not run is a failure."
+);
+
+/// What the parent agent told the thread: its brief, and its latest message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParentWords {
+    pub brief: String,
+    pub latest: String,
+}
+
+impl ParentWords {
+    pub(crate) async fn read(pool: &sqlx::PgPool, thread_id: Uuid) -> Self {
+        let said: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT said.text FROM ( \
+               SELECT {OPENING_COLUMNS_SQL}, sequence FROM events \
+                WHERE thread_id = $1 AND event_type = ANY($2) \
+                  AND payload->'origin'->>'kind' IS DISTINCT FROM 'engine' \
+                  AND payload->'origin'->>'direction' IS DISTINCT FROM 'child') said \
+              WHERE said.mode = 'agent' ORDER BY said.sequence"
+        ))
+        .bind(thread_id)
+        .bind(INPUT_EVENT_TYPES)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|e| {
+            crate::log_legacy!(
+                "[TurnEnd] Parent messages to {} unreadable: {}",
+                thread_id,
+                e
+            );
+            Vec::new()
+        });
+        Self {
+            brief: said.first().cloned().unwrap_or_default(),
+            latest: said.last().cloned().unwrap_or_default(),
+        }
+    }
+
+    fn beside(&self, note: &str, opening: &str) -> String {
+        let brief = (self.brief != opening).then_some(("The parent agent's brief", &self.brief));
+        let latest = (self.latest != opening && self.latest != self.brief)
+            .then_some(("The parent agent's latest message", &self.latest));
+        [brief, latest]
+            .into_iter()
+            .flatten()
+            .filter(|(_, text)| !text.trim().is_empty())
+            .fold(note.to_string(), |told, (heading, text)| {
+                format!(
+                    "{told}\n\n{heading}:\n{}",
+                    crate::core::middle_truncate(text, MESSAGE_BYTES)
+                )
+            })
     }
 }
 
@@ -331,7 +411,7 @@ async fn human_input_after(pool: &sqlx::PgPool, thread_id: Uuid, after_sequence:
     ))
     .bind(thread_id)
     .bind(after_sequence)
-    .bind(HUMAN_INPUT_EVENT_TYPES)
+    .bind(INPUT_EVENT_TYPES)
     .fetch_one(pool)
     .await
     .unwrap_or_else(|e| {
@@ -340,15 +420,7 @@ async fn human_input_after(pool: &sqlx::PgPool, thread_id: Uuid, after_sequence:
     })
 }
 
-const HUMAN_INPUT_EVENT_TYPES: &[&str] = &["MessageReceived", "PromptInjected"];
-
-fn coding_agent_turn_openers() -> Vec<&'static str> {
-    crate::engine::thread_events::CC_ORIGINATING_EVENT_TYPES
-        .iter()
-        .copied()
-        .chain(["PromptInjected", "CodingAgentPromptSent"])
-        .collect()
-}
+const INPUT_EVENT_TYPES: &[&str] = &["MessageReceived", "PromptInjected"];
 
 pub(crate) async fn coding_agent_turn_read(
     pool: &sqlx::PgPool,
@@ -382,16 +454,13 @@ pub(crate) async fn coding_agent_turn_read(
                 WHERE aggregate = 'thread' AND aggregate_id = $1 \
                   AND event_type = 'CodingAgentIdled'), \
                   opener AS ( \
-               SELECT {OPENING_COLUMNS_SQL} FROM events e, turn_start \
+               SELECT e.sequence, {OPENING_COLUMNS_SQL} FROM events e, turn_start \
                 WHERE e.aggregate = 'thread' AND e.aggregate_id = $1 \
                   AND e.event_type = ANY($2) AND e.sequence > turn_start.seq \
                 ORDER BY e.sequence ASC LIMIT 1) \
              SELECT turn_start.seq AS turn_start, COALESCE(opener.text, '') AS message, \
                     opener.event_type, opener.mode, \
-                    EXISTS (SELECT 1 FROM events e \
-                             WHERE e.aggregate = 'thread' AND e.aggregate_id = $1 \
-                               AND e.event_type IN ('ThreadReadRequested', 'ThreadReadNotRequested') \
-                               AND e.sequence > turn_start.seq) AS decided, \
+                    {CODING_AGENT_READ_DECIDED_SQL} AS decided, \
                     (SELECT e.payload->>'text' FROM events e \
                       WHERE e.aggregate = 'thread' AND e.aggregate_id = $1 \
                         AND e.event_type = 'ResponseGenerated' AND e.sequence > turn_start.seq \
@@ -505,7 +574,7 @@ pub(crate) fn read_decision_prompt(turn: &TurnRead) -> String {
         turn.continues_trigger_run
             .then(|| "This turn continues a trigger run.".to_string()),
         turn.in_flight.note(),
-        turn.parent_note().map(str::to_string),
+        turn.parent_note(),
         PushedNotification::note(&turn.pushed),
     ]
     .into_iter()
@@ -793,6 +862,44 @@ impl Opening {
 
 #[easy_ext::ext(TurnEndDecisionExt)]
 pub(crate) impl crate::engine::LucidosEngine {
+    async fn settle_reaction_read(
+        &self,
+        thread_id: Uuid,
+        origin: Option<Uuid>,
+        reply: &str,
+        decided: bool,
+    ) -> bool {
+        if !reply.trim().is_empty() {
+            return decided;
+        }
+        match self.event_bus.reaction_turn(thread_id, origin).await {
+            Ok(turn) if turn.reacted || turn.wake => {
+                if decided && !turn.requested {
+                    return true;
+                }
+                if let Err(e) = record_read_decision(
+                    &self.event_bus,
+                    thread_id,
+                    ReadDecision::NotRequested,
+                    None,
+                    turn.requested,
+                )
+                .await
+                {
+                    crate::log_legacy!(
+                        "[TurnEnd] Could not record reaction read decision for {thread_id}: {e}"
+                    );
+                }
+                true
+            }
+            Ok(_) => decided,
+            Err(e) => {
+                crate::log_legacy!("[TurnEnd] Could not check reactions for {thread_id}: {e}");
+                decided
+            }
+        }
+    }
+
     async fn decide_chat_agent_read(
         &self,
         thread_id: Uuid,
@@ -833,6 +940,9 @@ pub(crate) impl crate::engine::LucidosEngine {
     ) {
         let decisions = async {
             let owed = OwedReport::of_thread(&self.pool, thread_id).await;
+            let read_decided = self
+                .settle_reaction_read(thread_id, Some(origin_id), reply, read_decided)
+                .await;
             if read_decided && owed.is_none() {
                 return;
             }
@@ -876,7 +986,9 @@ pub(crate) impl crate::engine::LucidosEngine {
             } else {
                 ChildCompletionStatus::NoChanges
             };
-            let read_decided = turn.decided;
+            let read_decided = self
+                .settle_reaction_read(thread_id, None, &turn.reply, turn.decided)
+                .await;
             self.force_turn_end_decisions(
                 thread_id,
                 &turn,
@@ -906,8 +1018,14 @@ pub(crate) impl crate::engine::LucidosEngine {
             let decision = self
                 .force_wake_decision(thread_id, owed, turn, finish)
                 .await;
+            let report_delivery = owed.delivery(finish, decision);
+            let parent_words = match report_delivery {
+                Some(Delivery::File) => ParentWords::read(&self.pool, thread_id).await,
+                Some(Delivery::Wake) | None => ParentWords::default(),
+            };
             let turn = TurnRead {
-                report_wakes_parent: owed.wakes_parent(finish, decision),
+                report_delivery,
+                parent_words,
                 ..turn.clone()
             };
             self.force_read_decision(thread_id, &turn).await;

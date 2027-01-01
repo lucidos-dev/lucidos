@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { exitCauseText, terminalStatusText } from './phase';
+import { exitCauseText, inputRefusalText, terminalStatusText } from './phase';
 
 describe('the terminal status line', () => {
   it('stays hidden while checking, connecting, or attached', () => {
@@ -19,6 +19,11 @@ describe('the terminal status line', () => {
   it('says what to do when the relay blocks the live connection', () => {
     expect(terminalStatusText({ kind: 'relay-blocked', gateway: 'peer' }))
       .toContain('Open this workspace on "peer" directly');
+  });
+
+  it('says what to do about input the terminal refused', () => {
+    expect(inputRefusalText('busy')).toContain('press Ctrl-C to stop the running program');
+    expect(inputRefusalText('too-large')).toBe('That paste is too large for the terminal. The limit is 1 MiB.');
   });
 
   it('gives a reason for every way a shell ends', () => {

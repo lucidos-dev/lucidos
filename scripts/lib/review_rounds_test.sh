@@ -46,6 +46,28 @@ with tempfile.TemporaryDirectory(dir=scratch) as temp:
     assert (status, verdict) == (0, "continue"), (status, verdict, body)
     assert len(body["unresolved"]) == 1
 
+    def triaged(*ids):
+        return subprocess.run([rounds_script, "check-triage", "--spawns", rosters, "--events", events,
+                               "--head", "head-1", "--event-ids", *ids], capture_output=True).returncode == 0
+
+    roster = rosters / "1.json"
+    row = json.loads(roster.read_text())
+    row["spawned"].append(dict(thread_id="peer", coding_agent="pi"))
+    roster.write_text(json.dumps(row))
+    first["id"] = "blocked"
+    peer = json.loads(json.dumps(first))
+    peer["id"] = "clean"
+    peer["payload"]["data"]["review_thread_id"] = "peer"
+    peer["payload"]["data"]["verdict"]["findings"] = []
+    events.write_text(json.dumps([first, peer]))
+    assert not triaged("clean"), "one clean proof link must not hide a peer blocker"
+    dispositions = rosters / "resolutions.json"
+    dispositions.write_text(json.dumps({body["unresolved"][0]["id"]: dict(status="fixed", round=1, reason="Fixed")}))
+    assert triaged("clean") and triaged("blocked")
+    assert not triaged("unrelated")
+    dispositions.unlink()
+    assert not triaged("blocked")
+
     edge = round_data(1, [finding("Narrow timing", severity="edge"), finding("Length", category="cleanup")])
     assert decide([edge])[:2] == (0, "done")
     assert decide([edge])[2]["nonblocking"][0]["severity"] == "edge"

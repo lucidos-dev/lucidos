@@ -114,7 +114,6 @@ describe('EventWaitRow', () => {
     expect(vnodeText(findByClass(tree, 'event-row-detail'))).toBe('The release build to finish');
     expect(vnodeText(findByClass(tree, 'event-row-meta'))).toBe('watching forchange proposed');
     expect(String(el?.props.class)).toContain('event-row');
-    expect(String(el?.props.class)).not.toContain('step-note-card');
   });
 
   it.each(['waiting', 'matched', 'timed_out', 'canceled'] as const)(

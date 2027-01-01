@@ -6,22 +6,27 @@
 //! as its own landing merge. Landing then merges whatever reached `main`
 //! meanwhile and fast-forwards `main` to the result, under the merge lock.
 
-use super::landing::{landing_merge_of, move_local_main, LandingMerge, MAX_PUSH_ATTEMPTS};
+use super::landing::{
+    approval, landing_merge_of, move_local_main, LandingMerge, MAX_PUSH_ATTEMPTS,
+};
 use super::landing_check::LandingCheckScope;
 use super::LaneMember;
+use crate::core::agent_sandbox::Sandbox;
 use crate::core::event_hooks::{
     PendingEvent, LANE_CATCH_UP_COVERED_KEY, LANE_LANDING_REQUESTED_EVENT,
 };
 use crate::engine::event_bus::{AskedLaneLanding, HookRefusal};
 use crate::engine::git_ops::{
-    add_paths_to_worktree_exclude, clear_stranded_worktree_dir, consume_harden_marker,
-    consume_plan_marker, git_answer, git_answer_when_ok, git_cmd, has_unmerged_paths, landing_base,
-    lane_branch_batch, parse_worktree_list, push_to_origin_main, worktree_add,
-    worktree_current_branch, worktree_liveness, BaseRefusal, GitAnswer, HardenCertificate,
-    HardenTier, LandingOrder, MainLocks, PushOutcome, LANE_BRANCH_PREFIX,
+    add_paths_to_repo_exclude, check_landing_writes, clear_stranded_worktree_dir,
+    consume_harden_marker, consume_plan_marker, git_answer, git_answer_when_ok, git_cmd,
+    has_unmerged_paths, landing_base, lane_branch_batch, parse_worktree_list, push_to_origin_main,
+    worktree_add, worktree_current_branch, worktree_liveness, BaseRefusal, GitAnswer,
+    HardenCertificate, HardenTier, LandingOrder, MainLocks, PushOutcome, LANE_BRANCH_PREFIX,
 };
+use crate::engine::source_trust::announce_landing;
 use crate::engine::thread_events::CodingAgentKind;
-use crate::engine::worktree_artifacts::{WORKTREE_EXCLUDE_PATHS, WORKTREE_WORKSPACE_MARKER};
+use crate::engine::worktree_artifacts::WORKTREE_EXCLUDE_PATHS;
+use crate::engine::worktree_files::write_marker;
 use crate::engine::worktree_removal::{
     remove_worktree_and_optionally_delete_branch, BranchDisposal,
 };
@@ -75,7 +80,9 @@ pub(crate) async fn ensure_lane_worktree(
     workspace: &Path,
     lane: &LaneWorktree,
     base_sha: &str,
+    sandbox: Option<&Sandbox>,
 ) -> Result<(), String> {
+    add_paths_to_repo_exclude(workspace, repo_root, WORKTREE_EXCLUDE_PATHS).await?;
     match worktree_liveness(&lane.path).await {
         GitAnswer::No => {
             create_lane_branch(repo_root, &lane.branch, base_sha).await?;
@@ -99,32 +106,90 @@ pub(crate) async fn ensure_lane_worktree(
             }
         }
     }
-    let marker = lane.path.join(WORKTREE_WORKSPACE_MARKER);
-    if let Err(e) = tokio::fs::write(&marker, workspace.to_string_lossy().as_bytes()).await {
+    if let Err(e) = write_marker(workspace, &lane.path, None).await {
         log_legacy!(
             "[LandingLane] Failed to tag {} for this workspace: {}",
             lane.path.display(),
             e
         );
     }
-    add_paths_to_worktree_exclude(&lane.path, WORKTREE_EXCLUDE_PATHS).await;
-    crate::engine::worktree_provision::link_node_modules(repo_root, &lane.path).await;
+    crate::engine::worktree_provision::link_node_modules(workspace, repo_root, &lane.path).await;
     // After node_modules: the SDK bundles build with its esbuild.
-    crate::engine::worktree_provision::provision_generated_files(&lane.path).await;
+    crate::engine::worktree_provision::provision_generated_files(&lane.path, sandbox).await;
     Ok(())
 }
 
-/// Check a clean lane-thread completion before the batch lands. Nothing may
-/// be half done: no merge in progress, no unmerged path, no uncommitted
-/// tracked edit. Each member has exactly one landing merge on the branch's
-/// first-parent line, its snapshot as second parent. That also makes every
-/// snapshot an ancestor of the head. Returns each member's landing merge, in
-/// member order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissingMemberMerge {
+    pub(crate) change_id: Uuid,
+    pub(crate) snapshot_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DuplicateMemberMerge {
+    pub(crate) change_id: Uuid,
+    pub(crate) snapshot_sha: String,
+    pub(crate) count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VerifyIntegrationError {
+    DirtyWorktree(String),
+    GitFailed(String),
+    IncompleteMerges {
+        missing: Vec<MissingMemberMerge>,
+        duplicates: Vec<DuplicateMemberMerge>,
+    },
+}
+
+impl VerifyIntegrationError {
+    pub(crate) fn retryable_missing(&self) -> Option<&[MissingMemberMerge]> {
+        match self {
+            Self::IncompleteMerges {
+                missing,
+                duplicates,
+            } if !missing.is_empty() && duplicates.is_empty() => Some(missing),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for VerifyIntegrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DirtyWorktree(reason) | Self::GitFailed(reason) => f.write_str(reason),
+            Self::IncompleteMerges {
+                missing,
+                duplicates,
+            } => {
+                let mut parts = Vec::with_capacity(missing.len() + duplicates.len());
+                for item in missing {
+                    parts.push(format!(
+                        "change {} has no landing merge of {}",
+                        item.change_id, item.snapshot_sha
+                    ));
+                }
+                for item in duplicates {
+                    parts.push(format!(
+                        "change {} has {} landing merges, not one",
+                        item.change_id, item.count
+                    ));
+                }
+                f.write_str(&parts.join("; "))
+            }
+        }
+    }
+}
+
+/// Check a clean lane-thread completion before the batch lands.
+/// Rejects open merges, unmerged paths, and dirty tracked files.
+/// Returns each member's landing merge in order, or collects every missing or
+/// duplicate member.
 pub(crate) async fn verify_integration(
     worktree: &Path,
     base_sha: &str,
     members: &[LaneMember],
-) -> Result<Vec<(Uuid, LandingMerge)>, String> {
+) -> Result<Vec<(Uuid, LandingMerge)>, VerifyIntegrationError> {
     match git_answer(
         &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
         worktree,
@@ -132,13 +197,29 @@ pub(crate) async fn verify_integration(
     .await
     {
         GitAnswer::No => {}
-        GitAnswer::Yes => return Err("a merge is still in progress".into()),
-        GitAnswer::Unknown => return Err("git could not say whether a merge is open".into()),
+        GitAnswer::Yes => {
+            return Err(VerifyIntegrationError::DirtyWorktree(
+                "a merge is still in progress".into(),
+            ))
+        }
+        GitAnswer::Unknown => {
+            return Err(VerifyIntegrationError::GitFailed(
+                "git could not say whether a merge is open".into(),
+            ))
+        }
     }
     match has_unmerged_paths(worktree).await {
         GitAnswer::No => {}
-        GitAnswer::Yes => return Err("some files are still unmerged".into()),
-        GitAnswer::Unknown => return Err("git could not list unmerged files".into()),
+        GitAnswer::Yes => {
+            return Err(VerifyIntegrationError::DirtyWorktree(
+                "some files are still unmerged".into(),
+            ))
+        }
+        GitAnswer::Unknown => {
+            return Err(VerifyIntegrationError::GitFailed(
+                "git could not list unmerged files".into(),
+            ))
+        }
     }
     let dirty = git_answer_when_ok(
         &["status", "--porcelain", "--untracked-files=no"],
@@ -148,16 +229,27 @@ pub(crate) async fn verify_integration(
     .await;
     match dirty {
         GitAnswer::No => {}
-        GitAnswer::Yes => return Err("the integration branch has uncommitted edits".into()),
-        GitAnswer::Unknown => return Err("git could not read the worktree's status".into()),
+        GitAnswer::Yes => {
+            return Err(VerifyIntegrationError::DirtyWorktree(
+                "the integration branch has uncommitted edits".into(),
+            ))
+        }
+        GitAnswer::Unknown => {
+            return Err(VerifyIntegrationError::GitFailed(
+                "git could not read the worktree's status".into(),
+            ))
+        }
     }
     let range = format!("{base_sha}..HEAD");
     let line = git_stdout(
         &["rev-list", "--first-parent", "--parents", &range],
         worktree,
     )
-    .await?;
+    .await
+    .map_err(VerifyIntegrationError::GitFailed)?;
     let mut merges = Vec::with_capacity(members.len());
+    let mut missing = Vec::new();
+    let mut duplicates = Vec::new();
     for member in members {
         let found: Vec<LandingMerge> = line
             .lines()
@@ -165,20 +257,22 @@ pub(crate) async fn verify_integration(
             .collect();
         match found.as_slice() {
             [merge] => merges.push((member.change_id, merge.clone())),
-            [] => {
-                return Err(format!(
-                    "change {} has no landing merge of {}",
-                    member.change_id, member.snapshot_sha
-                ))
-            }
-            more => {
-                return Err(format!(
-                    "change {} has {} landing merges, not one",
-                    member.change_id,
-                    more.len()
-                ))
-            }
+            [] => missing.push(MissingMemberMerge {
+                change_id: member.change_id,
+                snapshot_sha: member.snapshot_sha.clone(),
+            }),
+            more => duplicates.push(DuplicateMemberMerge {
+                change_id: member.change_id,
+                snapshot_sha: member.snapshot_sha.clone(),
+                count: more.len(),
+            }),
         }
+    }
+    if !missing.is_empty() || !duplicates.is_empty() {
+        return Err(VerifyIntegrationError::IncompleteMerges {
+            missing,
+            duplicates,
+        });
     }
     Ok(merges)
 }
@@ -348,8 +442,12 @@ pub(crate) enum IntegrationLanding {
         commits: Vec<String>,
     },
     /// `origin` could not take the batch, so `main` did not move. The batch
-    /// lands on a later try (ADR 0589).
-    WaitingForOrigin(String),
+    /// lands on a later try (ADR 0589). `attempted_tips` lists commit tips
+    /// whose push outcome was ambiguous and may already be on `origin`.
+    WaitingForOrigin {
+        reason: String,
+        attempted_tips: Vec<String>,
+    },
 }
 
 impl PartialEq for IntegrationLanding {
@@ -395,7 +493,16 @@ impl PartialEq for IntegrationLanding {
                     commits: d,
                 },
             ) => a == c && b == d,
-            (Self::WaitingForOrigin(a), Self::WaitingForOrigin(b)) => a == b,
+            (
+                Self::WaitingForOrigin {
+                    reason: a,
+                    attempted_tips: at,
+                },
+                Self::WaitingForOrigin {
+                    reason: b,
+                    attempted_tips: bt,
+                },
+            ) => a == b && at == bt,
             _ => false,
         }
     }
@@ -424,6 +531,7 @@ pub(crate) async fn land_integration(
 ) -> Result<IntegrationLanding, String> {
     let mut push_rejections = 0;
     let mut stale_retries = 0;
+    let mut attempted_tips = Vec::new();
     loop {
         let hooks_armed = match context.as_ref() {
             Some(ctx) => ctx
@@ -464,13 +572,32 @@ pub(crate) async fn land_integration(
         let base = match landing_base(repo_root, effective_order).await {
             Ok(base) => base,
             Err(BaseRefusal::MainUnreadable(e)) => return Err(e),
-            Err(BaseRefusal::Origin(why)) => return Ok(IntegrationLanding::WaitingForOrigin(why)),
+            Err(BaseRefusal::Origin(why)) => {
+                return Ok(IntegrationLanding::WaitingForOrigin {
+                    reason: why,
+                    attempted_tips,
+                })
+            }
         };
+        if let Some(ctx) = context.as_ref().filter(|_| base.base != base.local) {
+            use crate::engine::event_bus::{BusEvent, SystemEvent};
+            ctx.bus
+                .emit(BusEvent::System(SystemEvent::LaneBatchBaseVerified {
+                    batch_id: ctx.batch_id,
+                    base_sha: base.base.clone(),
+                }))
+                .await
+                .map_err(|e| format!("could not record the lane's verified origin base: {e}"))?;
+        }
         if let Some(conflict) = catch_up(worktree, &base.base).await? {
             return Ok(conflict);
         }
         let head = git_stdout(&["rev-parse", "HEAD"], worktree).await?;
         let caught_up = head != before;
+        // INVARIANT: Asked before the push. `origin` keeps what it was sent.
+        if let Err(why) = check_landing_writes(repo_root, &base.base, &head).await {
+            return Err(format!("Cannot merge: {why}"));
+        }
         let catch_up_facts = if caught_up {
             let disjoint = match context.as_ref() {
                 Some(ctx) => disjoint_catch_up(worktree, &before, &base.base, &head, ctx.merges)
@@ -563,7 +690,10 @@ pub(crate) async fn land_integration(
                     if caught_up && current_head == head {
                         let _ = git_stdout(&["reset", "--hard", &before], worktree).await;
                     }
-                    return Ok(IntegrationLanding::WaitingForOrigin(why));
+                    return Ok(IntegrationLanding::WaitingForOrigin {
+                        reason: why,
+                        attempted_tips,
+                    });
                 }
             };
             if current_base.base != base.base || current_head != head {
@@ -577,9 +707,12 @@ pub(crate) async fn land_integration(
                 }
                 stale_retries += 1;
                 if stale_retries >= MAX_STALE_HOOK_RETRIES {
-                    return Ok(IntegrationLanding::WaitingForOrigin(
-                        "main or the integration branch kept moving while landing hooks ran".into(),
-                    ));
+                    return Ok(IntegrationLanding::WaitingForOrigin {
+                        reason:
+                            "main or the integration branch kept moving while landing hooks ran"
+                                .into(),
+                        attempted_tips,
+                    });
                 }
                 continue;
             }
@@ -588,44 +721,107 @@ pub(crate) async fn land_integration(
             (merge_lock, base, None)
         };
 
+        let approvals: Vec<_> = context
+            .iter()
+            .flat_map(|ctx| ctx.member_snapshots)
+            .map(|snapshot| approval(snapshot, remote))
+            .collect();
+        let announced = announce_landing(repo_root, &base.base, &head, &approvals).await;
         if !remote.is_empty() {
-            if let Err(error) = super::remote::land(repo_root, &head, remote).await {
-                drop(asked);
-                if caught_up {
-                    let _ = git_stdout(&["reset", "--hard", &before], worktree).await;
+            match super::remote::land(repo_root, &head, remote).await {
+                super::remote::RemoteLandOutcome::Landed => {}
+                super::remote::RemoteLandOutcome::PreflightFailed(error) => {
+                    announced.withdraw().await;
+                    drop(asked);
+                    if caught_up {
+                        let _ = git_stdout(&["reset", "--hard", &before], worktree).await;
+                    }
+                    return Ok(IntegrationLanding::WaitingForOrigin {
+                        reason: format!("could not push to origin: {error}"),
+                        attempted_tips,
+                    });
                 }
-                push_rejections += 1;
-                if push_rejections >= MAX_PUSH_ATTEMPTS {
-                    return Ok(IntegrationLanding::WaitingForOrigin(format!(
-                        "origin/main kept moving, and {MAX_PUSH_ATTEMPTS} pushes in a row were refused: {error}"
-                    )));
-                }
-                continue;
-            }
-        } else if base.origin.needs_push(&head) {
-            match push_to_origin_main(repo_root, &head).await {
-                PushOutcome::Pushed => {}
-                PushOutcome::Rejected(e) => {
+                super::remote::RemoteLandOutcome::Rejected(error) => {
+                    announced.withdraw().await;
                     drop(asked);
                     if caught_up {
                         let _ = git_stdout(&["reset", "--hard", &before], worktree).await;
                     }
                     push_rejections += 1;
                     if push_rejections >= MAX_PUSH_ATTEMPTS {
-                        return Ok(IntegrationLanding::WaitingForOrigin(format!(
-                            "origin/main kept moving, and {MAX_PUSH_ATTEMPTS} pushes in a row were refused: {e}"
-                        )));
+                        return Ok(IntegrationLanding::WaitingForOrigin {
+                            reason: format!(
+                                "origin/main kept moving, and {MAX_PUSH_ATTEMPTS} pushes in a row were refused: {error}"
+                            ),
+                            attempted_tips,
+                        });
                     }
                     continue;
                 }
-                PushOutcome::Failed(e) => {
+                super::remote::RemoteLandOutcome::Refused(error) => {
                     drop(asked);
                     if caught_up {
                         let _ = git_stdout(&["reset", "--hard", &before], worktree).await;
                     }
-                    return Ok(IntegrationLanding::WaitingForOrigin(format!(
-                        "could not push to origin: {e}"
-                    )));
+                    return Ok(IntegrationLanding::WaitingForOrigin {
+                        reason: format!("could not push to origin: {error}"),
+                        attempted_tips,
+                    });
+                }
+                super::remote::RemoteLandOutcome::PushAmbiguous(error) => {
+                    // INVARIANT: The announced move and tip stay recorded because origin may
+                    // already hold this commit even after the catch-up reset.
+                    attempted_tips.push(head.clone());
+                    drop(asked);
+                    if caught_up {
+                        let _ = git_stdout(&["reset", "--hard", &before], worktree).await;
+                    }
+                    return Ok(IntegrationLanding::WaitingForOrigin {
+                        reason: format!("could not push to origin: {error}"),
+                        attempted_tips,
+                    });
+                }
+            }
+        } else if base.origin.needs_push(&head) {
+            match push_to_origin_main(repo_root, &head).await {
+                PushOutcome::Pushed => {}
+                PushOutcome::Rejected(e) => {
+                    announced.withdraw().await;
+                    drop(asked);
+                    if caught_up {
+                        let _ = git_stdout(&["reset", "--hard", &before], worktree).await;
+                    }
+                    push_rejections += 1;
+                    if push_rejections >= MAX_PUSH_ATTEMPTS {
+                        return Ok(IntegrationLanding::WaitingForOrigin {
+                            reason: format!(
+                                "origin/main kept moving, and {MAX_PUSH_ATTEMPTS} pushes in a row were refused: {e}"
+                            ),
+                            attempted_tips,
+                        });
+                    }
+                    continue;
+                }
+                PushOutcome::Refused(e) => {
+                    drop(asked);
+                    if caught_up {
+                        let _ = git_stdout(&["reset", "--hard", &before], worktree).await;
+                    }
+                    return Ok(IntegrationLanding::WaitingForOrigin {
+                        reason: format!("could not push to origin: {e}"),
+                        attempted_tips,
+                    });
+                }
+                PushOutcome::Failed(e) => {
+                    attempted_tips.push(head.clone());
+                    drop(asked);
+                    if caught_up {
+                        let _ = git_stdout(&["reset", "--hard", &before], worktree).await;
+                    }
+                    return Ok(IntegrationLanding::WaitingForOrigin {
+                        reason: format!("could not push to origin: {e}"),
+                        attempted_tips,
+                    });
                 }
             }
         }
@@ -643,6 +839,7 @@ pub(crate) async fn land_integration(
                 {
                     log_legacy!("[LandingLane] could not carry hardening: {}", e);
                     if !base.origin.origin_first() && remote.is_empty() {
+                        announced.withdraw().await;
                         drop(asked);
                         return Ok(IntegrationLanding::NeedsHardening {
                             caught_up: true,
@@ -653,6 +850,7 @@ pub(crate) async fn land_integration(
             }
         }
         if let Some(e) = move_local_main(locks, repo_root, &base, &head).await {
+            announced.withdraw().await;
             drop(asked);
             return Err(e);
         }

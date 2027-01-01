@@ -14,3 +14,14 @@ mod runtime {
 }
 #[cfg(test)]
 mod test_support;
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod gateway_test_support {
+    pub use crate::llm::claude_gateway::{
+        account::ClaudeGatewayAccountStore,
+        mock_gateway::{ManualClock, MockGateway, ScriptedResolver},
+        tokens::{RefreshLock, StoredGatewayAccess},
+        GrantedTokens,
+    };
+}

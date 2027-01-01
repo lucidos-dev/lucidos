@@ -11,6 +11,7 @@ use axum::routing::{any, delete, get};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 
+use crate::live_connections::Access;
 use crate::pairing::{self, PairingKind};
 use crate::peer_connection::{PairReply, PeerConnection};
 use crate::peers::GATEWAY_ROLE;
@@ -113,6 +114,15 @@ pub struct RemoteGateway {
     pub(crate) return_access: Option<crate::return_access::ReturnGrant>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) trusted_pairing: bool,
+}
+
+impl RemoteGateway {
+    pub(crate) fn access(&self) -> Access {
+        Access::Remote {
+            name: self.name.clone(),
+            pairing_id: self.pairing_id.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -509,11 +519,11 @@ impl RemoteGatewayStore {
         })
     }
 
-    pub(crate) fn contains_pairing(&self, expected: &RemoteGateway) -> bool {
+    pub(crate) fn contains_pairing(&self, name: &str, pairing_id: &str) -> bool {
         self.data.lock().is_ok_and(|data| {
             data.gateways
                 .iter()
-                .any(|g| g.name == expected.name && g.pairing_id == expected.pairing_id)
+                .any(|g| g.name == name && g.pairing_id == pairing_id)
         })
     }
 
@@ -1481,7 +1491,7 @@ async fn repair_handler(
     )
     .await?;
     state
-        .device_splices()
+        .live_connections()
         .abort_remote(&replaced.name, &replaced.pairing_id);
     let _ = leave_pairing(&state, &replaced).await;
     let device = device.as_ref().map(|Extension(device)| device);
@@ -1536,7 +1546,7 @@ async fn remove_handler(
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("no remote gateway with that name"))?;
     state
-        .device_splices()
+        .live_connections()
         .abort_remote(&gateway.name, &gateway.pairing_id);
     let left = leave_pairing(&state, &gateway).await;
     Ok(Json(Removed {
@@ -1631,7 +1641,7 @@ async fn deliver_to(
     revoked: &[String],
 ) -> Result<(), String> {
     use crate::gateway_protocol::MAX_REVOCATIONS_PER_CALL;
-    while store.contains_pairing(remote) {
+    while store.contains_pairing(&remote.name, &remote.pairing_id) {
         let from = store.revocations_acknowledged(&remote.pairing_id);
         let pending = revoked.get(from..).unwrap_or_default();
         if pending.is_empty() {

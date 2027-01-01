@@ -417,7 +417,6 @@ pub(super) impl LucidosEngine {
     ) -> Box<dyn std::error::Error + Send + Sync> {
         crate::engine::failure_terminator::ensure_run_failure_terminator_emitted(
             &self.event_bus,
-            &self.pool,
             thread_id,
             anchor,
             channel,
@@ -522,6 +521,10 @@ pub(super) impl LucidosEngine {
         // between the has_active check and the send — the slow path then
         // skips its own MessageReceived emit to avoid a duplicate.
         let mut pre_emitted_origin = pre_emitted_origin;
+        let reaction_wake = match pre_emitted_origin {
+            Some(PreEmittedOrigin::Message(id)) => self.event_bus.is_reaction_wake(id).await?,
+            _ => false,
+        };
 
         let is_trigger = trigger.is_some();
 
@@ -810,13 +813,14 @@ pub(super) impl LucidosEngine {
             // Coding-agent lane only. A chat thread queues a non-answering
             // follow-up as an injection and keeps the question live and
             // answerable, which is the behaviour we want there.
-            if !super::super::process_helpers::follow_up_keeps_open_question(
-                self.pool(),
-                &self.agent_sessions,
-                thread_id,
-                pre_emitted_origin,
-            )
-            .await
+            if !reaction_wake
+                && !super::super::process_helpers::follow_up_keeps_open_question(
+                    self.pool(),
+                    &self.agent_sessions,
+                    thread_id,
+                    pre_emitted_origin,
+                )
+                .await
             {
                 crate::engine::agent_question::resolve_pending_question_as_superseded(
                     &self.clone_arc(),
@@ -889,8 +893,10 @@ pub(super) impl LucidosEngine {
             }
         }
 
-        let chat_follow_up =
-            use_coding_agent != Some(true) && !is_new_thread && !user_message.is_empty();
+        let chat_follow_up = !reaction_wake
+            && use_coding_agent != Some(true)
+            && !is_new_thread
+            && !user_message.is_empty();
         let has_live_turn = crate::engine::has_other_live_turn(
             &self.active_threads,
             thread_id,
@@ -1259,7 +1265,12 @@ pub(super) impl LucidosEngine {
         // queue, where the stuck-turn backstop evicted the running turn to let
         // it in. A wake now carries real prose, so it injects.
         let mut admitted = pre_admission.map(crate::engine::PreAdmission::take);
-        if admitted.is_none() && use_coding_agent != Some(true) && !is_new_thread && !urgent {
+        if admitted.is_none()
+            && use_coding_agent != Some(true)
+            && !is_new_thread
+            && !urgent
+            && !reaction_wake
+        {
             for attempt in 1..=ADMISSION_ATTEMPTS {
                 if let Some(registration) = self.try_register_thread(thread_id) {
                     admitted = Some(registration);
@@ -2263,6 +2274,9 @@ pub(super) impl LucidosEngine {
             None => String::new(),
             Some(t) => {
                 let listing = super::super::process_helpers::build_trigger_knowhow_section(
+                    &crate::core::agent_sandbox::FileAccessCheck::for_workspace(
+                        &self.workspace_path,
+                    ),
                     &self.workspace_path.join(crate::core::TRIGGERS_DIR),
                     &t.slug,
                 );
@@ -2362,6 +2376,26 @@ pub(super) impl LucidosEngine {
             String::new()
         };
 
+        let request = match self
+            .event_bus
+            .with_reaction_context(thread_id, origin_id, resumed_text)
+            .await
+        {
+            Ok(text) => text,
+            Err(e) => {
+                return Err(self
+                    .fail_turn(
+                        thread_id,
+                        origin_id,
+                        response_channel,
+                        e,
+                        guard,
+                        &mut injection_rx,
+                    )
+                    .await)
+            }
+        };
+        let user_message = request.as_str();
         let turn_text = assemble_turn_text(&TurnSections {
             recent: &memory_views.recent,
             profile: &profile_context,

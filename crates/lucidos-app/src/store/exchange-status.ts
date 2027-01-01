@@ -37,10 +37,20 @@ export const HELD_MESSAGE_NOTE = 'Not delivered yet. The coding agent gets it af
 
 export const HELD_MESSAGE_RESUME_NOTE = 'Not delivered yet. The coding agent gets it when you continue this thread.';
 
+const AWAITING_READ_LABEL = 'Waiting';
+
+const AWAITING_READ_TOOLTIP = 'The agent has not confirmed reading this yet.';
+
+export const AWAITING_READ_STEP = 'Waiting for the agent to read this';
+
 export function statusLabel(
   status: ExchangeStatus,
   isWorking: boolean,
+  awaitingRead = false,
 ): { label: string; className: string; tooltip?: string } {
+  if (awaitingRead && isActive(status)) {
+    return { label: AWAITING_READ_LABEL, className: 'working', tooltip: AWAITING_READ_TOOLTIP };
+  }
   switch (status) {
     case 'queued':
       return { label: 'Queued', className: 'queued' };

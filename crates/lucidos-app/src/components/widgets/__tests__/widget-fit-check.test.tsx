@@ -42,8 +42,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  vi.unstubAllGlobals();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   render(null, host);
   host.remove();
   document.documentElement.style.fontSize = '';
@@ -102,8 +102,8 @@ describe('the widget fit check', () => {
     const [requestId, boxes] = postWidgetFitReportApi.mock.calls[0];
     expect(requestId).toBe('r1');
     expect(boxes.map((b) => `${b.surface} ${b.size}`)).toEqual([
-      'desk-tile small', 'desk-tile medium', 'desk-tile tall', 'desk-tile large', 'desk-tile xl',
-      'phone-column small', 'phone-column medium', 'phone-column tall', 'phone-column large', 'phone-column xl',
+      'desk-tile small', 'desk-tile medium', 'desk-tile large', 'desk-tile tall', 'desk-tile xl',
+      'phone-column small', 'phone-column medium', 'phone-column large', 'phone-column tall', 'phone-column xl',
     ]);
     expect(widgetFitRequests.value, 'the next check may run').toEqual([]);
     expect(host.querySelector('iframe')).toBeNull();

@@ -58,6 +58,61 @@ python3 "$RELEASE_BLOCKERS_LEDGER_PY" --snapshot "$WORK/replay.tsv" --root "$CUT
 ledger_event ReleaseBlockerFixed agent "$LEDGER,\"blocker_id\":\"one\",\"commit\":\"deadbeef1\""
 expect 1
 
+# A reverted fix commit blocks the release, including landing-merge reverts,
+# while an unrelated revert or a re-reverted fix still passes.
+REVERT_REPO="$WORK/revert-repo"
+git -C "$WORK" init -qb main revert-repo
+git -C "$REVERT_REPO" config user.name Test
+git -C "$REVERT_REPO" config user.email test@example.com
+git -C "$REVERT_REPO" commit -qm root --allow-empty
+REVERT_ROOT="$(git -C "$REVERT_REPO" rev-parse HEAD)"
+REVERT_LEDGER="\"ledger\":\"$REVERT_ROOT\""
+printf 'fixed\n' > "$REVERT_REPO/fix.txt"
+git -C "$REVERT_REPO" add fix.txt
+git -C "$REVERT_REPO" commit -qm 'fix: repair blocker'
+DIRECT_FIX="$(git -C "$REVERT_REPO" rev-parse HEAD)"
+printf 'other\n' > "$REVERT_REPO/other.txt"
+git -C "$REVERT_REPO" add other.txt
+git -C "$REVERT_REPO" commit -qm 'chore: unrelated change'
+git -C "$REVERT_REPO" revert --no-edit HEAD >/dev/null
+UNRELATED_REVERT_CUT="$(git -C "$REVERT_REPO" rev-parse HEAD)"
+git -C "$REVERT_REPO" revert --no-edit "$DIRECT_FIX" >/dev/null
+DIRECT_REVERT_CUT="$(git -C "$REVERT_REPO" rev-parse HEAD)"
+git -C "$REVERT_REPO" revert --no-edit "$DIRECT_REVERT_CUT" >/dev/null
+REREVERT_CUT="$(git -C "$REVERT_REPO" rev-parse HEAD)"
+
+: > "$FAKE_LEDGER_EVENTS"
+ledger_event ReleaseBlockerLedgerOpened device "$REVERT_LEDGER"
+ledger_event ReleaseBlockerOpened agent "$REVERT_LEDGER,\"blocker_id\":\"one\",\"title\":\"Broken\""
+ledger_event ReleaseBlockerFixed agent "$REVERT_LEDGER,\"blocker_id\":\"one\",\"commit\":\"$DIRECT_FIX\""
+release_blockers_check "$REVERT_REPO" "$UNRELATED_REVERT_CUT" 1.2.3
+[[ "$RELEASE_GATE_REPORT" = *'one: fixed-in-cut: Broken [-]'* ]]
+rc=0
+release_blockers_check "$REVERT_REPO" "$DIRECT_REVERT_CUT" 1.2.3 || rc=$?
+[ "$rc" -eq 10 ] || { echo "expected 10 for reverted fix, got $rc: $RELEASE_GATE_REPORT"; false; }
+[[ "$RELEASE_GATE_REPORT" = *'one: fix reverted in this cut: Broken [-]'* ]]
+release_blockers_check "$REVERT_REPO" "$REREVERT_CUT" 1.2.3
+[[ "$RELEASE_GATE_REPORT" = *'one: fixed-in-cut: Broken [-]'* ]]
+
+git -C "$REVERT_REPO" checkout -qb fix-branch "$REVERT_ROOT"
+printf 'merged fix\n' > "$REVERT_REPO/merged.txt"
+git -C "$REVERT_REPO" add merged.txt
+git -C "$REVERT_REPO" commit -qm 'fix: branch fix'
+BRANCH_FIX="$(git -C "$REVERT_REPO" rev-parse HEAD)"
+git -C "$REVERT_REPO" checkout -q main
+git -C "$REVERT_REPO" merge -q --no-ff fix-branch -m 'Land: fix: branch fix'
+LANDING_MERGE="$(git -C "$REVERT_REPO" rev-parse HEAD)"
+git -C "$REVERT_REPO" revert -m 1 --no-edit "$LANDING_MERGE" >/dev/null
+MERGE_REVERT_CUT="$(git -C "$REVERT_REPO" rev-parse HEAD)"
+
+ledger_event ReleaseBlockerFixed agent "$REVERT_LEDGER,\"blocker_id\":\"one\",\"commit\":\"$BRANCH_FIX\""
+release_blockers_check "$REVERT_REPO" "$LANDING_MERGE" 1.2.3
+[[ "$RELEASE_GATE_REPORT" = *'one: fixed-in-cut: Broken [-]'* ]]
+rc=0
+release_blockers_check "$REVERT_REPO" "$MERGE_REVERT_CUT" 1.2.3 || rc=$?
+[ "$rc" -eq 10 ] || { echo "expected 10 for reverted landing merge, got $rc: $RELEASE_GATE_REPORT"; false; }
+[[ "$RELEASE_GATE_REPORT" = *'one: fix reverted in this cut: Broken [-]'* ]]
+
 opened
 ledger_event ReleaseBlockerWaived device "$LEDGER,\"blocker_id\":\"one\",\"version\":\"1.2.3\",\"reason\":\"Owner decision\""
 expect 0

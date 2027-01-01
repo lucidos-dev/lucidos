@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -193,7 +193,7 @@ fn convert_image(
     let output = dir.path().join("converted.jpg");
     std::fs::write(&input, bytes)?;
     let command = converter_command(program, binary, extension, &input, &output);
-    run_converter(command, CONVERTER_TIMEOUT)?;
+    wait_for_converter(spawn_converter(command)?, CONVERTER_TIMEOUT)?;
     let mut jpeg = Vec::new();
     std::fs::File::open(output)?
         .take(MAX_CONVERTED_FILE_BYTES + 1)
@@ -258,12 +258,15 @@ fn converter_command(
     command
 }
 
-fn run_converter(mut command: Command, timeout: Duration) -> std::io::Result<()> {
-    let mut child = command
+fn spawn_converter(mut command: Command) -> std::io::Result<Child> {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+}
+
+fn wait_for_converter(mut child: Child, timeout: Duration) -> std::io::Result<()> {
     let deadline = Instant::now() + timeout;
     let error = loop {
         match child.try_wait() {
@@ -413,24 +416,35 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn converter_timeout_kills_and_reaps_without_blocking_the_runtime() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_path = dir.path().join("pid");
-        let command_path = pid_path.clone();
+        assert_converter_timeout("exec sleep 30").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn converter_timeout_before_startup_completes() {
+        // A stopped shell cannot publish its PID or finish startup at any deadline.
+        assert_converter_timeout("kill -STOP $$; exec sleep 30").await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_converter_timeout(script: &'static str) {
+        const TIMEOUT: Duration = Duration::from_millis(500);
+        let (started, spawned) = tokio::sync::oneshot::channel();
         let worker = tokio::task::spawn_blocking(move || {
             let mut command = Command::new("sh");
-            command
-                .args(["-c", "echo $$ > \"$1\"; exec sleep 30", "sh"])
-                .arg(command_path);
-            run_converter(command, Duration::from_millis(500))
+            command.args(["-c", script]);
+            let child = spawn_converter(command).unwrap();
+            let pid = libc::pid_t::try_from(child.id()).unwrap();
+            started.send(pid).unwrap();
+            let start = Instant::now();
+            let error = wait_for_converter(child, TIMEOUT).unwrap_err();
+            assert!(start.elapsed() >= TIMEOUT);
+            error.kind()
         });
+        let pid = spawned.await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!worker.is_finished());
-        assert_eq!(
-            worker.await.unwrap().unwrap_err().kind(),
-            std::io::ErrorKind::TimedOut
-        );
-        let pid = std::fs::read_to_string(pid_path).unwrap();
-        let pid = pid.trim().parse().unwrap();
+        assert_eq!(worker.await.unwrap(), std::io::ErrorKind::TimedOut);
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(
             std::io::Error::last_os_error().raw_os_error(),

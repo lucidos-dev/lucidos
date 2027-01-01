@@ -236,6 +236,27 @@ class CouplingTests(unittest.TestCase):
                  'Knowhow-unchanged: audit/tools: Same checks.')
         self.run_gate(0)
 
+    def test_later_trailer_covers_a_merge_resolution_but_not_a_plain_commit(self):
+        for branch, body in (('change', 'branch change'), ('main', 'main change')):
+            self.git('checkout', '-q', branch)
+            self.put('src/tools/tool.rs', body)
+            self.commit('Refactor\n\nKnowhow-unchanged: tools: Same contract.\n'
+                        'Knowhow-unchanged: audit/tools: Same checks.')
+        self.git('checkout', '-q', 'change')
+        subprocess.run(['git', '-C', str(self.root), 'merge', 'main', '--no-edit'], capture_output=True)
+        self.put('src/tools/tool.rs', 'resolution unlike either parent')
+        self.commit('Resolve')
+        self.put('unrelated.txt', 'later')
+        self.commit('Vouch\n\nKnowhow-unchanged: tools: The resolution keeps the contract.\n'
+                    'Knowhow-unchanged: audit/tools: The resolution keeps the checks.')
+        self.run_gate(0)
+        self.put('src/tools/remaining.rs', 'plain edit without trailer')
+        self.commit('Plain')
+        self.put('unrelated.txt', 'later still')
+        self.commit('Vouch again\n\nKnowhow-unchanged: tools: Same contract.\n'
+                    'Knowhow-unchanged: audit/tools: Same checks.')
+        self.assertRegex(self.run_gate(1), r'(?m)^(?:knowhow-coupling: )?tools: src/tools/remaining.rs')
+
     def test_embedded_prompt_is_a_valid_documentation_target(self):
         self.put('src/prompt.rs', 'prompt')
         self.put('docs/knowhow-surfaces.tsv', 'tools\tsrc/tools/*\tsrc/prompt.rs\tAdvertised tools.\n')

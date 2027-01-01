@@ -1,5 +1,6 @@
 
 import { API } from './basePath';
+import { clientLogAdmission, closeOnRefusal } from './clientLog';
 import { enginePackaged } from '../store/enginePackaging';
 import { CLIENT_LOG_MAX_BATCH } from '@lucidos/engine-constants';
 
@@ -125,6 +126,12 @@ function requeueFailed(failed: PerfSample[]): void {
 
 export function flushPerfQueue(keepalive = false): void {
   if (buffer.length === 0) return;
+  const admission = clientLogAdmission();
+  if (admission === 'held') return;
+  if (admission === 'closed') {
+    buffer = [];
+    return;
+  }
   const batch = buffer;
   buffer = [];
   const samples = batch.map((s) => ({ category: 'perf', code: s.message, message: s.message, data: s.data }));
@@ -135,7 +142,7 @@ export function flushPerfQueue(keepalive = false): void {
       body: JSON.stringify(samples),
       keepalive,
     })
-      .catch(() => requeueFailed(batch));
+      .then(closeOnRefusal, () => requeueFailed(batch));
   } catch {
     requeueFailed(batch);
   }

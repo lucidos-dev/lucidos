@@ -103,6 +103,7 @@ async fn response_generated_on_parent_with_children_broadcasts_children_count() 
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "dispatch work".into(),
@@ -130,6 +131,7 @@ async fn response_generated_on_parent_with_children_broadcasts_children_count() 
             thread_id: child_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: format!("child task {}", i),
@@ -309,6 +311,7 @@ async fn test_cc_activity_after_idled_bumps_status_back_to_running() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "fix the bug".into(),
@@ -431,6 +434,7 @@ async fn test_cc_text_streamed_after_idled_bumps_status_back_to_running() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do work".into(),
@@ -513,6 +517,7 @@ async fn emit_with_existing_event_id_fails_with_pkey_violation() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "first".into(),

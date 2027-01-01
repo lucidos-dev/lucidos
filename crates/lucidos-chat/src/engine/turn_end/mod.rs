@@ -5,7 +5,7 @@ pub(crate) mod wake_decision;
 
 pub use read_decision::{
     decide_read_for_eval, read_decision_chat_judge, AnsweredQuestion, EvalReadDecision, InFlight,
-    OpeningSource, PushedNotification, TurnRead,
+    OpeningSource, ParentWords, PushedNotification, TurnRead,
 };
 #[cfg(test)]
 pub(crate) use wake_decision::TurnFinish;

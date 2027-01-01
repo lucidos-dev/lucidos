@@ -289,7 +289,9 @@ async fn install_coding_agent_diff_hook_sets_worktree_local_hooks_and_chains_com
     #[cfg(unix)]
     make_executable(&common_hook);
 
-    install_coding_agent_diff_hook(&repo, &wt).await.unwrap();
+    install_coding_agent_diff_hook(&repo, &repo, &wt)
+        .await
+        .unwrap();
 
     let hooks_path = git_cmd(&["config", "--worktree", "--get", "core.hooksPath"], &wt)
         .await
@@ -371,12 +373,16 @@ async fn reinstall_follows_the_repos_hooks_path_not_the_worktree_override() {
     let wt_base = tempfile::tempdir().unwrap();
     let wt = add_hook_test_worktree(&repo, wt_base.path(), "stale-chain").await;
 
-    install_coding_agent_diff_hook(&repo, &wt).await.unwrap();
+    install_coding_agent_diff_hook(&repo, &repo, &wt)
+        .await
+        .unwrap();
     let out = git_cmd(&["config", "core.hooksPath", ".githooks"], &repo)
         .await
         .unwrap();
     assert!(out.status.success(), "fixture git config failed");
-    install_coding_agent_diff_hook(&repo, &wt).await.unwrap();
+    install_coding_agent_diff_hook(&repo, &repo, &wt)
+        .await
+        .unwrap();
 
     let hooks = wt.join(".lucidos/git-hooks");
     let post_commit = std::fs::read_to_string(hooks.join("post-commit")).unwrap();
@@ -439,7 +445,9 @@ async fn a_relative_repo_hooks_path_runs_every_hook_with_args_and_stdin() {
     );
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
 
-    install_coding_agent_diff_hook(&repo, &wt).await.unwrap();
+    install_coding_agent_diff_hook(&repo, &repo, &wt)
+        .await
+        .unwrap();
 
     let env = [
         ("LUCIDOS_THREAD_ID", std::ffi::OsStr::new("agent-thread")),
@@ -503,7 +511,9 @@ async fn an_empty_repo_hooks_path_forwards_no_hooks() {
     let wt_base = tempfile::tempdir().unwrap();
     let wt = add_hook_test_worktree(&repo, wt_base.path(), "empty-hooks").await;
 
-    install_coding_agent_diff_hook(&repo, &wt).await.unwrap();
+    install_coding_agent_diff_hook(&repo, &repo, &wt)
+        .await
+        .unwrap();
 
     let hooks = wt.join(".lucidos/git-hooks");
     assert!(hooks.join("post-commit").exists());
@@ -534,7 +544,9 @@ async fn an_absolute_repo_hooks_path_failing_pre_commit_blocks_the_commit() {
     let wt_base = tempfile::tempdir().unwrap();
     let wt = add_hook_test_worktree(&repo, wt_base.path(), "absolute-hooks").await;
 
-    install_coding_agent_diff_hook(&repo, &wt).await.unwrap();
+    install_coding_agent_diff_hook(&repo, &repo, &wt)
+        .await
+        .unwrap();
 
     let env = [("LUCIDOS_THREAD_ID", std::ffi::OsStr::new("agent-thread"))];
     let commit = commit_in_worktree(&wt, "blocked.txt", &env).await;
@@ -566,7 +578,9 @@ async fn install_coding_agent_diff_hook_keeps_the_repos_pre_commit_gate() {
     #[cfg(unix)]
     make_executable(&pre_commit);
 
-    install_coding_agent_diff_hook(&repo, &wt).await.unwrap();
+    install_coding_agent_diff_hook(&repo, &repo, &wt)
+        .await
+        .unwrap();
 
     tokio::fs::write(wt.join("secret.txt"), "token")
         .await
@@ -619,7 +633,9 @@ async fn install_coding_agent_diff_hook_forwards_to_a_home_relative_hooks_path()
         .unwrap();
     assert!(out.status.success(), "fixture worktree_add failed");
 
-    install_coding_agent_diff_hook(&repo, &wt).await.unwrap();
+    install_coding_agent_diff_hook(&repo, &repo, &wt)
+        .await
+        .unwrap();
 
     let forwarder = std::fs::read_to_string(wt.join(".lucidos/git-hooks/pre-commit")).unwrap();
     let home = std::env::var("HOME").expect("HOME is set");
@@ -628,4 +644,73 @@ async fn install_coding_agent_diff_hook_forwards_to_a_home_relative_hooks_path()
         forwarder.contains(&format!("HOOK='{}'", target.display())),
         "forwarder: {forwarder}"
     );
+}
+
+/// A worktree with a folder outside it that holds a file named like a hook.
+async fn hook_worktree_and_outside() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    [std::path::PathBuf; 3],
+) {
+    let (repo_tmp, repo) = make_test_repo().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (wt, outside) = (tmp.path().join("thread-links"), tmp.path().join("outside"));
+    let out = worktree_add(&repo, &wt, &["-b", "claude-code/links"]).await;
+    assert!(out.unwrap().status.success(), "fixture worktree_add failed");
+    std::fs::create_dir_all(wt.join(".lucidos")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("pre-commit"), "outside").unwrap();
+    std::fs::set_permissions(
+        outside.join("pre-commit"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    (repo_tmp, tmp, [repo, wt, outside])
+}
+
+fn assert_hook_outside_untouched(outside: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = outside.join("pre-commit");
+    assert_eq!(std::fs::read_to_string(&hook).unwrap(), "outside");
+    let mode = std::fs::metadata(hook).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the mode changed through the link");
+    assert_eq!(std::fs::read_dir(outside).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn a_link_planted_at_a_hook_is_replaced_and_never_followed() {
+    let (_repo_tmp, _tmp, [repo, wt, outside]) = hook_worktree_and_outside().await;
+    let hooks = wt.join(".lucidos/git-hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let plants = [("pre-commit", "pre-commit"), ("post-commit", "missing")];
+    for (hook, target) in plants {
+        std::os::unix::fs::symlink(outside.join(target), hooks.join(hook)).unwrap();
+    }
+    install_coding_agent_diff_hook(&repo, &repo, &wt)
+        .await
+        .unwrap();
+    assert_hook_outside_untouched(&outside);
+    for (hook, _) in plants {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(hooks.join(hook)).unwrap();
+        assert!(meta.is_file(), "{hook}");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755, "{hook}");
+    }
+}
+
+#[tokio::test]
+async fn a_linked_hooks_folder_gets_no_hook_and_loses_none() {
+    // An empty `core.hooksPath` makes the install remove stubs instead of writing them.
+    for hooks_path in [None, Some("")] {
+        let (_repo_tmp, _tmp, [repo, wt, outside]) = hook_worktree_and_outside().await;
+        if let Some(value) = hooks_path {
+            let set = git_cmd(&["config", "core.hooksPath", value], &repo).await;
+            assert!(set.unwrap().status.success());
+        }
+        std::os::unix::fs::symlink(&outside, wt.join(".lucidos/git-hooks")).unwrap();
+        install_coding_agent_diff_hook(&repo, &repo, &wt)
+            .await
+            .unwrap_err();
+        assert_hook_outside_untouched(&outside);
+    }
 }

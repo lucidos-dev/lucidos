@@ -2,6 +2,25 @@ use crate::engine::agent_session::resume::CC_TURN_CLOSER_EVENTS;
 use crate::engine::agent_session::spawn::ResumeAttempt;
 use crate::engine::thread_events::{FreshSessionReason, SessionContinuity, SessionEndReason};
 
+const HAS_RECORDED_SESSION_SQL: &str =
+    "EXISTS (SELECT 1 FROM events WHERE thread_id = $1 AND event_type = 'SessionStarted')";
+
+/// INVARIANT: A failed read answers yes, so no later start is taken for the first.
+pub(super) async fn has_recorded_session(pool: &sqlx::PgPool, thread_id: uuid::Uuid) -> bool {
+    sqlx::query_scalar(&format!("SELECT {HAS_RECORDED_SESSION_SQL}"))
+        .bind(thread_id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|e| {
+            log_legacy!(
+                "[AgentSession] Could not read whether thread {} has a session: {}",
+                thread_id,
+                e
+            );
+            true
+        })
+}
+
 pub(super) async fn resolve_session_continuity(
     pool: &sqlx::PgPool,
     thread_id: uuid::Uuid,
@@ -15,7 +34,7 @@ pub(super) async fn resolve_session_continuity(
     }
     let query = format!(
         "SELECT \
-           EXISTS (SELECT 1 FROM events WHERE thread_id = $1 AND event_type = 'SessionStarted'), \
+           {HAS_RECORDED_SESSION_SQL}, \
            closer.event_type, closer.reason \
          FROM (SELECT 1) AS one \
          LEFT JOIN LATERAL ( \

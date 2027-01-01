@@ -150,6 +150,7 @@ impl BashToolEnvironment {
                 cmd.env_remove(key);
             }
         }
+        lucidos_store::core::git::keep_auto_maintenance_off_after_clear(cmd);
     }
 
     pub fn directory_resolution(&self) -> BashDirectoryResolution {
@@ -338,6 +339,42 @@ mod tests {
                 BashDirectoryResolution::Unproven,
                 "{path:?}"
             );
+        }
+    }
+
+    #[test]
+    fn workspace_git_config_keeps_automatic_maintenance_off() {
+        use lucidos_store::core::git::{git_config_vars, AUTO_MAINTENANCE_OFF};
+        let user = ("user.name", "Test");
+        let user_vars = git_config_vars([user]);
+        let count_var = git_config_vars([]).remove(0).0;
+        let startup = [(count_var, "1".to_string())];
+        let secrets = super::super::InheritedSecretEnv::capture([]);
+        let cases = [
+            (user_vars, &[][..], vec![user]),
+            (Vec::new(), &startup[..], Vec::new()),
+        ];
+        for (pairs, startup, kept) in cases {
+            let environment = BashToolEnvironment::capture_from(
+                pairs,
+                std::iter::empty(),
+                startup,
+                InheritedSecrets::Strip(&secrets),
+            );
+            let mut cmd = command_shell()
+                .command(&Sandbox::unsandboxed(), "true")
+                .unwrap();
+            environment.apply(&mut cmd);
+            let env: Vec<(String, String)> = cmd
+                .as_std()
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    Some((key.to_str()?.to_owned(), value?.to_str()?.to_owned()))
+                })
+                .collect();
+            for var in git_config_vars(kept.into_iter().chain(AUTO_MAINTENANCE_OFF)) {
+                assert!(env.contains(&var), "{var:?} missing from {env:?}");
+            }
         }
     }
 

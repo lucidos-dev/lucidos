@@ -9,6 +9,7 @@ import { callIsOffered } from '../voice/callOffer';
 import { createCallRunner } from '../voice/call';
 import { CALL_IDLE, type CallState } from '../voice/callState';
 import { voiceCall } from './voiceCall';
+import { iosShellPorts } from '../voice/iosShellPorts';
 import { type CallPorts, browserPorts } from '../voice/ports';
 import { callSettingsSubview } from '../voice/refusals';
 import { errorDetail } from '../utils/errorDetail';
@@ -135,7 +136,7 @@ export function reportCallProblem(message: string): void {
 
 const live = createVoiceCallStore({
   call: voiceCall,
-  ports: browserPorts,
+  ports: iosShellPorts(browserPorts),
   focused: focusedThreadId,
   resolveThread: ensureFocusedComposeThread,
   awaitThread: awaitThreadStarted,

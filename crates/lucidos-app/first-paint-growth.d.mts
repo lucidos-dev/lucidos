@@ -53,7 +53,7 @@ export function rulerConfigSource(appConfig: string, ruler?: string, historical?
 export function viteBuild(args: { appDir: string; outDir: string; historical?: boolean }): void;
 export function prepareGenerated(args: { repoRoot: string; sha: string; tree: string; exact?: boolean }): void;
 export function treeNpm(tree: string, args: string[], env?: Record<string, string | undefined>): string;
-export function npmCi(tree: string): void;
+export function npmCi(tree: string, env?: Record<string, string | undefined>): void;
 export function measureWorktree(repoRoot: string, build?: Build): FirstPaintReport | null;
 export function measureCommit(args: {
   repoRoot: string;

@@ -1,6 +1,7 @@
 
+import { effect } from '@preact/signals';
 import {
-  clearOwnWindowItem, readSeedItem, readWindowItem, removeWindowItem, windowId, writeWindowItem,
+  clearOwnWindowItem, readSeedItem, readWindowItem, removeAllWindowItems, removeWindowItem, windowId, writeWindowItem,
 } from '../utils/windowStorage';
 
 export const RESTORE_GUARD_KEY = 'lucidos-restore-guard';
@@ -23,6 +24,7 @@ export interface WithheldThread {
 
 let withheldThread: WithheldThread | null = null;
 let survivalTimer: ReturnType<typeof setTimeout> | null = null;
+let suspended = false;
 
 function readMarker(): { threadId: string; armedBy: string } | null {
   const raw = readWindowItem(RESTORE_GUARD_KEY);
@@ -54,7 +56,7 @@ export function takeWithheldThread(): WithheldThread | null {
 }
 
 export function armRestoreGuard(threadId: string | null): void {
-  if (threadId === null || document.visibilityState === 'hidden') {
+  if (suspended || threadId === null || document.visibilityState === 'hidden') {
     disarmRestoreGuard();
     return;
   }
@@ -69,22 +71,45 @@ export function disarmRestoreGuard(): void {
   else clearOwnWindowItem(RESTORE_GUARD_KEY);
 }
 
+export function disarmAllRestoreGuards(): void {
+  cancelSurvival();
+  removeAllWindowItems(RESTORE_GUARD_KEY);
+}
+
 function cancelSurvival(): void {
   if (survivalTimer !== null) clearTimeout(survivalTimer);
   survivalTimer = null;
 }
 
-export function installRestoreGuard(currentFocus: () => string | null): () => void {
+export function installRestoreGuard(
+  currentFocus: () => string | null,
+  suspendedSignal?: { readonly value: boolean },
+): () => void {
   const onVisibilityChange = () => {
     if (document.visibilityState === 'hidden') disarmRestoreGuard();
     else armRestoreGuard(currentFocus());
   };
+  let wasSuspended = false;
+  const stopSuspended = suspendedSignal
+    ? effect(() => {
+        const next = suspendedSignal.value;
+        suspended = next;
+        if (suspended) {
+          disarmRestoreGuard();
+        } else if (wasSuspended && document.visibilityState !== 'hidden') {
+          armRestoreGuard(currentFocus());
+        }
+        wasSuspended = next;
+      })
+    : null;
   document.addEventListener('visibilitychange', onVisibilityChange);
   window.addEventListener('pagehide', disarmRestoreGuard);
   if (document.visibilityState !== 'hidden') armRestoreGuard(currentFocus());
   return () => {
     document.removeEventListener('visibilitychange', onVisibilityChange);
     window.removeEventListener('pagehide', disarmRestoreGuard);
+    stopSuspended?.();
+    suspended = false;
     cancelSurvival();
   };
 }

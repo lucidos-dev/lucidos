@@ -114,7 +114,7 @@ impl OwnerWords {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum OpenCard {
     Request { tool_use_id: String },
-    Tool(LegacyCard),
+    Tool(Box<LegacyCard>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,7 +142,7 @@ pub async fn open_request_before(
            AND q.payload ? 'permission_request' AND q.sequence < $2 \
            AND NOT q.payload->'permission_request' ? 'prepared' \
            AND NOT q.payload->'permission_request' ? 'unattested_act' \
-           AND q.payload->'permission_request'->>'action' NOT IN ('use-raw-credential', 'continue-on-metered-billing') \
+           AND q.payload->'permission_request'->>'action' NOT IN ('use-raw-credential', 'continue-on-metered-billing', 'repair-oauth-history') \
            AND q.payload #> '{permission_request,choices}' <> '{}'::jsonb \
            AND NOT EXISTS ( \
              SELECT 1 FROM events a \
@@ -167,7 +167,7 @@ pub async fn open_request_before(
             question: card.question.clone(),
             options: options.into_iter().map(|(_, option)| option).collect(),
             request,
-            card: OpenCard::Tool(card),
+            card: OpenCard::Tool(Box::new(card)),
         }));
     }
     let Some((sequence, payload)) = row else {

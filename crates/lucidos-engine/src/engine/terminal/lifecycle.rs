@@ -119,7 +119,7 @@ pub fn start(engine: &Arc<LucidosEngine>) {
 /// One timer pass: end idle terminals, and end every terminal when a dropped
 /// event left the switch off with shells still live.
 pub async fn tick_once(terminals: &TerminalRegistry, pool: &sqlx::PgPool) {
-    if terminals.live().await.is_empty() {
+    if terminals.is_empty().await {
         return;
     }
     if !switch_is_on(pool).await {

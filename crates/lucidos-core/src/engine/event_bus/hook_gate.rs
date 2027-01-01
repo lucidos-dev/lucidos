@@ -9,9 +9,10 @@ use super::parked_hook_start::{ParkHookStart, ParkedHookDisposition};
 use super::{BusEvent, EmitResult, EventBus, SystemEvent, ThreadAppendEffect};
 use crate::core::event_hooks::{
     armed_hooks, is_observe_only_event_type, ArmedHook, EventHookAsker, HookArgs, HookArmMode,
-    HookAsk, HookChoice, HookInputCard, HookVerdict, ObservationOutcome, ObservingPreflight,
-    PendingEvent, Refusal, RefusalCause, ASKED_EVENT_TYPES, FIRST_MESSAGE_EVENT_TYPE,
-    FIRST_MESSAGE_KEY, LANE_LANDING_REQUESTED_EVENT, TIMEOUT_CEILING_SECS,
+    HookAsk, HookChoice, HookInputCard, HookTrace, HookVerdict, ObservationOutcome,
+    ObservedSubject, ObservingPreflight, PendingEvent, Refusal, RefusalCause, ASKED_EVENT_TYPES,
+    FIRST_MESSAGE_EVENT_TYPE, FIRST_MESSAGE_KEY, LANE_LANDING_REQUESTED_EVENT,
+    TIMEOUT_CEILING_SECS,
 };
 use crate::engine::thread_events::{EventChannel, EventMeta, MessageOrigin, ThreadEvent};
 use crate::engine::trigger_context::{
@@ -76,6 +77,38 @@ pub struct Asked {
     thread_id: Uuid,
     returned: Vec<SystemEvent>,
     knowhow: Vec<String>,
+    observing: Option<DeferredObservation>,
+}
+
+/// INVARIANT: observers of a written asking event start once its row is
+/// written, so each observation names that row. A failed write, a guarded
+/// append that writes no row, or a dropped token still starts them once,
+/// with no request ID. Observing never waits on the request, nor it on them.
+struct DeferredObservation {
+    bus: EventBus,
+    batch: ObservingBatch,
+}
+
+impl std::fmt::Debug for DeferredObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredObservation")
+            .field("hooks", &self.batch.hooks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Asked {
+    fn observe(&mut self, request_event_id: Option<Uuid>) {
+        if let Some(DeferredObservation { bus, batch }) = self.observing.take() {
+            bus.spawn_observing_hooks(batch, request_event_id);
+        }
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.observe(None);
+    }
 }
 
 #[derive(Debug)]
@@ -225,6 +258,7 @@ impl EventBus {
     pub async fn observe_first_message(
         &self,
         thread_id: Uuid,
+        request_event_id: Option<Uuid>,
         event: &ThreadEvent,
         meta: &EventMeta,
         arguments: &HookArgs,
@@ -254,15 +288,19 @@ impl EventBus {
             payload.insert(FIRST_MESSAGE_KEY.to_string(), Value::Bool(true));
         }
         let emit_depth = super::thread_emit_depth(thread_id);
-        self.spawn_observing_hooks(ObservingBatch {
-            hooks: observing,
-            pending,
-            arguments: arguments.clone(),
-            thread_id: Some(thread_id),
-            chain_depth: emit_depth,
-            emit_depth,
-            emitting_trigger_id,
-        });
+        self.spawn_observing_hooks(
+            ObservingBatch {
+                hooks: observing,
+                pending,
+                arguments: arguments.clone(),
+                thread_id: Some(thread_id),
+                built_in_refused: None,
+                chain_depth: emit_depth,
+                emit_depth,
+                emitting_trigger_id,
+            },
+            request_event_id,
+        );
     }
 
     pub async fn hook_argument_choices(
@@ -338,60 +376,59 @@ impl EventBus {
             return;
         }
         let mut snapshot = pending.clone();
-        if let Value::Object(payload) = &mut snapshot.payload {
-            payload.insert(
-                "built_in_refused".to_string(),
-                Value::Bool(built_in_refused),
-            );
-        }
+        mark_built_in_refused(&mut snapshot, built_in_refused);
         let emit_depth = thread_id.map_or(0, super::thread_emit_depth);
-        self.spawn_observing_hooks(ObservingBatch {
-            hooks: matching,
-            pending: snapshot,
-            arguments: HookArgs::new(),
-            thread_id,
-            chain_depth: emit_depth.max(1),
-            emit_depth,
-            emitting_trigger_id: current_trigger_id(),
-        });
+        self.spawn_observing_hooks(
+            ObservingBatch {
+                hooks: matching,
+                pending: snapshot,
+                arguments: HookArgs::new(),
+                thread_id,
+                built_in_refused: Some(built_in_refused),
+                chain_depth: emit_depth.max(1),
+                emit_depth,
+                emitting_trigger_id: current_trigger_id(),
+            },
+            None,
+        );
     }
 
-    fn spawn_observing_hooks(&self, batch: ObservingBatch) {
+    fn spawn_observing_hooks(&self, batch: ObservingBatch, request_event_id: Option<Uuid>) {
         let ObservingBatch {
             hooks,
             pending,
             arguments,
             thread_id,
+            built_in_refused,
             chain_depth,
             emit_depth,
             emitting_trigger_id,
         } = batch;
-        let emit_depth = emit_depth.max(current_event_trigger_depth());
-        let emitting_trigger_id = emitting_trigger_id.or_else(|| {
-            (pending.event_type == "TriggerStarted")
-                .then(|| pending.payload["trigger_id"].as_str().map(str::to_string))
-                .flatten()
-        });
+        let request = ObservedRequest {
+            event_type: pending.event_type.clone(),
+            thread_id,
+            request_event_id,
+            subject: ObservedSubject::of_payload(&pending.payload).map(Box::new),
+            built_in_refused,
+            emit_depth: emit_depth.max(current_event_trigger_depth()),
+            emitting_trigger_id: emitting_trigger_id.or_else(|| {
+                (pending.event_type == "TriggerStarted")
+                    .then(|| pending.payload["trigger_id"].as_str().map(str::to_string))
+                    .flatten()
+            }),
+        };
         let asker = self.hook_gate.asker.get().cloned();
         for hook in hooks {
             let bus = self.clone();
             let pending = pending.clone();
-            let emitting_trigger_id = emitting_trigger_id.clone();
+            let request = request.clone();
             let Some(asker) = asker.clone() else {
                 tokio::spawn(async move {
-                    bus.emit_observed(ObservedRecord {
-                        hook,
-                        event_type: pending.event_type,
-                        thread_id,
-                        duration_ms: 0,
-                        returned_event_count: 0,
-                        outcome: ObservationOutcome::Unavailable,
-                        argument: None,
-                        reason: Some("no event hook runner is installed".to_string()),
-                        emit_depth,
-                        emitting_trigger_id,
-                    })
-                    .await;
+                    let observation = Observation::without_answer(
+                        ObservationOutcome::Unavailable,
+                        "no event hook runner is installed".to_string(),
+                    );
+                    bus.emit_observed(hook, request, 0, observation).await;
                 });
                 continue;
             };
@@ -399,30 +436,17 @@ impl EventBus {
                 Ok(permit) => permit,
                 Err(_) => {
                     tokio::spawn(async move {
-                        let (outcome, reason) =
-                            match asker.preflight_observing(&hook, &pending).await {
-                                ObservingPreflight::Skipped => return,
-                                ObservingPreflight::Changed(reason) => {
-                                    (ObservationOutcome::Changed, reason)
-                                }
-                                ObservingPreflight::Matches => (
-                                    ObservationOutcome::Unavailable,
-                                    "Observing hook concurrency limit reached.".to_string(),
-                                ),
-                            };
-                        bus.emit_observed(ObservedRecord {
-                            hook,
-                            event_type: pending.event_type,
-                            thread_id,
-                            duration_ms: 0,
-                            returned_event_count: 0,
-                            outcome,
-                            argument: None,
-                            reason: Some(reason),
-                            emit_depth,
-                            emitting_trigger_id,
-                        })
-                        .await;
+                        let observation = match asker.preflight_observing(&hook, &pending).await {
+                            ObservingPreflight::Skipped => return,
+                            ObservingPreflight::Changed(reason) => {
+                                Observation::without_answer(ObservationOutcome::Changed, reason)
+                            }
+                            ObservingPreflight::Matches => Observation::without_answer(
+                                ObservationOutcome::Unavailable,
+                                "Observing hook concurrency limit reached.".to_string(),
+                            ),
+                        };
+                        bus.emit_observed(hook, request, 0, observation).await;
                     });
                     continue;
                 }
@@ -443,45 +467,42 @@ impl EventBus {
                 .await;
                 let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 drop(permit);
-                let Some((outcome, returned_event_count, argument, reason)) =
-                    observation_from_verdict(&hook.slug, timed)
-                else {
+                let Some(observation) = observation_from_verdict(&hook.slug, timed) else {
                     return;
                 };
-                bus.emit_observed(ObservedRecord {
-                    hook,
-                    event_type: pending.event_type,
-                    thread_id,
-                    duration_ms,
-                    returned_event_count,
-                    outcome,
-                    argument,
-                    reason,
-                    emit_depth,
-                    emitting_trigger_id,
-                })
-                .await;
+                bus.emit_observed(hook, request, duration_ms, observation)
+                    .await;
             });
         }
     }
 
-    async fn emit_observed(&self, record: ObservedRecord) {
-        let slug = record.hook.slug;
+    async fn emit_observed(
+        &self,
+        hook: ArmedHook,
+        request: ObservedRequest,
+        duration_ms: u64,
+        observation: Observation,
+    ) {
+        let slug = hook.slug;
         let event = SystemEvent::EventHookObserved {
             slug: slug.clone(),
-            content_hash: record.hook.content_hash,
-            event_type: record.event_type,
-            thread_id: record.thread_id,
-            duration_ms: record.duration_ms,
-            returned_event_count: record.returned_event_count,
-            outcome: record.outcome,
-            argument: record.argument,
-            reason: record.reason.map(|text| bound_observed_reason(&text)),
+            content_hash: hook.content_hash,
+            event_type: request.event_type,
+            thread_id: request.thread_id,
+            duration_ms,
+            returned_event_count: observation.returned_event_count,
+            outcome: observation.outcome,
+            argument: observation.argument,
+            reason: observation.reason.map(|text| bound_observed_reason(&text)),
+            request_event_id: request.request_event_id,
+            subject: request.subject,
+            built_in_refused: request.built_in_refused,
+            trace: observation.trace.map(Box::new),
         };
         let emitted = EVENT_TRIGGER_DEPTH
             .scope(
-                record.emit_depth,
-                self.emit_as_trigger(BusEvent::System(event), record.emitting_trigger_id),
+                request.emit_depth,
+                self.emit_as_trigger(BusEvent::System(event), request.emitting_trigger_id),
             )
             .await;
         if let Err(e) = emitted {
@@ -589,6 +610,7 @@ impl EventBus {
             thread_id,
             returned: Vec::new(),
             knowhow: Vec::new(),
+            observing: None,
         };
         let actor = actor_of(event, meta);
         if !ASKED_EVENT_TYPES.contains(&event_type)
@@ -687,7 +709,9 @@ impl EventBus {
                 let verdict = asker.ask(ask).await;
                 let events = match verdict {
                     HookVerdict::Skipped => continue,
-                    HookVerdict::Allowed { events, knowhow } => {
+                    HookVerdict::Allowed {
+                        events, knowhow, ..
+                    } => {
                         if let Some(id) =
                             knowhow.filter(|id| is_start && !asked.knowhow.contains(id))
                         {
@@ -769,18 +793,20 @@ impl EventBus {
         }
         if !observing.is_empty() {
             if let Some(refused) = observing_built_in_refused {
-                if let Value::Object(payload) = &mut pending.payload {
-                    payload.insert("built_in_refused".to_string(), Value::Bool(refused));
-                }
+                mark_built_in_refused(&mut pending, refused);
             }
-            self.spawn_observing_hooks(ObservingBatch {
-                hooks: observing,
-                pending,
-                arguments: arguments.clone(),
-                thread_id: Some(thread_id),
-                chain_depth,
-                emit_depth: chain_depth,
-                emitting_trigger_id: current_trigger_id(),
+            asked.observing = Some(DeferredObservation {
+                bus: self.clone(),
+                batch: ObservingBatch {
+                    hooks: observing,
+                    pending,
+                    arguments: arguments.clone(),
+                    thread_id: Some(thread_id),
+                    built_in_refused: observing_built_in_refused,
+                    chain_depth,
+                    emit_depth: chain_depth,
+                    emitting_trigger_id: current_trigger_id(),
+                },
             });
         }
         Ok(asked)
@@ -885,19 +911,21 @@ impl EventBus {
         }
         if !observing.is_empty() {
             if let Some(refused) = observing_built_in_refused {
-                if let Value::Object(payload) = &mut pending.payload {
-                    payload.insert("built_in_refused".to_string(), Value::Bool(refused));
-                }
+                mark_built_in_refused(&mut pending, refused);
             }
-            self.spawn_observing_hooks(ObservingBatch {
-                hooks: observing,
-                pending,
-                arguments,
-                thread_id,
-                chain_depth: chain_depth.max(1),
-                emit_depth: chain_depth,
-                emitting_trigger_id: current_trigger_id(),
-            });
+            self.spawn_observing_hooks(
+                ObservingBatch {
+                    hooks: observing,
+                    pending,
+                    arguments,
+                    thread_id,
+                    built_in_refused: observing_built_in_refused,
+                    chain_depth: chain_depth.max(1),
+                    emit_depth: chain_depth,
+                    emitting_trigger_id: current_trigger_id(),
+                },
+                None,
+            );
         }
         Ok(asked)
     }
@@ -965,7 +993,7 @@ impl EventBus {
 
     pub async fn emit_asked_as_trigger(
         &self,
-        asked: Asked,
+        mut asked: Asked,
         thread_id: Uuid,
         event: ThreadEvent,
         meta: EventMeta,
@@ -980,23 +1008,26 @@ impl EventBus {
             )
             .into());
         }
-        self.emit_hook_start(
-            asked.returned,
-            thread_id,
-            event,
-            EventMeta {
-                start_hook_knowhow: asked.knowhow,
-                ..meta
-            },
-            emitting_trigger_id,
-            None,
-        )
-        .await
+        let written = self
+            .emit_hook_start(
+                std::mem::take(&mut asked.returned),
+                thread_id,
+                event,
+                EventMeta {
+                    start_hook_knowhow: std::mem::take(&mut asked.knowhow),
+                    ..meta
+                },
+                emitting_trigger_id,
+                None,
+            )
+            .await;
+        asked.observe(written_event_id(&written));
+        written
     }
 
     pub async fn emit_parked_hook_start(
         &self,
-        asked: Asked,
+        mut asked: Asked,
         thread_id: Uuid,
         event: ThreadEvent,
         meta: EventMeta,
@@ -1005,18 +1036,21 @@ impl EventBus {
         if asked.event_type != event.event_type() || asked.thread_id != thread_id {
             return Err("Hook approval does not match the parked start.".into());
         }
-        self.emit_hook_start(
-            asked.returned,
-            thread_id,
-            event,
-            EventMeta {
-                start_hook_knowhow: asked.knowhow,
-                ..meta
-            },
-            current_trigger_id(),
-            Some(ParkedHookDisposition::RecordStarter(card_id)),
-        )
-        .await
+        let written = self
+            .emit_hook_start(
+                std::mem::take(&mut asked.returned),
+                thread_id,
+                event,
+                EventMeta {
+                    start_hook_knowhow: std::mem::take(&mut asked.knowhow),
+                    ..meta
+                },
+                current_trigger_id(),
+                Some(ParkedHookDisposition::RecordStarter(card_id)),
+            )
+            .await;
+        asked.observe(written_event_id(&written));
+        written
     }
 
     pub async fn fail_parked_hook_start(
@@ -1171,22 +1205,55 @@ struct ObservingBatch {
     pending: PendingEvent,
     arguments: HookArgs,
     thread_id: Option<Uuid>,
+    built_in_refused: Option<bool>,
     chain_depth: u32,
     emit_depth: u32,
     emitting_trigger_id: Option<String>,
 }
 
-struct ObservedRecord {
-    hook: ArmedHook,
+#[derive(Clone)]
+struct ObservedRequest {
     event_type: String,
     thread_id: Option<Uuid>,
-    duration_ms: u64,
-    returned_event_count: u32,
-    outcome: ObservationOutcome,
-    argument: Option<String>,
-    reason: Option<String>,
+    request_event_id: Option<Uuid>,
+    subject: Option<Box<ObservedSubject>>,
+    built_in_refused: Option<bool>,
     emit_depth: u32,
     emitting_trigger_id: Option<String>,
+}
+
+#[derive(Debug)]
+struct Observation {
+    outcome: ObservationOutcome,
+    returned_event_count: u32,
+    argument: Option<String>,
+    reason: Option<String>,
+    trace: Option<HookTrace>,
+}
+
+impl Observation {
+    fn without_answer(outcome: ObservationOutcome, reason: String) -> Self {
+        Self {
+            outcome,
+            returned_event_count: 0,
+            argument: None,
+            reason: Some(reason),
+            trace: None,
+        }
+    }
+}
+
+fn mark_built_in_refused(pending: &mut PendingEvent, refused: bool) {
+    if let Value::Object(payload) = &mut pending.payload {
+        payload.insert("built_in_refused".to_string(), Value::Bool(refused));
+    }
+}
+
+fn written_event_id(written: &Result<Option<EmitResult>, BoxError>) -> Option<Uuid> {
+    match written {
+        Ok(Some(result)) => Some(result.event_id),
+        Ok(None) | Err(_) => None,
+    }
 }
 
 fn bound_observed_reason(reason: &str) -> String {
@@ -1202,45 +1269,41 @@ fn bound_observed_reason(reason: &str) -> String {
 fn observation_from_verdict(
     slug: &str,
     timed: Result<HookVerdict, tokio::time::error::Elapsed>,
-) -> Option<(ObservationOutcome, u32, Option<String>, Option<String>)> {
+) -> Option<Observation> {
     match timed {
-        Err(_) => Some((
+        Err(_) => Some(Observation::without_answer(
             ObservationOutcome::TimedOut,
-            0,
-            None,
-            Some(format!(
-                "The hook '{slug}' ran past the {TIMEOUT_CEILING_SECS}s observing timeout."
-            )),
+            format!("The hook '{slug}' ran past the {TIMEOUT_CEILING_SECS}s observing timeout."),
         )),
         Ok(HookVerdict::Skipped) => None,
-        Ok(HookVerdict::Allowed { events, .. }) => {
+        Ok(HookVerdict::Allowed { events, trace, .. }) => {
             for returned in &events {
                 if let Err(e) = validate_general_domain_event(&returned.event_type) {
-                    return Some((
+                    return Some(Observation::without_answer(
                         ObservationOutcome::InvalidAnswer,
-                        0,
-                        None,
-                        Some(format!(
+                        format!(
                             "The hook '{slug}' gave no answer: a hook returns domain events only: {e}"
-                        )),
+                        ),
                     ));
                 }
             }
-            Some((
-                ObservationOutcome::Allowed,
-                u32::try_from(events.len()).unwrap_or(u32::MAX),
-                None,
-                None,
-            ))
+            Some(Observation {
+                outcome: ObservationOutcome::Allowed,
+                returned_event_count: u32::try_from(events.len()).unwrap_or(u32::MAX),
+                argument: None,
+                reason: None,
+                trace,
+            })
         }
         Ok(HookVerdict::NeedsInput {
             argument, label, ..
-        }) => Some((
-            ObservationOutcome::NeedsInput,
-            0,
-            Some(argument),
-            Some(label),
-        )),
+        }) => Some(Observation {
+            outcome: ObservationOutcome::NeedsInput,
+            returned_event_count: 0,
+            argument: Some(argument),
+            reason: Some(label),
+            trace: None,
+        }),
         Ok(HookVerdict::Refused(refusal)) => {
             let outcome = match refusal.cause {
                 RefusalCause::Refused => ObservationOutcome::Refused,
@@ -1251,7 +1314,10 @@ fn observation_from_verdict(
                 RefusalCause::Changed => ObservationOutcome::Changed,
                 RefusalCause::Unavailable => ObservationOutcome::Unavailable,
             };
-            Some((outcome, 0, None, Some(refusal.reason)))
+            Some(Observation {
+                trace: refusal.trace,
+                ..Observation::without_answer(outcome, refusal.reason)
+            })
         }
     }
 }
@@ -1269,8 +1335,8 @@ mod tests {
             payload: Default::default(),
         }]);
         let observation = observation_from_verdict("example", Ok(verdict)).unwrap();
-        assert_eq!(observation.0, ObservationOutcome::InvalidAnswer);
-        assert_eq!(observation.1, 0);
+        assert_eq!(observation.outcome, ObservationOutcome::InvalidAnswer);
+        assert_eq!(observation.returned_event_count, 0);
     }
 
     #[tokio::test]
@@ -1350,6 +1416,10 @@ mod tests {
             outcome: ObservationOutcome::Allowed,
             argument: None,
             reason: None,
+            request_event_id: None,
+            subject: None,
+            built_in_refused: None,
+            trace: None,
         }))
         .await
         .unwrap();

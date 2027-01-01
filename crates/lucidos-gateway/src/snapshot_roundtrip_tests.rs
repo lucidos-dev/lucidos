@@ -34,7 +34,7 @@ async fn run_fixture(relocated: bool) -> Result<(), BoxError> {
     let stem = format!("snapshot-e2e-{}", lucidos_local_token::mint_hex(12)?);
     std::fs::write(root.join("snapshot-fixture"), &stem)?;
     let backend = postgres::PgBackend::from_env()?;
-    let mut container = if matches!(backend, postgres::PgBackend::Docker) {
+    let mut container = if matches!(backend, postgres::PgBackend::Docker { .. }) {
         let password = lucidos_local_token::mint_hex(24)?;
         let destination = private.join(lucidos_local_token::SHARED_PG_PASSWORD_FILE);
         std::fs::write(&destination, &password)?;
@@ -121,9 +121,6 @@ pub(super) struct FixturePostgres {
 
 impl FixturePostgres {
     pub(super) async fn start(name: &str, password: &str) -> Result<Self, BoxError> {
-        let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = reservation.local_addr()?.port();
-        drop(reservation);
         let output = std::process::Command::new("docker")
             .args([
                 "run",
@@ -135,7 +132,7 @@ impl FixturePostgres {
                 "--memory-swap=512m",
                 "--shm-size=128m",
                 "-p",
-                &format!("127.0.0.1:{port}:5432"),
+                "127.0.0.1::5432",
                 "-e",
                 "POSTGRES_PASSWORD",
                 "-e",
@@ -152,7 +149,11 @@ impl FixturePostgres {
             .env("POSTGRES_DB", "postgres")
             .output()?;
         if !output.status.success() {
-            return Err("private fixture Postgres did not start".into());
+            return Err(format!(
+                "private fixture Postgres did not start: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
         }
         let fixture = Self {
             name: Some(name.to_owned()),
@@ -699,13 +700,15 @@ async fn exercise_restored_question(
             .contains("401"),
         "{proof}"
     );
-    assert!(
-        proof["foreign"]["permissionDecisionReason"]
-            .as_str()
-            .unwrap()
-            .contains("another thread"),
-        "{proof}"
-    );
+    for variant in ["foreign", "foreignWithoutGeneration"] {
+        assert!(
+            proof[variant]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("another thread"),
+            "{proof}"
+        );
+    }
     Ok(())
 }
 

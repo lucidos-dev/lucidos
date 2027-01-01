@@ -79,7 +79,7 @@ pub fn proxy_tools() -> Vec<ToolDefinition> {
                     },
                     "output_path": {
                         "type": "string",
-                        "description": "Relative path under data/ to save the response, committed automatically. Refuses over 100 MB: use temp_path, or move the file to ~/.lucidos/data/<name>/."
+                        "description": "artifacts/ path to save the response, committed automatically; replaces a file there. Refuses over 100 MB: use temp_path, or move the file to ~/.lucidos/data/<name>/."
                     }
                 },
                 "required": ["method", "url"]

@@ -1,8 +1,9 @@
+use super::helpers::HelpersExt;
 use crate::api_shared::workspace_operations::{
     send_outbound_operation, ACK_REMOTE_START, REMOTE_START_STARTED,
 };
 use crate::engine::port_adapters::LoopPortExt;
-use crate::engine::ports::tools::ToolExecutionOutcome;
+use crate::engine::ports::tools::{ExternalPart, ToolExecutionOutcome};
 use uuid::Uuid;
 
 use crate::engine::http::workspace_client::{
@@ -174,20 +175,23 @@ pub(crate) fn spawn_origin(
     })
 }
 
-const MCP_ARGS_SUMMARY_LIMIT: usize = 500;
+/// The most characters of an MCP call's arguments its permission card shows.
+const MCP_CARD_ARGUMENT_CHARS: usize = 20_000;
 
-fn mcp_arguments_summary(tool_args: &serde_json::Value) -> String {
+/// The arguments an MCP card shows, with `secrets` masked as on the call's step.
+fn mcp_arguments_summary(tool_args: &serde_json::Value, secrets: &[String]) -> String {
     let mut redacted = tool_args.clone();
-    crate::core::redact_postgres_secrets_in_json(&mut redacted);
+    crate::core::redact_subprocess_output_in_json(&mut redacted, secrets);
     let text = serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| redacted.to_string());
-    if text.len() > MCP_ARGS_SUMMARY_LIMIT {
-        format!(
-            "{}...",
-            &text[..text.floor_char_boundary(MCP_ARGS_SUMMARY_LIMIT)]
-        )
-    } else {
-        text
-    }
+    let Some((end, _)) = text.char_indices().nth(MCP_CARD_ARGUMENT_CHARS) else {
+        return text;
+    };
+    format!(
+        "Showing the first {MCP_CARD_ARGUMENT_CHARS} of {} characters. Tap the step to see the \
+         rest.\n{}",
+        text.chars().count(),
+        &text[..end]
+    )
 }
 
 fn child_report_contract(mode: WakeMode) -> &'static str {
@@ -203,8 +207,10 @@ fn child_report_contract(mode: WakeMode) -> &'static str {
         }
         WakeMode::NoWake => {
             "Its wake_mode is \"no-wake\": no finish resumes this conversation, not even \
-             a failure, since the user reads the result in that thread. Its report is \
-             filed for your next turn."
+             a failure. Its report is filed for your next turn. Its prompt decides who \
+             reads the result. If the user waits for this answer and the prompt says to \
+             report to you, tell it with follow_up_child_thread that the user reads \
+             that thread."
         }
     }
 }
@@ -415,6 +421,17 @@ impl ChatAskOutcome {
 
 #[easy_ext::ext(SpecialToolDispatchExt)]
 pub(super) impl LucidosEngine {
+    /// `None` when the stored secrets cannot be read, so nothing could mask them.
+    async fn mcp_card_arguments(
+        &self,
+        tool_args: &serde_json::Value,
+        round_masks: &[String],
+    ) -> Option<String> {
+        let mut secrets = self.tool_call_secret_values().await?;
+        secrets.extend_from_slice(round_masks);
+        Some(mcp_arguments_summary(tool_args, &secrets))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_special_tool(
         &self,
@@ -428,6 +445,7 @@ pub(super) impl LucidosEngine {
         meta: &EventMeta,
         cancel_token: &crate::tokio_util::sync::CancellationToken,
         caller_route: &crate::core::ResolvedModelSelection,
+        round_masks: &[String],
     ) -> Option<ToolExecutionOutcome> {
         let failure = |text: String| Some(ToolExecutionOutcome::error(text));
         if tool_name == tn::CAPTURE_APP || tool_name == tn::REFRESH_APP {
@@ -870,7 +888,13 @@ pub(super) impl LucidosEngine {
                     return failure(unlisted_trigger_refusal(tool_name, &server_id));
                 }
                 McpGate::Ask => {
-                    let args_summary = mcp_arguments_summary(tool_args);
+                    let Some(args_summary) = self.mcp_card_arguments(tool_args, round_masks).await
+                    else {
+                        return failure(format!(
+                            "Error: MCP tool '{tool_name}' did not run. Lucidos could not read \
+                             the stored secrets it hides on the permission card. Try again later."
+                        ));
+                    };
                     if let McpAsk::Refuse(refusal) = self
                         .ask_mcp_permission(
                             &server_id,
@@ -891,24 +915,32 @@ pub(super) impl LucidosEngine {
                 }
             }
 
+            let earlier_edits = self.artifact_manager.keep_before_command().await;
             Some(
                 match mcp
                     .call_tool(thread_id, &server_id, &mcp_tool_name, tool_args.clone())
                     .await
                 {
-                    Ok((output, _, _)) => match tokio::task::spawn_blocking(move || {
-                        super::mcp_content::render_mcp_output(output)
-                    })
-                    .await
-                    {
-                        Ok(content) => ToolExecutionOutcome::External(content),
-                        Err(e) => ToolExecutionOutcome::error(format!(
-                            "Error: MCP tool result could not be read: {e}"
-                        )),
-                    },
-                    Err(e) => {
-                        ToolExecutionOutcome::error(format!("Error: MCP tool call failed: {e}"))
+                    Ok((output, _, _)) => {
+                        match tokio::task::spawn_blocking(move || {
+                            super::mcp_content::render_mcp_output(output)
+                        })
+                        .await
+                        {
+                            Ok(mut content) => {
+                                let note = earlier_edits.note();
+                                let line = note.map(|note| ExternalPart::Line(note.to_string()));
+                                content.parts.extend(line);
+                                ToolExecutionOutcome::External(content)
+                            }
+                            Err(e) => ToolExecutionOutcome::error(earlier_edits.note_after(
+                                format!("Error: MCP tool result could not be read: {e}"),
+                            )),
+                        }
                     }
+                    Err(e) => ToolExecutionOutcome::error(
+                        earlier_edits.note_after(format!("Error: MCP tool call failed: {e}")),
+                    ),
                 },
             )
         } else {

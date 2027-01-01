@@ -47,7 +47,7 @@ fn bash_offer() -> GrantOffer {
         session: Some("Bash(git:*)".into()),
         narrow: Some("Bash(git:*)".into()),
         broad: Some("Bash".into()),
-        withheld: None,
+        ..GrantOffer::default()
     }
 }
 
@@ -77,6 +77,27 @@ fn an_unproven_floor_match_offers_no_grant_and_says_why() {
     assert_eq!(labels(&card.offer), ["Allow once", "Deny"]);
     assert!(
         card.question.contains("deletes a Lucidos workspace"),
+        "{}",
+        card.question
+    );
+}
+
+#[test]
+fn an_unproven_floor_card_names_what_the_floor_matched() {
+    use crate::engine::thread_events::OfferWithheld;
+    let card = stamped_card(
+        "run_bash",
+        "make",
+        GrantOffer {
+            floor_concern: Some("it mentions `lucidos_` together with `pg_ctl`".into()),
+            ..GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
+        },
+    );
+    assert!(
+        card.question.starts_with(
+            "The command guard can’t rule out that this deletes a Lucidos workspace or its \
+             database, because it mentions `lucidos_` together with `pg_ctl`."
+        ),
         "{}",
         card.question
     );
@@ -207,6 +228,7 @@ async fn the_reader_finds_each_open_card_newest_first() {
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "post the release notes".into(),
@@ -261,6 +283,7 @@ async fn the_reader_finds_each_open_card_newest_first() {
             allowed: true,
             reason: None,
             persist_scope: None,
+            unsaved_scope: None,
         },
     )
     .await;

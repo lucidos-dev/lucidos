@@ -3,8 +3,9 @@ use super::recovery::{fold, LaneRecord};
 use super::state::Place;
 use super::*;
 use crate::engine::change_ops::ApplyKindContext;
+use crate::engine::continuation_reason::LANE_MODEL_RETRY_REASON;
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
-use crate::engine::thread_events::CodingAgentKind;
+use crate::engine::thread_events::{CodingAgentKind, ProviderError};
 use crate::engine::thread_events::{EventChannel, EventMeta, ThreadEvent, UnqueueReason};
 use crate::test_support::{setup_test_db, start_cc_session, teardown_test_db};
 
@@ -599,7 +600,7 @@ fn origin_intake_stops_unless_this_engine_lands_and_holds_the_lander_lock() {
         .find("self.setting == LandingSetting::AnotherHost")
         .expect("checks the setting");
     let reconcile = body
-        .find("self.multiple_landers = true")
+        .find("self.multiple_landers.observe(")
         .expect("reconciles consumed members");
     let lock = body
         .find("self.hold_lander_lock()")
@@ -924,7 +925,8 @@ async fn a_run_on_the_lane_thread_carries_the_open_batch() {
     assert!(out.status.success());
     let refused = duty_for_run().await;
     assert!(
-        refused.is_err_and(|e| e.to_string() == super::lane_thread::LANE_THREAD_ENDED),
+        refused.is_err_and(|e| e.to_string()
+            == "This landing batch landed. Start a new coding-agent thread for follow-up work."),
         "no run on a closed batch's branch while it stays"
     );
     assert_eq!(
@@ -956,19 +958,26 @@ fn every_lane_run_exit_answers_the_lane() {
         Some(LaneThreadEnd::Stopped),
         "a Stop during startup keeps the batch open"
     );
+    assert_eq!(
+        unanswered_run_end(Err("Failed to start the coding agent: no binary"), false),
+        Some(LaneThreadEnd::Stopped)
+    );
     assert!(
-        matches!(
-            unanswered_run_end(Err("Failed to start the coding agent: no binary"), false),
-            Some(LaneThreadEnd::Failed(reason)) if reason.contains("no binary")
-        ),
-        "a failure to start fails the batch, and names why"
+        matches!(LaneThreadEnd::of_unstarted_turn("no binary"), LaneThreadEnd::Failed(reason) if reason.contains("no binary"))
+    );
+    let unreachable = "Couldn't load settings from Cloud gateway https://gateway.example. \
+         Check your network connection, or sign in again with /login.";
+    assert_eq!(
+        unanswered_run_end(Err(unreachable), false),
+        Some(LaneThreadEnd::ModelUnreachable(unreachable.into())),
+        "a start that could not reach the model keeps the batch open"
     );
     assert!(matches!(
         unanswered_run_end(
             Err("The lane worktree could not be prepared: disk full"),
             false
         ),
-        Some(LaneThreadEnd::Failed(_))
+        Some(LaneThreadEnd::Stopped)
     ));
     assert_eq!(
         unanswered_run_end(Err(STALE_RESUME_ERROR), false),
@@ -1023,6 +1032,7 @@ fn every_member_leaving_a_pass_settles_its_source_thread() {
         (&landed, Some("update-ref failed"), Some(false)),
         (&LandingStep::AlreadyOnMain(None), None, Some(true)),
         (&landed_earlier, Some("update-ref failed"), Some(true)),
+        (&LandingStep::Refused("protected".into()), None, Some(false)),
         (&LandingStep::SetAside, None, None),
         (&LandingStep::CheckFailed("over budget".into()), None, None),
     ];
@@ -1134,6 +1144,328 @@ async fn recovery_reads_where_the_lane_thread_stood() {
     teardown_test_db(&db).await;
 }
 
+const REFUSED: &str = "API Error: Connection refused (ECONNREFUSED)";
+
+struct LaneTurns {
+    pool: sqlx::PgPool,
+    bus: EventBus,
+    thread: Uuid,
+    branch: String,
+}
+
+impl LaneTurns {
+    async fn open(pool: &sqlx::PgPool) -> Self {
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread = Uuid::new_v4();
+        let branch = crate::engine::git_ops::lane_branch(Uuid::new_v4());
+        start_cc_session(&bus, thread, &branch, None).await;
+        Self {
+            pool: pool.clone(),
+            bus,
+            thread,
+            branch,
+        }
+    }
+
+    async fn emit(&self, event: ThreadEvent, request_event_id: Option<Uuid>) -> Uuid {
+        let meta = EventMeta {
+            channel: Some(EventChannel::CodingAgent),
+            request_event_id,
+            ..EventMeta::NONE
+        };
+        let thread_id = self.thread;
+        let event = BusEvent::Thread {
+            thread_id,
+            event,
+            meta,
+        };
+        self.bus.emit(event).await.unwrap().unwrap().event_id
+    }
+
+    async fn message(&self, text: &str) -> Uuid {
+        self.message_with_images(text, &[]).await
+    }
+
+    async fn message_with_images(&self, text: &str, image_hashes: &[&str]) -> Uuid {
+        let message = serde_json::json!({
+            "type": "MessageReceived", "text": text, "mode": "human",
+            "user_image_hashes": image_hashes,
+        });
+        let event = serde_json::from_value(message).unwrap();
+        self.emit(event, None).await
+    }
+
+    async fn forward(&self, message: Uuid) {
+        let sent = serde_json::json!({
+            "type": "CodingAgentPromptSent", "text": "forwarded",
+            "input_event_id": message,
+        });
+        self.emit(serde_json::from_value(sent).unwrap(), None).await;
+    }
+
+    async fn ask_to_continue(&self) -> Uuid {
+        let reason = "user_clicked_continue".into();
+        self.emit(ThreadEvent::ContinuationRequested { reason }, None)
+            .await
+    }
+
+    async fn fail(&self, error: &str, typed: Option<ProviderError>, request: Option<Uuid>) {
+        let event = ThreadEvent::ResponseFailed {
+            error: error.into(),
+            spend_cap: None,
+            agent_exit: None,
+            provider_error: typed,
+        };
+        self.emit(event, request).await;
+    }
+
+    async fn state(&self) -> super::recovery::LaneThreadState {
+        super::lane_thread::lane_thread_state(&self.pool, self.thread, &self.branch)
+            .await
+            .unwrap()
+    }
+}
+
+fn typed(code: &str, status: Option<u16>) -> Option<ProviderError> {
+    Some(ProviderError {
+        code: code.into(),
+        detail: None,
+        status,
+    })
+}
+
+#[tokio::test]
+async fn a_restart_waits_only_for_the_latest_run_that_could_not_reach_the_model() {
+    use super::recovery::{batch_recovery, BatchRecovery, LaneThreadState};
+    let (pool, db) = setup_test_db().await;
+    let waiting = LaneThreadState::ModelUnreachable(REFUSED.into());
+    assert_eq!(
+        batch_recovery(waiting.clone()),
+        BatchRecovery::WaitForModel(REFUSED.into())
+    );
+
+    let turns = LaneTurns::open(&pool).await;
+    let first = turns.message("Merge main.").await;
+    turns.fail(REFUSED, None, Some(first)).await;
+    assert_eq!(turns.state().await, waiting, "a genuine failure");
+
+    let asked = turns.ask_to_continue().await;
+    assert_eq!(
+        turns.state().await,
+        LaneThreadState::Unfinished,
+        "an unclaimed Continue stays with the thread"
+    );
+    turns.fail(REFUSED, None, Some(asked)).await;
+    assert_eq!(turns.state().await, waiting, "the continued run failed too");
+
+    let newer = turns.message("Try once more.").await;
+    turns.fail(REFUSED, None, Some(asked)).await;
+    assert_eq!(
+        turns.state().await,
+        LaneThreadState::Unfinished,
+        "an old run's late failure says nothing about the newer run"
+    );
+    turns.fail(REFUSED, None, None).await;
+    assert_eq!(
+        turns.state().await,
+        LaneThreadState::Unfinished,
+        "a failure with no request id names no run"
+    );
+    turns
+        .emit(
+            ThreadEvent::ResponseAborted {
+                text: String::new(),
+                images: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+                cause: crate::engine::thread_events::AbortCause::SafetyNet,
+            },
+            Some(newer),
+        )
+        .await;
+    assert_eq!(
+        turns.state().await,
+        LaneThreadState::Unfinished,
+        "a crash keeps the manual Continue"
+    );
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_live_end_and_a_restart_read_one_failure_alike() {
+    use super::recovery::LaneThreadState;
+    let (pool, db) = setup_test_db().await;
+    let frames = [
+        (REFUSED, None, true),
+        (
+            "wording nobody has seen",
+            typed("connection_failed", None),
+            true,
+        ),
+        (REFUSED, typed("model_not_found", None), false),
+        ("x", typed("http_connection_failed", Some(401)), false),
+        ("x", typed("http_connection_failed", Some(429)), false),
+        ("x", typed("http_connection_failed", Some(502)), true),
+        ("The agent returned an empty response.", None, false),
+    ];
+    for (error, provider_error, unreachable) in frames {
+        let live = LaneThreadEnd::of_failure(error, provider_error.as_ref());
+        assert_eq!(
+            live == LaneThreadEnd::ModelUnreachable(error.into()),
+            unreachable,
+            "live: {error} {provider_error:?}"
+        );
+        let turns = LaneTurns::open(&pool).await;
+        let run = turns.message("Merge main.").await;
+        turns.fail(error, provider_error.clone(), Some(run)).await;
+        assert_eq!(
+            turns.state().await == LaneThreadState::ModelUnreachable(error.into()),
+            unreachable,
+            "restart: {error} {provider_error:?}"
+        );
+    }
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_follow_up_the_failing_run_took_starts_no_newer_run() {
+    use super::recovery::LaneThreadState;
+    let (pool, db) = setup_test_db().await;
+    let turns = LaneTurns::open(&pool).await;
+    let run = turns.message("Merge main.").await;
+    let follow_up = turns.message("Also run the tests.").await;
+    turns.forward(follow_up).await;
+    turns.fail(REFUSED, None, Some(run)).await;
+    assert_eq!(
+        turns.state().await,
+        LaneThreadState::ModelUnreachable(REFUSED.into())
+    );
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_wait_for_a_run_a_finished_child_started() {
+    use super::recovery::LaneThreadState;
+    let (pool, db) = setup_test_db().await;
+    let turns = LaneTurns::open(&pool).await;
+    turns.message("Merge main.").await;
+    let report = serde_json::json!({
+        "type": "ChildThreadCompleted",
+        "child_thread_id": Uuid::new_v4(), "status": "success", "summary": "Review done."
+    });
+    let woke = turns
+        .emit(serde_json::from_value(report).unwrap(), None)
+        .await;
+    turns.fail(REFUSED, None, Some(woke)).await;
+    assert_eq!(
+        turns.state().await,
+        LaneThreadState::ModelUnreachable(REFUSED.into())
+    );
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn manual_continue_replays_an_engaged_lane_threads_unread_opening() {
+    use lucidos_engine::engine::undelivered_input::resume_input;
+    let (pool, db) = setup_test_db().await;
+    let turns = LaneTurns::open(&pool).await;
+    turns
+        .emit(
+            ThreadEvent::CodingAgentTextStreamed {
+                text: "Merging.".into(),
+                parent_tool_use_id: None,
+                progress_note: false,
+                coding_agent: crate::runtime::CodingAgent::ClaudeCode,
+            },
+            None,
+        )
+        .await;
+    let opening = turns
+        .emit(
+            serde_json::from_value(serde_json::json!({
+                "type":"MessageReceived", "text":"Catch up with main.", "mode":"engine",
+                "origin":{"kind":"engine","reason":{"kind":"merge_conflict"}}
+            }))
+            .unwrap(),
+            None,
+        )
+        .await;
+    use lucidos_engine::engine::{
+        failure_terminator::ensure_run_failure_terminator_emitted, start_failure::AgentStartFailure,
+    };
+    for attempt in 0..101 {
+        let request = if attempt == 0 {
+            opening
+        } else {
+            turns.ask_to_continue().await
+        };
+        let failure =
+            AgentStartFailure::startup("The lane worktree could not be prepared: disk full");
+        ensure_run_failure_terminator_emitted(
+            &turns.bus,
+            turns.thread,
+            request,
+            Some(EventChannel::CodingAgent),
+            failure.as_ref(),
+        )
+        .await;
+    }
+    turns.ask_to_continue().await;
+    let input = resume_input(&pool, turns.thread, Some("user_clicked_continue"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(input.text, "Catch up with main.");
+    assert_eq!(input.event_ids, [opening]);
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_retry_carries_only_the_input_the_agent_never_took_in() {
+    use lucidos_engine::engine::undelivered_input::resume_input;
+    let (pool, db) = setup_test_db().await;
+    let turns = LaneTurns::open(&pool).await;
+    let unread = || resume_input(&pool, turns.thread, Some(LANE_MODEL_RETRY_REASON));
+    let first = turns.message("Merge main.").await;
+    let input = unread()
+        .await
+        .unwrap()
+        .expect("the first message is unread");
+    assert_eq!(
+        (input.text.as_str(), input.event_ids),
+        ("Merge main.", vec![first])
+    );
+    turns
+        .emit(
+            ThreadEvent::CodingAgentTextStreamed {
+                text: "Merging.".into(),
+                parent_tool_use_id: None,
+                progress_note: false,
+                coding_agent: crate::runtime::CodingAgent::ClaudeCode,
+            },
+            None,
+        )
+        .await;
+    assert!(unread().await.unwrap().is_none());
+
+    let forwarded = turns.message("The session has this one.").await;
+    turns.forward(forwarded).await;
+    let tests = turns.message("Also run the tests.").await;
+    let image = turns
+        .message_with_images("", &["0123456789abcdef.png"])
+        .await;
+    let input = unread().await.unwrap().expect("two messages are unread");
+    assert_eq!(input.text, "Also run the tests.");
+    assert_eq!(input.image_hashes, ["0123456789abcdef.png"]);
+    assert_eq!(input.event_ids, [tests, image]);
+
+    let closed = pool.clone();
+    closed.close().await;
+    let unreadable = resume_input(&closed, turns.thread, Some(LANE_MODEL_RETRY_REASON)).await;
+    assert!(unreadable.is_err(), "a failed read is no empty inbox");
+    teardown_test_db(&db).await;
+}
+
 fn closing_device() -> crate::engine::thread_events::MessageOrigin {
     crate::engine::thread_events::MessageOrigin::Device {
         device_id: "test-device".into(),
@@ -1147,8 +1479,6 @@ async fn delete_threads(bus: &EventBus, thread_ids: Vec<Uuid>) {
             thread_ids,
             event_count: 0,
             memory_count: 0,
-            worktrees_removed: 0,
-            widgets_removed: 0,
             actor: Some(closing_device()),
         },
     )
@@ -1175,13 +1505,16 @@ async fn main_followed_reaches_the_landing_lane_feed() {
     let followed = std::sync::Mutex::new(Vec::new());
     assert!(
         forward_lane_events(rx.recv().await, &mut replay, &pool, |msg| {
-            if let LaneMsg::MainFollowed(repo) = msg {
-                followed.lock().unwrap().push(repo);
+            if let LaneMsg::MainFollowed { repo, to_sha } = msg {
+                followed.lock().unwrap().push((repo, to_sha));
             }
         })
         .await
     );
-    assert_eq!(followed.into_inner().unwrap(), vec!["checkout"]);
+    assert_eq!(
+        followed.into_inner().unwrap(),
+        vec![("checkout".to_string(), "after".to_string())]
+    );
     teardown_test_db(&db).await;
 }
 
@@ -1256,8 +1589,6 @@ fn the_lane_replays_every_event_that_closes_a_thread() {
             thread_ids: vec![thread],
             event_count: 0,
             memory_count: 0,
-            worktrees_removed: 0,
-            widgets_removed: 0,
             actor: None,
         }),
     ];
@@ -1619,6 +1950,66 @@ async fn restored_lane_settlement_is_durable_retryable_and_preserves_fresh_apply
     teardown_test_db(&db).await;
 }
 
+#[test]
+fn closed_batch_refusal_names_only_the_origins_that_applied_changes() {
+    use super::lane_thread::closed_batch_refusal;
+    use crate::engine::thread_events::landing_lane::RemoteLaneSource;
+    let local = LaneMember {
+        change_id: Uuid::new_v4(),
+        snapshot_sha: "snapshot".into(),
+        remote: None,
+    };
+    let remote = |gateway: Option<&str>| LaneMember {
+        remote: Some(RemoteLaneSource {
+            oid: "oid".into(),
+            title: "title".into(),
+            summary: String::new(),
+            branch: "branch".into(),
+            gateway: gateway.map(str::to_owned),
+        }),
+        ..local.clone()
+    };
+    let named = remote(Some("example-gateway"));
+    let unnamed = remote(None);
+    for (members, places) in [
+        (vec![local.clone()], "in this workspace"),
+        (vec![named.clone()], "on Lucidos on example-gateway"),
+        (vec![unnamed.clone()], "in the workspace that applied it"),
+        (
+            vec![local, named.clone(), named, unnamed],
+            "in this workspace, on Lucidos on example-gateway, in the workspace that applied it",
+        ),
+    ] {
+        assert_eq!(closed_batch_refusal(Some("Setup failed"), &members), format!("This landing batch failed: Setup failed. Apply its changes again {places} to start a new landing batch."));
+        assert!(!closed_batch_refusal(None, &members).contains("Apply"));
+    }
+}
+
+#[tokio::test]
+async fn a_closed_batch_does_not_reopen_a_historical_spend_cap() {
+    let (pool, db) = setup_test_db().await;
+    let turns = LaneTurns::open(&pool).await;
+    let request = turns.message("continue").await;
+    let refusal = super::lane_thread::closed_batch_refusal(Some("402 Payment Required"), &[]);
+    lucidos_engine::engine::failure_terminator::ensure_failure_terminator_emitted(
+        &turns.bus,
+        turns.thread,
+        request,
+        Some(EventChannel::CodingAgent),
+        &refusal,
+    )
+    .await;
+    let failure: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE thread_id=$1 AND event_type='ResponseFailed'",
+    )
+    .bind(turns.thread)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(failure["spend_cap"].is_null(), "{failure}");
+    teardown_test_db(&db).await;
+}
+
 #[tokio::test]
 async fn a_failed_lane_continue_cannot_become_an_ordinary_merge_worker() {
     let (pool, db) = setup_test_db().await;
@@ -1631,13 +2022,18 @@ async fn a_failed_lane_continue_cannot_become_an_ordinary_merge_worker() {
     let workspace = tempfile::tempdir().unwrap();
     let thread = Uuid::new_v4();
     let batch = Uuid::new_v4();
-    emit_system(&bus, started(batch, thread, vec![])).await;
+    let member = LaneMember {
+        change_id: Uuid::new_v4(),
+        snapshot_sha: "snapshot".into(),
+        remote: None,
+    };
+    emit_system(&bus, started(batch, thread, vec![member])).await;
     emit_system(
         &bus,
         SystemEvent::LaneBatchFailed {
             batch_id: batch,
-            reason: "Spend cap reached.".into(),
-            actor: None,
+            reason: "Canceled from the landing lane.".into(),
+            actor: Some(closing_device()),
         },
     )
     .await;
@@ -1652,10 +2048,7 @@ async fn a_failed_lane_continue_cannot_become_an_ordinary_merge_worker() {
         .unwrap()
         .event_id;
     let admitted = lane_duty_for_run(&pool, workspace.path(), repo.path(), thread, request).await;
-    assert!(
-        admitted.is_err(),
-        "closed lane conversation must never run ordinary duty"
-    );
+    assert_eq!(admitted.unwrap_err().to_string(), "This landing batch failed: Canceled from the landing lane. Apply its changes again in this workspace to start a new landing batch.");
     teardown_test_db(&db).await;
 }
 
@@ -1685,6 +2078,14 @@ mod guard_tests {
             (
                 "../../lucidos-engine-boot/src/follow_main.rs",
                 "the source main follower (ADR 0589)",
+            ),
+            (
+                "engine/git_ops/origin.rs",
+                "following origin/main where git cannot write every file (ADR 0963)",
+            ),
+            (
+                "engine/change_ops/discard.rs",
+                "a revert made in its own checkout, under the repo locks (ADR 0963)",
             ),
             ("engine/change_ops/apply.rs", "the app path's Tiers 1 to 3"),
             (
@@ -1998,12 +2399,15 @@ mod guard_tests {
                 }),
             "the follow task's answer from origin retries a landing that waited for it"
         );
-        let arm = fn_body(&driver, "arm_hold_cap");
+        let clocks = |source: &str| source.matches("tokio::time::").count();
+        let arms = ["arm_hold_cap", "arm_model_retry"];
         assert_eq!(
-            driver.matches("tokio::time::").count(),
-            arm.matches("tokio::time::").count(),
+            clocks(&driver),
+            arms.map(|arm| clocks(&fn_body(&driver, arm)))
+                .iter()
+                .sum::<usize>(),
             "the lane waits on messages, never on a clock. Only the arrival hold's cap \
-             counts time (ADR 0694)"
+             (ADR 0694) and the retry of an unreachable model count time"
         );
     }
 

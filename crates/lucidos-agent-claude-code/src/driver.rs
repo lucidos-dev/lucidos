@@ -465,7 +465,7 @@ impl CodingAgentDriver for ClaudeCodeDriver {
 
     fn canonicalize_tool_name(&self, raw_tool: &str) -> CanonicalTool {
         match raw_tool {
-            "Bash" => CanonicalTool::Command {
+            tool if crate::claude_code::SHELL_TOOLS.contains(&tool) => CanonicalTool::Command {
                 persisted_name: "Bash",
                 auto_allow_safe_without_opt_in: false,
             },

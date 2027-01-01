@@ -1,6 +1,6 @@
 ---
 name: Agent sandbox
-description: What the agent sandbox hides or keeps read-only on macOS and Linux. Load on "Permission denied" or "Operation not permitted" under ~/.lucidos or .lucidos/, a refused spawn, a failed `sandbox-exec`, "am I sandboxed" or "sandbox probe".
+description: What the sandbox blocks. Load on "Permission denied" or "Operation not permitted", a refused spawn, a failed `sandbox-exec` or "am I sandboxed". Load before editing `~/.zshrc` or a user service.
 ---
 
 # Agent sandbox
@@ -15,12 +15,14 @@ not a bug to work around. Pick another route, or tell the user what you
 cannot do.
 
 Write confinement and the command guard share the OS temporary-directory roots.
+Claude Code's own list of open folders uses the same roots.
 Scratch writes use that same definition in both layers.
 
 Under enforced Seatbelt, or Landlock ABI 3 or later, trigger subprocesses write only in
 the workspace, OS temp roots, `/dev` and current folder grants.
 Existing protections inside those roots still apply. See `system-knowhow/triggers/grouping-triggers.md` § Program grants
-for the permission request, and § Only on Linux below for the read-only mounts.
+for the permission request, and `system-knowhow/agent-sandbox/only-on-linux.md` § Only on Linux
+for the read-only mounts.
 A trigger script that hides a refused write and still exits 0 also gets that request.
 Lucidos finds the folder in the script's output, or on macOS in the Seatbelt log.
 
@@ -79,8 +81,10 @@ The shared policy is defined in `crates/lucidos-store/src/core/agent_sandbox.rs`
 | `~/.lucidos/claude-code/`, `~/.lucidos/codex/`, `~/.lucidos/pi/`, `~/.lucidos/copilot/` | read-only: agents can read and execute the managed binaries |
 | `~/.lucidos/coding-agent-verdicts/` | read-only: agents can read cached signed verdicts, never overwrite or reset the serial floor |
 | `~/.lucidos/pi/profiles/`, `~/.lucidos/copilot/profiles/` | hidden, except a session's own profile, which it can read but not write |
+| `runtime/` of each headless install, at any prefix, and the folder or macOS bundle the running engine was installed in | read-only: agents can run the installed programs, never replace them |
 | A workspace's `.lucidos/` | read-only |
-| A workspace's `.lucidos/worktrees`, `pi-sessions`, `copilot-sessions`, `runtime`, `tmp`, `exhaust` and `staging` | writable |
+| The active workspace's `.lucidos/worktrees`, `pi-sessions`, `copilot-sessions`, `runtime`, `tmp`, `exhaust` and `staging` | writable; inactive workspaces stay read-only unless one encloses the active workspace |
+| Shell startup files, user services and other *start-up machinery* | read-only, missing files included. See § Start-up machinery |
 | A workspace's `.lucidos/frontend-preview` | read-only for agents; writable only for the frontend preview process |
 
 The legacy exception applies to subprocesses and in-process file tools. In-process
@@ -88,6 +92,17 @@ file writes also obey the policy's read-only rules, such as `.lucidos/`. The
 exception never opens the whole gateway `workspaces/` folder or adjacent private
 files. Configured private paths still take precedence. macOS allows only metadata
 on the exact ancestors needed to resolve the reopened workspace path.
+
+The file tools and the data API follow a link once, when they check the path. A
+link swapped in after that check fails with an error that names it. Retry with
+the real path. A link that stays inside its own `data/` tree still works. A
+knowhow file, an intent or `user_profile.md` may link outside `data/`, but never
+to a hidden path. A commit stores a link as a link, never the file behind it.
+
+No file tool, download, saved attachment or data API call changes a file inside
+a `.git` folder. The file tools also refuse to read one in a registered
+repository. Use git commands there. `.gitignore`, `.gitattributes` and
+`.github/` stay editable.
 
 An event hook's choices script can write only under `/dev` for facilities such
 as `/dev/null`. It uses the read-only agent database role. Lucidos refuses to run
@@ -104,16 +119,122 @@ metadata. Review sub-threads also cannot call mutating engine HTTP routes and
 block external or network side-effect commands.
 
 On Linux, review sub-threads need Landlock truncation protection and a working
-mount namespace. Use Linux 6.2 or later with Landlock enabled. If AppArmor
-blocks unprivileged user namespaces, allow them for Lucidos in its AppArmor
-profile. When either check fails, the review reports the host refusal to the
-parent and contributes no verified verdict.
+mount namespace. Use Linux 6.2 or later with Landlock enabled. When either
+check fails, the review reports the host refusal to the parent and contributes
+no verified verdict.
+
+### When AppArmor blocks the mount namespace
+
+See `system-knowhow/agent-sandbox/apparmor-mount-namespace.md`. It covers the
+profile Lucidos shows, the paths it matches and what it grants.
+
+### Start-up machinery
+
+*Start-up machinery* runs a program without a further act of the owner beyond a
+login, a new shell or a restart. Such a program would run outside the sandbox,
+so no agent may change these paths:
+
+| Platform | Read-only |
+|---|---|
+| Both | The startup files of bash, zsh and sh in `$HOME` and `$ZDOTDIR`, compiled `.zwc` ones included, and `fish/` in the config folder |
+| Both | `~/.pam_environment`, `~/.xinitrc`, `~/.xprofile`, `~/.xsession`, `~/.xsessionrc` |
+| Both | `authorized_keys`, `authorized_keys2`, `rc` and `environment` in `~/.ssh` |
+| Linux | `systemd/`, `containers/systemd/`, `autostart/`, `environment.d/` and `plasma-workspace/` in `~/.config` |
+| Linux | `systemd/` and `dbus-1/` in `~/.local/share` and in the user runtime folder |
+| macOS | `~/Library/LaunchAgents` |
+
+A link in these folders also protects each link on the way and the target,
+such as a unit file in a dotfiles repository. On Linux the folder of that
+file then takes no new entries. Lucidos skips a link into a temporary folder.
+
+No agent may ask another program to start one either. The sandbox refuses the
+session bus, the user service manager, and a tmux or screen server that runs
+outside it. On macOS it refuses launchd jobs, `open` and Apple events.
+
+What to do instead:
+
+| Task that fails | The way through |
+|---|---|
+| Edit `~/.zshrc`, `~/.bashrc` or another path above | Offer the exact line as a *terminal suggestion*. The owner reads it and presses Enter |
+| Install, change or query a user service, or `install.sh` with a service | The same |
+| `crontab`, `at`, `sudo` | The same |
+| `open https://…` on macOS | Give the owner the link |
+| `notify-send`, or a keyring login over the session bus, on Linux | Use `send_notification`, or a login that stores a file or a token |
+| tmux on macOS, in its normal folder | Set `TMUX_TMPDIR` to a new folder of your own |
+
+`system-knowhow/thread-terminal.md` covers the terminal suggestion. No
+permission card opens these paths. Your own tmux server on Linux works.
+
+**What stays open:**
+
+- **Docker.** Where the owner can use Docker, so can an agent, and a container
+  runs outside the sandbox. Settings → Permissions → Agent sandbox shows a note
+  where that applies. It finds local Docker sockets, not a daemon on a TCP port.
+- **Programs and scripts in folders the owner owns.** A `.zshrc` that loads
+  `~/.nvm/nvm.sh` still runs what is in that file.
+- **Other running programs that take commands**, such as an editor or kitty. On
+  macOS that includes a tmux server on a custom socket.
+- **An SSH key that already opens this machine.**
+- **Startup files of shells other than bash, zsh, sh and fish.**
+- **Anything planted earlier.** The sandbox does not inspect existing files.
+
+An agent that already runs keeps the rules it started with.
+
+### Installed programs
+
+Each headless gateway records its prefix and data folder in
+`~/.lucidos/private/installs/` when it starts, and `install.sh` does the same.
+A new agent process reads those records. So an install at another prefix is
+covered once it has started on a version that writes them. An install inside a
+system temp folder is not covered.
+
+### Source builds
+
+A Lucidos that runs from source builds in a protected folder under
+`~/.lucidos/private/source-builds/`. An agent can neither read nor write it. So
+an edit in the main checkout never reaches the running app by itself. You cannot
+build or publish it either. A change arrives through Apply.
+
+The app may ask the owner for one of these things:
+
+| Message | Meaning | What the owner does |
+|---|---|---|
+| "Relaunch Lucidos to finish a security update" | The running version still builds in the checkout | Runs the shown command once, in a terminal |
+| "main has N commits to review before a build" | Lucidos cannot tell that the owner approved these commits | Reads **Show build log**, then **Trust and build** |
+| "main went back to an older commit" | `main` moved back, and Lucidos cannot tell that the owner wanted it | Runs the shown command in a terminal. Without a command, **Trust and build** |
+| "The source on disk does not match its commit" | A git object of the checkout has other content than its id says | Repairs the checkout, then **Retry build** |
+
+A commit waits when someone made it by hand on `main`. It also waits when an
+agent resolved a conflict or added a fix while the change landed. An origin that
+needs a credential helper or an SSH alias has the same effect. Only the owner can
+confirm, on a paired device or in a terminal. Your call to the route is refused.
+
+When a confirmed HTTPS origin asks Lucidos to sign in, **Set up access** opens Settings → Accounts.
+The owner supplies a read-only token for this repository there, never in chat.
+Linux also accepts a 1Password reference. On macOS, paste the token itself.
+
+Only a paired owner device can check and save it through `POST /api/v1/engine/origin-access`.
+The source store checks the commits again. Access alone never grants trust.
 
 ### Private paths
 
 Add an absolute file or folder path outside workspaces and registered repositories.
 Machine-wide paths apply to the workspaces on this Lucidos home.
 A workspace can add external paths for its own agents.
+
+A repository that keeps its files in a private folder is refused, even when the
+repository itself is outside it. That covers a `.git` file or a linked folder that
+points there, borrowed objects, and a worktree of a private repository. Adding,
+reviewing or cloning one says "This repository keeps its files in a private folder, so
+agents can't use it." So does opening its files or diffs in the app. Use another
+repository, or ask the owner to change the private paths.
+
+A repository can start to point there after it was registered. The file tools with a
+`repo` argument do not give that text. `read_file` still reads the files in the open
+folder. With the sandbox on, `glob_files` and `grep_files` can report that git failed.
+
+Settings also refuses a private path that a registered repository keeps its files in.
+The folder picker in Settings leaves private folders out and refuses to open one.
 
 New agent processes receive the current lists when they start.
 In-process file tools check the current lists before opening a file.
@@ -152,6 +273,31 @@ The workspace's `data/`, other paths under `$HOME`, the network and the engine's
 Local e2e runs inside the sandbox. The harness keeps its workspaces, secrets
 and Postgres under `~/.lucidos/e2e-root`, which no gateway registers.
 
+## Git and setup steps the engine runs
+
+The engine runs git for you: it commits a turn, merges `main` and takes backups.
+That git runs in the same sandbox, and so does every program the repository names:
+hooks, filters, merge drivers and credential helpers. In a Lucidos source
+worktree, `codegen.sh` and `npm ci` do too. ADR 0963.
+
+- A repository hook that writes a path in the table above fails, and the
+  commit fails with it. Fix the hook. Do not retry the commit.
+- Those programs see no provider key and no database URL. Git keeps host tokens
+  such as `GITHUB_TOKEN`, and setup programs do not.
+- `git_clone`, a plugin install and a marketplace scan run git the same way for a
+  source on this machine. It can read only what an agent can read.
+- Where the sandbox cannot apply, engine git refuses and the error names the
+  reason. A refused spawn has the same cause, see § A refused spawn.
+- Git's automatic maintenance is off in every confined process, through
+  `GIT_CONFIG_COUNT` pairs that set `maintenance.auto=false` and `gc.auto=0`.
+  Inside the sandbox it would prune worktrees it cannot see. The engine packs
+  each repository once an hour instead, and never prunes a worktree. Git before
+  2.31 ignores these pairs, so an agent's own git there is not covered. ADR 0970.
+- A change that writes a protected path, such as a tracked file in `.lucidos/`,
+  is refused at Apply. `main` does not move and nothing is pushed.
+- A symlink planted at a file the engine writes in a worktree is replaced. A
+  linked folder on the way there is refused if it leads out of the worktree.
+
 ## What fails because of it
 
 - **Control-plane `lucidos` acts.** A command that needs the full-authority
@@ -188,26 +334,7 @@ retry another spelling. Chat receives that text on allow and deny. Claude
 Code can receive it on denial, but its allow payload has no explanation.
 Codex's boolean permission bridge carries no explanation on either outcome.
 
-## Only on macOS
-
-Folders above a reopened folder keep their own metadata readable, including
-any hidden root on that path. This lets `realpath` and framework Python
-launchers resolve workspace paths. Each grant covers one folder, never its
-contents or extended attributes. Listings and hidden files stay denied.
-Hidden roots with no reopened folder inside gain no access.
-
-A seatbelt cannot nest under one that denies anything. So nothing inside the
-sandbox can run `sandbox-exec`:
-
-- Claude Code's own sandbox (`sandbox.enabled`) is forced off for the
-  session, whatever the user settings say.
-- `codex` run as a tool must pass `--sandbox danger-full-access`.
-- A SwiftPM manifest build needs `--disable-sandbox`.
-- The confinement tests cannot run in place. See § Confinement tests.
-
-Playwright's headless Chromium still runs. Browser e2e is not affected.
-
-### Confinement tests
+## Confinement tests
 
 The confinement tests apply the real sandbox to prove what it denies. These
 cover the sandbox crate, engine sandbox wiring, Python and the real-Chrome
@@ -221,15 +348,15 @@ suites leave these tests out (`#[ignore]`). Only
 Hardening never refuses to start because a seatbelt cannot nest. Diffs reaching
 the browser runtime select the confinement suite, just like sandbox wiring.
 
-On Linux the tests first run in place. Only a failed sandbox probe routes
-them to a GitHub Linux runner through e2e GitHub mode. A local failure stays
-a failure. `--commit SHA` pins the runner leg, as `/harden` does.
+Outside a sandbox the tests run in place. On Linux a failed sandbox probe
+routes them to a GitHub Linux runner through e2e GitHub mode. A local failure
+stays a failure. `--commit SHA` pins the runner leg, as `/harden` does.
 
-On macOS the script tries a seatbelt first and runs here where it applies.
-Inside a sandboxed coding-agent session on macOS it asks
-the engine through `lucidos confinement-tests run`. The engine then runs the
-script outside the sandbox, in the thread's worktree. It runs nothing else
-there.
+Inside a sandboxed coding-agent session the script asks the engine through
+`lucidos confinement-tests run`. On macOS a seatbelt cannot nest. On Linux the
+session's supervisor would answer for the one that the tests start. The engine
+then runs the script outside the sandbox, in the thread's worktree. It runs
+nothing else there.
 
 That run needs the owner's `run-confinement-tests` permission. Without one
 the engine raises a card: *Allow once*, *Always allow* or *Don't allow*. The run
@@ -251,55 +378,13 @@ Only the owner can grant it. ADR 0690.
 - `--here` never leaves the host. The runner uses it, so a runner without
   Landlock fails with 75 rather than recursing.
 
-### `ps` and `top`
+## Platform limits
 
-macOS ships both setuid, and the sandbox refuses a setuid binary
-(`ps: Operation not permitted`). So the engine puts a `ps` first on `PATH`
-that runs `lucidos ps`, a stand-in over the kernel's process table. It takes
-the options agents type (`ps aux`, `ps -ef`, `ps -o pid,ppid,command -p <pid>`).
-It never guesses: where macOS hides a fact from an unprivileged reader, such as
-another user's command line, it prints `(comm)`, `0` or `?`. An unsupported
-option exits 2. `system-knowhow/lucidos-cli/subcommands-6.md` § `lucidos ps` lists what it
-supports.
-
-- `pgrep` and `lsof` are not setuid and work unchanged.
-- There is no `top`. Use `ps -o pid,%cpu,rss,command`.
-- `env -i` and an absolute `/bin/ps` skip `PATH`, so they still fail.
-- A login shell (`zsh -l`) still fails: macOS `path_helper` puts `/bin` first.
-  So a sandboxed Codex session runs its commands without a login shell, and
-  your `~/.zprofile` does not load there.
-- The stand-in exists only under the sandbox on macOS. With the owner's
-  opt-out, and on Linux, `ps` is the system one.
-
-## Only on Linux
-
-Landlock grants by folder, and it fixes the folder set at spawn. So inside
-the sandbox nothing can create a new entry at the top of `$HOME`,
-`~/.lucidos` or a workspace root. Write into an existing folder instead: the
-engine creates `~/.cache`, `~/.config`, `~/.local` and the default e2e root
-(`~/.lucidos/e2e-root`) before spawn. A hidden entry's name still shows when
-you list its parent folder, but its contents stay closed.
-
-Before Linux 6.2 (Landlock ABI 3) the sandbox cannot stop truncation. There
-an agent can still empty a protected file, but it cannot read, change or
-replace one. Settings → Permissions → Agent sandbox shows a note when this
-applies.
-
-A trigger subprocess also runs in its own user and mount namespace, where
-the kernel allows unprivileged user namespaces. Everything outside the
-trigger's write scope is mounted read-only there, so chmod, chown, touch and
-setxattr fail outside the scope, as on macOS. Inside it, files owned by
-other users show as owned by `nobody`. Chat and coding agents get no
-namespace.
-
-Where the kernel refuses the namespace (a hardened kernel, a default Docker
-seccomp profile, an AppArmor user namespace restriction), the trigger runs
-under Landlock alone. Contents, creation, deletion and rename outside the
-scope stay refused, but metadata changes are not. Settings → Permissions →
-Agent sandbox shows a note when this applies.
-
-Neither system closes hard links: a file in a writable folder that shares
-its contents with an outside name still accepts writes.
+| Part | Covers |
+|---|---|
+| `system-knowhow/agent-sandbox/only-on-macos` | Only on macOS: nested seatbelts, `sandbox-exec`, `ps` and `top` |
+| `system-knowhow/agent-sandbox/only-on-linux` | Only on Linux: new entries, the socket supervisor, truncation, trigger namespaces |
+| `system-knowhow/agent-sandbox/apparmor-mount-namespace` | When AppArmor blocks the mount namespace: the shown profile, its paths and grants |
 
 ## A refused spawn
 
@@ -308,6 +393,10 @@ error names the reason, and the owner gets one notification. The owner can
 turn off **Sandbox agents** (`agents_unsandboxed=true`, Settings →
 Permissions). Agents in this workspace then run without the sandbox, and
 the app shows a standing warning.
+
+A Linux machine that forbids what the supervisor needs cannot sandbox agents.
+Two likely causes are Docker's default seccomp profile, when Lucidos itself runs
+in a container, and `kernel.yama.ptrace_scope` above 1.
 
 Never ask the user to turn it off to get past a single permission error. It
 removes the protection for every agent in this workspace, and only the owner

@@ -239,14 +239,22 @@ export function PluginActions(props: PluginActionsProps) {
   );
 }
 
+const isTriggerDefinition = (path: string) => /^triggers\/[^/]+\/trigger\.toml$/.test(path);
+
 export function PluginModifiedNotice({ plugin }: { plugin: MarketplacePlugin }) {
   if (!plugin.modified) return null;
-  const count = plugin.modified_paths?.length ?? 0;
+  const paths = plugin.modified_paths ?? [];
+  const count = paths.length;
+  const triggerCount = paths.filter(isTriggerDefinition).length;
+  const canSend = count === 0 || triggerCount < count;
   const what = count > 0 ? `${fileCountLabel(count)} in this plugin` : 'this plugin';
   return (
     <div class="plugin-detail-modified">
-      <span>You changed {what}. An update keeps your changes where it can.</span>
-      <ProposeUpstreamButton pluginId={plugin.id} pluginName={plugin.name} />
+      <span>
+        You changed {what}. An update keeps your changes where it can.
+        {triggerCount > 0 && ' Changes to a trigger cannot be sent to the author.'}
+      </span>
+      {canSend && <ProposeUpstreamButton pluginId={plugin.id} pluginName={plugin.name} />}
     </div>
   );
 }

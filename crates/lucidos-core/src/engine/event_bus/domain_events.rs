@@ -68,7 +68,7 @@ impl EventBus {
         let observation = (event_type == "FactoryMainCheckFailed")
             .then(|| payload.as_object_mut()?.remove("repair_observation"))
             .flatten();
-        let event = domain_event(
+        let mut event = domain_event(
             event_type,
             payload,
             false,
@@ -80,6 +80,8 @@ impl EventBus {
                 thread_id,
                 sequence,
             } = serde_json::from_value(observation)?;
+            self.redact_system_ingress(std::slice::from_mut(&mut event))
+                .await?;
             let mut append = self.begin_append().await?;
             // INVARIANT: Validate under the append lock shared by repair lifecycle events.
             Self::lock_thread_append(&mut append.tx, thread_id).await?;

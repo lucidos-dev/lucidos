@@ -66,6 +66,7 @@ export interface LandingLane {
   remote_members?: { change_id: string; title: string; gateway: string | null }[];
   gathering: boolean;
   waiting_for_origin?: string;
+  waiting_for_model?: string;
   arrival_hold?: { batch_id: string; arrivals: string[] };
 }
 
@@ -92,6 +93,7 @@ export interface ChangesState {
     applying_change_ids?: string[];
     resolving_change_ids?: string[];
   } | null;
+  applying_change_ids?: string[];
   standing_apply_thread_ids?: string[];
   apply_estimates?: ApplyEstimates;
   landing_lane?: LandingLane;
@@ -274,8 +276,25 @@ export interface QueuedBuild {
 export interface BuildFailure {
   summary: string;
   remedy?: string;
-  kind?: 'not-delivered' | 'unsupported-launch';
+  kind?: 'not-delivered' | 'unsupported-launch' | 'relaunch-needed' | 'awaits-review' | 'source-mismatch' | 'frontend-failed';
   repeatable: boolean;
+  review?: PendingReview;
+}
+
+export interface OriginGuide {
+  address: string;
+  host: string;
+  repository: string;
+  finding: 'missing' | 'refused' | 'no-repository';
+  token_page: { name: string; url: string; steps: string[] } | null;
+  references: boolean;
+}
+
+export interface PendingReview {
+  access?: OriginGuide;
+  commit: string;
+  total: number;
+  newest: string[];
 }
 
 export type CommitGroupKind = 'new' | 'fixed' | 'improved' | 'other' | 'housekeeping';
@@ -309,6 +328,19 @@ export async function engineChangelog(): Promise<ChangelogRelease[]> {
 export async function rebuildEngine(mode: 'join' | 'restart' = 'restart'): Promise<void> {
   const query = mode === 'join' ? '?mode=join' : '';
   const res = await mutatingFetch(`${API}/engine/rebuild${query}`, { method: 'POST' });
+  await throwIfNotOk(res);
+}
+
+export async function saveOriginAccess(address: string, value: string): Promise<{ trusted: boolean }> {
+  const res = await mutatingFetch(`${API}/engine/origin-access`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address, value }),
+  });
+  await throwIfNotOk(res);
+  return res.json();
+}
+
+export async function trustAndBuild(commit: string): Promise<void> {
+  const res = await mutatingFetch(`${API}/engine/rebuild?trust=${encodeURIComponent(commit)}`, { method: 'POST' });
   await throwIfNotOk(res);
 }
 

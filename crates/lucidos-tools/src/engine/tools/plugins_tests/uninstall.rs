@@ -51,9 +51,17 @@ async fn e2e_uninstall_plugin_deletes_files_after_confirm() {
         .unwrap()
         .remove(&uninstall_id)
         .unwrap();
-    let outcome = uninstall_with_bus(&scratch, &bus, &pending, &[], None, vec![])
-        .await
-        .expect("uninstall_with_bus");
+    let outcome = uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &scratch,
+        &bus,
+        &pending,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("uninstall_with_bus");
 
     assert!(
         outcome
@@ -123,6 +131,7 @@ async fn install_then_conflict_then_overwrite_then_uninstall() {
     let bus = MockEventBus::new();
 
     let write = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &workspace,
         &bus,
         &unpacked,
@@ -183,6 +192,7 @@ async fn install_then_conflict_then_overwrite_then_uninstall() {
     let unpacked_v2 = extract_to(&v2_archive_dir, &archive_v2);
 
     let err = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &workspace,
         &bus,
         &unpacked_v2,
@@ -208,6 +218,7 @@ async fn install_then_conflict_then_overwrite_then_uninstall() {
     assert_eq!(std::fs::read_to_string(&kn_path).unwrap(), "v1");
 
     let write2 = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &workspace,
         &bus,
         &unpacked_v2,
@@ -240,9 +251,17 @@ async fn install_then_conflict_then_overwrite_then_uninstall() {
         files_missing: Vec::new(),
         created_at: chrono::Utc::now(),
     };
-    let outcome = uninstall_with_bus(&workspace, &bus, &pending, &[], None, vec![])
-        .await
-        .expect("uninstall should succeed");
+    let outcome = uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &workspace,
+        &bus,
+        &pending,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("uninstall should succeed");
     assert!(
         outcome
             .summary
@@ -314,6 +333,7 @@ source = "https://github.com/x/uninstall-track"
 
     let bus = MockEventBus::new();
     let write = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &scratch,
         &bus,
         &unpacked,
@@ -342,9 +362,17 @@ source = "https://github.com/x/uninstall-track"
         files_missing: Vec::new(),
         created_at: chrono::Utc::now(),
     };
-    let outcome = uninstall_with_bus(&scratch, &bus, &pending, &[], None, vec![])
-        .await
-        .expect("uninstall");
+    let outcome = uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &scratch,
+        &bus,
+        &pending,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("uninstall");
     assert_eq!(outcome.files_deleted.len(), write.installed_files.len());
 
     for rel in &write.installed_files {
@@ -470,7 +498,8 @@ fn prepare_uninstall_request_partitions_present_and_missing() {
             "../etc/passwd".to_string(),
         ],
         Vec::new(),
-    );
+    )
+    .unwrap();
 
     assert!(result.starts_with(PLUGIN_UNINSTALL_REQUEST_PREFIX));
     let json = &result[PLUGIN_UNINSTALL_REQUEST_PREFIX.len()..];
@@ -575,9 +604,17 @@ async fn uninstall_with_bus_handles_file_disappearing_between_prepare_and_confir
     };
 
     let bus = MockEventBus::new();
-    let outcome = super::uninstall_with_bus(&scratch, &bus, &pending, &[], None, vec![])
-        .await
-        .expect("race must not fail uninstall");
+    let outcome = super::uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &scratch,
+        &bus,
+        &pending,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("race must not fail uninstall");
 
     assert_eq!(outcome.files_deleted, vec!["knowhow/stays.md"]);
     assert!(
@@ -610,9 +647,17 @@ async fn uninstall_with_bus_never_deletes_an_unsafe_recorded_path() {
         created_at: chrono::Utc::now(),
     };
     let bus = MockEventBus::new();
-    let outcome = super::uninstall_with_bus(&scratch, &bus, &pending, &[], None, vec![])
-        .await
-        .expect("a tampered record must not fail the uninstall");
+    let outcome = super::uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &scratch,
+        &bus,
+        &pending,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("a tampered record must not fail the uninstall");
 
     assert!(
         outcome.files_deleted.is_empty(),
@@ -668,6 +713,7 @@ async fn uninstall_commits_the_deletion_before_it_announces_it() {
     let unpacked = extract_to(&archive_dir, &archive);
     let install_bus = MockEventBus::new();
     let write = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &scratch,
         &install_bus,
         &unpacked,
@@ -690,9 +736,17 @@ async fn uninstall_commits_the_deletion_before_it_announces_it() {
         rel: write.installed_files[0].clone(),
         deletion_committed_at_emit: std::sync::Mutex::new(None),
     };
-    super::uninstall_with_bus(&scratch, &probe, &pending, &[], None, vec![])
-        .await
-        .expect("uninstall");
+    super::uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &scratch,
+        &probe,
+        &pending,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("uninstall");
 
     assert_eq!(
         *probe.deletion_committed_at_emit.lock().unwrap(),

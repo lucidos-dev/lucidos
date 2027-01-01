@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render } from 'preact';
 
+import * as reactionsApi from '../../../api/client/reactions';
+import { preferences } from '../../../store/store';
 import { ChatExchange } from '../ChatExchange';
+import { ThreadReactions } from '../ReactionRow';
 import type { CodingAgent } from '../../../api/types';
 import type { Exchange, StoredEvent } from '../../../store/thread-events';
 
@@ -28,11 +31,13 @@ beforeEach(() => {
 afterEach(() => {
   render(null, host);
   host.remove();
+  preferences.value = { status: 'not-loaded' };
+  vi.restoreAllMocks();
 });
 
 function draw(threadIsCC: boolean, sessionCodingAgent: CodingAgent = 'claude-code', isQueued = true): void {
   render(
-    <ChatExchange
+    <ThreadReactions threadId="t1"><ChatExchange
       exchange={queued}
       revision={0}
       streamingBuffer=""
@@ -45,7 +50,7 @@ function draw(threadIsCC: boolean, sessionCodingAgent: CodingAgent = 'claude-cod
       threadIdle={false}
       threadAwaitingAnswer={false}
       threadCanceling={false}
-    />,
+    /></ThreadReactions>,
     host,
   );
 }
@@ -54,6 +59,15 @@ const edit = () => host.querySelector('.queued-message-edit');
 const bin = () => host.querySelector('.queued-message-remove');
 
 describe('a queued message', () => {
+  it('draws Edit, the bin, copy and the emoji button on one row, the emoji button last', () => {
+    vi.spyOn(reactionsApi, 'getReactions').mockResolvedValue([]);
+    preferences.value = { status: 'loaded', data: { reactions_enabled: 'true' } };
+    draw(true);
+    const row = host.querySelector('.initiator-body > .reaction-row');
+    expect([...row!.querySelectorAll('button')].map(b => b.getAttribute('aria-label')))
+      .toEqual(['Edit queued message', 'Remove queued message', 'Copy message', 'Add reaction']);
+  });
+
   it('offers Edit and a bin below the bubble on a Claude Code thread, leaving Queued clean in the header', () => {
     draw(true);
     expect(host.textContent).toContain('Queued');

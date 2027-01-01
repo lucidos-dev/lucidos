@@ -30,6 +30,7 @@ import {
   displayModelName,
   displayReasoningEffort,
   modeToInitiator,
+  originMode,
   PENDING_TITLE_PLACEHOLDER,
   plainEventName,
   sortEventsChronologically,
@@ -206,12 +207,13 @@ export function renderOriginSection(
   }
 
   if (userEvent.type === 'ResponseCanceled') {
+    const byHuman = !origin || (origin.kind !== 'unattested_caller' && originMode(origin) === 'human');
     return (
       <section class="route-section">
         <h4>Origin</h4>
-        {renderIssuedByRow('You')}
-        {origin?.kind === 'device' && channel}
-        {renderExplainer('Why the response stopped', describeCancelCause(userEvent.cause))}
+        {byHuman ? renderIssuedByRow('You') : issuer}
+        {byHuman ? (origin?.kind === 'device' && channel) : channel}
+        {renderExplainer('Why the response stopped', describeCancelCause(userEvent.cause, origin))}
         {technical}
       </section>
     );

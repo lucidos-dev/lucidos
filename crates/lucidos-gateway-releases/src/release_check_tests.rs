@@ -55,24 +55,78 @@ fn install_shape_wire_values_are_the_two_the_frontend_switches_on() {
     assert_eq!(InstallShape::InstallerRerun.as_str(), "installer-rerun");
 }
 
+fn command_for(prefix: &str, app_data: &str, units: &[InstallerUnit]) -> String {
+    let exe = Path::new(prefix).join("runtime/lucidos-1.2.3-host/lucidos-gateway");
+    let default = Path::new("/home/u/.lucidos");
+    installer_command(&exe, Path::new(app_data), Some(default), units).unwrap()
+}
+
+fn unit(slug: &str, prefix: &str, data: &str) -> InstallerUnit {
+    let home = tempfile::tempdir().unwrap();
+    let agents = home.path().join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join(format!("com.lucidos.gateway.{slug}.plist")),
+        format!(
+            "<key>LUCIDOS_GATEWAY_DATA</key>\n<string>{data}</string>\n\
+             <key>LUCIDOS_ENGINE_BIN</key>\n\
+             <string>{prefix}/runtime/current/lucidos-engine</string>\n"
+        ),
+    )
+    .unwrap();
+    installer_units(&lucidos_installs::ScanRoots::under(home.path())).remove(0)
+}
+
 #[test]
 fn installer_command_carries_the_live_slug_and_a_non_default_prefix() {
-    let default = Path::new("/home/u/.lucidos");
     assert_eq!(
-        installer_command(Path::new("/home/u/.lucidos/work"), Some(default)).unwrap(),
+        command_for("/home/u/.lucidos", "/home/u/.lucidos/work", &[]),
         "curl -fsSL https://lucidos.dev/install.sh | sh -s -- --name work"
     );
     assert_eq!(
-        installer_command(Path::new("/srv/lucidos/box"), Some(default)).unwrap(),
+        command_for("/srv/lucidos", "/srv/lucidos/box", &[]),
         "curl -fsSL https://lucidos.dev/install.sh | sh -s -- --name box --prefix /srv/lucidos"
     );
 }
 
 #[test]
+fn installer_command_names_the_unit_that_serves_a_custom_folder() {
+    let units = [
+        unit("other", "/home/u/.lucidos", "/mnt/other"),
+        unit("default", "/home/u/.lucidos", "/mnt/data/lucidos"),
+    ];
+    assert_eq!(
+        command_for("/home/u/.lucidos", "/mnt/data/lucidos", &units),
+        "curl -fsSL https://lucidos.dev/install.sh | sh -s -- --name default"
+    );
+    let moved = [unit("default", "/srv/lucidos", "/mnt/data/lucidos")];
+    assert_eq!(
+        command_for("/srv/lucidos", "/mnt/data/lucidos", &moved),
+        "curl -fsSL https://lucidos.dev/install.sh | sh -s -- --name default --prefix /srv/lucidos"
+    );
+}
+
+#[test]
+fn a_foreground_install_with_a_custom_folder_never_names_an_instance() {
+    let foreground = "curl -fsSL https://lucidos.dev/install.sh | \
+         LUCIDOS_GATEWAY_DATA='/mnt/my data' sh -s -- --no-service --prefix /home/u/.lucidos";
+    let units = [unit("default", "/srv/lucidos", "/mnt/other")];
+    assert_eq!(
+        command_for("/home/u/.lucidos", "/mnt/my data", &units),
+        foreground
+    );
+    let shadowed = command_for("/home/u/.lucidos", "/home/u/.lucidos/default", &units);
+    assert!(
+        shadowed.ends_with("--no-service --prefix /home/u/.lucidos"),
+        "a name another service holds would update that one: {shadowed}"
+    );
+}
+
+#[test]
 fn installer_command_quotes_a_path_a_shell_would_split() {
-    let cmd = installer_command(Path::new("/srv/my lucidos/box"), None).unwrap();
+    let cmd = command_for("/srv/my lucidos", "/srv/my lucidos/box", &[]);
     assert!(cmd.ends_with("--prefix '/srv/my lucidos'"), "{cmd}");
-    let quoted = installer_command(Path::new("/srv/it's/box"), None).unwrap();
+    let quoted = command_for("/srv/it's", "/srv/it's/box", &[]);
     assert!(quoted.ends_with(r#"--prefix '/srv/it'\''s'"#), "{quoted}");
 }
 
@@ -404,6 +458,7 @@ pub(crate) fn deployment_in(dir: &Path, enabled: bool) -> Deployment {
         exe: Some(dir.join("runtime/lucidos-1.2.3-host/lucidos-gateway")),
         app_data: dir.join("default"),
         default_prefix: Some(dir.to_path_buf()),
+        units: Vec::new(),
         config_path: Some(config),
     }
 }

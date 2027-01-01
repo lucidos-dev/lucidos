@@ -191,6 +191,10 @@ A write that leaves a knowhow file over 24 KB still lands. It prints a warning
 on stderr, before the path line, naming the size and the fix: split the doc
 into a short index plus parts (`system-knowhow/building-knowhow` § Size).
 
+If the file holds an edit nobody committed, the engine commits that version
+first. If it cannot, the write exits non-zero and the file stays as it was. A
+file Git ignores is replaced without a copy, and a note on stderr says so.
+
 Under the Codex sandbox this works without a writable-root grant, because it is
 an HTTP call rather than a write outside the worktree.
 
@@ -205,7 +209,9 @@ $ echo '{"hello": "world"}' | lucidos data write artifacts/foo.json
 Two outputs:
 
 - **stderr**: the resolved absolute filesystem path, so you can capture it separately (`… 2>"${TMPDIR:-/tmp}/path"`). The path is always the last line.
-- **stdout**: a ready-to-paste clickable Lucidos chat link, like `lucidos spawn-thread` prints:
+- **stdout**: a ready-to-paste clickable Lucidos chat link, like `lucidos spawn-thread` prints.
+
+Writes of `.html` or `.htm` under `artifacts/` print a standalone HTML type-scale hint on stderr before the path. See [Standalone HTML](../best-practices/workspace-layout.md#standalone-html-paste-this-type-scale-never-recall-one).
 
 ```bash
 $ echo '# notes' | lucidos data write artifacts/ticket-workflow/node-types-and-attributes.md
@@ -257,6 +263,8 @@ List the files under `data/` as JSON. `--pattern` filters by a glob over
 ### `lucidos data delete <relative>`
 
 Delete one file under `data/`. The engine commits and announces the deletion.
+An edit nobody committed is committed first, as for a write. If no copy could be
+kept, the printed reply holds `"previous_version_kept": false` and a `note`.
 
 `read`, `list`, `write` and `delete` take `--workspace <name>` to act in a
 workspace you created (`system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Acting in a workspace you created). `data path` does not: it names a file on this
@@ -327,7 +335,7 @@ With `--thread-id`, the command first prints the thread's *thread liveness* as o
 # thread: working · running · session 2 (handoff, 9 min) · active 4 s ago
 ```
 
-The newest row is history; this line is the thread's state now. `lucidos events count --thread-id` prints the same line. An engine without the liveness route prints none.
+A `# hint:` line follows the liveness header on stderr. Use the liveness state read this turn for thread verdicts; event rows are history. `lucidos events count --thread-id` prints the same header and hint. An engine without the liveness route prints neither.
 
 The first word is the liveness state. The second is the turn status. `idle`
 as a turn status means no turn is open. The line names each live event wait

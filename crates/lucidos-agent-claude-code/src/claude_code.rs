@@ -18,7 +18,7 @@ use crate::runtime::agent_runtime::{
 };
 use crate::runtime::agent_sandbox::{Sandbox, SandboxedCommand};
 use crate::runtime::lucidos_cli::{
-    ensure_workspace_bin_symlink, lucidos_cli_dir, place_lucidos_cli_skill, LUCIDOS_BIN_NAME,
+    ensure_bin_symlink, lucidos_cli_dir, place_lucidos_cli_skill, LUCIDOS_BIN_NAME,
     LUCIDOS_CLI_SKILL,
 };
 use crate::runtime::spawn_env::{
@@ -625,12 +625,13 @@ impl AgentRuntime for ClaudeCodeRuntime {
             )?;
         }
         place_lucidos_cli_skill(
+            args.workspace_path,
             args.worktree_path,
             args.coding_agent_kind,
             LUCIDOS_CLI_SKILL,
         )
         .await;
-        ensure_workspace_bin_symlink(args.worktree_path, cli_dir);
+        ensure_bin_symlink(args.workspace_path, args.worktree_path, cli_dir);
 
         // Materialize the config CC reads via --settings: the PreToolUse hooks
         // and the widened directory scope. Log-and-continue on failure: the
@@ -654,11 +655,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
             )
             .await
             .map_err(AgentStartFailure::startup)?;
-            let sandbox = args
-                .sandbox
-                .for_review(&private)
-                .await
-                .map_err(AgentStartFailure::startup)?;
+            let sandbox = args.sandbox.for_review(&private).await?;
             (Some(private), sandbox)
         } else {
             (None, args.sandbox.clone())
@@ -1268,7 +1265,7 @@ fn build_command_with_settings(
 /// the login and the transcripts there already, so neither moves. Lucidos
 /// copies `~/.claude.json` across once.
 #[cfg(target_os = "linux")]
-fn move_config_into_a_folder(cmd: &mut tokio::process::Command, home: Option<&Path>) {
+fn move_config_into_a_folder(cmd: &mut SandboxedCommand, home: Option<&Path>) {
     const VAR: &str = "CLAUDE_CONFIG_DIR";
     let Some(home) = home else { return };
     let explicit = match cmd.as_std().get_envs().find(|(key, _)| *key == VAR) {
@@ -1290,7 +1287,7 @@ fn move_config_into_a_folder(cmd: &mut tokio::process::Command, home: Option<&Pa
 }
 
 #[cfg(target_os = "linux")]
-fn point_review_at_config_folder(cmd: &mut tokio::process::Command, home: Option<&Path>) {
+fn point_review_at_config_folder(cmd: &mut SandboxedCommand, home: Option<&Path>) {
     const VAR: &str = "CLAUDE_CONFIG_DIR";
     let Some(home) = home else { return };
     let explicit = match cmd.as_std().get_envs().find(|(key, _)| *key == VAR) {
@@ -1307,7 +1304,7 @@ fn point_review_at_config_folder(cmd: &mut tokio::process::Command, home: Option
 }
 
 #[cfg(not(target_os = "linux"))]
-fn point_review_at_config_folder(_cmd: &mut tokio::process::Command, _home: Option<&Path>) {}
+fn point_review_at_config_folder(_cmd: &mut SandboxedCommand, _home: Option<&Path>) {}
 
 /// Make `~/.claude` before the sandbox is built. Landlock grants a folder that
 /// exists then, and one made later only inherits `$HOME`'s list right.
@@ -1321,7 +1318,7 @@ fn prepare_config_folder(home: Option<&Path>) {
 
 /// A seatbelt lets Claude Code save `~/.claude.json` where it is.
 #[cfg(not(target_os = "linux"))]
-fn move_config_into_a_folder(_cmd: &mut tokio::process::Command, _home: Option<&Path>) {}
+fn move_config_into_a_folder(_cmd: &mut SandboxedCommand, _home: Option<&Path>) {}
 
 #[cfg(not(target_os = "linux"))]
 fn prepare_config_folder(_home: Option<&Path>) {}
@@ -1366,7 +1363,7 @@ pub fn auth_status_command(
 }
 
 /// Replay a thread's account pin onto `cmd`.
-fn apply_account_pin(cmd: &mut tokio::process::Command, pin: Option<&AccountPin>) {
+fn apply_account_pin(cmd: &mut SandboxedCommand, pin: Option<&AccountPin>) {
     match pin {
         Some(AccountPin::ExplicitConfigDir { dir }) => {
             cmd.env("CLAUDE_CONFIG_DIR", dir);
@@ -1402,10 +1399,17 @@ const AUTO_MODE_OPT_IN_ENV: &str = "CLAUDE_CODE_ENABLE_AUTO_MODE";
 /// timed-out command fail rather than move to the background.
 const BACKGROUND_TASKS_OFF_ENV: &str = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS";
 
-/// Claude Code tools that promise later work, in a process the engine ends with
-/// the turn. Every spawn disallows them, side questions included, so the tool
-/// list and the prompt prefix stay shared (ADR 0535).
-pub(crate) const DISALLOWED_TOOLS: [&str; 5] = [
+/// Claude Code tools that run a shell command. The permission check judges each
+/// as a command, and no saved line for one reaches Claude Code.
+pub(crate) const SHELL_TOOLS: [&str; 3] = ["Bash", "Monitor", "PowerShell"];
+
+/// Claude Code tools no session gets. Most promise later work, in a process the
+/// engine ends with the turn. `PowerShell` is a shell the command check cannot
+/// read. Every spawn disallows them, side questions included, so the tool list
+/// and the prompt prefix stay shared (ADR 0535).
+pub(crate) const DISALLOWED_TOOLS: [&str; 7] = [
+    "Monitor",
+    "PowerShell",
     "ScheduleWakeup",
     "Workflow",
     "CronCreate",

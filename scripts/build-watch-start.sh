@@ -8,7 +8,7 @@
 # and hands that lock to the wrapper it spawns (build_watch_exec.pl), so two
 # starts never run two watchers (ADR 0438). It reads the watcher by recorded
 # identity (build_watch_identity.sh state):
-#   alive, legacy  reuse the running watcher;
+#   alive          reuse the running watcher;
 #   orphaned       stop the orphan (build-watch-stop.sh), then start a new one;
 #   gone           start a new one;
 #   held_outside   start nothing: a process outside the record holds the lock;
@@ -97,10 +97,9 @@ fi
 
 case "$state" in
     alive) reuse "$(build_watch_leader_pid "$DIR")" ;;
-    legacy) reuse "$(_bw_pid "$DIR/pid")" ;;
     gone) spawn ;;
     held_outside)
-        echo "build-watch-start: a process outside the build-watch's record holds $DIR/watch.lock, so nothing starts" >&2
+        echo "build-watch-start: a process outside the build-watch's record holds $DIR/watch.lock, so nothing starts. Run lsof $DIR/watch.lock to find it, stop it, then launch again." >&2
         exit 3
         ;;
     *)

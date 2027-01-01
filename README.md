@@ -229,6 +229,10 @@ and a **Retry move** button.
 > It does not delete adopted folders or another install's workspace files.
 > Back up anything you want to keep.
 
+If you put an instance's data elsewhere with `LUCIDOS_GATEWAY_DATA`, `--purge`
+deletes that folder only when you name it again. Without it, nothing changes and
+the exact command is printed.
+
 Upgrade the installed runtime first if it cannot verify ownership. `--all --purge`
 purges every headless instance and removes the shared runtime after every purge
 succeeds. A bare uninstall stops and removes the service but keeps your data.
@@ -261,13 +265,13 @@ Knobs (all optional; flags or environment variables, see `install.sh --help`):
 | `--name` / `LUCIDOS_INSTANCE` | instance name (default `default`); its data lives at `<prefix>/<name>/` |
 | `--version` / `LUCIDOS_VERSION` | version to download (default: the repo `RELEASE` when run from a checkout, else a baked default) |
 | `--base-url` / `LUCIDOS_RELEASE_BASE_URL` | where `lucidos-<version>-<triple>.tar.gz` + `.sha256` live, with the release's `SHA256SUMS` + `SHA256SUMS.sig` (default: the GitHub Releases path for `v<version>`) |
-| `--prefix` / `LUCIDOS_PREFIX` | install prefix (default `~/.lucidos`); the **shared** runtime extracts to `<prefix>/runtime/lucidos-<version>-<triple>/` |
+| `--prefix` / `LUCIDOS_PREFIX` | install prefix (default `~/.lucidos`); the **shared** runtime extracts to `<prefix>/runtime/lucidos-<version>-<triple>/`. A re-run without it keeps the service's prefix |
 | `--port` / `LUCIDOS_PORT` | the instance's gateway port (default `5252`; a new instance auto-picks a free port if it's taken). Pinning it sets/changes that instance's port |
 | `--no-service` / `LUCIDOS_NO_SERVICE=1` | run in the foreground instead of registering a service |
 | `--force` / `LUCIDOS_FORCE=1` | re-download / re-extract the runtime even if already installed |
 | `--no-launch` / `LUCIDOS_NO_LAUNCH=1` | install without starting the gateway |
 | `--uninstall` / `--list` / `--all` / `--purge` | manage instances (see above); `--purge` also deletes data |
-| `LUCIDOS_GATEWAY_DATA` | override the instance data dir (registry + embedded Postgres; default `<prefix>/<name>`) |
+| `LUCIDOS_GATEWAY_DATA` | the instance's data folder (registry + embedded Postgres; default `<prefix>/<name>`). A re-run without it keeps the folder the service already uses |
 | `--dev`-only | `LUCIDOS_HOME` (clone dir, default `~/lucidos`), `LUCIDOS_WORKSPACE`, `LUCIDOS_REF`, `LUCIDOS_DEBUG_BUILD`, `LUCIDOS_SKIP_DEPS` |
 
 Prefer to drive the setup yourself? The manual path is below.
@@ -309,11 +313,11 @@ missing system packages.
 ## Dev Setup
 
 ```bash
-# Start with a workspace directory
-./scripts/web-dev.sh -w ~/workspaces/dev
-
-# Build engine first if no binary exists
+# First launch: build, then start with a workspace directory
 ./scripts/web-dev.sh -w ~/workspaces/dev -b
+
+# Later launches of the version already built
+./scripts/web-dev.sh -w ~/workspaces/dev
 
 # Write the generated files (the launchers and Vite run it for you)
 ./scripts/codegen.sh
@@ -325,6 +329,20 @@ missing system packages.
 ```
 
 This starts one shared PostgreSQL Docker container, builds/runs the Rust engine natively, starts the shared workspace gateway, and runs a frontend build watcher. Each workspace gets its own engine port and its own database (`lucidos_<slug>`) inside the shared Postgres cluster, so multiple workspaces can run concurrently without one Postgres container per workspace.
+
+### Protected builds
+
+Agents can write your checkout. So `web-dev.sh` builds and runs Lucidos from a protected copy under `~/.lucidos/private/source-builds/`, which they cannot write ([ADR 0969](docs/adr/0969-source-builds-run-from-a-protected-store.md)).
+
+- **The first launch** shows the address of `origin`, your commits that it lacks and your uncommitted files. It asks once before it builds. It also copies the Rust toolchain and starts with empty caches, so it takes longer.
+- **To see an edit you made by hand,** launch again with `-b`. Saving a file does not rebuild the app. For frontend work, a thread's frontend preview updates as you save.
+- **For a private HTTPS origin on Linux**, open **Settings → Accounts → Credentials** in the workspace that verifies the build. Add a Git credential for the confirmed clone URL. The next check retries automatically. A successful sync alone does not prove which commits came from origin. [ADR 0974](docs/adr/0974-linux-private-origin-verification.md) explains the Linux scope.
+- **A commit you make on `main`** waits for you. The app lists it with **Trust and build**, and the next launch asks about it.
+- **"Relaunch Lucidos to finish a security update"** means the running version still builds in the checkout. Run the shown command once.
+
+The old `.launch/` and `target/launch-tree/` folders in the checkout are no longer used by your own stack. You can delete them once every workspace has relaunched.
+
+On Linux, an AppArmor profile for `<checkout>/.launch` no longer matches a protected source engine. If AppArmor blocks the agent sandbox, open **Settings → Permissions → Agent sandbox** for the running path and the profile or refused step. For a new profile, save it under the shown filename in `/etc/apparmor.d/`, run the shown `sudo apparmor_parser -r` command, then restart the workspace. See [When AppArmor blocks the mount namespace](system-knowhow/agent-sandbox/apparmor-mount-namespace.md#when-apparmor-blocks-the-mount-namespace) for install layouts and what the rule grants.
 
 ### Ports
 
@@ -361,13 +379,17 @@ Env var beats `lucidos.toml`. A pinned port is never walked off: a foreign progr
 | `ANTHROPIC_API_KEY` | (none) | Anthropic key (for direct `claude-*` models). Fallback below a stored `anthropic` credential. Always used as an API key, never as a subscription OAuth token. |
 
 **Per-workspace environment variables:** each workspace can define non-secret variables in **Settings → System → Environment Variables** (DB-backed).
-These supplement the global `.env` loaded at startup.
+Lucidos loads no `.env` file of its own. Set the variables in the table in the shell that runs `web-dev.sh`.
 The engine injects them into Bash, Python, scheduled scripts, triggers, and coding-agent sessions.
 Stored credentials instead go through the engine proxy by default (ADR 0698).
 
 Use workspace variables for identity, such as `GH_CONFIG_DIR` or `GIT_SSH_COMMAND`.
 Changes affect the next subprocess. Store secrets in credentials.
-The engine migrates the legacy `<workspace>/data/.env` file into this store at startup, then removes it.
+The engine imports a legacy `<workspace>/data/.env` file into this store at startup.
+It removes the file only when everything in it was stored. Otherwise it sends a notification (ADR 0965):
+
+- A file with content the store cannot hold moves to `data/.env.not-imported-<time>`.
+- A file that must be read again stays at `data/.env`. That is one Lucidos could not read or save, or one with a name only you may set.
 <!--devsetup-end-->
 
 ---
@@ -465,7 +487,7 @@ The full placement and ownership rules are in [`docs/taxonomy.md`](docs/taxonomy
 - **Events**: Immutable, append-only records of confirmed outcomes. The single source of truth.
 - **Artifacts**: Versioned outputs (code, documents, apps) stored in Git. Addressable, with provenance.
 - **Apps**: persistent UIs you open repeatedly, described in chat rather than scaffolded by hand.
-- **Knowhow**: how-to docs the agent discovers semantically and loads when relevant.
+- **Knowhow**: facts, procedures and quirks the agent discovers semantically and loads when relevant.
 - **Prompt-first UI**: Everything doable in apps must be doable via the prompt.
 
 <!--invariants-start-->

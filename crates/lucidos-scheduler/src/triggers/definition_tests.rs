@@ -303,6 +303,93 @@ fn remove_keeps_dir_with_sibling_knowhow() {
     );
 }
 
+fn intent_config(slug: &str, intent: &str) -> TriggerConfig {
+    config(
+        slug,
+        TriggerRun::Intent {
+            intent: intent.to_string(),
+        },
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_trigger_folder_linked_outside_data_is_left_alone() {
+    let tmp = tmpdir("linked_folder");
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(ws.join("data/triggers")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("trigger.toml"), "mine").unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("data/triggers/watcher")).unwrap();
+    let unchanged = |what: &str| {
+        let text = std::fs::read_to_string(outside.join("trigger.toml"));
+        assert_eq!(text.ok().as_deref(), Some("mine"), "{what}");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "{what}");
+    };
+
+    write_trigger_definition(&ws, &intent_config("watcher", "watch"));
+    unchanged("write");
+    remove_trigger_definition(&ws, "watcher");
+    unchanged("remove");
+    rebuild_trigger_definitions(&ws, &[]);
+    unchanged("rebuild prunes no orphan outside data/");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_trigger_toml_is_replaced_and_never_followed() {
+    let tmp = tmpdir("linked_file");
+    let ws = tmp.path().join("ws");
+    let file = ws.join("data/triggers/watcher/trigger.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let outside = tmp.path().join("target.toml");
+    let sibling = ws.join("data/triggers/other.toml");
+
+    for target in [outside, sibling] {
+        std::fs::write(&target, "mine").unwrap();
+        let _ = std::fs::remove_file(&file);
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+
+        write_trigger_definition(&ws, &intent_config("watcher", "watch"));
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_file());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(TriggerDefinition::from_toml(&text).is_ok(), "{text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reader_sees_the_old_definition_or_the_new_one() {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tmpdir("atomic_write");
+    let ws = tmp.path();
+    let file = ws.join("data/triggers/watcher/trigger.toml");
+    let dir = file.parent().unwrap();
+    write_trigger_definition(ws, &intent_config("watcher", "first"));
+    let first = std::fs::read_to_string(&file).unwrap();
+
+    let mut reader = std::fs::File::open(&file).unwrap();
+    write_trigger_definition(ws, &intent_config("watcher", "second"));
+    let mut seen = String::new();
+    reader.read_to_string(&mut seen).unwrap();
+    assert_eq!(seen, first, "an open reader keeps the whole old file");
+    let second = std::fs::read_to_string(&file).unwrap();
+    assert!(second.contains("second"));
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_ne!(mode & 0o044, 0, "still readable by others: {mode:o}");
+
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    write_trigger_definition(ws, &intent_config("watcher", "third"));
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), second);
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "no leftovers");
+}
+
 #[test]
 fn rebuild_writes_live_and_prunes_orphans() {
     let tmp = tmpdir("rebuild");
@@ -355,6 +442,21 @@ fn ensure_gitignored_appends_to_the_users_existing_patterns() {
     assert!(text.contains("*.swp"), "user pattern kept: {text}");
     assert!(text.contains("scratch/"), "user pattern kept: {text}");
     assert!(text.contains("data/triggers/*/trigger.toml"));
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_gitignored_never_writes_through_a_link() {
+    let tmp = tmpdir("gitignore_linked");
+    let ws = tmp.path();
+    let target = ws.join("protected");
+    std::fs::write(&target, "untouched\n").unwrap();
+    std::fs::create_dir_all(ws.join(".git/info")).unwrap();
+    std::os::unix::fs::symlink(&target, ws.join(".git/info/exclude")).unwrap();
+
+    ensure_trigger_toml_gitignored(ws);
+
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
 }
 
 #[test]
@@ -412,4 +514,32 @@ fn roundtrips_each_context_ceiling() {
     );
     let toml = TriggerDefinition::from_config(&plain).to_toml().unwrap();
     assert!(!toml.contains("context_ceiling"), "{toml}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_definition_is_never_written_or_removed_through_a_link() {
+    use std::os::unix::fs::symlink;
+    let tmp = tmpdir("linked");
+    let outside = tmpdir("linked_target");
+    let target = outside.path().join("trigger.toml");
+    std::fs::write(&target, "untouched").unwrap();
+    let triggers = tmp.path().join("data/triggers");
+    std::fs::create_dir_all(triggers.join("file")).unwrap();
+    symlink(&target, triggers.join("file/trigger.toml")).unwrap();
+    symlink(outside.path(), triggers.join("folder")).unwrap();
+
+    for slug in ["file", "folder"] {
+        let run = TriggerRun::Intent {
+            intent: "watch".to_string(),
+        };
+        write_trigger_definition(tmp.path(), &config(slug, run));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        remove_trigger_definition(tmp.path(), slug);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+    }
+    assert!(
+        !triggers.join("file").exists(),
+        "the link itself is removed"
+    );
 }

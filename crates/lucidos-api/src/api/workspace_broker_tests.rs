@@ -406,14 +406,34 @@ async fn restart_is_refused_with_stop_then_start() {
 fn a_trash_row_projects_only_its_named_fields() {
     let rows: Vec<TrashRow> = serde_json::from_str(
         r#"[{"id":"workspace-demo-1","name":"Demo","status":"completed",
-             "restore_available":true,"machine_made":true,"bytes":10,"warning":null}]"#,
+             "restore_available":true,"machine_made":true,"bytes":10,
+             "warning":"Some files may be missing."}]"#,
     )
     .unwrap();
     assert_eq!(
         serde_json::to_value(&rows).unwrap(),
         serde_json::json!([{"id": "workspace-demo-1", "name": "Demo", "status": "completed",
-                            "restore_available": true, "machine_made": true}])
+                            "restore_available": true, "machine_made": true,
+                            "warning": "Some files may be missing."}])
     );
+}
+
+#[test]
+fn a_refused_restore_gives_the_reason_from_the_trash_list() {
+    let mut row = TrashRow {
+        id: "workspace-demo-1".into(),
+        name: "Demo".into(),
+        status: "completed".into(),
+        restore_available: true,
+        machine_made: true,
+        warning: Some("The saved copy is gone.".into()),
+    };
+    assert_eq!(row.restore_refusal(), None);
+    row.restore_available = false;
+    let why = row.restore_refusal().unwrap();
+    assert!(why.contains("The saved copy is gone."), "{why}");
+    row.warning = None;
+    assert!(row.restore_refusal().unwrap().contains("`completed`"));
 }
 
 #[test]

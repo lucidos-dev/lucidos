@@ -96,16 +96,73 @@ events that start and end it. `TestsStarted` could enter a testing stage after
 implementing. `TestsFailed` returns the change to implementing, and
 `TestsPassed` moves it on to ready to land.
 
-The map is data your app or trigger reads, so keep it in one file in the
-workspace. Lucidos's own factory keeps its map in its repository, in
+Keep one versioned map for the trigger, app and replay.
+Lucidos's own factory keeps its map in its repository, in
 `scripts/scoreboard/lucidos-stage-map.mjs`, as an extension of the base map.
 
-## 6. Show it in an app
+## 6. Maintain a shared projection
 
-An app reads the events through the SDK and draws the stages through the
-map. Keep the record in events, never in a field someone must update: a
-hand-set status drifts from the truth within hours. See
-`system-knowhow/building-an-app`.
+The immutable event log is the source of truth. Have a deterministic script
+trigger maintain a rebuildable view of the stages even with every app closed.
+Apply the same rules in sequence order for incremental updates and replay.
+Keep side effects like dispatching tests in separate triggers.
+
+Use cron to batch bursts and recover missed fires. Each fire queues a
+thread and starts a process. Add event triggers for lower latency only
+if they can keep up at peak load.
+See [Aggregating events: cron, per event, or a projection](triggers/when-a-trigger-is-the-right-answer.md#aggregating-events-cron-per-event-or-a-projection).
+
+1. Serialize writers from read through publication. Start at the saved cutoff
+   `N`, or zero for replay. Run
+   `lucidos events query --after-restore --after-sequence N --limit 500`
+   with `--types` listing the map's event types. This covers history after
+   the last restore. Keep the page size within the server limit of 1000.
+2. Keep the first page's committed `through_sequence` as cutoff `H`.
+   After each full page, pass its last sequence as `N` and add
+   `--through-sequence H`. Keep filters fixed. Stop on a short page,
+   including an empty one. Never advance past a failed or incomplete read.
+3. Compare `generation`, `restore_id` and `restore_boundary_sequence` across
+   the saved view and every page. On mismatch discard the work and replay.
+   Only after success, atomically replace one JSON file with the stage state,
+   rule version, history identifiers and consumed cutoff `H`.
+
+Publish only data safe to retain, without raw payloads. A workspace trigger
+can rename a sibling temporary file over `triggers/<slug>/state/stages.json`
+under `data/`. Reserve `lucidos events projection-checkpoint` for private
+trigger state. Only the originating local trigger can open it.
+
+On a rule change, replay from zero under the new rules in a separate copy.
+Catch up through a fresh cutoff before switching files atomically.
+Recheck the target version under the writer lock so an older run cannot overwrite it.
+
+## 7. Show the stages live
+
+Register `lucidos.sse.on(type, refresh)` for each relevant event first.
+Use `lucidos.sse.onOpen(refresh)` for first open and every reconnect.
+Read the shared view promptly with `lucidos.data.read(path)`.
+
+Validate its rule version and history against the active map and first page.
+If they differ, wait for the rebuilt view. Show a valid snapshot as of
+its cutoff while catching up in memory. On failure, show the last verified
+cutoff or an unavailable status. Never label a stale or partial view current.
+
+Use `lucidos.request('/events/query?after_restore=true&after_sequence=' + N)`
+for the tail. Append the same comma-separated `event_types` and `limit`.
+Add `through_sequence` on later pages and follow the trigger's checks.
+`lucidos.events.query` orders by creation time and ID, newest first.
+Its ID cursors cannot prove sequence coverage.
+
+Treat notifications as hints. Run one refresh at a time from the latest
+validated cutoff. Coalesce duplicate notifications and repeat if any arrived
+during the read. Discard superseded results before rendering.
+Recheck periodically for missed notifications and rule changes.
+See `system-knowhow/building-an-app`.
+
+**Check one change.** Close the app during testing. Record `TestsPassed`
+and verify the trigger advances the shared view to ready to land.
+Reopen, then change the rule so a pass enters review. After the switch,
+compare the live view with a clean replay through the same cutoff.
+Both must show review and agree on the full stage history without dispatching tests.
 
 ## Questions to settle with the user before creating
 

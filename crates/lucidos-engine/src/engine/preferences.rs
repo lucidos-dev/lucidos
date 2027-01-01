@@ -63,7 +63,7 @@ impl LucidosEngine {
             if device_id.is_some() {
                 return Err("The landing setting applies to the whole workspace.".into());
             }
-            if value == "another-host" {
+            if value == "another-host" && !self.origin_isolated {
                 crate::engine::git_ops::probe_origin_landing_queue(self.repo_root()).await?;
             }
             self.lock_landing_setting_gate().await

@@ -11,6 +11,7 @@ import { computeExchanges, handleEvent, isOpenQuestionCard } from '../thread-eve
 import { renderExchanges } from '../../components/chat/CreateThreadView';
 import { exchangeKey } from '../thread-events/exchange';
 import { queuedFollowupRun } from '../thread-events/exchange-queue';
+import { UNSAVED_GRANT_NOTE } from '../../generated/permission-notes';
 import type { SideQuestion } from '../sideQuestions';
 import type { StoredEvent, ThreadEvent } from '../thread-events';
 import { freshText, transcriptPassages, type TranscriptPassage } from './transcript-passages';
@@ -29,7 +30,6 @@ const events: ThreadEvent[] = [
   { type: 'CodingAgentToolResult', name: '', result: 'ok', tool_use_id: 'c1', parent_tool_use_id: 'ag' } as ThreadEvent,
   { type: 'CodingAgentToolResult', name: '', result: 'done', tool_use_id: 'ag' } as ThreadEvent,
   { type: 'CodingAgentTextStreamed', text: 'The plan reads well.' } as ThreadEvent,
-  { type: 'CommandCheckpointed', checkpoint_id: 'cp1', command: 'rm -rf build', summary: 'Removes the build output.' } as ThreadEvent,
   { type: 'SpokenReplyGenerated', text: 'The plan is sound.', interrupted: true } as ThreadEvent,
   { type: 'EventWaitStarted', wait_id: 'w1', tool_use_id: 'aw', watermark: 0, on: [], reason: 'the plan review', expires_at: '2026-10-06T11:00:00Z' } as ThreadEvent,
   { type: 'ResponseFailed', error: 'The model ran out of plan.' } as ThreadEvent,
@@ -150,6 +150,17 @@ describe('thread find passages', () => {
     expect(passages.some(passage => passage.where.selector.endsWith('.permission-resolution-note'))).toBe(false);
   });
 
+  it('count the note on a grant that was not saved, as drawn', () => {
+    const passages = transcriptPassages(threadState([
+      { type: 'CommandPermissionRequested', request_id: 'r1', tool_use_id: 'tu1', tool_name: 'run_bash', command: 'ls', summary: '' } as ThreadEvent,
+      { type: 'CommandPermissionResolved', request_id: 'r1', allowed: true, unsaved_scope: 'narrow' } as ThreadEvent,
+    ]), freshText);
+    drawThread([]);
+    const note = passages.find((p) => p.where.selector.endsWith('.permission-resolution-note'));
+    expect(note?.text).toBe(UNSAVED_GRANT_NOTE);
+    expect(drawnText(note!)).toBe(note!.text);
+  });
+
   it('count the turn-limit card, as drawn', () => {
     const passages = transcriptPassages(threadState([
       { type: 'MessageReceived', text: 'Go on' } as ThreadEvent,
@@ -186,7 +197,7 @@ describe('thread find passages', () => {
       'Because it approves.',
     ]));
     const joined = text.join('\n');
-    for (const fragment of ['Removes the build output.', 'rm -rf build', 'The plan is sound.', 'The plan review', 'The model ran out of plan.', 'git status', 'Show the working tree', 'ls -la', 'Lists files.', '{"q":"plan"}', 'search', 'Plan review']) {
+    for (const fragment of ['The plan is sound.', 'The plan review', 'The model ran out of plan.', 'git status', 'Show the working tree', 'ls -la', 'Lists files.', '{"q":"plan"}', 'search', 'Plan review']) {
       expect(joined).toContain(fragment);
     }
   });

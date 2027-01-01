@@ -40,6 +40,7 @@ pub(crate) fn snapshot_of(lane: &Lane, landing: Option<Uuid>) -> LaneSnapshot {
         multiple_landers: false,
         gathering: lane.gathering(),
         waiting_for_origin: None,
+        waiting_for_model: None,
         arrival_hold: lane.arrival_hold().map(|hold| ArrivalHoldSnapshot {
             batch_id: hold.batch_id,
             arrivals: hold.arrivals().to_vec(),
@@ -109,6 +110,7 @@ mod tests {
                 multiple_landers: false,
                 gathering: false,
                 waiting_for_origin: None,
+                waiting_for_model: None,
                 arrival_hold: None,
             }
         );

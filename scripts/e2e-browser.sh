@@ -9,6 +9,7 @@
 # Options:
 #   --local          Run on this host, not on GitHub. Local-only flags imply it.
 #   --github         Run on GitHub, even a filtered run.
+#   --help           Print this text and start nothing.
 #   -h, --headed     Run with visible browser
 #   -f <file>        Run specific test file (e.g., chat.spec.ts). Repeats: each
 #                    -f adds one file to the run.

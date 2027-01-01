@@ -5,16 +5,20 @@ export type ClientFrame =
   | ({ type: 'hello'; resume_from?: number } & TerminalSize)
   | ({ type: 'resize' } & TerminalSize)
   | { type: 'focus' }
+  | { type: 'input-batch'; bytes: number }
   | { type: 'ping' };
+
+export type InputRefusal = 'busy' | 'too-large';
 
 export type ServerFrame =
   | { type: 'sync'; terminal_id: string; offset: number; reset: boolean }
   | ({ type: 'size' } & TerminalSize)
   | { type: 'attachments'; count: number }
   | { type: 'exit'; cause: TerminalExitCause; status: number | null }
+  | { type: 'input-refused'; reason: InputRefusal }
   | { type: 'pong' };
 
-const SERVER_FRAME_TYPES: ReadonlySet<string> = new Set(['sync', 'size', 'attachments', 'exit', 'pong']);
+const SERVER_FRAME_TYPES: ReadonlySet<string> = new Set(['sync', 'size', 'attachments', 'exit', 'input-refused', 'pong']);
 
 export function parseServerFrame(text: string): ServerFrame | null {
   let value: unknown;

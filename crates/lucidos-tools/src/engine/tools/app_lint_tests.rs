@@ -712,3 +712,21 @@ fn app_lint_disk_rejects_symlinks_surfaces_root_errors_and_bounds_reads() {
     );
     assert!(app_lint_note_on_disk(dir, PAGE).is_none());
 }
+
+#[test]
+fn an_app_folder_swapped_for_a_link_is_not_linted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let outside = tmp.path().join("outside");
+    save(&data, PAGE, THEME);
+    save(&outside, PAGE, &format!("{THEME}\n<button>Raw</button>"));
+    let app = data.join("apps/demo");
+    let (link, target) = (app.clone(), outside.join("apps/demo"));
+    crate::core::pinned_path::swap_hook::before_next_use(&app, move || {
+        std::fs::rename(&link, link.with_extension("aside")).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
+    });
+    let note = app_lint_note_on_disk(&data, PAGE).unwrap();
+    assert!(app.is_symlink(), "the swap never ran");
+    assert!(note.contains("replaced by a symlink"), "{note}");
+}

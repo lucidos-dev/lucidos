@@ -626,6 +626,28 @@ html[data-theme-mode="dark"] .thread-row .message-channel-tag.channel-error {
         font-size: var(--font-size-xs);
         --disclosure-pad-y: 0.25rem;
     }
+
+    :is(.family-disclosure, .archived-reveal, .drawer-archive-all, .thread-title-menu) {
+        position: relative;
+    }
+
+    .thread-row-family-line {
+        row-gap: calc(2 * var(--compact-control-reach));
+    }
+
+    .family-disclosure::before,
+    .archived-reveal::before,
+    .drawer-archive-all::before,
+    .thread-title-menu::before,
+    .thread-row-actions .icon-btn.header-icon::before {
+        content: '';
+        position: absolute;
+        inset: min(0rem, calc((100% - var(--icon-tap-target)) / 2));
+    }
+
+    .thread-row-action.pin-btn {
+        z-index: 1;
+    }
 }
 
 .thread-search-bar {
@@ -1409,4 +1431,10 @@ html:not([data-theme-mode="light"]) .thread-view-header.scrolled .thread-view-he
 
 .thread-filter-option > .explainer-slot {
     margin-left: 0;
+}
+
+@media (--phone-layout) {
+    .thread-filter-option {
+        min-height: var(--touch-row-height);
+    }
 }

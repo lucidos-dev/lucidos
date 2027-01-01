@@ -267,6 +267,7 @@ async fn open_owner_turn(engine: &crate::engine::LucidosEngine, caller: Uuid) {
             thread_id: caller,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "send my draft".into(),

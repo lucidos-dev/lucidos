@@ -23,12 +23,14 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-FRONTEND_DIR="$PROJECT_DIR/crates/lucidos-app"
 SCRIPT_NAME="tauri-dev.sh"
 
 source "$SCRIPT_DIR/lib/ports.sh"
 source "$SCRIPT_DIR/lib/workspace.sh"
 source "$SCRIPT_DIR/lib/preflight.sh"
+
+CHECKOUT_DIR="$(checkout_dir)" || exit 1
+FRONTEND_DIR="$(frontend_source_dir)" || exit 1
 
 cd "$PROJECT_DIR"
 
@@ -45,10 +47,15 @@ else
 fi
 
 check_prereqs
+launch_from_source_store "$@" || exit 1
 resolve_workspace
 allocate_ports "$WORKSPACE"
 detect_tls
-setup_postgres
+if [ -n "${LUCIDOS_NO_GATEWAY:-}" ]; then
+    setup_postgres
+else
+    setup_postgres gateway
+fi
 build_or_find_engine
 # build_or_find_engine builds the window once this checkout has one, so only
 # the first launch builds it here.
@@ -93,8 +100,11 @@ show_banner "tauri"
 WINDOW_URL="$(desktop_window_url \
     "${GATEWAY_MODE:-}" "$PROTO" "$GATEWAY_PORT" "${GATEWAY_WS_ID:-}" "$ENGINE_PORT")"
 
-# Replace this checkout's previous window, if one is still running.
-stop_dev_windows "$DEV_WINDOW_BIN" "$DEV_WINDOW_LAUNCH_DIR/lucidos-app"
+# Replace this checkout's previous window, if one is still running. A window
+# from before the source store runs from the checkout's own launch dir.
+OLD_WINDOW_LAUNCH_DIR="$CHECKOUT_DIR/.launch/${DEV_WINDOW_LAUNCH_DIR##*/.launch/}"
+stop_dev_windows "$DEV_WINDOW_BIN" "$DEV_WINDOW_LAUNCH_DIR/lucidos-app" \
+    "$(dev_window_bin "$OLD_WINDOW_LAUNCH_DIR")" "$OLD_WINDOW_LAUNCH_DIR/lucidos-app"
 
 # Leaves the shared gateway and every peer workspace running. See
 # cleanup_processes, which releases only this workspace's own markers.

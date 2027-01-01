@@ -24,6 +24,7 @@ use crate::core::draft_submission::{DraftSubmissionReceipt, SubmitDraftRequest};
 use crate::engine::agent_host::SettleTerminal;
 use crate::engine::change_ops::ProposalHold;
 use crate::engine::context_curation::context_mode::CuratedTurn;
+use crate::engine::event_bus::late_failure::{FailedRun, RunStart};
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::ports::tools::strip_image_content_marker;
 use crate::engine::question_flushes::QuestionFlushes;
@@ -114,6 +115,19 @@ impl ToolResultSplit {
 
     pub fn event_text(&self) -> &str {
         self.event_stub.as_deref().unwrap_or(&self.llm_text)
+    }
+
+    pub fn mask_oauth_text(&mut self, masks: &[String]) {
+        let mask =
+            |text: &mut String| match crate::core::oauth_event_content::mask_text(text, masks) {
+                Ok(Some(masked)) => *text = masked,
+                Ok(None) => {}
+                Err(_) => text.clear(),
+            };
+        mask(&mut self.llm_text);
+        if let Some(stub) = &mut self.event_stub {
+            mask(stub);
+        }
     }
 
     pub fn redact(&mut self, redacted: String) {
@@ -912,43 +926,31 @@ pub async fn boundary_abort_covers_turn(
 pub async fn emit_background_task_failure(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
-    error: impl std::fmt::Display,
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+    start: RunStart,
     label: &str,
 ) {
-    // INVARIANT: A read that failed is not "the thread already settled". The conservative
-    // side avoids a double terminal. It also drops the very failure this
-    // function exists to report, so the reason has to reach the log.
-    let still_running = match thread_is_running(engine.pool(), thread_id).await {
-        Ok(running) => running,
-        Err(e) => {
-            crate::log_legacy!(
-                "[CodingAgent] Cannot tell whether thread {} is still running ({}), so {} goes unreported: {}",
-                thread_id,
-                e,
-                label,
-                error
-            );
-            false
-        }
-    };
-    if still_running {
-        engine
-            .event_bus
-            .emit_or_log(
-                BusEvent::Thread {
-                    thread_id,
-                    event: ThreadEvent::ResponseFailed {
-                        error: error.to_string(),
-                        spend_cap: None,
-                        agent_exit: None,
-                        provider_error: None,
-                    },
-                    meta: EventMeta::NONE,
-                },
-                label,
-            )
-            .await;
+    if crate::engine::start_failure::awaits_owner(error) {
+        return;
     }
+    engine
+        .event_bus
+        .emit_run_failure_or_log(
+            thread_id,
+            ThreadEvent::ResponseFailed {
+                error: error.to_string(),
+                spend_cap: None,
+                agent_exit: None,
+                provider_error: None,
+            },
+            EventMeta {
+                request_event_id: Some(start.starter()),
+                ..EventMeta::NONE
+            },
+            FailedRun::background(start),
+            label,
+        )
+        .await;
 }
 
 /// INVARIANT: Emit a terminal event for a thread that still reads `running` after its
@@ -971,8 +973,28 @@ pub async fn settle_stuck_running_thread(
     actor: Option<MessageOrigin>,
     terminal: SettleTerminal,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    if !thread_is_running(pool, thread_id).await? {
+    let Some((event, meta)) = stuck_settle_event(pool, thread_id, actor, terminal).await? else {
         return Ok(false);
+    };
+    bus.emit(BusEvent::Thread {
+        thread_id,
+        event,
+        meta,
+    })
+    .await?;
+    Ok(true)
+}
+
+/// The terminal event [`settle_stuck_running_thread`] emits, or `None` when the
+/// thread no longer reads `running`.
+pub async fn stuck_settle_event(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    actor: Option<MessageOrigin>,
+    terminal: SettleTerminal,
+) -> Result<Option<(ThreadEvent, EventMeta)>, Box<dyn std::error::Error + Send + Sync>> {
+    if !thread_is_running(pool, thread_id).await? {
+        return Ok(None);
     }
 
     let event = match terminal {
@@ -1000,14 +1022,7 @@ pub async fn settle_stuck_running_thread(
     {
         meta.channel = Some(EventChannel::CODING_AGENT);
     }
-    bus.emit(BusEvent::Thread {
-        thread_id,
-        event,
-        meta,
-    })
-    .await?;
-
-    Ok(true)
+    Ok(Some((event, meta)))
 }
 
 async fn thread_is_coding_agent(

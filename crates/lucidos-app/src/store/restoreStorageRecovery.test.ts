@@ -5,7 +5,7 @@ const idb = vi.hoisted(() => ({
   opened: 0,
   wedged: (_connection: number): boolean => false,
 }));
-vi.mock('../utils/basePath', () => ({ WORKSPACE_ID: 'test-workspace', BASE_PATH: '', API: '/api/v1' }));
+vi.mock('../utils/basePath', () => ({ WORKSPACE_ID: 'test-workspace', BASE_PATH: '', API: '/api/v1', IS_PICKER: false }));
 vi.mock('../utils/lazyComponent', () => ({ lazyModule: <M>(load: () => Promise<M>) => {
   let loaded: M | undefined;
   return { preload: async () => { loaded = await load(); return true; }, isLoaded: () => loaded !== undefined, get: () => loaded! };

@@ -56,6 +56,21 @@ impl PiDriver {
         self
     }
 
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn mint_model_route_test_key(
+        &self,
+        model: &str,
+        provider: ProviderKind,
+    ) -> pi_session_keys::PiSessionKey {
+        let (key, _calls) = self.keys.mint(uuid::Uuid::new_v4());
+        key.pin_model(model);
+        key.pin_billing_provider(crate::llm::billing_provider::BillingProvider::from(
+            provider,
+        ));
+        key
+    }
+
     fn context(&self) -> Result<&CodingAgentContext, &'static str> {
         self.context
             .get()

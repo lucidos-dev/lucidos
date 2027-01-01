@@ -270,6 +270,81 @@ fn test_describe_tool_ask_user_question_falls_back_to_header() {
 }
 
 #[test]
+fn a_step_label_shows_no_markdown() {
+    let ask = |question: &str| serde_json::json!({ "questions": [{ "question": question }] });
+    let starred = ask("Which heading should replace **WEEKLY SYNC TOTAL**?");
+    assert_eq!(
+        describe_tool("ask_user_question", &starred),
+        "Asking: Which heading should replace WEEKLY SYNC TOTAL?"
+    );
+    assert_eq!(
+        describe_cc_tool("AskUserQuestion", &starred),
+        "Ask: Which heading should replace WEEKLY SYNC TOTAL?"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "ask_user",
+            &serde_json::json!({ "question": "Keep `a.ts`?" })
+        ),
+        "Ask: Keep a.ts?"
+    );
+    let long = ask("**The fix is live.**\n\nSee [the plan](artifacts/plan.md).\n\nShip it?");
+    assert_eq!(
+        describe_tool("ask_user_question", &long),
+        "Asking: The fix is live."
+    );
+    for (tool, key, label) in [
+        ("await_event", "reason", "Waiting: the full suite"),
+        ("run_thread", "prompt", "Running thread: the full suite..."),
+        (
+            "follow_up_child_thread",
+            "message",
+            "Following up with child thread: the full suite...",
+        ),
+        (
+            "generate_image",
+            "prompt",
+            "Generating image: the full suite...",
+        ),
+    ] {
+        let mut args = serde_json::Map::new();
+        args.insert(key.into(), "the **full** `suite`".into());
+        assert_eq!(describe_tool(tool, &args.into()), label);
+    }
+    for (tool, key) in [("report_intent", "intent"), ("Agent", "description")] {
+        let mut args = serde_json::Map::new();
+        args.insert(key.into(), "the **full** `suite`".into());
+        assert_eq!(describe_cc_tool(tool, &args.into()), "the full suite");
+    }
+}
+
+#[test]
+fn a_step_label_keeps_a_tag_named_in_prose() {
+    let args = serde_json::json!({ "question": "Replace the <h1> on <page>?" });
+    assert_eq!(
+        describe_cc_tool("ask_user", &args),
+        "Ask: Replace the <h1> on <page>?"
+    );
+    let pairs = serde_json::json!({ "prompt": "Replace <h1>A</h1> with <h2>A</h2>" });
+    assert_eq!(
+        describe_tool("run_thread", &pairs),
+        "Running thread: Replace <h1>A</h1> with <h2>A</h2>..."
+    );
+}
+
+#[test]
+fn a_step_label_keeps_commands_and_patterns_exact() {
+    assert_eq!(
+        describe_tool("glob_files", &serde_json::json!({ "pattern": "**/*cost*" })),
+        "Globbing **/*cost*..."
+    );
+    assert_eq!(
+        describe_cc_tool("Bash", &serde_json::json!({ "command": "echo **a** `b`" })),
+        "Run echo **a** `b`"
+    );
+}
+
+#[test]
 fn test_describe_tool_knowhow_without_an_id_names_no_id() {
     let empty = serde_json::json!({});
     assert_eq!(describe_tool("load_knowhow", &empty), "Loading know-how...");
@@ -1726,9 +1801,11 @@ fn ensure_workspace_gitignore_appends_missing_entry_to_legacy_file() {
 #[test]
 fn ensure_workspace_gitignore_noop_when_all_entries_present() {
     let dir = tempfile::tempdir().unwrap();
-    let original =
-        ".lucidos/\ndata/postgres/\ndata/blobs/\ndata/.env\ndata/plugin-media/\nmy-secret.env\n";
-    std::fs::write(dir.path().join(".gitignore"), original).unwrap();
+    let original = format!(
+        "{}\nmy-secret.env\n",
+        WORKSPACE_GITIGNORE_ENTRIES.join("\n")
+    );
+    std::fs::write(dir.path().join(".gitignore"), &original).unwrap();
     let changed = ensure_workspace_gitignore_entries(dir.path()).expect("ensure ok");
     assert!(!changed, "all entries present must report changed=false");
     let after = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();

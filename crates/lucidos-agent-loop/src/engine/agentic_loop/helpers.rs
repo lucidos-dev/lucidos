@@ -100,11 +100,6 @@ pub(crate) async fn run_concurrently<F: std::future::Future>(calls: Vec<F>) -> V
     finished.into_iter().map(|(_, output)| output).collect()
 }
 
-pub(crate) struct ParallelRead {
-    pub(super) result: String,
-    pub(super) output: ToolOutput,
-}
-
 pub(crate) struct FailedLookup {
     event_id: Uuid,
     name: String,
@@ -184,9 +179,11 @@ pub(crate) impl LucidosEngine {
         tool_call: &crate::llm::provider::ToolCall,
         step: usize,
         max: usize,
+        round_masks: &[String],
     ) -> Option<Uuid> {
         let mut redacted_args = tool_call.arguments.clone();
-        let secrets = self.tool_call_secret_values().await;
+        let mut secrets = self.tool_call_secret_values().await?;
+        secrets.extend_from_slice(round_masks);
         crate::core::redact_subprocess_output_in_json(&mut redacted_args, &secrets);
         let description = self.describe_tool(&tool_call.name, &redacted_args);
         log_legacy!("[AgentLoop] Step {}/{}: {}", step, max, description);
@@ -203,18 +200,20 @@ pub(crate) impl LucidosEngine {
             .await
     }
 
-    async fn tool_call_secret_values(&self) -> Vec<String> {
+    async fn tool_call_secret_values(&self) -> Option<Vec<String>> {
         let mut secrets =
             crate::core::subprocess_secret_values(&[], crate::core::inherited_secret_env());
         match crate::core::credentials::stored_secret_values(self.event_bus.pool()).await {
             Ok(stored) => secrets.extend(stored),
-            Err(e) => {
-                log_legacy!("[AgentLoop] Could not read stored secrets to mask a tool call: {e}")
+            Err(_) => {
+                log_legacy!("[AgentLoop] Could not load stored credential masks");
+                return None;
             }
         }
-        secrets
+        Some(secrets)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn emit_tool_result(
         &self,
         thread_id: Uuid,
@@ -227,12 +226,19 @@ pub(crate) impl LucidosEngine {
             Option<String>,
         ),
         link: ToolCallLink,
+        round_masks: &[String],
     ) -> Option<String> {
+        split.mask_oauth_text(round_masks);
+        let summary = summary.and_then(|text| {
+            crate::core::oauth_event_content::mask_text(&text, round_masks)
+                .ok()
+                .map(|masked| masked.unwrap_or(text))
+        });
         let summary = match summary {
-            Some(summary) => Some(sanitize_tool_summary(
-                &summary,
-                &self.tool_call_secret_values().await,
-            )),
+            Some(summary) => self
+                .tool_call_secret_values()
+                .await
+                .map(|secrets| sanitize_tool_summary(&summary, &secrets)),
             None => None,
         };
         self.event_bus
@@ -265,6 +271,7 @@ pub(crate) impl LucidosEngine {
         call: &crate::llm::provider::ToolCall,
         result: ToolExecutionOutcome,
         event_id: Option<Uuid>,
+        round_masks: &[String],
     ) -> ToolOutput {
         let failure_kind = result.failure_kind();
         let (outcome, result, summary) = result.into_parts();
@@ -277,6 +284,7 @@ pub(crate) impl LucidosEngine {
                 &mut split,
                 (outcome, failure_kind, summary),
                 event_id.into(),
+                round_masks,
             )
             .await;
         ToolOutput {
@@ -302,10 +310,18 @@ pub(crate) impl LucidosEngine {
         request_id: Uuid,
         device_id: Option<&str>,
         cancel_token: &CancellationToken,
-    ) -> Vec<ParallelRead> {
+        round_masks: &[String],
+    ) -> Vec<ToolOutput> {
         let reads = calls.iter().enumerate().map(|(offset, call)| async move {
             let tool_called_event_id = self
-                .emit_tool_called(thread_id, meta, call, first_step + offset, max_steps)
+                .emit_tool_called(
+                    thread_id,
+                    meta,
+                    call,
+                    first_step + offset,
+                    max_steps,
+                    round_masks,
+                )
                 .await;
             let work = self.execute_tool(
                 &call.name,
@@ -316,31 +332,15 @@ pub(crate) impl LucidosEngine {
                 thread_id,
             );
             let result = run_tool_with_cancel(work, cancel_token).await;
-            let failure_kind = result.failure_kind();
-            let (outcome, result, summary) = result.into_parts();
-            let mut split = split_tool_result(&result);
-            let summary = self
-                .emit_tool_result(
-                    thread_id,
-                    meta,
-                    &call.name,
-                    &mut split,
-                    (outcome, failure_kind, summary),
-                    tool_called_event_id.into(),
-                )
-                .await;
-            ParallelRead {
+            self.emit_text_tool_result(
+                thread_id,
+                meta,
+                call,
                 result,
-                output: ToolOutput {
-                    tool_use_id: call.id.clone(),
-                    text: split.llm_text,
-                    event_id: tool_called_event_id,
-                    answer_images: Vec::new(),
-                    source: ToolResultSource::Internal,
-                    outcome,
-                    summary,
-                },
-            }
+                tool_called_event_id,
+                round_masks,
+            )
+            .await
         });
         run_concurrently(reads.collect()).await
     }

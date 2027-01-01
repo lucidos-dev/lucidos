@@ -11,6 +11,7 @@ async fn initiator_user_chat() {
         thread_id: tid,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "hello".into(),
@@ -119,6 +120,7 @@ async fn initiator_inherited_system_to_cc_child() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "run e2e tests".into(),
@@ -170,6 +172,7 @@ async fn initiator_inherited_user_to_cc_child() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "help me".into(),
@@ -195,6 +198,7 @@ async fn initiator_inherited_user_to_cc_child() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "fix the bug".into(),
@@ -241,6 +245,7 @@ async fn initiator_from_message_source_field() {
         thread_id: tid,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "system message".into(),
@@ -308,6 +313,7 @@ async fn initiator_preserved_on_session_started_upsert() {
         thread_id: cc_thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "run tests".into(),
@@ -382,6 +388,7 @@ async fn spawning_event_id_persists_for_system_spawn() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "spawn a child".into(),
@@ -407,6 +414,7 @@ async fn spawning_event_id_persists_for_system_spawn() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do work".into(),

@@ -202,7 +202,6 @@ describe('the header palettes are one shape, over their own pane', () => {
 describe('a surface closes from the X in its head, never from a text button', () => {
   const sources = [
     '../../components/chat/StepDetailModal.tsx',
-    '../../components/chat/CheckpointDiffModal.tsx',
     '../../components/chat/ContextViewerModal.tsx',
     '../../components/chat/EventConditionPopover.tsx',
     '../../components/shared/Explainer.tsx',

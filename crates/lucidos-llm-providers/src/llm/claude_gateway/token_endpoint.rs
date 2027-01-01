@@ -10,20 +10,23 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const MAX_ERROR_BODY_CHARS: usize = 500;
 
-/// INVARIANT: The client for every gateway call but the Messages stream. It names Lucidos
-/// in `User-Agent`, and it follows no redirect: a `307` would resend a token
-/// to whichever host the redirect named.
 pub(super) fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .use_rustls_tls()
-            .timeout(Duration::from_secs(30))
-            .user_agent(crate::llm::lucidos_user_agent())
-            .redirect(reqwest::redirect::Policy::none())
+        gateway_client_builder()
             .build()
             .expect("Claude gateway HTTP client builder")
     });
     &CLIENT
+}
+
+/// INVARIANT: Discovery and authenticated gateway requests share these settings.
+/// Never follow a redirect. A `307` could resend a token to another origin.
+pub(super) fn gateway_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(Duration::from_secs(30))
+        .user_agent(crate::llm::lucidos_user_agent())
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 #[derive(Clone)]

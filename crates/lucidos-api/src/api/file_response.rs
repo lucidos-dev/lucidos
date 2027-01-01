@@ -1,6 +1,7 @@
 //! INVARIANT: Serve a file over HTTP with cache validators and byte-range support.
 //!
-//! `serve_file` answers `GET /api/v1/data/*path`, app files and plugin media.
+//! `serve_file` answers `GET /api/v1/data/*path`, the `/data` mount, app files
+//! and plugin media.
 //! Those range from a 2 KB app icon to an 80 MB video artifact. Three
 //! properties the callers depend on:
 //!
@@ -13,10 +14,10 @@
 //!   resource.
 //! - **Streaming**, so peak memory does not scale with the artifact.
 
+use crate::core::pinned_path::PinnedPath;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -35,7 +36,7 @@ enum RangeOutcome {
 /// that header from anything it compresses, so `api::mod::compression_predicate`
 /// is the other half of making ranges usable on media.
 pub(super) async fn serve_file(
-    path: &Path,
+    path: &PinnedPath,
     content_type: &'static str,
     request_headers: &HeaderMap,
 ) -> Response {
@@ -44,9 +45,9 @@ pub(super) async fn serve_file(
     // moment an artifact is rebuilt mid-request: the headers would carry the old
     // length and ETag over the new bytes. Rebuilding an artifact is exactly the
     // workflow this module exists for, so the window is not hypothetical.
-    let file = match tokio::fs::File::open(path).await {
+    let file = match open(path).await {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if names_no_file(&e) => {
             return (StatusCode::NOT_FOUND, "File not found").into_response()
         }
         Err(e) => return read_failed(e),
@@ -55,9 +56,6 @@ pub(super) async fn serve_file(
         Ok(meta) => meta,
         Err(e) => return read_failed(e),
     };
-    if !meta.is_file() {
-        return (StatusCode::NOT_FOUND, "File not found").into_response();
-    }
 
     let len = meta.len();
     let modified = meta.modified().ok();
@@ -77,12 +75,16 @@ pub(super) async fn serve_file(
         base.insert(header::LAST_MODIFIED, date);
     }
 
-    if let Some(etag) = etag.as_deref() {
-        if header_str(request_headers, header::IF_NONE_MATCH)
-            .is_some_and(|h| if_none_match_hits(h, etag))
-        {
-            return (StatusCode::NOT_MODIFIED, base).into_response();
-        }
+    let unmodified = match header_str(request_headers, header::IF_NONE_MATCH) {
+        Some(tags) => etag
+            .as_deref()
+            .is_some_and(|etag| if_none_match_hits(tags, etag)),
+        None => header_str(request_headers, header::IF_MODIFIED_SINCE)
+            .zip(modified.as_ref())
+            .is_some_and(|(since, modified)| unmodified_since(since, modified)),
+    };
+    if unmodified {
+        return (StatusCode::NOT_MODIFIED, base).into_response();
     }
 
     let range_is_fresh = match header_str(request_headers, header::IF_RANGE) {
@@ -140,8 +142,8 @@ pub(super) use crate::api_shared::{
 /// responses retain their headers.
 ///
 /// `path_type` is the type the file's name implies, read only when the response
-/// carries none. A `304` from `ServeDir` has no `Content-Type`, and a browser
-/// merges a `304`'s headers into the copy it cached. Without the fallback, a
+/// carries none. A `304` may have no `Content-Type`, and a browser merges a
+/// `304`'s headers into the copy it cached. Without the fallback, a
 /// page cached before the sandbox existed would keep running unsandboxed.
 pub(super) fn sandbox_documents(mut response: Response, path_type: &str) -> Response {
     if is_active_response(&response, path_type) {
@@ -186,6 +188,20 @@ pub(super) fn sandbox_app_document(mut response: Response, path_type: &str) -> R
     response
 }
 
+pub(super) async fn open(path: &PinnedPath) -> std::io::Result<tokio::fs::File> {
+    let path = path.clone();
+    let file = tokio::task::spawn_blocking(move || path.open())
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(tokio::fs::File::from_std(file))
+}
+
+/// A missing file, a folder, or a path that runs through a file.
+pub(super) fn names_no_file(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidInput, NotADirectory, NotFound};
+    matches!(e.kind(), NotFound | NotADirectory | InvalidInput)
+}
+
 fn read_failed(e: std::io::Error) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -222,6 +238,16 @@ fn etag_for(len: u64, modified: &SystemTime) -> Option<String> {
 fn http_date(t: &SystemTime) -> String {
     let stamp: chrono::DateTime<chrono::Utc> = (*t).into();
     stamp.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+}
+
+/// HTTP dates hold whole seconds, so the file's fraction is dropped.
+fn unmodified_since(since: &str, modified: &SystemTime) -> bool {
+    let Ok(since) = chrono::DateTime::parse_from_rfc2822(since.trim()) else {
+        return false;
+    };
+    modified
+        .duration_since(UNIX_EPOCH)
+        .is_ok_and(|age| i64::try_from(age.as_secs()).is_ok_and(|secs| secs <= since.timestamp()))
 }
 
 pub(super) fn if_none_match_hits(header: &str, etag: &str) -> bool {

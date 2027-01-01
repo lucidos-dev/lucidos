@@ -49,7 +49,7 @@ During a call the handset stays green; there is no separate panel. What each of 
 
 Turn on experimental calls in **Settings → Models → Voice**. Choose a talker, spoken voice and voice language. Automatic follows the language you speak. Realtime uses the selected transcriber. GPT Live handles transcription itself.
 
-**Speaking can start work.** Lucidos records your words even when it answers directly. When it hands a request to the agent, the work can continue after you hang up. A reply that arrives later sends one notification linking to the answer in Home.
+**Speaking can start work.** Lucidos records your words even when it answers directly. When it hands a request to the agent, the work can continue after you hang up. A reply that arrives later lands in Home without a notification.
 
 **Name the option you want.** Both talkers accept spoken answers to ordinary questions. GPT Live sends your words verbatim. For an eligible permission, say the full button label. Lucidos checks your words independently of the talker. Tap the card for screen-only permissions or labels that are hard to pronounce.
 

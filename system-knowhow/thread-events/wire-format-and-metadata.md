@@ -13,6 +13,7 @@ Persisted events are stored with `event_type` set to the variant name and `paylo
 - `channel`: `"chat"` / `"claude_code"` / `"trigger"` (`EventChannel`). `"claude_code"` is the channel for all four coding agents. Its name stays for compatibility with existing rows and clients.
 - `actor`: the `MessageOrigin` of who initiated. Stamped by mutating HTTP handlers via `api/actor::user_actor`.
 - `initial_coding_agent`: the resolved backend when a `MessageReceived` launches a coding-agent session. The thread summary can name the backend before the session starts.
+- `covers_through_sequence`: on `ChildThreadCompleted` and `ChildReportFiled`, the newest event sequence of the child that the report covers. A child turn that began later sends its own report. Absent on reports from older engines and on a child that never started.
 
 An admitted `MessageReceived` or `TriggerStarted` can carry engine-owned `start_hook_knowhow`, a list of knowhow IDs selected by allowing event hooks. The thread uses them as prompt context. A `HookStartParked` display event carries only the pending starter; it does not admit or dispatch the start.
 

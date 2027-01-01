@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::thread_events::ProviderError;
 use crate::runtime::agent_runtime::ToolCallStatus;
 
 fn parse_one_line(line: &str) -> Vec<AgentEvent> {
@@ -1612,6 +1613,102 @@ fn turn_ending_on_api_error_banner_fails_with_its_text() {
         turn_result_error(&[SPEND_CAP_BANNER], SPEND_CAP_RESULT).as_deref(),
         Some("spend limit reached (daily) - raise your cap"),
     );
+}
+
+fn recorded_failure(typed: &str, text: &str, status: &str) -> (String, Option<ProviderError>) {
+    let banner = format!(
+        r#"{{"type":"assistant","is_api_error_message":true,{typed},"message":{{"role":"assistant","model":"<synthetic>","content":[{{"type":"text","text":"{text}"}}]}}}}"#
+    );
+    let result = format!(
+        r#"{{"type":"result","subtype":"success","is_error":true,"api_error_status":{status},"terminal_reason":"api_error","result":"{text}"}}"#
+    );
+    let mut state = CcStreamState::default();
+    parse_line(&mut state, &banner);
+    match parse_line(&mut state, &result).pop() {
+        Some(AgentEvent::Result {
+            error: Some(error),
+            provider_error,
+            ..
+        }) => (error, provider_error),
+        other => panic!("Expected a failed Result, got {other:?}"),
+    }
+}
+
+#[test]
+fn recorded_api_errors_keep_their_type_and_class() {
+    use crate::engine::model_reachability::model_is_unreachable;
+    let rows = [
+        (
+            r#""error":"server_error","api_error":"connection_failed""#,
+            "API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)",
+            "null",
+            Some(("connection_failed", None)),
+            true,
+        ),
+        (
+            r#""error":"server_error""#,
+            "Request timed out. If the API is slow to answer, or a proxy or gateway holds responses, set API_TIMEOUT_MS above 4000.",
+            "null",
+            Some(("server_error", None)),
+            true,
+        ),
+        (
+            r#""error":"server_error","api_error_status":502,"api_error_type":"api_error""#,
+            "API Error: 502 msg. This is a server-side issue, usually temporary — try again in a moment.",
+            "502",
+            Some(("server_error", Some(502))),
+            true,
+        ),
+        (
+            r#""error":"unknown","api_error_status":408,"api_error_type":"timeout_error""#,
+            "API Error: 408 msg",
+            "408",
+            Some(("timeout_error", Some(408))),
+            true,
+        ),
+        (
+            r#""error":"server_error","api_error":"tls_untrusted_ca""#,
+            "API Error: Unable to connect to API: Self-signed certificate detected (DEPTH_ZERO_SELF_SIGNED_CERT).",
+            "null",
+            Some(("tls_untrusted_ca", None)),
+            false,
+        ),
+        (
+            r#""error":"authentication_failed","api_error_status":401,"api_error_type":"api_error""#,
+            "Failed to authenticate. API Error: 401 msg",
+            "401",
+            Some(("authentication_failed", Some(401))),
+            false,
+        ),
+        (
+            r#""error":"rate_limit","api_error_status":429,"api_error_type":"api_error""#,
+            "API Error: Request rejected (429) · msg",
+            "429",
+            Some(("rate_limit", Some(429))),
+            false,
+        ),
+        (
+            r#""error":"unknown""#,
+            "API Error: API returned an empty or malformed response (HTTP 200) — check for a proxy or gateway intercepting the request.",
+            "null",
+            None,
+            false,
+        ),
+    ];
+    for (typed, text, status, expected, unreachable) in rows {
+        let (error, provider_error) = recorded_failure(typed, text, status);
+        assert_eq!(error, text);
+        assert_eq!(
+            provider_error.as_ref().map(|e| (e.code.as_str(), e.status)),
+            expected,
+            "{text}"
+        );
+        assert_eq!(
+            model_is_unreachable(&error, provider_error.as_ref()),
+            unreachable,
+            "{text}"
+        );
+    }
 }
 
 #[test]

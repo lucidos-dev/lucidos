@@ -9,8 +9,18 @@
 //! pipeline-shape `apis.json` are this migration (one-time per workspace)
 //! and manual editing. Idempotent: already-pipeline configs pass through.
 
+use crate::core::contained_path::pin_data_contained;
+use crate::core::data_access::{check_data_read, check_data_write};
+use crate::core::pinned_path::{PinnedEntry, PinnedPath};
+use crate::core::DATA_DIR;
+use crate::engine::provider_rejection::PROXY_CONFIG_REL_PATH;
 use serde_json::{json, Value};
+use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+
+const CONFIG_DIR: &str = "config";
+const APIS_JSON: &str = "apis.json";
 
 /// Outcome of `migrate_apis_json_if_needed`. Used by the engine startup
 /// log line to indicate whether anything happened.
@@ -227,46 +237,93 @@ fn require_string(provider_name: &str, auth: &Value, field: &str) -> Result<Stri
 /// that a provider is misconfigured. The caller must not treat it as
 /// fatal: the config load runs next and reports every entry it refuses.
 pub fn migrate_apis_json_if_needed(workspace_path: &Path) -> Result<MigrationOutcome, String> {
-    let path = workspace_path.join("data/config/apis.json");
-    if !path.exists() {
-        return Ok(MigrationOutcome::NotPresent);
-    }
-    let content = std::fs::read_to_string(&path).map_err(|e| format!("read apis.json: {e}"))?;
-    let mut json: Value =
-        serde_json::from_str(&content).map_err(|e| format!("parse apis.json: {e}"))?;
-    if !is_legacy_shape(&json) {
-        return Ok(MigrationOutcome::Unchanged);
-    }
-
-    if !translate_legacy_in_place(&mut json) {
-        return Ok(MigrationOutcome::Unchanged);
-    }
-    let rewritten =
-        serde_json::to_string_pretty(&json).map_err(|e| format!("serialize apis.json: {e}"))?;
-
-    // Now there is a rewrite coming, so copy the original beside it.
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let backup_path = path.with_extension(format!("json.bak.{ts}"));
-    std::fs::copy(&path, &backup_path).map_err(|e| format!("backup apis.json: {e}"))?;
+    let backup_name = format!("{APIS_JSON}.bak.{ts}");
+    migrate(workspace_path, &backup_name, |live, text, mode| {
+        live.write_atomic_with_mode(text.as_bytes(), mode)
+    })
+}
 
-    let tmp_path = path.with_extension("json.tmp");
-    let write_then_rename = std::fs::write(&tmp_path, rewritten)
-        .map_err(|e| format!("write tmp apis.json: {e}"))
-        .and_then(|()| {
-            std::fs::rename(&tmp_path, &path)
-                .map_err(|e| format!("rename tmp apis.json -> live: {e}"))
-        });
-    if let Err(e) = write_then_rename {
-        let _ = std::fs::remove_file(&tmp_path);
-        let _ = std::fs::remove_file(&backup_path);
-        return Err(e);
+/// INVARIANT: Agents can write `data/config/`. The folder is pinned once, and
+/// every step names an entry in it, so a link there is replaced, not followed.
+fn migrate(
+    workspace: &Path,
+    backup_name: &str,
+    rewrite: impl FnOnce(&PinnedPath, &str, u32) -> io::Result<()>,
+) -> Result<MigrationOutcome, String> {
+    let path = workspace.join(PROXY_CONFIG_REL_PATH);
+    if !path.exists() {
+        return Ok(MigrationOutcome::NotPresent);
+    }
+    let folder_path = workspace.join(DATA_DIR).join(CONFIG_DIR);
+    let folder = pin_data_contained(&workspace.join(DATA_DIR), CONFIG_DIR)
+        .ok_or_else(|| format!("{CONFIG_DIR}/ links out of {DATA_DIR}/"))?;
+    check_data_write(workspace, &folder)
+        .map_err(|e| format!("write {}: {e}", folder_path.display()))?;
+    let entry = |name: &str| {
+        folder
+            .child(name.as_ref())
+            .ok_or_else(|| format!("'{name}' is not a file name"))
+    };
+    let live = entry(APIS_JSON)?;
+
+    let (content, mode) =
+        read_live(workspace, &live).map_err(|e| format!("read {APIS_JSON}: {e}"))?;
+    let mut json: Value =
+        serde_json::from_str(&content).map_err(|e| format!("parse {APIS_JSON}: {e}"))?;
+    if !is_legacy_shape(&json) || !translate_legacy_in_place(&mut json) {
+        return Ok(MigrationOutcome::Unchanged);
+    }
+    let rewritten =
+        serde_json::to_string_pretty(&json).map_err(|e| format!("serialize {APIS_JSON}: {e}"))?;
+
+    let backup = entry(backup_name)?;
+    backup
+        .write_atomic_with_mode(content.as_bytes(), mode)
+        .map_err(|e| format!("backup {APIS_JSON}: {e}"))?;
+    if let Err(e) = rewrite(&live, &rewritten, mode) {
+        if let Err(left) = backup.remove_file() {
+            crate::log_legacy!("[Proxy] The backup {backup_name} stays: {left}");
+        }
+        return Err(format!("rewrite {APIS_JSON}: {e}"));
     }
 
-    Ok(MigrationOutcome::Migrated { backup_path })
+    Ok(MigrationOutcome::Migrated {
+        backup_path: folder_path.join(backup_name),
+    })
 }
+
+/// The config text and its file mode. INVARIANT: `apis.json` may link to an
+/// ordinary file anywhere, but never to one the sandbox hides from agents.
+pub(super) fn read_checked(workspace: &Path, path: &Path) -> io::Result<(String, u32)> {
+    read_pinned(workspace, &PinnedPath::resolve(path)?)
+}
+
+/// [`read_checked`] for an entry of the pinned folder. INVARIANT: The entry is
+/// looked up once. A second lookup could find another folder's settings, and the
+/// upgrade would write them here.
+fn read_live(workspace: &Path, live: &PinnedPath) -> io::Result<(String, u32)> {
+    match live.open_entry()? {
+        PinnedEntry::Link(target) => read_checked(workspace, &live.real().with_file_name(target)),
+        PinnedEntry::File(_) | PinnedEntry::Folder => read_pinned(workspace, live),
+    }
+}
+
+fn read_pinned(workspace: &Path, pinned: &PinnedPath) -> io::Result<(String, u32)> {
+    check_data_read(workspace, pinned)?;
+    let mut file = pinned.open()?;
+    let mode = file.metadata()?.permissions().mode() & 0o777;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok((text, mode))
+}
+
+#[cfg(test)]
+#[path = "proxy_migration_link_tests.rs"]
+mod link_tests;
 
 #[cfg(test)]
 mod tests {
@@ -539,38 +596,10 @@ mod tests {
             r#"{"x": {"base_url": "https://x", "auth": {"type": "bearer", "credential": "k"}}}"#,
         );
         migrate_apis_json_if_needed(tmp.path()).unwrap();
-        // Post-migration: live file is pipeline-shape AND a .tmp file from
-        // the atomic-rename path is NOT left around.
         let migrated = read_apis_json(tmp.path());
         assert!(migrated["x"]["auth"]["pipeline"].is_array());
-        let tmp_left = tmp.path().join("data/config/apis.json.tmp");
-        assert!(
-            !tmp_left.exists(),
-            "atomic rename should leave no .tmp file"
-        );
-    }
-
-    #[test]
-    fn a_failed_rewrite_leaves_the_live_file_and_no_backup() {
-        let tmp = tempfile::tempdir().unwrap();
-        let legacy =
-            r#"{"x": {"base_url": "https://x", "auth": {"type": "bearer", "credential": "k"}}}"#;
-        write_apis_json(tmp.path(), legacy);
-        // A directory where the temp file goes makes the write fail.
-        std::fs::create_dir(tmp.path().join("data/config/apis.json.tmp")).unwrap();
-        for boot in 1..=2 {
-            assert!(
-                migrate_apis_json_if_needed(tmp.path()).is_err(),
-                "boot {boot}: the rewrite cannot succeed"
-            );
-            let any_backup = std::fs::read_dir(tmp.path().join("data/config"))
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .any(|e| e.file_name().to_string_lossy().contains(".bak."));
-            assert!(!any_backup, "boot {boot}: a failed rewrite leaks no backup");
-        }
-        let live = std::fs::read_to_string(tmp.path().join("data/config/apis.json")).unwrap();
-        assert_eq!(live, legacy);
+        let files = std::fs::read_dir(tmp.path().join("data/config")).unwrap();
+        assert_eq!(files.count(), 2, "only the live file and its backup");
     }
 
     #[test]

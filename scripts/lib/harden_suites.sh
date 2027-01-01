@@ -236,6 +236,7 @@ HS_ANCHOR_RE='CARGO_MANIFEST_DIR|repo_root\(|include_str!|include_bytes!|__dirna
 # Files that name a safe path beside an anchor without reading it, and how many
 # such lines each has. A new file, or a higher count, trips the read check.
 HS_READ_CHECK_KNOWN='crates/lucidos-app/e2e/markdown-table-columns-all.spec.ts 1
+crates/lucidos-app/src/__tests__/first-paint-growth.test.ts 3
 crates/lucidos-app/src/components/chat/__tests__/chat-link-click.test.ts 1
 crates/lucidos-app/src/components/plugins/__tests__/plugin-detail-page.test.tsx 1
 crates/lucidos-app/src/styles/__tests__/iframe-css-no-shared-component-restyle.test.ts 1
@@ -259,7 +260,7 @@ crates/lucidos-landing/src/engine/approved_plan_tests.rs 3
 crates/lucidos-agent-claude-code/src/startup_instructions/tests.rs 3
 crates/lucidos-git/tests/git_ops_suite/harden_marker.rs 1
 crates/lucidos-agent-session/src/engine/agent_session/apply_now.rs 1
-crates/lucidos-cli/src/planned.rs 3
+crates/lucidos-cli/src/planned.rs 2
 crates/lucidos-api/src/api/mod.rs 3'
 
 # Print "path count" for each source file that may read a safe path and is not
@@ -533,6 +534,9 @@ crates/lucidos-git/src crates/lucidos-api
 crates/lucidos-guard/src crates/lucidos-core
 crates/lucidos-guard/src crates/lucidos-engine
 crates/lucidos-guard/src crates/lucidos-api
+crates/lucidos-mcp/src crates/lucidos-core
+crates/lucidos-mcp/src crates/lucidos-engine
+crates/lucidos-mcp/src crates/lucidos-api
 crates/lucidos-landing/src crates/lucidos-core
 crates/lucidos-landing/src crates/lucidos-engine
 crates/lucidos-landing/src crates/lucidos-api
@@ -912,6 +916,8 @@ hs_script_lib_tests() { # changed paths on stdin
             scripts/check-plan-sections.sh | .agents/skills/implementation-plan/SKILL.md) t=scripts/lib/check_plan_sections_test.sh ;;
             scripts/archive-landed-plans.sh) t=scripts/lib/plan_archive_test.sh ;;
             scripts/dev-prerequisites.sh | scripts/lib/dev_prerequisites.sh) t=scripts/lib/dev_prerequisites_test.sh ;;
+            scripts/build-store-frontend.sh | scripts/release-staged-build.sh | scripts/lib/record_frontend_build.mjs) t=scripts/lib/store_frontend_test.sh ;;
+            scripts/lib/protected_cargo.sh | scripts/lib/protected-bin/*) t=scripts/lib/protected_build_test.sh ;;
             scripts/build-watch-stop.sh) t=scripts/lib/build_watch_signal_test.sh ;;
             scripts/build-watch-start.sh) t=scripts/lib/build_watch_start_test.sh ;;
             scripts/lib/*_test.sh) t=$p ;;
@@ -1006,6 +1012,7 @@ hs_select_full_tier_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest
             crates/lucidos-store/src/core/agent_sandbox* | crates/lucidos-store/src/runtime/agent_sandbox* | \
                 crates/lucidos-store/tests/agent_sandbox* | \
                 crates/lucidos-engine/tests/kernel_api_runtime/agent_sandbox* | \
+                crates/lucidos-engine-boot/src/login_shell.rs | crates/lucidos-engine-bin/tests/login_shell.rs | \
                 crates/lucidos-runtime/src/runtime/python.rs | \
                 crates/lucidos-runtime/src/runtime/browser/* | crates/lucidos-cli/src/claude_profile.rs | \
                 scripts/confinement-tests.sh | scripts/lib/confinement_tests_test.sh) confinement=1 ;;
@@ -1474,6 +1481,32 @@ hs_retry_plan() { # <root> <state-dir> [<current-specs-file> for browser retries
         esac
     done
     printf '%s' "$suites"
+}
+
+# Classify each added include from stdin. A suite is owed only if every
+# recorded obligation for it survived planning.
+hs_include_requirements() { # <old-includes-file> <retry-record> <planned-suites> <state-dir>
+    local prior=$1 retry=$2 planned=${3//$'\n'/ } state=$4 requested suite name decision
+    while IFS= read -r requested; do
+        [ -n "$requested" ] || continue
+        grep -Fqx -- "$requested" "$prior" 2>/dev/null && continue
+        decision=new
+        if hs_is_listed "$requested" "$planned"; then
+            while read -r suite name; do
+                [ "$suite" = "$requested" ] || continue
+                if [ -n "$name" ] && ! grep -Fqx -- "$name" "$state/$suite.retry" 2>/dev/null; then
+                    decision=new
+                    break
+                fi
+                decision=owed
+            done < "$retry"
+        fi
+        printf '%s %s\n' "$decision" "$requested"
+    done
+}
+
+hs_discard_retry_plan() { # <state-dir>
+    rm -f -- "$1"/*.retry "$1"/*.whole-retry
 }
 
 # Print the tests a failed suite's log names, one per line: engine tests by

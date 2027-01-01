@@ -37,6 +37,7 @@ async fn install_app_fixture(scratch: &Path, bus: &dyn EventBusEmitter) {
     let archive = build_app_fixture_archive(&archive_dir);
     let unpacked = extract_to(&archive_dir, &archive);
     install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         scratch,
         bus,
         &unpacked,
@@ -142,6 +143,7 @@ async fn resolve_plugin_query_ambiguous_lists_candidates() {
         );
         let unpacked = extract_to(&archive_dir, &archive);
         install_from_unpacked_with_bus(
+            &crate::engine::git_ops::lock_workspace_repo().await,
             &scratch,
             &bus,
             &unpacked,
@@ -183,9 +185,17 @@ async fn resolve_plugin_query_ignores_uninstalled_plugin() {
     );
     let uninstall_id = pending.lock().unwrap().keys().next().cloned().unwrap();
     let entry = pending.lock().unwrap().remove(&uninstall_id).unwrap();
-    super::uninstall_with_bus(&scratch, &bus, &entry, &[], None, vec![])
-        .await
-        .expect("uninstall must succeed");
+    super::uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &scratch,
+        &bus,
+        &entry,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("uninstall must succeed");
 
     for q in [
         "no-role-playing",
@@ -284,9 +294,17 @@ async fn find_plugin_owning_file_returns_none_after_uninstall() {
     let _ = super::prepare_uninstall_plugin(&scratch, &pool, &pending, "no-role-playing").await;
     let uninstall_id = pending.lock().unwrap().keys().next().cloned().unwrap();
     let entry = pending.lock().unwrap().remove(&uninstall_id).unwrap();
-    super::uninstall_with_bus(&scratch, &bus, &entry, &[], None, vec![])
-        .await
-        .expect("uninstall must succeed");
+    super::uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &scratch,
+        &bus,
+        &entry,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("uninstall must succeed");
 
     let owner = super::find_plugin_owning_file(&pool, "apps/anti-sycophancy-critique/index.html")
         .await
@@ -354,9 +372,17 @@ async fn find_plugin_owning_app_returns_none_after_uninstall() {
     let _ = super::prepare_uninstall_plugin(&scratch, &pool, &pending, "no-role-playing").await;
     let uninstall_id = pending.lock().unwrap().keys().next().cloned().unwrap();
     let entry = pending.lock().unwrap().remove(&uninstall_id).unwrap();
-    super::uninstall_with_bus(&scratch, &bus, &entry, &[], None, vec![])
-        .await
-        .expect("uninstall must succeed");
+    super::uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &scratch,
+        &bus,
+        &entry,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("uninstall must succeed");
 
     let owner = super::find_plugin_owning_app(&pool, "anti-sycophancy-critique")
         .await
@@ -399,9 +425,17 @@ async fn check_plugin_updates_skips_uninstalled_plugin() {
     let _ = prepare_uninstall_plugin(&scratch, &pool, &pending, "fixture-plugin").await;
     let uninstall_id = pending.lock().unwrap().keys().next().cloned().unwrap();
     let entry = pending.lock().unwrap().remove(&uninstall_id).unwrap();
-    uninstall_with_bus(&scratch, &bus, &entry, &[], None, vec![])
-        .await
-        .expect("uninstall must succeed");
+    uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &scratch,
+        &bus,
+        &entry,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("uninstall must succeed");
 
     let (status, report_json, _) = check_plugin_updates_impl(&scratch, &pool, None)
         .await
@@ -583,6 +617,7 @@ async fn installed_summary_surfaces_setup_thread_and_app_id() {
     let unpacked = extract_to(&archive_dir, &archive);
     let setup_tid = uuid::Uuid::new_v4();
     install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &scratch,
         &bus,
         &unpacked,

@@ -7,8 +7,9 @@ use crate::engine::agent_permission::{DedupKey, PermissionAnswer};
 use crate::engine::card_queue;
 use crate::engine::event_bus::EventBus;
 use crate::engine::permission::tool_grants::{self, AnsweredBy};
-use crate::engine::thread_events::AllowScope;
+use crate::engine::thread_events::{AllowScope, CardGrant};
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
+use crate::engine::unposted_card::UnpostedCard;
 use crate::ports::guard::GuardHost;
 pub use crate::ports::guard::{
     emit_mcp_permission_resolved, mcp_gate, resolve_pending_mcp_permissions_as_superseded,
@@ -22,34 +23,6 @@ pub fn mcp_is_allowed(server_id: &str, tool: &str, allowed: impl Fn(&str) -> boo
         return false;
     }
     allowed(&format!("Mcp({server_id}:*)")) || allowed(&format!("Mcp({server_id}:{tool})"))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn record_mcp_allow_grant(
-    event_bus: &EventBus,
-    thread_id: Uuid,
-    request_id: &str,
-    server_id: &str,
-    tool: &str,
-    scope: AllowScope,
-    answered_by: AnsweredBy,
-) {
-    let Some(pattern) = derive_mcp_allow_pattern(server_id, tool, scope) else {
-        return;
-    };
-    if let Err(e) = tool_grants::record_card_allow(
-        event_bus,
-        GrantFile::McpTools,
-        thread_id,
-        request_id,
-        pattern.clone(),
-        scope,
-        answered_by,
-    )
-    .await
-    {
-        crate::log_legacy!("[McpPermission] Failed to record allow pattern {pattern:?}: {e}");
-    }
 }
 
 fn unlisted_call_notification(trigger_name: &str, server_name: &str) -> (String, String) {
@@ -136,7 +109,7 @@ pub async fn recover_orphan_mcp_permission_requests(pool: &sqlx::PgPool, event_b
             request_id,
             false,
             Some(crate::engine::agent_permission::RESTART_CLOSED_REASON.to_string()),
-            None,
+            CardGrant::NotAsked,
             EventMeta::NONE,
             "[Recovery] McpPermissionResolved (orphan)",
         )
@@ -167,29 +140,30 @@ pub async fn resolve_mcp_permission(
         Some(DENIAL_REASON.to_string())
     };
     let persist_scope = persist_scope.filter(|_| allowed);
-    if let Some(scope) = persist_scope {
-        if let Some((server_id, tool)) =
-            crate::mcp::McpManager::parse_mcp_tool_name(&entry.tool_name)
-        {
-            record_mcp_allow_grant(
+    let grant = match persist_scope {
+        Some(scope) => {
+            let pattern = crate::llm::tool_names::parse_mcp_tool_name(&entry.tool_name)
+                .and_then(|(server, tool)| derive_mcp_allow_pattern(&server, &tool, scope));
+            tool_grants::save_card_grant(
                 host.event_bus(),
+                GrantFile::McpTools,
                 entry.thread_id,
                 &request_id,
-                &server_id,
-                &tool,
+                pattern,
                 scope,
                 answered_by.clone(),
             )
-            .await;
+            .await
         }
-    }
+        None => CardGrant::NotAsked,
+    };
     emit_mcp_permission_resolved(
         host.event_bus(),
         entry.thread_id,
         request_id,
         allowed,
         reason,
-        persist_scope,
+        grant,
         EventMeta::with_actor(answered_by.actor),
         log_context,
     )
@@ -342,6 +316,7 @@ pub async fn ask_mcp_permission(
             tool_name: tool.to_string(),
             arguments_summary: arguments_summary.to_string(),
         };
+        let unposted = UnpostedCard::new(host.pending_mcp_permission(), request_id.clone());
         let posted = card_queue::post_permission_prompt(
             host.event_bus(),
             thread_id,
@@ -351,7 +326,7 @@ pub async fn ask_mcp_permission(
         )
         .await;
         match posted {
-            Ok(card_queue::PromptPost::Posted) => {}
+            Ok(card_queue::PromptPost::Posted) => unposted.posted(),
             Ok(card_queue::PromptPost::Canceled) => {
                 host.pending_mcp_permission()
                     .lock()
@@ -360,7 +335,8 @@ pub async fn ask_mcp_permission(
                 return McpAsk::Refuse(canceled_refusal(tool));
             }
             Err(e) => {
-                crate::log_legacy!("[McpPermission] McpPermissionRequested emit failed: {e}")
+                crate::log_legacy!("[McpPermission] McpPermissionRequested emit failed: {e}");
+                drop(unposted);
             }
         }
     }
@@ -380,7 +356,7 @@ pub async fn ask_mcp_permission(
                         request_id,
                         false,
                         Some(CANCELED_REASON.to_string()),
-                        None,
+                        CardGrant::NotAsked,
                         meta.clone(),
                         "[McpPermission] McpPermissionResolved (canceled)",
                     )
@@ -399,6 +375,7 @@ mod tests {
     use super::*;
     use crate::engine::event_bus::BusEvent;
     use crate::engine::thread_events::EventChannel;
+    use crate::engine::unposted_card::UNPOSTED_CARD_REASON;
 
     fn allowed_in<'a>(grants: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
         move |p| grants.contains(&p)
@@ -578,6 +555,45 @@ mod tests {
         for text in [&refusal, &title, &message] {
             assert!(!text.contains('\u{2014}'), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_mcp_card_that_fails_to_post_refuses_every_waiting_call() {
+        use crate::test_support::{seed_chat_thread, setup_test_db, teardown_test_db};
+        let (pool, db) = setup_test_db().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::test_host::TestGuardHost::new(pool, workspace.path().to_path_buf());
+        let thread_id = seed_chat_thread(&host.event_bus, "post a").await;
+        let answers = crate::test_host::fail_the_post_two_calls_share(
+            &host,
+            &host.pending_mcp_permission,
+            thread_id,
+            "McpPermissionRequested",
+            || {
+                let host = host.clone();
+                tokio::spawn(async move {
+                    ask_mcp_permission(
+                        host.as_ref(),
+                        "slack",
+                        "Slack",
+                        "post_message",
+                        "mcp__slack__post_message",
+                        &serde_json::json!({ "text": "hi" }),
+                        "{}",
+                        thread_id,
+                        "tu",
+                        &EventMeta::NONE,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                })
+            },
+        )
+        .await;
+        for answer in answers {
+            assert_eq!(answer, McpAsk::Refuse(UNPOSTED_CARD_REASON.into()));
+        }
+        teardown_test_db(&db).await;
     }
 
     #[tokio::test]

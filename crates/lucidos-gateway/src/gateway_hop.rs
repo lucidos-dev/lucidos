@@ -534,7 +534,12 @@ async fn forward(
         );
     };
     let body = match body_kind {
-        InertBody::SendProgress => Body::from_stream(response.bytes_stream()),
+        InertBody::SendProgress => {
+            let progress = Body::from_stream(response.bytes_stream());
+            state
+                .while_held(remote.access(), progress.into_response())
+                .into_body()
+        }
         InertBody::Buffered => match response.bytes().await {
             Ok(bytes) => Body::from(bytes),
             Err(_) => return unreachable(),

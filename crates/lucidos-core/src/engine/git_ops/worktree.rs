@@ -1,4 +1,7 @@
 use super::*;
+use crate::core::git::{GitCall, Opening};
+use crate::core::pinned_path::PinnedPath;
+use crate::core::worktree_pin::pin_worktree_entry;
 use rand::Rng;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -316,13 +319,14 @@ pub async fn resolve_main_worktree(path: &Path) -> PathBuf {
 /// Sequence (cone mode):
 /// 1. `git worktree add --no-checkout --no-track <wt_path> -b <branch> <base>`
 ///    (or `git worktree add --no-checkout <wt_path> <branch>` on reuse).
-/// 2. `git sparse-checkout init --cone`.
-/// 3. `git sparse-checkout set data/apps/<app_id>`.
-/// 4. `git checkout <branch>`.
+/// 2. Link the git-crypt key directory when present.
+/// 3. `git sparse-checkout init --cone --sparse-index` (falling back to `--cone`).
+/// 4. `git sparse-checkout set data/apps/<app_id>`.
+/// 5. `git read-tree -mu HEAD`.
 ///
-/// When a step after the add fails or cannot run, this call removes the
-/// worktree it added, so the caller can retry. A failed add removes nothing:
-/// whatever occupies `wt_path` then is not this attempt's to delete.
+/// When a step after the add fails, this call removes the worktree and any
+/// branch it just created. A failed add removes nothing: whatever occupies
+/// `wt_path` then is not this attempt's to delete.
 pub async fn create_sparse_app_worktree(
     workspace_root: &Path,
     app_id: &str,
@@ -387,11 +391,6 @@ pub async fn create_sparse_app_worktree_from(
         return Err(format!("git worktree add failed: {stderr}"));
     }
 
-    if let Err(e) = check_out_app_cone(wt_path, app_id, branch_name).await {
-        let _ = git_cmd(&["worktree", "remove", "--force", wt_str], workspace_root).await;
-        return Err(e);
-    }
-
     if let Err(e) = link_git_crypt_dir(wt_path).await {
         log_legacy!(
             "[Git] git-crypt key symlink for {} failed (encrypted files may not decrypt): {}",
@@ -400,25 +399,51 @@ pub async fn create_sparse_app_worktree_from(
         );
     }
 
+    if let Err(e) = check_out_app_cone(wt_path, app_id).await {
+        remove_unpopulated_worktree(
+            workspace_root,
+            wt_str,
+            (!branch_exists).then_some(branch_name),
+        )
+        .await;
+        return Err(e);
+    }
+
     Ok(!branch_exists)
 }
 
-async fn check_out_app_cone(wt_path: &Path, app_id: &str, branch_name: &str) -> Result<(), String> {
-    // INVARIANT: Step 2: enable cone-mode sparse-checkout in the new worktree. Cone
-    // mode is the recommended mode — it works at the directory level (not
-    // pathspec level) which is exactly what we need to narrow to one
-    // `data/apps/<id>/` folder. A timeout here leaves steps 2 and 3 running:
-    // init can write the repo's shared `.git/config`, and killing that write
-    // strands its lock for every later spawn.
-    let init = git_cmd(&["sparse-checkout", "init", "--cone"], wt_path).await;
+async fn check_out_app_cone(wt_path: &Path, app_id: &str) -> Result<(), String> {
+    // INVARIANT: Cone mode with a sparse index keeps directories outside
+    // `data/apps/<id>/` collapsed in the index. Pre-2.34 git rejects
+    // `--sparse-index`, so a non-zero exit falls back to `--cone`.
+    // Init and set stay on `git_cmd`: killing a timed-out config write strands
+    // `.git/config.lock` for later spawns.
+    let init = match git_cmd(
+        &["sparse-checkout", "init", "--cone", "--sparse-index"],
+        wt_path,
+    )
+    .await
+    {
+        Ok(out) if !out.status.success() => {
+            git_cmd(&["sparse-checkout", "init", "--cone"], wt_path).await
+        }
+        other => other,
+    };
     step_outcome(init, "git sparse-checkout init")?;
 
     let app_path = format!("data/apps/{app_id}");
     let set = git_cmd(&["sparse-checkout", "set", &app_path], wt_path).await;
     step_outcome(set, "git sparse-checkout set")?;
 
-    let checkout = git_cmd_kill_on_timeout(&["checkout", branch_name], wt_path).await;
-    step_outcome(checkout, &format!("git checkout {branch_name}"))
+    // INVARIANT: `read-tree -mu HEAD` populates the cone directly without
+    // scanning every linked worktree's HEAD like `git checkout <branch>` does.
+    let checkout = git_cmd_kill_on_timeout_with(
+        &["read-tree", "-mu", "HEAD"],
+        wt_path,
+        WORKTREE_CHECKOUT_TIMEOUT,
+    )
+    .await;
+    step_outcome(checkout, "git read-tree -mu HEAD")
 }
 
 fn step_outcome(out: Result<std::process::Output, String>, step: &str) -> Result<(), String> {
@@ -567,51 +592,108 @@ pub static WORKTREE_ADMIN_MUTEX: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 pub(super) static WORKTREE_ADMIN_MUTEX: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// `snapshot_path` is an empty folder that exists, and the only one the
+/// checkout may write beyond the git sandbox.
 pub async fn worktree_add_detached(
     repo_root: &Path,
     snapshot_path: &Path,
     head_sha: &str,
 ) -> Result<std::process::Output, String> {
     let path_str = snapshot_path.to_string_lossy();
-    worktree_add_pruning_stale(
-        repo_root,
+    let _guard = WORKTREE_ADMIN_MUTEX.lock().await;
+    prune_worktrees_locked(repo_root).await;
+    let call = GitCall {
+        kill_on_timeout: true,
+        opening: Opening::Writable(snapshot_path),
+        ..GitCall::default()
+    };
+    git_cmd_call(
         &["worktree", "add", "--detach", path_str.as_ref(), head_sha],
+        repo_root,
+        call,
     )
     .await
 }
 
-pub async fn worktree_remove_force_and_prune(repo_root: &Path, snapshot_path: &Path) {
+/// Remove a snapshot folder, then its registration. Sandboxed git cannot remove
+/// a folder the engine made in a protected one.
+pub async fn remove_snapshot_and_prune(repo_root: &Path, snapshot_path: &Path) {
     let _guard = WORKTREE_ADMIN_MUTEX.lock().await;
-    let path_str = snapshot_path.to_string_lossy();
-    let _ = git_cmd_kill_on_timeout(
-        &["worktree", "remove", "--force", path_str.as_ref()],
-        repo_root,
-    )
-    .await;
-    if snapshot_path.exists() {
-        let _ = tokio::fs::remove_dir_all(snapshot_path).await;
+    match tokio::fs::remove_dir_all(snapshot_path).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => log_legacy!(
+            "[Git] Could not remove the snapshot {}: {e}",
+            snapshot_path.display()
+        ),
+        _ => {}
     }
     prune_worktrees_locked(repo_root).await;
 }
 
+/// Drop the registration of each worktree whose folder is gone.
 pub async fn prune_worktrees(repo_root: &Path) {
     let _guard = WORKTREE_ADMIN_MUTEX.lock().await;
     prune_worktrees_locked(repo_root).await;
 }
 
+/// INVARIANT: The engine judges each registration itself. The sandbox can hide
+/// another workspace's folder, so a sandboxed `git worktree prune` would read a
+/// live worktree there as gone and drop it.
 async fn prune_worktrees_locked(repo_root: &Path) {
-    match git_cmd_kill_on_timeout(&["worktree", "prune"], repo_root).await {
-        Ok(p) if p.status.success() => {}
-        Ok(p) => log_legacy!(
-            "[Git] git worktree prune returned non-zero in {}: {}",
-            repo_root.display(),
-            String::from_utf8_lossy(&p.stderr).trim()
-        ),
-        Err(e) => log_legacy!(
-            "[Git] git worktree prune failed in {}: {}",
-            repo_root.display(),
-            e
-        ),
+    let pruned = match git_common_dir(repo_root).await {
+        Ok(common) => tokio::task::spawn_blocking(move || prune_gone_worktrees(&common))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e))),
+        Err(e) => Err(std::io::Error::other(e)),
+    };
+    if let Err(e) = pruned {
+        log_legacy!(
+            "[Git] Could not prune worktree registrations in {}: {e}",
+            repo_root.display()
+        );
+    }
+}
+
+fn prune_gone_worktrees(common_dir: &Path) -> std::io::Result<()> {
+    let Some(registry) = PinnedPath::resolve(common_dir)?.child("worktrees".as_ref()) else {
+        return Ok(());
+    };
+    // INVARIANT: A link here is refused. Below its target, every folder without
+    // a `gitdir` file would read as a stale registration.
+    match registry.open_folder() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        opened => drop(opened?),
+    }
+    for entry in std::fs::read_dir(registry.real())? {
+        let entry = entry?;
+        let Some(admin) = registry.child(&entry.file_name()) else {
+            continue;
+        };
+        if entry.file_type()?.is_dir() && registration_is_stale(&admin) {
+            admin.remove_all()?;
+        }
+    }
+    Ok(())
+}
+
+/// `git worktree prune`'s own rule. Anything unreadable counts as live.
+fn registration_is_stale(admin: &PinnedPath) -> bool {
+    let missing = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound))
+    };
+    if !missing(&admin.real().join("locked")) {
+        return false;
+    }
+    let Some(gitdir) = admin.child("gitdir".as_ref()) else {
+        return false;
+    };
+    match gitdir.read() {
+        Ok(target) => {
+            use std::os::unix::ffi::OsStrExt;
+            let target = target.trim_ascii_end();
+            target.is_empty() || missing(&admin.real().join(std::ffi::OsStr::from_bytes(target)))
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -766,6 +848,7 @@ async fn set_shared_config_with_lock_retry(
 /// `pre-commit` and `commit-msg` gates still run. Each session start
 /// reinstalls, so an older worktree picks up a corrected chain target.
 pub async fn install_coding_agent_diff_hook(
+    workspace: &Path,
     repo_root: &Path,
     wt_path: &Path,
 ) -> Result<(), String> {
@@ -777,19 +860,21 @@ pub async fn install_coding_agent_diff_hook(
     let repo_dir = repo_hooks_dir(wt_path)
         .await?
         .filter(|dir| *dir != hook_dir);
-    std::fs::create_dir_all(&hook_dir)
-        .map_err(|e| format!("create {}: {}", hook_dir.display(), e))?;
-
     let chain_hook = repo_dir
         .as_ref()
         .map(|dir| dir.join(LUCIDOS_POST_COMMIT_HOOK));
+    let pin_hook = |name: &str| {
+        let rel = Path::new(LUCIDOS_HOOKS_PATH).join(name);
+        pin_worktree_entry(workspace, wt_path, &rel)
+            .map_err(|e| format!("open {}: {}", wt_path.join(rel).display(), e))
+    };
     write_executable_hook(
-        &hook_dir.join(LUCIDOS_POST_COMMIT_HOOK),
+        &pin_hook(LUCIDOS_POST_COMMIT_HOOK)?,
         &render_coding_agent_diff_hook(chain_hook.as_deref()),
     )?;
 
     for name in FORWARDED_GIT_HOOKS {
-        let stub = hook_dir.join(name);
+        let stub = pin_hook(name)?;
         match &repo_dir {
             Some(dir) => write_executable_hook(&stub, &render_forwarding_hook(&dir.join(name)))?,
             None => remove_stale_hook(&stub)?,
@@ -919,27 +1004,15 @@ fn render_forwarding_hook(target: &Path) -> String {
     )
 }
 
-fn write_executable_hook(path: &Path, script: &str) -> Result<(), String> {
-    std::fs::write(path, script.as_bytes())
-        .map_err(|e| format!("write {}: {}", path.display(), e))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)
-            .map_err(|e| format!("metadata {}: {}", path.display(), e))?
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms)
-            .map_err(|e| format!("chmod {}: {}", path.display(), e))?;
-    }
-    Ok(())
+fn write_executable_hook(hook: &PinnedPath, script: &str) -> Result<(), String> {
+    hook.write_atomic_with_mode(script.as_bytes(), 0o755)
+        .map_err(|e| format!("write {}: {}", hook.named().display(), e))
 }
 
-fn remove_stale_hook(path: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
+fn remove_stale_hook(hook: &PinnedPath) -> Result<(), String> {
+    match hook.remove_file() {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("remove {}: {}", path.display(), e))
+            Err(format!("remove {}: {}", hook.named().display(), e))
         }
         _ => Ok(()),
     }
@@ -1042,100 +1115,11 @@ pub async fn worktree_current_branch(worktree_path: &Path) -> Option<String> {
     }
 }
 
-pub async fn add_paths_to_worktree_exclude(wt_path: &Path, paths: &[&str]) {
-    use tokio::io::AsyncWriteExt;
-
-    if paths.is_empty() {
-        return;
-    }
-
-    let exclude_file = match git_cmd(&["rev-parse", "--git-path", "info/exclude"], wt_path).await {
-        Ok(out) if out.status.success() => {
-            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if raw.is_empty() {
-                log_legacy!(
-                    "[Git] git rev-parse returned empty info/exclude path in {}",
-                    wt_path.display()
-                );
-                return;
-            }
-            let p = PathBuf::from(&raw);
-            if p.is_absolute() {
-                p
-            } else {
-                wt_path.join(p)
-            }
-        }
-        Ok(out) => {
-            log_legacy!(
-                "[Git] git rev-parse --git-path info/exclude failed in {}: {}",
-                wt_path.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-            return;
-        }
-        Err(e) => {
-            log_legacy!("[Git] {}", e);
-            return;
-        }
-    };
-
-    if let Some(parent) = exclude_file.parent() {
-        if let Err(e) = tokio::fs::create_dir_all(parent).await {
-            log_legacy!("[Git] Failed to create {}: {}", parent.display(), e);
-            return;
-        }
-    }
-
-    let existing = tokio::fs::read_to_string(&exclude_file)
-        .await
-        .unwrap_or_default();
-    let already: std::collections::HashSet<&str> = existing.lines().map(|l| l.trim()).collect();
-
-    let to_add: Vec<&str> = paths
-        .iter()
-        .copied()
-        .filter(|p| !already.contains(p))
-        .collect();
-    if to_add.is_empty() {
-        return;
-    }
-
-    let mut payload = String::new();
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        payload.push('\n');
-    }
-    for p in to_add {
-        payload.push_str(p);
-        payload.push('\n');
-    }
-
-    match tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&exclude_file)
-        .await
-    {
-        Ok(mut f) => {
-            // INVARIANT: A tokio write only queues the bytes on the blocking pool. The
-            // flush waits for them, so the caller's next `git status` sees them.
-            let written = match f.write_all(payload.as_bytes()).await {
-                Ok(()) => f.flush().await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = written {
-                log_legacy!("[Git] Failed to write {}: {}", exclude_file.display(), e);
-            }
-        }
-        Err(e) => log_legacy!("[Git] Failed to open {}: {}", exclude_file.display(), e),
-    }
-}
-
 /// INVARIANT: Hide an engine-injected file that has become *tracked* in the repo from
 /// `git status` / `git diff`, so a CC session never sees it as a phantom change
 /// it didn't author.
 ///
-/// `.git/info/exclude` (see `add_paths_to_worktree_exclude`) only suppresses
+/// `.git/info/exclude` (see `add_paths_to_repo_exclude`) only suppresses
 /// *untracked* files — git is silent about excludes for already-tracked paths.
 /// When an engine-injected path was committed in the past (e.g. an app
 /// coding-agent thread auto-committed the lucidos-cli `SKILL.md` before the

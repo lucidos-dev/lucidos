@@ -219,6 +219,9 @@ async fn app_coding_agent_lifecycle() {
     git_in(&wt, &["add", &edited_rel]);
     git_in(&wt, &["commit", "-m", "e2e app coding-agent edit"]);
 
+    // INVARIANT: The event wait below has a deadline, so it starts with the lock held.
+    let tree = crate::support::workspace_tree_lock().write().await;
+
     let app_id_for_predicate = app_id.clone();
     let sse_handle = await_sse_line(
         move |line| {
@@ -240,7 +243,6 @@ async fn app_coding_agent_lifecycle() {
     .await;
 
     let apply_url = format!("{}/api/v1/changes/{}/apply", base_url(), change_id);
-    let tree = crate::support::workspace_tree_lock().write().await;
     let resp = as_stamped_device(client.post(&apply_url), E2E_DEVICE_ID)
         .send()
         .await

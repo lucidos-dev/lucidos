@@ -10,7 +10,7 @@ fn wake_mode_property() -> serde_json::Value {
     json!({
         "type": "string",
         "enum": WakeMode::ALL.map(WakeMode::as_str),
-        "description": "relation='child' only. Default 'no-wake' from the home thread, else 'wake' (FAN-OUT)."
+        "description": "relation='child' only. Sets when you hear, not who reads. Default 'no-wake' from the home thread, else 'wake' (FAN-OUT)."
     })
 }
 
@@ -33,17 +33,17 @@ pub(super) fn spawn_tools(caps: &crate::llm::ToolCapabilities) -> Vec<ToolDefini
     vec![
         ToolDefinition {
             name: tn::RUN_THREAD.to_string(),
-            description: "Start a thread for research, analysis, or drafting with full tool access. For code use run_coding_agent. Parallel child threads each report here. Wait for the report and review it before acting. Re-spawn if incomplete.".to_string(),
+            description: "Start a thread for research, analysis, or drafting with full tool access. For code use run_coding_agent. Parallel children each report here. Wait for the report and review it before acting. Re-spawn if incomplete.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "prompt": {
                         "type": "string",
-                        "description": "The task for the new thread."
+                        "description": "The task for the new thread. Child: name its reader."
                     },
                     "title": {
                         "type": "string",
-                        "description": "3-6 words, and this is how you will refer to this child later in your prose. Auto-generated if omitted."
+                        "description": "3-6 words, how you will refer to this child later. Auto-generated if omitted."
                     },
                     "relation": {
                         "type": "string",
@@ -73,7 +73,7 @@ pub(super) fn spawn_tools(caps: &crate::llm::ToolCapabilities) -> Vec<ToolDefini
                 "properties": {
                     "prompt": {
                         "type": "string",
-                        "description": "The coding task. Name the files and the outcome. Its folder already sets defaults for review, merging and hardening: mention one only to ask for something other than that default."
+                        "description": "The coding task. Name the files and the outcome. Its folder already sets defaults for review, merging and hardening: mention one only to ask for something other than that default. Child: name its reader."
                     },
                     "coding_agent": coding_agent_prop,
                     "folder": {
@@ -114,7 +114,7 @@ pub(super) fn spawn_tools(caps: &crate::llm::ToolCapabilities) -> Vec<ToolDefini
                     },
                     "title": {
                         "type": "string",
-                        "description": "3-6 words, and how you will refer to this child later in your prose. Auto-generated if omitted."
+                        "description": "3-6 words, how you will refer to this child later. Auto-generated if omitted."
                     },
                     "relation": {
                         "type": "string",
@@ -222,6 +222,11 @@ mod tests {
                 described.contains("'no-wake' from the home thread"),
                 "{name}"
             );
+            assert!(described.contains("not who reads"), "{name}");
+            let prompt = tool.parameters["properties"]["prompt"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(prompt.contains("Child: name its reader"), "{name}");
         }
     }
 

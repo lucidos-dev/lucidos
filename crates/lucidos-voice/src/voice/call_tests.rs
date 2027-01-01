@@ -410,6 +410,7 @@ async fn a_turn_starts(bus: &EventBus, thread_id: uuid::Uuid) -> uuid::Uuid {
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "what have I got running".to_string(),
@@ -4066,6 +4067,7 @@ async fn a_permission_card_is_put_to_the_caller_out_loud_in_every_lane() {
                     narrow: Some("Bash(gh:*)".to_string()),
                     session: Some("Bash(gh:*)".to_string()),
                     withheld: None,
+                    floor_concern: None,
                 }),
             },
             "Deletes a published release.",
@@ -4231,6 +4233,7 @@ async fn a_permission_settled_mid_call_is_appended_and_never_asked_again() {
                     allowed: true,
                     reason: None,
                     persist_scope: None,
+                    unsaved_scope: None,
                 },
             )
             .await;
@@ -4240,6 +4243,28 @@ async fn a_permission_settled_mid_call_is_appended_and_never_asked_again() {
                     .history
                     .iter()
                     .any(|h| h.starts_with("[SETTLED]"))
+            })
+            .await;
+            emit_for_turn(
+                turn,
+                &bus,
+                thread_id,
+                ThreadEvent::CommandPermissionResolved {
+                    standing_deny: None,
+                    covered_by: None,
+                    request_id: "req-unsaved".to_string(),
+                    allowed: true,
+                    reason: None,
+                    persist_scope: None,
+                    unsaved_scope: Some(crate::engine::thread_events::AllowScope::Session),
+                },
+            )
+            .await;
+            until("the failed save to reach the talker", || {
+                log.lock().unwrap().history.iter().any(|h| {
+                    h.starts_with("[SETTLED]")
+                        && h.ends_with(crate::engine::thread_events::UNSAVED_GRANT_NOTE)
+                })
             })
             .await;
             hang_up.notify_one();
@@ -6931,6 +6956,243 @@ async fn a_held_tag_does_not_stop_a_wordless_cut_recovering() {
         );
     }
     teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn acknowledged_request_survives_a_cough_but_a_cough_alone_cannot_delegate() {
+    let (pool, db) = setup_test_db().await;
+    for (held, parked) in [(false, false), (true, false), (true, true)] {
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let (provider, talker) = MockVoiceProvider::driven();
+        let log = provider.log();
+        let (mut caller, device) = ScriptedCaller::driven();
+        let sent = Arc::clone(&caller.sent);
+        let turns = RecordingTurns::default();
+        let provider = provider.holding_no_answer_tool();
+        let card = NoDecisions::parked();
+        let thread = a_chat_thread(&pool).await;
+        tokio::join!(
+            run_call(
+                &bus,
+                &provider,
+                &mut caller,
+                &turns,
+                if parked { &card } else { free_doer() },
+                always_answer(),
+                opening(),
+                subject(thread, uuid::Uuid::new_v4())
+            ),
+            async {
+                if held {
+                    say(&talker, the_caller_says("yeah, book it")).await;
+                    say(&talker, the_talker_says("Okay.")).await;
+                    the_loop_is_back_at_its_wait(&talker, &sent).await;
+                }
+                device
+                    .send(CallerFrame::Control(ClientControl::CallerStartedSpeaking {
+                        over_reply: None,
+                    }))
+                    .await
+                    .unwrap();
+                device.send(CallerFrame::Audio(vec![7])).await.unwrap();
+                until("onset", || log.lock().unwrap().audio_in_bytes == 1).await;
+                say(&talker, asks_for_the_doer("Book it")).await;
+                the_loop_is_back_at_its_wait(&talker, &sent).await;
+                hang_up(&device).await;
+            }
+        );
+        let expected = if held && !parked {
+            vec!["yeah, book it"]
+        } else {
+            vec![]
+        };
+        assert!(card.asked().lock().unwrap().is_empty());
+        assert_eq!(*turns.woken().lock().unwrap(), expected);
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.resolved_tool_calls[0].1,
+            if held && !parked {
+                super::DELEGATION_TAKEN
+            } else {
+                super::NEVER_HEARD
+            }
+        );
+        assert!(!log
+            .asked_to_speak
+            .iter()
+            .any(|note| note == ASK_NEVER_GOT_ITS_WORDS));
+    }
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn acknowledged_request_survives_wordless_recovery() {
+    assert_acknowledged_request(Some(RecoveryEnd::Quiet), false, None).await;
+}
+
+#[tokio::test]
+async fn acknowledged_request_waits_for_a_blank_commit() {
+    assert_acknowledged_request(Some(RecoveryEnd::Blank), false, None).await;
+}
+
+#[tokio::test]
+async fn acknowledged_request_never_runs_over_a_correction() {
+    assert_acknowledged_request(Some(RecoveryEnd::Interrupted), false, None).await;
+}
+
+#[tokio::test]
+async fn acknowledged_request_repeated_after_recovery_runs_once() {
+    assert_acknowledged_request(Some(RecoveryEnd::Quiet), true, None).await;
+}
+
+#[tokio::test]
+async fn acknowledged_request_repeated_during_work_never_denies_silence() {
+    assert_acknowledged_request(None, true, None).await;
+}
+
+#[tokio::test]
+async fn acknowledged_request_repeated_during_work_never_captures_thanks() {
+    assert_acknowledged_request(None, true, Some("thanks")).await;
+}
+
+#[tokio::test]
+async fn acknowledged_request_allows_a_new_request_after_the_result() {
+    assert_acknowledged_request(None, false, Some("Check the weather")).await;
+}
+
+enum RecoveryEnd {
+    Quiet,
+    Blank,
+    Interrupted,
+}
+
+async fn assert_acknowledged_request(
+    cut: Option<RecoveryEnd>,
+    repeat: bool,
+    follow_up: Option<&str>,
+) {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (provider, talker) = MockVoiceProvider::driven();
+    let log = provider.log();
+    let (mut caller, device) = ScriptedCaller::driven();
+    let sent = Arc::clone(&caller.sent);
+    let turns = RecordingTurns::default();
+    let thread = a_chat_thread(&pool).await;
+    let mut expected = vec!["Check my calendar"];
+    let (check, release) = HeldCheck::new();
+    release.send(AnswerVerdict::NothingToAnswer).unwrap();
+    tokio::join!(
+        run_call(
+            &bus,
+            &provider,
+            &mut caller,
+            &turns,
+            free_doer(),
+            check.clone(),
+            opening(),
+            subject(thread, uuid::Uuid::new_v4())
+        ),
+        async {
+            say(&talker, VoiceEvent::InputCommitted).await;
+            say(&talker, the_caller_says(expected[0])).await;
+            say(&talker, the_talker_is_saying("On it.")).await;
+            if cut.is_some() {
+                the_loop_is_back_at_its_wait(&talker, &sent).await;
+                device
+                    .send(CallerFrame::Control(ClientControl::CallerStartedSpeaking {
+                        over_reply: Some(1),
+                    }))
+                    .await
+                    .unwrap();
+                cut_in(&device).await;
+                until("cut", || log.lock().unwrap().cancels == 1).await;
+            }
+            let live = matches!(cut, Some(RecoveryEnd::Quiet));
+            let ask = if live {
+                crate::voice::live::tests::untimed_delegation()
+            } else {
+                asks_for_the_doer("Check schedule")
+            };
+            say(&talker, ask).await;
+            say(&talker, the_talker_says("On it.")).await;
+            the_loop_is_back_at_its_wait(&talker, &sent).await;
+            if let Some(end) = cut {
+                if live {
+                    assert_eq!(
+                        log.lock().unwrap().resolved_tool_calls[0].1,
+                        super::CUT_WITH_SAVED_REQUEST
+                    );
+                }
+                assert!(turns.woken().lock().unwrap().is_empty());
+                let quiet = serde_json::from_str(r#"{"type":"cut_quiet","reply":1}"#).unwrap();
+                device.send(CallerFrame::Control(quiet)).await.unwrap();
+                device.send(CallerFrame::Audio(vec![7])).await.unwrap();
+                until("quiet", || log.lock().unwrap().audio_in_bytes == 1).await;
+                let_the_bound_lapse().await;
+                assert!(log
+                    .lock()
+                    .unwrap()
+                    .asked_to_speak
+                    .iter()
+                    .any(|note| note == super::FINISH_THE_CUT_POINT));
+                say(&talker, asks_for_the_doer("During recovery")).await;
+                the_loop_is_back_at_its_wait(&talker, &sent).await;
+                assert_eq!(
+                    log.lock().unwrap().resolved_tool_calls[1].1,
+                    super::NEVER_HEARD
+                );
+                assert!(turns.woken().lock().unwrap().is_empty());
+                match end {
+                    RecoveryEnd::Quiet => (),
+                    RecoveryEnd::Blank => say(&talker, VoiceEvent::InputCommitted).await,
+                    RecoveryEnd::Interrupted => say(&talker, VoiceEvent::Interrupted).await,
+                }
+                say(&talker, the_talker_says("On it.")).await;
+                the_loop_is_back_at_its_wait(&talker, &sent).await;
+                match end {
+                    RecoveryEnd::Quiet => (),
+                    RecoveryEnd::Blank => {
+                        assert!(turns.woken().lock().unwrap().is_empty());
+                        say(&talker, the_caller_says("")).await;
+                    }
+                    RecoveryEnd::Interrupted => {
+                        expected.clear();
+                        say(&talker, VoiceEvent::InputCommitted).await;
+                        say(&talker, the_caller_says("Never mind")).await;
+                    }
+                }
+            }
+            if repeat {
+                say(&talker, asks_for_the_doer("Check schedule again")).await;
+            }
+            if let Some(words) = follow_up {
+                if !repeat {
+                    let anchor = turns.anchors().lock().unwrap()[0];
+                    the_turn_answers(&bus, thread, anchor).await;
+                    until("result", || !log.lock().unwrap().asked_to_speak.is_empty()).await;
+                    say(&talker, the_talker_says("You're free.")).await;
+                    say(&talker, asks_for_the_doer("Weather")).await;
+                    expected.push(words);
+                }
+                say(&talker, the_caller_says(words)).await;
+            }
+            the_loop_is_back_at_its_wait(&talker, &sent).await;
+            let_the_bound_lapse().await;
+            hang_up(&device).await;
+        }
+    );
+    teardown_test_db(&db).await;
+    assert_eq!(*turns.woken().lock().unwrap(), expected);
+    if repeat && follow_up.is_some() {
+        assert_eq!(check.asked(), ["thanks"]);
+    }
+    assert!(!log
+        .lock()
+        .unwrap()
+        .asked_to_speak
+        .iter()
+        .any(|note| note == ASK_NEVER_GOT_ITS_WORDS));
 }
 
 #[tokio::test]
@@ -9696,114 +9958,6 @@ async fn a_failed_caller_write_is_visible_and_cannot_wake_work() {
     ));
     assert!(turns.woken.lock().unwrap().is_empty());
     teardown_test_db(&db).await;
-}
-
-#[tokio::test]
-async fn late_voice_results_follow_the_original_call_once_even_after_recovery() {
-    use crate::engine::{event_bus::BusEvent, thread_events::EventMeta};
-    use uuid::Uuid;
-    let (pool, db_name) = setup_test_db().await;
-    let (bus, _rx) = EventBus::new(pool.clone());
-    for injected in [false, true] {
-        for (closed_first, spoken) in [(true, false), (false, true), (false, false)] {
-            let thread_id = a_chat_thread(&pool).await;
-            let turn = a_turn_starts(&bus, thread_id).await;
-            let session_id = Uuid::new_v4();
-            let start = |session_id| ThreadEvent::VoiceSessionStarted {
-                session_id,
-                model: Some("test".into()),
-                transport: Some("live".into()),
-            };
-            seed_thread_event(&bus, thread_id, start(session_id)).await;
-            let delegation = seed_thread_event(
-                &bus,
-                thread_id,
-                ThreadEvent::WorkDelegated {
-                    session_id,
-                    reason: "test".into(),
-                },
-            )
-            .await;
-            let request = if injected {
-                emit_for_turn(
-                    turn,
-                    &bus,
-                    thread_id,
-                    ThreadEvent::PromptInjected {
-                        text: "detail".into(),
-                        mode: ActorMode::Engine,
-                        origin: None,
-                        injected_message_id: Some(delegation),
-                        delivered_event_id: None,
-                    },
-                )
-                .await;
-                turn
-            } else {
-                delegation
-            };
-            let end = |spoken_result_ids| {
-                seed_thread_event(
-                    &bus,
-                    thread_id,
-                    ThreadEvent::VoiceSessionEnded {
-                        session_id,
-                        reason: VoiceSessionEndReason::Disconnected,
-                        duration_secs: 1,
-                        spoken_result_ids: Some(spoken_result_ids),
-                    },
-                )
-            };
-            let mut end_id = None;
-            if closed_first {
-                end_id = Some(end(Vec::new()).await);
-                seed_thread_event(&bus, thread_id, start(Uuid::new_v4())).await;
-            }
-            let result = bus
-                .emit(BusEvent::Thread {
-                    thread_id,
-                    event: the_doer_answers("private answer"),
-                    meta: EventMeta {
-                        request_event_id: Some(request),
-                        ..EventMeta::NONE
-                    },
-                })
-                .await
-                .unwrap()
-                .unwrap();
-            if !closed_first {
-                end_id = Some(end(spoken.then_some(result.event_id).into_iter().collect()).await);
-            }
-            let late = !spoken;
-            let pushes = AtomicUsize::new(0);
-            for filter in [Some(result.event_id), end_id, None] {
-                crate::voice::recovery::notify_late_results(&bus, filter, |_, _, _, _| {
-                    pushes.fetch_add(1, Ordering::Relaxed);
-                })
-                .await
-                .unwrap();
-            }
-            assert_eq!(pushes.load(Ordering::Relaxed), usize::from(late));
-            let rows: Vec<(Uuid, String, serde_json::Value)> =
-                sqlx::query_as("SELECT event_id,message,tap FROM notifications WHERE thread_id=$1")
-                    .bind(thread_id)
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(
-                rows.len(),
-                usize::from(late),
-                "injected={injected}, late={late}"
-            );
-            if late {
-                assert_eq!(rows[0].0, result.event_id);
-                assert!(!rows[0].1.contains("private answer"));
-                assert_eq!(rows[0].2["to"]["event_id"], result.event_id.to_string());
-            }
-        }
-    }
-    pool.close().await;
-    teardown_test_db(&db_name).await;
 }
 
 #[tokio::test]

@@ -50,6 +50,11 @@ async fn get_filter_facets_labels_apps_and_widgets_including_removed_ones() {
         .unwrap();
     }
     apps.delete_app(&bus, "removed-widget", None).await.unwrap();
+    let note = ws.path().join("data/apps/notes.md");
+    std::fs::write(&note, "mine").unwrap();
+    assert!(apps.delete_app(&bus, "notes.md", None).await.is_err());
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "mine");
+    std::fs::remove_file(&note).unwrap();
     apps.delete_widgets(&bus, &["owned-widget".to_string()], None)
         .await
         .unwrap();

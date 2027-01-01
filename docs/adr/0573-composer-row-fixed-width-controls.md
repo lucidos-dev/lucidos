@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-10-25
 - **Amends**: ADR 0378 (Move to Current on the composer row)
-- **Amended by**: ADR 0576 (the faces follow the row's width, not the viewport)
+- **Amended by**: ADR 0576 (the faces follow the row's width, not the viewport), ADR 0924 (a phone's button keeps its word where it fits)
 
 ## Context
 

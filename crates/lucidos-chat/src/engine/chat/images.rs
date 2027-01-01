@@ -180,12 +180,12 @@ fn build_user_content_with_images_inner(
                 history_omitted_handles.push(handle);
                 continue;
             };
-            let bytes = match std::fs::read(&blob.path) {
+            let bytes = match blob.path.read() {
                 Ok(b) => b,
                 Err(e) => {
                     log_legacy!(
                         "[Chat] Cannot read history image blob {}: {}. The model sees the text without it",
-                        blob.path.display(),
+                        blob.path.named().display(),
                         e
                     );
                     history_omitted_handles.push(handle);

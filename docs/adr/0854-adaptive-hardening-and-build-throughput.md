@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-12-03
+- **Amended by**: [0944](0944-exact-review-coverage.md). Decision 4 no longer permits skipping review for a nonempty mechanical delta.
 
 ## Context
 

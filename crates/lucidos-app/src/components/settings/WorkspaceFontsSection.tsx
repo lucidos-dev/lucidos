@@ -176,7 +176,7 @@ function InstallFontForm({ onInstalled }: { onInstalled: () => void }) {
       const id = await installWorkspaceFont({ label, group, ligatures, files });
       const name = label.trim();
       showToast(`Installed the font "${name}".`, 'success', {
-        action: { label: 'Use it', onClick: () => void setFontFamily(id) },
+        action: { label: 'Use it', pending: 'Applying font…', onClick: () => { return setFontFamily(id); } },
       });
       setLabel('');
       setFiles([]);

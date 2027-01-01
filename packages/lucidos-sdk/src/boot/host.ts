@@ -1,4 +1,5 @@
 import { applyAppearanceBoot } from './appearanceBoot';
+import { sendBootClientLog } from './clientLogQueue';
 import { wsLocalGet } from '../_storage';
 import { THEME_MODE_ATTRIBUTE, THEME_MODE_STORAGE_KEY, statusBarColor } from '../appearance';
 
@@ -27,17 +28,11 @@ document.querySelector('meta[name="theme-color"]')?.setAttribute(
 try {
   const t0 = performance.now();
   window.__themeModeLogEvt = (label, info) => {
-    fetch('api/v1/internal/client-log', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        category: 'theme-mode',
-        code: label,
-        message: label,
-        data: Object.assign({ tMs: Math.round(performance.now() - t0) }, info),
-      }),
-      keepalive: true,
-    }).catch(() => {});
+    sendBootClientLog({
+      category: 'theme-mode',
+      code: label,
+      data: Object.assign({ tMs: Math.round(performance.now() - t0) }, info),
+    });
   };
   window.__themeModeLogEvt('fouc', {
     raw: boot.raw,

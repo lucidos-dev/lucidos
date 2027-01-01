@@ -351,7 +351,8 @@ test('the path the gate returns is the path pi opens', async (t) => {
 test('a question goes through the gate and its answer reaches the model', async (t) => {
   const f = await fixture(t);
   const pi = f.spawn();
-  const input = { question: 'Which colour?', options: ['Red', { label: 'Blue', description: 'cool' }], multi_select: false };
+  const emits = { event_type: 'ColourSelected', payload: { colour: 'blue' } };
+  const input = { question: 'Which colour?', options: ['Red', { label: 'Blue', description: 'cool', emits }], multi_select: false };
   f.server.script(toolCall('ask_user_question', input), text('thanks'));
   const records = await turn(pi, 'ask me');
 
@@ -409,6 +410,20 @@ test('the siblings of a question are blocked and the question still runs', async
   assert.match(second, /must be the only tool call in its message/);
   assert.match(second, /answer to: Which\?/);
   assert.equal(readFileSync(join(f.dirs.cwd, 'next.txt'), 'utf8'), 'next\n');
+});
+
+test('a submitted review verdict ends the turn with no further model call', async (t) => {
+  const f = await fixture(t);
+  const pi = f.spawn({ env: { LUCIDOS_PI_READ_ONLY_REVIEW: '1' } });
+  const verdict = { status: 'reviewed', summary: 'Clean diff.', changed_files: ['a.rs'], findings: [] };
+  f.server.script(toolCall('submit_review_verdict', verdict), text('an extra answer'));
+  const records = await turn(pi, 'review');
+
+  const end = records.find((r) => r.type === 'tool_execution_end');
+  assert.equal(end.isError, false);
+  assert.deepEqual(end.result.details.verdict, verdict);
+  assert.equal(f.server.state.requests.length, 1);
+  assert.deepEqual(records.at(-1), { type: 'agent_settled', aborted: false });
 });
 
 test('the RPC bash command runs no shell', async (t) => {

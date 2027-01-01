@@ -19,6 +19,13 @@ set -Eeuo pipefail
 HOST="parcel.pyke.io"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# select_launch_source uses the store tree itself as the launch tree.
+resolve_store() {
+    # shellcheck source=scripts/lib/source_store.sh
+    source "$ROOT/scripts/lib/source_store.sh"
+    STORE="$(source_store_dir "$ROOT")"
+}
+
 block_host() {
     local sudo=""
     [[ "$(id -u)" == 0 ]] || sudo="sudo"
@@ -42,7 +49,7 @@ ort_cache_dir() {
 # Only known build roots, not arbitrary nested caches. Cargo can place profiles
 # directly under the target root or under a cross-compilation triple.
 ort_build_dirs() {
-    local roots=("$ROOT/target" "$ROOT/target/launch-tree/target")
+    local roots=("$ROOT/target" "$ROOT/target/launch-tree/target" "$STORE/tree/target")
     local root dir
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
         roots+=("$CARGO_TARGET_DIR")
@@ -58,6 +65,8 @@ ort_build_dirs() {
 wipe_ort_state() {
     local dir
     rm -rf "$(ort_cache_dir)/dfbin"
+    # Protected Cargo changes HOME and unsets XDG_CACHE_HOME for build scripts.
+    rm -rf "$(HOME="$STORE/caches/home" XDG_CACHE_HOME='' ort_cache_dir)/dfbin"
     while IFS= read -r dir; do
         rm -rf "$dir"/ort-sys-* "${dir%/build}"/.fingerprint/ort-sys-*
     done < <(ort_build_dirs)
@@ -83,7 +92,7 @@ assert_fetched_from_mirror() {
 
 case "${1:-}" in
     "") block_host ;;
-    --wipe) block_host; wipe_ort_state ;;
-    --assert) assert_fetched_from_mirror ;;
+    --wipe) resolve_store; block_host; wipe_ort_state ;;
+    --assert) resolve_store; assert_fetched_from_mirror ;;
     *) echo "usage: block-ort-upstream.sh [--wipe|--assert]" >&2; exit 2 ;;
 esac

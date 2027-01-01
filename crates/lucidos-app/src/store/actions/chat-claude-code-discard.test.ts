@@ -9,6 +9,7 @@ vi.mock('../store', () => ({
   showToast,
   discardingCCThreadIds,
   applyingNowThreadIds: signal(new Map<string, string>()),
+  applyingChangeThreadIds: signal(new Set<string>()),
   changes: signal<unknown[]>([]),
 }));
 

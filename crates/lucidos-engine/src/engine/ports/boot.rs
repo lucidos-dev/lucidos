@@ -3,7 +3,7 @@ use lucidos_core::engine::boot_types::{
     BuildDeferral, BuildWatchRestart, ChangelogRelease, FrontendPreviewStatus, GuardExposure,
     NoticeView, VersionStatus,
 };
-use lucidos_core::engine::thread_events::MessageOrigin;
+use lucidos_core::engine::thread_events::{ContextCeiling, MessageOrigin};
 use semver::Version;
 use std::any::Any;
 use std::path::{Path, PathBuf};
@@ -17,8 +17,40 @@ pub enum ConfigUndoOutcome {
     Undone,
     NotFound,
     NotUndoable,
-    NeedsOwner,
     MovedOn,
+}
+
+/// The authority an undo needs beyond a signed-in caller: what the same
+/// change needs when it is made directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigUndoNeed {
+    Caller,
+    PermissionGrant,
+    ServiceAccount,
+    CredentialEnvName(String),
+    Trigger(TriggerUndoNeed),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TriggerUndoNeed {
+    pub owner_grant: bool,
+    pub ceiling: Option<ContextCeiling>,
+    pub chat_pick: Option<TriggerChatPick>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerChatPick {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub provider: Option<String>,
+    pub continuing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigUndoCheck {
+    NotFound,
+    NotUndoable,
+    Needs(ConfigUndoNeed),
 }
 
 #[derive(Debug)]
@@ -60,12 +92,20 @@ pub trait BootPort: Send + Sync + 'static {
 
     async fn changelog_releases(&self) -> Vec<ChangelogRelease>;
 
+    async fn config_undo_need(
+        &self,
+        engine: &LucidosEngine,
+        event_id: Uuid,
+    ) -> Result<ConfigUndoCheck, sqlx::Error>;
+
+    /// INVARIANT: `checked` is the need the caller was found to meet. An undo that
+    /// needs anything else by now writes nothing and answers `MovedOn`.
     async fn undo_config_change(
         &self,
         engine: &LucidosEngine,
         event_id: Uuid,
         actor: MessageOrigin,
-        owner_permitted: bool,
+        checked: &ConfigUndoNeed,
     ) -> Result<ConfigUndoOutcome, ConfigUndoError>;
 
     async fn read_release_notices(
@@ -115,6 +155,16 @@ pub trait BootPort: Send + Sync + 'static {
 
     fn restart_background_rebuild(&self, engine: &Arc<LucidosEngine>);
 
+    async fn build_after_review(&self, engine: &Arc<LucidosEngine>);
+
+    /// Trust the reviewed `commit` of `main`, and build what it brings.
+    async fn trust_and_build(
+        &self,
+        engine: &Arc<LucidosEngine>,
+        commit: &str,
+        actor: MessageOrigin,
+    ) -> Result<(), String>;
+
     async fn record_engine_version_activated(&self, engine: &LucidosEngine);
 
     fn published_engine_exe(&self) -> Option<PathBuf>;
@@ -135,6 +185,9 @@ pub trait BootPort: Send + Sync + 'static {
     ) -> Result<(), String>;
 
     fn build_watch_log_path(&self, engine: &LucidosEngine) -> Option<PathBuf>;
+
+    /// The output that explains the last background build, whichever part of it failed.
+    async fn engine_build_log_path(&self, engine: &LucidosEngine) -> PathBuf;
 }
 
 fn default_version_status() -> VersionStatus {
@@ -173,15 +226,28 @@ impl LucidosEngine {
         }
     }
 
+    pub async fn config_undo_need(
+        &self,
+        event_id: Uuid,
+    ) -> Result<ConfigUndoCheck, ConfigUndoError> {
+        match self.boot_port() {
+            Some(port) => port
+                .config_undo_need(self, event_id)
+                .await
+                .map_err(ConfigUndoError::Db),
+            None => Err(ConfigUndoError::Apply("BootPort is not registered".into())),
+        }
+    }
+
     pub async fn undo_config_change(
         &self,
         event_id: Uuid,
         actor: MessageOrigin,
-        owner_permitted: bool,
+        checked: &ConfigUndoNeed,
     ) -> Result<ConfigUndoOutcome, ConfigUndoError> {
         match self.boot_port() {
             Some(port) => {
-                port.undo_config_change(self, event_id, actor, owner_permitted)
+                port.undo_config_change(self, event_id, actor, checked)
                     .await
             }
             None => Err(ConfigUndoError::Apply("BootPort is not registered".into())),
@@ -286,6 +352,17 @@ impl LucidosEngine {
         }
     }
 
+    pub async fn trust_and_build(
+        self: &Arc<Self>,
+        commit: &str,
+        actor: MessageOrigin,
+    ) -> Result<(), String> {
+        match self.boot_port() {
+            Some(port) => port.trust_and_build(self, commit, actor).await,
+            None => Err("BootPort is not registered".into()),
+        }
+    }
+
     pub async fn record_engine_version_activated(&self) {
         if let Some(port) = self.boot_port() {
             port.record_engine_version_activated(self).await;
@@ -329,5 +406,9 @@ impl LucidosEngine {
 
     pub fn build_watch_log_path(&self) -> Option<PathBuf> {
         self.boot_port()?.build_watch_log_path(self)
+    }
+
+    pub async fn engine_build_log_path(&self) -> Option<PathBuf> {
+        Some(self.boot_port()?.engine_build_log_path(self).await)
     }
 }

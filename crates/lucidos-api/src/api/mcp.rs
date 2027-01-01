@@ -8,7 +8,7 @@ use crate::engine::agent_permission::resolve_coding_agent_permission;
 use crate::engine::permission::tool_grants::AnsweredBy;
 use crate::engine::thread_events::AllowScope;
 use crate::engine::thread_events::{EventMeta, McpEnablementSource};
-use crate::mcp::{McpCostTotals, McpStartOutcome, McpStopOutcome};
+use crate::mcp::{McpCostTotals, McpServerStatus, McpStartOutcome, McpStopOutcome};
 use axum::routing::patch;
 
 #[derive(Deserialize)]
@@ -181,9 +181,8 @@ pub(super) async fn list_mcp_servers(
 /// INVARIANT: The registry row for `id`, or a 404.
 ///
 /// Every per-server verb loads the row first. That is what separates "no such
-/// server" from a start that really failed. It also hands `start_loaded` the
-/// row, so a removal between the check and the start cannot turn a 404 into a
-/// 502.
+/// server" from a start that really failed. The start reads the row again once it
+/// has its turn, so a removal in between is a 502 that says "was removed".
 async fn load_server(state: &AppState, id: &str) -> Result<McpServer, ApiError> {
     McpServerStore::get(&state.pool, id)
         .await
@@ -401,10 +400,45 @@ pub(super) async fn remove_mcp_server(
     }
 }
 
+/// INVARIANT: `wire_name` alone is the request of a client from before ADR 0980,
+/// which a paired gateway can still serve (ADR 0723). It resolves to the tool
+/// listed under that wire name now. See docs/temporary-measures.md.
 #[derive(Deserialize)]
 pub(super) struct McpToolSwitchRequest {
-    wire_name: String,
+    #[serde(default)]
+    tool_name: Option<String>,
+    #[serde(default)]
+    wire_name: Option<String>,
     disabled: bool,
+}
+
+/// INVARIANT: A wire name passes between tools as siblings come and go. The tool
+/// listed under it now may not be the one the client showed. A switch-off may
+/// land on either, since it only narrows. No switch-on goes by wire name.
+fn switched_tool_name(
+    id: &str,
+    wire_name: &str,
+    disabled: bool,
+    servers: &[McpServerStatus],
+) -> Result<String, ApiError> {
+    let refused = |why: &str| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("MCP server '{id}' cannot switch '{wire_name}' by that name: {why}"),
+        )
+    };
+    if !disabled {
+        return Err(refused(
+            "this page is too old to switch a tool on. Update Lucidos on this device, or use the workspace's own page.",
+        ));
+    }
+    servers
+        .iter()
+        .filter(|server| server.id == id)
+        .flat_map(|server| &server.tools)
+        .find(|tool| tool.wire_name.as_deref() == Some(wire_name))
+        .map(|tool| tool.name.clone())
+        .ok_or_else(|| refused("no tool is listed under it now. Reload the list and try again."))
 }
 
 pub(super) async fn set_mcp_disabled_tools(
@@ -414,15 +448,26 @@ pub(super) async fn set_mcp_disabled_tools(
     Json(body): Json<McpToolSwitchRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let actor = super::actor::user_actor(&headers, None);
-    let stored = state
-        .engine
-        .mcp_manager()
-        .set_tool_disabled(&id, &body.wire_name, body.disabled, actor)
+    let manager = state.engine.mcp_manager();
+    let tool_name = match body.tool_name {
+        Some(tool_name) => tool_name,
+        None => {
+            let servers = manager.list_servers().await.map_err(|e| {
+                ApiError::internal(format!("Failed to list MCP server '{id}': {e}"))
+            })?;
+            let wire_name = body.wire_name.unwrap_or_default();
+            switched_tool_name(&id, &wire_name, body.disabled, &servers)?
+        }
+    };
+    let stored = manager
+        .set_tool_disabled(&id, &tool_name, body.disabled, actor)
         .await
         .map_err(|e| ApiError::internal(format!("Failed to update MCP server '{id}': {e}")))?
         .ok_or_else(|| ApiError::not_found(format!("MCP server '{id}' not found")))?;
 
-    Ok(Json(serde_json::json!({ "disabled_tools": stored })))
+    Ok(Json(
+        serde_json::json!({ "disabled_tools": stored.disabled_tools }),
+    ))
 }
 
 pub(super) async fn get_mcp_allowed_tools(
@@ -511,7 +556,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             tools: Vec::new(),
             tools_observed_at: None,
-            disabled_tools: Vec::new(),
+            switches: Default::default(),
         }
     }
 
@@ -549,13 +594,66 @@ mod tests {
     #[test]
     fn a_tool_switch_names_one_tool_and_its_direction() {
         let body: McpToolSwitchRequest =
-            serde_json::from_str(r#"{"wire_name":"mcp__slack__post_message","disabled":true}"#)
-                .unwrap();
-        assert_eq!(body.wire_name, "mcp__slack__post_message");
+            serde_json::from_str(r#"{"tool_name":"post.message","disabled":true}"#).unwrap();
+        assert_eq!(body.tool_name.as_deref(), Some("post.message"));
         assert!(body.disabled);
 
-        assert!(serde_json::from_str::<McpToolSwitchRequest>(r#"{"wire_name":"x"}"#).is_err());
-        assert!(serde_json::from_str::<McpToolSwitchRequest>(r#"{"disabled":false}"#).is_err());
+        let stale: McpToolSwitchRequest =
+            serde_json::from_str(r#"{"wire_name":"mcp__slack__post_message","disabled":true}"#)
+                .expect("a client from before ADR 0980 still switches tools");
+        assert_eq!(stale.wire_name.as_deref(), Some("mcp__slack__post_message"));
+        assert_eq!(stale.tool_name, None);
+
+        assert!(serde_json::from_str::<McpToolSwitchRequest>(r#"{"tool_name":"x"}"#).is_err());
+    }
+
+    fn listed(id: &str, tools: &[(&str, Option<&str>)]) -> McpServerStatus {
+        McpServerStatus {
+            id: id.to_string(),
+            name: id.to_string(),
+            running: true,
+            auto_approve: false,
+            dispatchable: true,
+            launch_line: None,
+            launch_approved: true,
+            tools_source: crate::mcp::McpToolsSource::Live,
+            tools_observed_at: None,
+            tools: tools
+                .iter()
+                .map(|(name, wire_name)| crate::mcp::McpToolStatus {
+                    name: name.to_string(),
+                    wire_name: wire_name.map(str::to_string),
+                    description: None,
+                    disabled: false,
+                    chars: 0,
+                    tokens: 0,
+                })
+                .collect(),
+            chars: 0,
+            tokens: 0,
+            disabled_chars: 0,
+            disabled_tokens: 0,
+        }
+    }
+
+    #[test]
+    fn a_stale_wire_name_only_switches_the_tool_listed_under_it_off() {
+        let servers = [
+            listed("other", &[("c_d", Some("mcp__srv__c_d"))]),
+            listed("srv", &[("c.d", Some("mcp__srv__c_d")), ("unfit", None)]),
+        ];
+        assert_eq!(
+            switched_tool_name("srv", "mcp__srv__c_d", true, &servers).unwrap(),
+            "c.d"
+        );
+        let on = switched_tool_name("srv", "mcp__srv__c_d", false, &servers).unwrap_err();
+        assert_eq!(
+            on.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the name may now belong to a tool the owner never saw"
+        );
+        let gone = switched_tool_name("srv", "mcp__srv__a_b", true, &servers).unwrap_err();
+        assert_eq!(gone.status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]

@@ -652,6 +652,30 @@ async fn eligibility_reads_age_slot_children_and_newer_fire_from_database() {
 }
 
 #[tokio::test]
+async fn a_cut_fire_whose_queue_record_was_deleted_is_not_retried() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let mut fire = cut_with_request(&pool, &bus, true).await;
+    fire.started_at = Utc::now();
+    sqlx::query("DELETE FROM events WHERE event_type = 'ThreadQueued'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let retry = prepare_retry(&pool, &StubQueueBridge, Some(&test_config()), &fire)
+        .await
+        .unwrap();
+    assert_eq!(
+        retry,
+        FireRetry::Skipped {
+            reason: RetrySkipReason::RequestUnavailable
+        }
+    );
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn later_execution_stamp_is_never_overwritten_by_cut_reporting() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());

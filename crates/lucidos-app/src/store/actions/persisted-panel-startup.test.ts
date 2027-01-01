@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { App } from '../types';
 
 const { listAppsApi, getAppApi, listArtifacts, takePendingNativeTaps, dispatchDeepLink, focusThread } = vi.hoisted(() => ({
@@ -51,6 +51,11 @@ const notification = '5d8c4d96-8df1-4243-a43d-35449f689bda';
 const notificationQuery = `?notification=${notification}`;
 const threadQuery = `${notificationQuery}&tap=${encodeURIComponent(JSON.stringify({ kind: 'navigate', to: { target: 'thread', id: thread } }))}`;
 const appQuery = `${notificationQuery}&tap=${encodeURIComponent(JSON.stringify({ kind: 'navigate', to: { target: 'app', id: landingApp.id } }))}`;
+
+beforeAll(async () => {
+  await import('./hash-deeplink-router');
+  await import('./native-push');
+}, 30_000);
 
 beforeEach(() => {
   vi.resetModules();

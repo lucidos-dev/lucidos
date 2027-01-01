@@ -1,11 +1,19 @@
 use super::super::context::sanitize_file_content_for_llm;
 use super::super::LucidosEngine;
 use super::app_lint::{app_lint_note, app_lint_note_on_disk};
+use crate::core::apps::manifest_app_id;
+use crate::core::data_access::{check_data_removal, check_data_write};
+use crate::core::keep_before_change::{
+    keep_before_change, CommittedChange, KeptBefore, UpcomingChange,
+};
+use crate::core::pinned_path::PinnedPath;
+use crate::core::user_dir::SHARED_KNOWHOW_DIR;
 use crate::core::AppKind;
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 use crate::engine::git_ops::WorkspaceRepoLock;
 use crate::engine::tools::widgets::WidgetFitExt;
 use crate::engine::types::ChatImageExt as _;
+use crate::runtime::agent_sandbox::FileAccessCheck;
 use base64::Engine as _;
 use std::path::Path;
 
@@ -22,6 +30,14 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
     }
+}
+
+/// Copy the bytes and the mode, as `std::fs::copy` does.
+fn copy_with_mode(source: &PinnedPath, destination: &PinnedPath) -> std::io::Result<()> {
+    let mut from = source.open()?;
+    let mut to = destination.open_for_write()?;
+    std::io::copy(&mut from, &mut to)?;
+    to.set_permissions(from.metadata()?.permissions())
 }
 
 fn read_only_reason(data_path: &str, apps: &crate::core::AppManager) -> Option<&'static str> {
@@ -180,6 +196,7 @@ pub(crate) fn json_set_value(
 enum ChangeOwner<'a> {
     /// The shared user dir, keyed by the path inside it. `resolve_data_path`
     /// sends an existing shared knowhow file here, not into the workspace.
+    /// Nothing else in that folder counts: a managed workspace lies there too.
     SharedUserDir {
         root: &'a Path,
         relative: String,
@@ -195,7 +212,8 @@ fn change_owner<'a>(
     full_path: &Path,
 ) -> ChangeOwner<'a> {
     if let Some(root) = user_dir {
-        if let Ok(relative) = full_path.strip_prefix(root) {
+        let shared = full_path.starts_with(root.join(SHARED_KNOWHOW_DIR));
+        if let (true, Ok(relative)) = (shared, full_path.strip_prefix(root)) {
             return ChangeOwner::SharedUserDir {
                 root,
                 relative: relative.to_string_lossy().into_owned(),
@@ -208,8 +226,7 @@ fn change_owner<'a>(
     }
 }
 
-/// The commit id a shared user-dir change reports, since `auto_commit` keeps
-/// none.
+/// The commit id a shared user-dir change reports. It is no workspace commit.
 const SHARED_COMMIT: &str = "shared";
 
 /// The app id a `data/`-relative path belongs to, if it lives under `apps/<id>/`.
@@ -222,20 +239,8 @@ fn data_path_app_id(data_path: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// The app id iff `data_path` is *exactly* an app's manifest — `apps/<id>/manifest.json`.
-/// We only fire `App*` lifecycle events on the manifest, because the apps list
-/// renders solely manifest-derived fields (`id`/`name`/`description`/`icon`):
-/// an app becomes real when its manifest appears (`AppCreated`), its list row
-/// changes only when the manifest is edited (`AppUpdated`), and it leaves the
-/// list when the manifest is gone (`AppDeleted`). Edits to `index.html` /
-/// scripts / other files change nothing the list shows, so they emit nothing —
-/// which also avoids a burst of `AppUpdated` per file while an app is built.
-fn data_path_app_manifest_id(data_path: &str) -> Option<&str> {
-    let rest = data_path.strip_prefix("apps/")?;
-    let (id, file) = rest.split_once('/')?;
-    (!id.is_empty() && file == "manifest.json").then_some(id)
-}
-
+/// `App*` lifecycle events fire on an app's manifest alone. The apps list shows
+/// only what the manifest holds, so an edit of any other file emits nothing.
 fn app_lifecycle_event(
     app_id: &str,
     name: impl FnOnce() -> Option<String>,
@@ -315,9 +320,9 @@ impl LucidosEngine {
         data_path: &str,
         existed_before: bool,
         op: ManifestOp,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let Some(app_id) = data_path_app_manifest_id(data_path) else {
-            return Ok(());
+    ) {
+        let Some(app_id) = manifest_app_id(data_path) else {
+            return;
         };
         let exists_now = self.app_manager.app_exists(app_id);
         let Some(event) = app_lifecycle_event(
@@ -327,7 +332,7 @@ impl LucidosEngine {
             existed_before,
             op,
         ) else {
-            return Ok(());
+            return;
         };
         log_legacy!(
             "[Apps] file tool emitting {} for app '{}' (path {})",
@@ -335,8 +340,9 @@ impl LucidosEngine {
             app_id,
             data_path
         );
-        self.event_bus.emit(BusEvent::System(event)).await?;
-        Ok(())
+        self.event_bus
+            .emit_or_log(BusEvent::System(event), "[Apps] file tool app event")
+            .await;
     }
 
     /// Announce a file tool's change to a `data/` path, as the data route does.
@@ -381,35 +387,51 @@ impl LucidosEngine {
         handshake_unapproved_note(&rel)
     }
 
-    async fn forget_script_approval_if_changed(&self, full_path: &Path, bytes: &[u8]) {
+    /// Returns [`Self::revoke_script_approval`]'s warning, or nothing when
+    /// `bytes` are still the approved ones.
+    fn revoke_script_approval_if_changed(&self, full_path: &Path, bytes: &[u8]) -> Option<String> {
         let workspace = self.workspace_path();
-        let Some(rel) = crate::core::handshake_approvals::workspace_relative(workspace, full_path)
-        else {
-            return;
-        };
-        if !rel.starts_with("data/scripts/") {
-            return;
+        let rel = crate::core::handshake_approvals::workspace_relative(workspace, full_path)?;
+        if crate::core::handshake_approvals::is_approved(workspace, &rel, bytes) {
+            return None;
         }
-        if !crate::core::handshake_approvals::is_approved(workspace, &rel, bytes) {
-            self.forget_script_approval(full_path).await;
-        }
+        self.revoke_script_approval(full_path)
     }
 
-    async fn forget_script_approval(&self, full_path: &Path) {
-        let Some(rel) =
-            crate::core::handshake_approvals::workspace_relative(self.workspace_path(), full_path)
-        else {
-            return;
-        };
+    /// Returns a warning for the tool result when the revoke was not saved.
+    fn revoke_script_approval(&self, full_path: &Path) -> Option<String> {
+        let workspace = self.workspace_path();
+        let rel = crate::core::handshake_approvals::workspace_relative(workspace, full_path)?;
         if !rel.starts_with("data/scripts/") {
-            return;
+            return None;
         }
-        if let Err(e) = crate::core::handshake_approvals::forget(self.workspace_path(), &rel) {
-            log_legacy!(
-                "[Files] Failed to drop handshake approval for {}: {}",
-                rel,
-                e
-            );
+        let e = crate::core::handshake_approvals::revoke(workspace, &rel).err()?;
+        log_legacy!(
+            "[Files] Failed to revoke handshake approval for {}: {}",
+            rel,
+            e
+        );
+        Some(format!(
+            "Lucidos could not check or cancel an earlier sign-in script approval for {rel}: {e}"
+        ))
+    }
+
+    /// Commit what a file tool is about to replace, in the repo that owns it.
+    async fn keep_old_version<'held>(
+        &self,
+        held: &'held WorkspaceRepoLock,
+        data_path: &str,
+        target: &PinnedPath,
+    ) -> Result<KeptBefore<'held>, Box<dyn std::error::Error + Send + Sync>> {
+        let change = UpcomingChange::Replace;
+        match change_owner(self.user_dir(), data_path, target.named()) {
+            ChangeOwner::SharedUserDir { root, .. } => {
+                crate::core::user_dir::keep_before_change(root, held, target, change).await
+            }
+            ChangeOwner::App(_) | ChangeOwner::Workspace => {
+                let targets = std::slice::from_ref(target);
+                keep_before_change(self.workspace_path(), held, targets, change).await
+            }
         }
     }
 
@@ -418,12 +440,12 @@ impl LucidosEngine {
         &self,
         held: &WorkspaceRepoLock,
         data_path: &str,
-        full_path: &Path,
+        target: &PinnedPath,
         message: &str,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        match change_owner(self.user_dir(), data_path, full_path) {
-            ChangeOwner::SharedUserDir { root, relative } => {
-                crate::core::user_dir::auto_commit(root, &relative, message);
+        match change_owner(self.user_dir(), data_path, target.named()) {
+            ChangeOwner::SharedUserDir { root, .. } => {
+                crate::core::user_dir::commit_change(root, held, target, message).await?;
                 Ok(SHARED_COMMIT.to_string())
             }
             ChangeOwner::App(app_path) => Ok(self.app_manager.commit(held, app_path, message)?),
@@ -441,12 +463,13 @@ impl LucidosEngine {
         data_path: &str,
         full_path: &Path,
         message: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
         match change_owner(self.user_dir(), data_path, full_path) {
-            ChangeOwner::SharedUserDir { root, relative } => {
-                crate::core::user_dir::remove_and_commit(root, &relative, message)?;
-                Ok(SHARED_COMMIT.to_string())
-            }
+            ChangeOwner::SharedUserDir { root, relative } => Ok(CommittedChange {
+                not_kept: crate::core::user_dir::remove_and_commit(root, held, &relative, message)
+                    .await?,
+                commit: SHARED_COMMIT.to_string(),
+            }),
             ChangeOwner::App(app_path) => Ok(self
                 .app_manager
                 .delete_file_and_commit(held, app_path, message)?),
@@ -464,7 +487,9 @@ impl LucidosEngine {
 /// is the whole point: without `replace_all` the edit rewrites the first match
 /// and leaves the rest, which the old single-line result reported exactly as it
 /// reported a complete rewrite.
-pub(crate) use crate::engine::ports::tools::{EditOutcome, EditTarget, FileEditResult};
+pub(crate) use crate::engine::ports::tools::{
+    warning_note, EditOutcome, EditTarget, FileEditResult,
+};
 
 /// Whether `commit` agrees with the target it was passed alongside.
 ///
@@ -547,7 +572,7 @@ pub(crate) impl LucidosEngine {
         &self,
         repo_arg: &str,
         relative: &str,
-    ) -> Result<(String, std::path::PathBuf), String> {
+    ) -> Result<(String, PinnedPath), String> {
         let repo = super::repo_files::resolve_repo(self.pool(), repo_arg).await?;
         let root = Path::new(&repo.path);
         let full = super::repo_files::resolve_in_repo(root, relative)?;
@@ -621,10 +646,15 @@ pub(crate) impl LucidosEngine {
                 (data_path, full_path)
             }
         };
-        if matches!(authorship, WriteAuthorship::InProcessTool) {
-            crate::runtime::agent_sandbox::private_file_write_check(self.workspace_path())(
-                &full_path,
-            )?;
+        match (repo, authorship) {
+            (None, _) => {
+                check_data_write(self.workspace_path(), &full_path).map_err(|e| e.to_string())?
+            }
+            (Some(_), WriteAuthorship::InProcessTool) => {
+                FileAccessCheck::for_workspace(self.workspace_path())
+                    .check_pinned_write(&full_path)?
+            }
+            (Some(_), WriteAuthorship::ApiCaller) => {}
         }
         let path = path.as_str();
 
@@ -635,8 +665,10 @@ pub(crate) impl LucidosEngine {
             None => Some(self.lock_workspace_repo().await),
             Some(_) => None,
         };
-        let content = std::fs::read_to_string(&full_path)
-            .map_err(|_| format!("File '{}' not found", path))?;
+        let content = full_path.read_to_string().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("File '{path}' not found"),
+            _ => format!("Cannot read '{path}': {e}"),
+        })?;
 
         let mut outcome = EditOutcome::JsonValueSet;
         let new_content = if let Some(jp) = json_path {
@@ -676,12 +708,14 @@ pub(crate) impl LucidosEngine {
         // guards the workspace tree, the commit and the announcements are about
         // `data/`, and an app id cannot come from a repo path.
         let Some(data_lock) = data_lock else {
-            std::fs::write(&full_path, &new_content)
+            full_path
+                .write(&new_content)
                 .map_err(|e| format!("Failed to write file: {}", e))?;
             return Ok(FileEditResult {
                 path: path.to_string(),
                 outcome,
                 target: EditTarget::RepoWorkingTree,
+                warning: None,
             });
         };
 
@@ -689,8 +723,15 @@ pub(crate) impl LucidosEngine {
             .map(|id| self.app_manager.app_exists(id))
             .unwrap_or(false);
 
-        std::fs::write(&full_path, &new_content)
+        let kept = self
+            .keep_old_version(&data_lock, path, &full_path)
+            .await
+            .map_err(|e| format!("Failed to keep the old version. {e}"))?;
+        full_path
+            .write(&new_content)
             .map_err(|e| format!("Failed to write file: {}", e))?;
+        self.emit_app_event_for_data_path(path, app_existed_before, ManifestOp::Write)
+            .await;
 
         let commit_msg = message
             .filter(|m| !m.is_empty())
@@ -700,6 +741,7 @@ pub(crate) impl LucidosEngine {
             .commit_file_change(&data_lock, path, &full_path, &commit_msg)
             .await
             .map_err(|e| format!("Failed to commit: {}", e))?;
+        let not_kept = kept.into_not_kept();
 
         if let Some(artifact_path) = path.strip_prefix("artifacts/") {
             // Before the announcement, not after: the cache tracks the file,
@@ -721,12 +763,8 @@ pub(crate) impl LucidosEngine {
                 .map_err(|e| format!("Failed to emit event: {}", e))?;
         }
 
-        self.forget_script_approval_if_changed(&full_path, new_content.as_bytes())
-            .await;
-
-        self.emit_app_event_for_data_path(path, app_existed_before, ManifestOp::Write)
-            .await
-            .map_err(|e| format!("Failed to emit app event: {}", e))?;
+        let warning =
+            self.revoke_script_approval_if_changed(full_path.named(), new_content.as_bytes());
 
         let sha_short = &commit_sha[..commit_sha.floor_char_boundary(7)];
         Ok(FileEditResult {
@@ -734,7 +772,9 @@ pub(crate) impl LucidosEngine {
             outcome,
             target: EditTarget::Workspace {
                 commit: sha_short.to_string(),
+                not_kept,
             },
+            warning,
         })
     }
 }
@@ -748,23 +788,25 @@ pub(crate) impl LucidosEngine {
 /// workspace read had the two equal only by coincidence.
 fn read_resolved_file(
     display_path: &str,
-    full_path: &Path,
+    full_path: &PinnedPath,
+    access: &FileAccessCheck,
     args: &serde_json::Value,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let extension = lowercase_extension(display_path);
 
     if crate::core::is_binary_extension(&extension) {
-        if !full_path.exists() {
+        if !full_path.real().exists() {
             return Err(format!("File '{display_path}' does not exist").into());
         }
         if extension == "pdf" {
             // A legacy sidecar from before PDF extraction was removed still
             // surfaces. The engine cannot regenerate one, but older workspaces
             // still carry useful ones.
-            let text_sidecar = format!("{}.txt", full_path.display());
-            let text_sidecar_path = Path::new(&text_sidecar);
-            if text_sidecar_path.exists() {
-                if let Ok(text) = std::fs::read_to_string(text_sidecar_path) {
+            let mut sidecar = full_path.named().as_os_str().to_owned();
+            sidecar.push(".txt");
+            if let Ok(sidecar) = PinnedPath::resolve(sidecar) {
+                access.check_pinned_read(&sidecar)?;
+                if let Ok(text) = sidecar.read_to_string() {
                     return Ok(format!("[PDF Text Content]\n\n{}", text));
                 }
             }
@@ -777,25 +819,23 @@ fn read_resolved_file(
             ));
         }
         if let Some(media_type) = image_media_type(&extension) {
-            let size = match std::fs::metadata(full_path) {
-                Ok(m) => m.len(),
-                Err(e) => return Err(format!("reading image file: {}", e).into()),
-            };
+            let failed = |e| format!("reading image file: {e}");
+            let mut file = full_path.open().map_err(failed)?;
+            let size = file.metadata().map_err(failed)?.len();
             if size > IMAGE_MAX_BYTES {
                 let mb = size as f64 / (1024.0 * 1024.0);
                 return Err(
                     format!("Image too large to read directly ({mb:.1} MB). Max 25 MB.").into(),
                 );
             }
-            return match std::fs::read(full_path) {
-                Ok(bytes) => Ok(encode_image_for_read(bytes, media_type)?),
-                Err(e) => Err(format!("reading image file: {}", e).into()),
-            };
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut bytes).map_err(failed)?;
+            return Ok(encode_image_for_read(bytes, media_type)?);
         }
         return Ok(format!(
             "[Binary file: {} - Cannot display binary content. File exists and is {} bytes.]",
             display_path,
-            std::fs::metadata(full_path)
+            std::fs::metadata(full_path.real())
                 .map(|m| m.len().to_string())
                 .unwrap_or_else(|_| "unknown".to_string())
         ));
@@ -803,7 +843,7 @@ fn read_resolved_file(
 
     let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let line_window = line_window_from_args(args);
-    match std::fs::read_to_string(full_path) {
+    match full_path.read_to_string() {
         Ok(content) => {
             // The slice is its own chunk, so sanitize from offset 0.
             let (text, sanitize_offset) = match line_window {
@@ -958,17 +998,17 @@ pub(crate) fn line_window_from_args(args: &serde_json::Value) -> Option<(usize, 
 /// empty names are rejected before the lookup. The uncompressed entry size is checked
 /// against `max_uncompressed` before decompression — protects against zip-bombs.
 pub(crate) fn read_text_from_zip(
-    archive_path: &Path,
+    archive_path: &PinnedPath,
     inner_path: &str,
     max_uncompressed: u64,
 ) -> Result<String, String> {
     use std::io::Read as _;
     crate::core::plugins::validate_archive_entry_path(inner_path)
         .map_err(|e| format!("rejected zip entry '{}': {}", inner_path, e))?;
-    let file = std::fs::File::open(archive_path).map_err(|e| {
+    let file = archive_path.open().map_err(|e| {
         format!(
             "open archive {}: {}",
-            crate::core::home_path::abbreviate(archive_path),
+            crate::core::home_path::abbreviate(archive_path.named()),
             e
         )
     })?;
@@ -1043,10 +1083,9 @@ pub(crate) impl LucidosEngine {
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let workspace = self.workspace_path().to_path_buf();
         let check_workspace = workspace.clone();
-        let access = tokio::task::spawn_blocking(move || {
-            crate::runtime::agent_sandbox::FileAccessCheck::for_workspace(&check_workspace)
-        })
-        .await?;
+        let access =
+            tokio::task::spawn_blocking(move || FileAccessCheck::for_workspace(&check_workspace))
+                .await?;
         match name {
             "read_file" => {
                 let raw_path = args["path"].as_str().unwrap_or("");
@@ -1060,8 +1099,8 @@ pub(crate) impl LucidosEngine {
                     let (display, full) = self.resolve_repo_path(repo_arg, raw_path).await?;
                     let args = args.clone();
                     return tokio::task::spawn_blocking(move || {
-                        access.check_read(&full)?;
-                        read_resolved_file(&display, &full, &args)
+                        access.check_pinned_read(&full)?;
+                        read_resolved_file(&display, &full, &access, &args)
                     })
                     .await?;
                 }
@@ -1079,8 +1118,8 @@ pub(crate) impl LucidosEngine {
                         return Err(msg.into());
                     }
                     let (_, archive_full) = self.resolve_data_path(&archive_data_path)?;
-                    access.check_read(&archive_full)?;
-                    if !archive_full.exists() {
+                    access.check_pinned_read(&archive_full)?;
+                    if !archive_full.real().exists() {
                         return Err(format!("Archive '{archive_data_path}' does not exist").into());
                     }
                     let content = match read_text_from_zip(
@@ -1102,8 +1141,8 @@ pub(crate) impl LucidosEngine {
                 let (data_path, full_path) = self.resolve_data_path(raw_path)?;
                 let args = args.clone();
                 tokio::task::spawn_blocking(move || {
-                    access.check_read(&full_path)?;
-                    read_resolved_file(data_path.as_str(), &full_path, &args)
+                    access.check_pinned_read(&full_path)?;
+                    read_resolved_file(data_path.as_str(), &full_path, &access, &args)
                 })
                 .await?
             }
@@ -1116,7 +1155,7 @@ pub(crate) impl LucidosEngine {
 
                 let (data_path, full_path) =
                     self.resolve_data_path(args["path"].as_str().unwrap_or(""))?;
-                access.check_write(&full_path)?;
+                check_data_write(self.workspace_path(), &full_path)?;
                 let path = data_path.as_str();
 
                 if let Some(reason) = read_only_reason(path, &self.app_manager) {
@@ -1136,7 +1175,7 @@ pub(crate) impl LucidosEngine {
                     return Err(format!("Cannot write '{path}': {reason}").into());
                 }
 
-                let file_exists = full_path.exists();
+                let file_exists = full_path.real().exists();
                 let app_existed_before = data_path_app_id(path)
                     .map(|id| self.app_manager.app_exists(id))
                     .unwrap_or(false);
@@ -1152,13 +1191,12 @@ pub(crate) impl LucidosEngine {
 
                 let held = self.lock_workspace_repo().await;
 
-                // Create parent directories and write
-                if let Some(parent) = full_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed to create directories: {}", e))?;
-                }
-                std::fs::write(&full_path, content)
+                let kept = self.keep_old_version(&held, path, &full_path).await?;
+                full_path
+                    .write(content)
                     .map_err(|e| format!("Failed to write file: {}", e))?;
+                self.emit_app_event_for_data_path(path, app_existed_before, ManifestOp::Write)
+                    .await;
 
                 // Commit via appropriate manager
                 let commit_msg = args
@@ -1172,6 +1210,7 @@ pub(crate) impl LucidosEngine {
                 let commit_sha = self
                     .commit_file_change(&held, path, &full_path, &commit_msg)
                     .await?;
+                let not_kept = kept.into_not_kept();
 
                 if let Some(artifact_path) = path.strip_prefix("artifacts/") {
                     // Keep in-memory profile cache in sync. Not memory indexing:
@@ -1193,11 +1232,9 @@ pub(crate) impl LucidosEngine {
                         .await?;
                 }
 
-                self.forget_script_approval_if_changed(&full_path, content.as_bytes())
-                    .await;
+                let revoke_warning =
+                    self.revoke_script_approval_if_changed(full_path.named(), content.as_bytes());
 
-                self.emit_app_event_for_data_path(path, app_existed_before, ManifestOp::Write)
-                    .await?;
                 self.announce_data_file_change(
                     path,
                     DataFileChange::Written {
@@ -1211,15 +1248,16 @@ pub(crate) impl LucidosEngine {
                 drop(held);
                 let fit = self.widget_fit_notes([path], thread_id, device_id).await;
                 let data_dir = self.workspace_path().join(crate::core::DATA_DIR);
+                let done =
+                    format!("[ACTION COMPLETED] {result_action}: {path} (commit: {sha_short})");
                 Ok(format!(
-                    "[ACTION COMPLETED] {}: {} (commit: {}){}{}{}{}",
-                    result_action,
-                    path,
-                    sha_short,
+                    "{}{}{}{}{}{}",
+                    not_kept.note_after(done),
                     app_lint_note(path, content, Some(&data_dir)).unwrap_or_default(),
                     knowhow_size_note(&data_dir, path),
                     fit,
-                    self.handshake_approval_note(&full_path)
+                    self.handshake_approval_note(full_path.named()),
+                    warning_note(revoke_warning.as_deref())
                 ))
             }
             "edit_file" => {
@@ -1278,8 +1316,8 @@ pub(crate) impl LucidosEngine {
                             None => self.resolve_data_path(raw_path).map(|(_, p)| p),
                         };
                         let shown = match resolved
-                            .and_then(|p| access.check_read(&p).map(|()| p))
-                            .and_then(|p| std::fs::read_to_string(p).map_err(|e| e.to_string()))
+                            .and_then(|p| access.check_pinned_read(&p).map(|()| p))
+                            .and_then(|p| p.read_to_string().map_err(|e| e.to_string()))
                         {
                             Ok(content) if content.len() > 15000 => {
                                 format!("{}...\n[truncated, {} total chars — call read_file to see the rest]",
@@ -1377,7 +1415,11 @@ pub(crate) impl LucidosEngine {
                         None => search::data_entries(&workspace)?,
                     }
                     .into_iter()
-                    .filter(|(_, path)| access.check_read(path).is_ok())
+                    .filter_map(|(rel, path)| {
+                        let file = PinnedPath::resolve(path).ok()?;
+                        access.check_pinned_read(&file).ok()?;
+                        Some((rel, file))
+                    })
                     .collect();
                     search::grep_entries(
                         entries,
@@ -1403,23 +1445,23 @@ pub(crate) impl LucidosEngine {
                 let (dst_data_path, dst_path) =
                     self.resolve_data_path(args["destination"].as_str().unwrap_or(""))?;
 
-                access.check_read(&src_path)?;
-                access.check_write(&dst_path)?;
+                access.check_pinned_read(&src_path)?;
+                check_data_write(self.workspace_path(), &dst_path)?;
                 if let Some(reason) = read_only_reason(&dst_data_path, &self.app_manager) {
                     return Err(format!("Cannot copy to '{dst_data_path}': {reason}").into());
                 }
 
-                if !src_path.exists() {
+                if !src_path.real().exists() {
                     return Err(format!("Source file '{source}' not found").into());
                 }
-                if is_same_file(&src_path, &dst_path) {
+                if is_same_file(src_path.real(), dst_path.real()) {
                     return Err(format!(
                         "'{source}' and '{dst_data_path}' are the same file, so nothing was copied"
                     )
                     .into());
                 }
 
-                let file_exists = dst_path.exists();
+                let file_exists = dst_path.real().exists();
                 let app_existed_before = data_path_app_id(&dst_data_path)
                     .map(|id| self.app_manager.app_exists(id))
                     .unwrap_or(false);
@@ -1431,7 +1473,8 @@ pub(crate) impl LucidosEngine {
                 // between check and copy.
                 let checked_bytes = if crate::core::data_prefixes::is_checked_whole(&dst_data_path)
                 {
-                    let bytes = std::fs::read(&src_path)
+                    let bytes = src_path
+                        .read()
                         .map_err(|e| format!("Failed to read source file: {}", e))?;
                     if let Err(reason) = crate::core::data_prefixes::validate_data_write(
                         &self.workspace_path().join(crate::core::DATA_DIR),
@@ -1445,16 +1488,20 @@ pub(crate) impl LucidosEngine {
                     None
                 };
 
-                // Create parent directories
-                if let Some(parent) = dst_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed to create directories: {}", e))?;
-                }
+                let kept = self
+                    .keep_old_version(&held, &dst_data_path, &dst_path)
+                    .await?;
                 match &checked_bytes {
-                    Some(bytes) => std::fs::write(&dst_path, bytes),
-                    None => std::fs::copy(&src_path, &dst_path).map(|_| ()),
+                    Some(bytes) => dst_path.write(bytes),
+                    None => copy_with_mode(&src_path, &dst_path),
                 }
                 .map_err(|e| format!("Failed to copy file: {}", e))?;
+                self.emit_app_event_for_data_path(
+                    &dst_data_path,
+                    app_existed_before,
+                    ManifestOp::Write,
+                )
+                .await;
 
                 // Commit
                 let commit_msg = args
@@ -1465,6 +1512,7 @@ pub(crate) impl LucidosEngine {
                 let commit_sha = self
                     .commit_file_change(&held, &dst_data_path, &dst_path, &commit_msg)
                     .await?;
+                let not_kept = kept.into_not_kept();
 
                 // Emit event for artifacts
                 if let Some(artifact_path) = dst_data_path.strip_prefix("artifacts/") {
@@ -1487,17 +1535,11 @@ pub(crate) impl LucidosEngine {
                         .await?;
                 }
 
-                if let Ok(bytes) = std::fs::read(&dst_path) {
-                    self.forget_script_approval_if_changed(&dst_path, &bytes)
-                        .await;
-                }
+                let revoke_warning = match dst_path.read() {
+                    Ok(bytes) => self.revoke_script_approval_if_changed(dst_path.named(), &bytes),
+                    Err(_) => self.revoke_script_approval(dst_path.named()),
+                };
 
-                self.emit_app_event_for_data_path(
-                    &dst_data_path,
-                    app_existed_before,
-                    ManifestOp::Write,
-                )
-                .await?;
                 self.announce_data_file_change(
                     &dst_data_path,
                     DataFileChange::Written {
@@ -1508,19 +1550,18 @@ pub(crate) impl LucidosEngine {
 
                 let result_action = if file_exists { "OVERWRITTEN" } else { "COPIED" };
                 let sha_short = &commit_sha[..commit_sha.floor_char_boundary(7)];
-                Ok(format!(
-                    "[ACTION COMPLETED] {}: {} → {} (commit: {}){}",
-                    result_action,
-                    source,
-                    &dst_data_path,
-                    sha_short,
-                    self.handshake_approval_note(&dst_path)
-                ))
+                let done = format!(
+                    "[ACTION COMPLETED] {result_action}: {source} → {dst_data_path} \
+                     (commit: {sha_short})"
+                );
+                let approval = self.handshake_approval_note(dst_path.named());
+                let warning = warning_note(revoke_warning.as_deref());
+                Ok(format!("{}{approval}{warning}", not_kept.note_after(done)))
             }
             "delete_file" => {
                 let (data_path, full_path) =
                     self.resolve_data_path(args["path"].as_str().unwrap_or(""))?;
-                access.check_write(&full_path)?;
+                check_data_removal(self.workspace_path(), &full_path)?;
                 let path = data_path.as_str();
 
                 if let Some(reason) = read_only_reason(path, &self.app_manager) {
@@ -1528,7 +1569,7 @@ pub(crate) impl LucidosEngine {
                 }
 
                 // Check if file exists
-                if !full_path.exists() {
+                if !full_path.real().exists() {
                     return Ok(format!("[NO ACTION NEEDED] File '{}' does not exist (may have been deleted already).", path));
                 }
 
@@ -1562,8 +1603,11 @@ pub(crate) impl LucidosEngine {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| format!("Delete {}", path));
-                let commit_sha = self
-                    .delete_file_change(&held, path, &full_path, &commit_msg)
+                let CommittedChange {
+                    commit: commit_sha,
+                    not_kept,
+                } = self
+                    .delete_file_change(&held, path, full_path.named(), &commit_msg)
                     .await?;
 
                 // A deleted profile has to leave the cache too, or the engine
@@ -1572,14 +1616,14 @@ pub(crate) impl LucidosEngine {
                     self.user_profile.artifact_deleted(artifact_path).await;
                 }
 
-                self.forget_script_approval(&full_path).await;
+                let revoke_warning = self.revoke_script_approval(full_path.named());
 
                 self.emit_app_event_for_data_path(
                     path,
                     app_existed_before,
                     ManifestOp::Delete { kind_before },
                 )
-                .await?;
+                .await;
                 self.announce_data_file_change(
                     path,
                     DataFileChange::Deleted {
@@ -1589,10 +1633,10 @@ pub(crate) impl LucidosEngine {
                 .await?;
 
                 let sha_short = &commit_sha[..commit_sha.floor_char_boundary(7)];
-                Ok(format!(
-                    "[ACTION COMPLETED] DELETED: {} (commit: {})",
-                    path, sha_short
-                ))
+                let done = not_kept.note_after(format!(
+                    "[ACTION COMPLETED] DELETED: {path} (commit: {sha_short})"
+                ));
+                Ok(done + &warning_note(revoke_warning.as_deref()))
             }
             _ => Err(format!("Unknown file tool: {}", name).into()),
         }

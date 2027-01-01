@@ -23,10 +23,22 @@ PAGE_SIZE = 1000
 LINK_DEADLINE_SECS = 15 * 60
 SETTLEMENT_DEADLINE_SECS = 24 * 60 * 60
 GITHUB_FAILURE_LIMIT = 3
+SCAN_REFUSAL = "refused:private-data"
+DISPATCH_REFUSALS = {
+    SCAN_REFUSAL: ("The private-data guard blocked the main check before push. "
+                   "Check the denylist and remove private data from the publishable tree."),
+    "refused:preflight": ("Main check stopped before push. Check the source commit, "
+                          "mirror configuration and GitHub credentials."),
+}
 
 
 class OperationError(Exception):
     pass
+
+
+def run_age(run, now):
+    created = run["created"].replace("Z", "+00:00")
+    return now - datetime.fromisoformat(created).timestamp()
 
 
 class Controller:
@@ -53,18 +65,32 @@ class Controller:
             try:
                 self.repair(state)
             finally:
-                if started_idle and state.queued:
+                if started_idle and state.queued and self.dispatch_due(state, now):
                     self.dispatch(state.queued)
         if deadline_error is not None:
             self.github_failure_path.unlink(missing_ok=True)
             raise deadline_error
 
+    @staticmethod
+    def dispatch_due(state, now):
+        last = state.last or {}
+        refusal = last.get("dispatch_refusal")
+        if not refusal or last["to_sha"] != state.queued["to_sha"]:
+            return True
+        # Retain the unchecked range. A rejected tree needs a new tip.
+        # Transient setup errors can retry at the old link deadline.
+        return refusal != SCAN_REFUSAL and run_age(last, now) >= LINK_DEADLINE_SECS
+
     def dispatch(self, change):
         run = {**change, "check_id": str(uuid4()), "branch": self.ops.branch()}
         self.emit("Started", **run)
-        url = self.ops.dispatch(run)
-        if url:
-            self.link(run, url)
+        outcome = self.ops.dispatch(run)
+        if outcome in DISPATCH_REFUSALS:
+            reason = DISPATCH_REFUSALS[outcome]
+            self.emit("Abandoned", **run, dispatch_refusal=outcome, reason=reason)
+            raise OperationError(reason)
+        if outcome:
+            self.link(run, outcome)
 
     def reconcile(self, state):
         for closure in state.closures.values():
@@ -123,8 +149,7 @@ class Controller:
     def settle(self, state, now):
         run = state.running
         branch, url = run.get("branch"), run.get("run_url")
-        created = run["created"].replace("Z", "+00:00")
-        age = now - datetime.fromisoformat(created).timestamp()
+        age = run_age(run, now)
         link_expired = age >= LINK_DEADLINE_SECS
         error = None
         if not url and branch:
@@ -158,6 +183,7 @@ class Controller:
         }
         owner = state.repair.get("fix_thread_id") if state.repair else None
         verdict = report["verdict"]
+        shard_evidence = {"no_verdict": report["no_verdict"]} if "no_verdict" in report else {}
         if verdict == "pass":
             flaky = report.get("flaky", [])
             flaky_owner = None
@@ -174,8 +200,10 @@ class Controller:
                       fix_thread_id=flaky_owner or owner, flaky_fix_thread_id=flaky_owner)
         elif verdict == "fail":
             fixed = run.get("superseded_by_fix")
-            failure = {**check, "summary": report["summary"],
+            failure = {**check, **shard_evidence, "summary": report["summary"],
                        "failures": report.get("failures", []), "tail": report.get("tail", "")}
+            if "failed_phases" in report:
+                failure["failed_phases"] = report["failed_phases"]
             if fixed:
                 self.emit("Failed", **failure, superseded_by_fix=fixed)
             else:
@@ -190,7 +218,7 @@ class Controller:
                     }
                 self.emit("Failed", **failure, fix_thread_id=owner or str(uuid4()))
         else:
-            self.emit("Abandoned", **check, reason=report["summary"])
+            self.emit("Abandoned", **check, **shard_evidence, reason=report["summary"])
             print(report["summary"], file=sys.stderr)
 
     def reserve_repair(self, state, owner):
@@ -454,6 +482,7 @@ class Operations:
             "Run the repository's hardening before proposing the fix.\n\n"
             f"Read `python3 scripts/main-check-factory/status.py --json` for the range, "
             f"report and tests for repair owner {owner}. "
+            "Shards under `no_verdict` tested nothing and are not failures to fix. "
             "Subscribe to later findings while you work.\n"
             f"`lucidos await-event --on {PREFIX}Failed --on {PREFIX}Passed --on MainCheckRedClosed "
             f"""--condition '{{"fix_thread_id":"{owner}"}}' --timeout-secs 86400 """

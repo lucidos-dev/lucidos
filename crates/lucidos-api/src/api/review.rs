@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::review_policy::{
-    classify_diff_tier, collect_diff_stats, is_whitespace_only_diff, parse_cycle_outcomes,
-    reassess_delta_round, DeltaDecision,
+    classify_diff_tier, collect_diff_stats, parse_cycle_outcomes, reassess_delta_round,
+    DeltaDecision,
 };
 use crate::api::{ApiError, AppState};
 use crate::core::repositories::RepositoryStore;
@@ -235,7 +235,7 @@ async fn lookup_registered_repo(
     result.map_err(|e| ApiError::internal(format!("Repository lookup failed: {e}")))
 }
 
-async fn resolve_review_repo(
+pub(super) async fn resolve_review_repo(
     state: &AppState,
     requested_repo_id: Option<&str>,
     parent_cc_repo_id: Option<&str>,
@@ -279,6 +279,7 @@ async fn resolve_review_repo(
             repo_root.display()
         )));
     }
+    super::repositories::require_public_repo(workspace_path, &repo_root)?;
     if is_app_folder_path(workspace_path, &repo_root) {
         return Err(ApiError::bad_request(
             "App folders under data/apps/ have no repository commit range and cannot spawn review sub-threads.",
@@ -486,8 +487,59 @@ async fn spawn_review_threads(
     headers: HeaderMap,
     Json(request): Json<ReviewSpawnRequest>,
 ) -> Result<Json<ReviewSpawnResponse>, ApiError> {
+    let parent_thread_id = Uuid::parse_str(request.parent_thread_id.trim())
+        .map_err(|_| ApiError::bad_request("parent_thread_id must be a valid UUID."))?;
+    let origin = allowed_spawn_origin(&state, &headers, parent_thread_id).await?;
     let enforce_ladder = lucidos_engine::api_shared::is_agent_caller(&headers, None);
-    Box::pin(spawn_review_threads_inner(state, request, enforce_ladder)).await
+    Box::pin(spawn_review_threads_inner(
+        state,
+        request,
+        parent_thread_id,
+        origin,
+        enforce_ladder,
+    ))
+    .await
+}
+
+/// INVARIANT: Reviewers start only for the thread the origin token names, and
+/// only when that thread may start a coding agent (ADR 0895).
+async fn allowed_spawn_origin(
+    state: &AppState,
+    headers: &HeaderMap,
+    parent_thread_id: Uuid,
+) -> Result<MessageOrigin, ApiError> {
+    use crate::core::subprocess_origin::{subprocess_origin, SubprocessOrigin};
+    match subprocess_origin(headers) {
+        SubprocessOrigin::Subprocess {
+            source_thread_id: Some(caller),
+            ..
+        } if caller == parent_thread_id => {}
+        SubprocessOrigin::Subprocess { .. } => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "A thread starts reviewers only for itself, and parent_thread_id is not the \
+                 calling thread. `lucidos review spawn` sends the right id.",
+            ))
+        }
+        SubprocessOrigin::NotSubprocess => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Reviewers are started by an agent inside its own thread, through \
+                 `lucidos review spawn`.",
+            ))
+        }
+    }
+    let origin =
+        super::actor::build_message_origin(headers, ActorMode::Agent, None, None, None, None, None)
+            .ok_or_else(super::owner_door::unattested)?;
+    let verdict = crate::engine::ports::agent_session::spawn_verdict(
+        &state.pool,
+        &state.engine.trigger_configs,
+        origin.clone(),
+    )
+    .await;
+    super::owner_door::require_allowed_spawn(&verdict, true)?;
+    Ok(origin)
 }
 
 fn validate_review_slots(
@@ -558,6 +610,8 @@ fn validate_review_slots_with_normalizer(
 async fn spawn_review_threads_inner(
     state: AppState,
     request: ReviewSpawnRequest,
+    parent_thread_id: Uuid,
+    origin: MessageOrigin,
     enforce_ladder: bool,
 ) -> Result<Json<ReviewSpawnResponse>, ApiError> {
     if request
@@ -592,9 +646,6 @@ async fn spawn_review_threads_inner(
         Some(n) => n,
         None => DEFAULT_MAX_REVIEW_ROUNDS,
     };
-
-    let parent_thread_id = Uuid::parse_str(request.parent_thread_id.trim())
-        .map_err(|_| ApiError::bad_request("parent_thread_id must be a valid UUID."))?;
 
     let spawn_lock = parent_spawn_lock(parent_thread_id);
     let _spawn_guard = spawn_lock.lock().await;
@@ -689,15 +740,9 @@ async fn spawn_review_threads_inner(
                 ApiError::internal(format!("Failed to inspect prior review verdicts: {e}"))
             })?;
             let prior = parse_cycle_outcomes(&prior_rows);
-            let whitespace_only = if diff_stats.is_ok() {
-                is_whitespace_only_diff(&repo_root, &base_sha, &head_sha).await
-            } else {
-                false
-            };
             match reassess_delta_round(
                 &base_sha,
                 diff_stats.as_deref().ok(),
-                whitespace_only,
                 &prior,
                 parent_agent,
                 explicit_override,
@@ -818,12 +863,6 @@ async fn spawn_review_threads_inner(
         let child_thread_id = Uuid::new_v4();
         let event_id = Uuid::new_v4().to_string();
         let title = format_review_round_title(&entry.thread_title, round, cycle);
-        let origin = MessageOrigin::Api {
-            user_agent: None,
-            mode: ActorMode::Agent,
-            source_thread_id: Some(parent_thread_id),
-            emitting_trigger_id: None,
-        };
         let queue_request = ThreadQueueRequest::AgentChat {
             hook_args: Default::default(),
             user_addressing: None,
@@ -859,7 +898,7 @@ async fn spawn_review_threads_inner(
             state
                 .engine
                 .thread_queue
-                .submit(queue_request, Some(origin)),
+                .submit(queue_request, Some(origin.clone())),
         )
         .await;
         spawned.push(SpawnedReviewThread {
@@ -896,6 +935,11 @@ pub mod event_wait_cases;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::permission_requests::test_fixtures::{
+        agent_headers, agent_post_request, open_turn, owner_device,
+    };
+    use crate::core::subprocess_origin::{mint_agent_origin_token, HEADER_AGENT_ORIGIN_TOKEN};
+    use crate::engine::thread_events::EngineReason;
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
@@ -1377,6 +1421,127 @@ mod tests {
         assert!(flag_err.contains("must not start with '-'"), "{flag_err}");
     }
 
+    fn spawn_request(caller: Option<Uuid>, body: &serde_json::Value) -> Request<Body> {
+        agent_post_request("/review/spawn", agent_headers(caller), body)
+    }
+
+    const TRIGGER: &str = "trig-review";
+
+    fn set_trigger_grant(engine: &crate::engine::LucidosEngine, granted: bool) {
+        let config = crate::triggers::TriggerConfig::from_created_payload(&serde_json::json!({
+            "trigger_id": TRIGGER,
+            "name": "Nightly review",
+            "schedule": ["0 0 3 * * *"],
+            "run": { "type": "intent", "intent": "review the last commit" },
+            "coding_agent_grant": granted,
+        }))
+        .unwrap();
+        engine
+            .trigger_configs
+            .write()
+            .unwrap()
+            .insert(TRIGGER.to_string(), config);
+    }
+
+    #[tokio::test]
+    async fn review_spawn_acts_only_for_the_calling_thread_and_needs_the_trigger_grant() {
+        let (_pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let (repo_dir, base, head) = init_temp_repo();
+        let repo = RepositoryStore::register(
+            engine.pool(),
+            &engine.event_bus,
+            "caller-test-repo",
+            repo_dir.path().to_str().unwrap(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let owned = Uuid::new_v4();
+        open_turn(&engine.event_bus, owned, owner_device()).await;
+        let fired = Uuid::new_v4();
+        open_turn(
+            &engine.event_bus,
+            fired,
+            MessageOrigin::engine(EngineReason::Scheduler {
+                trigger_id: TRIGGER.into(),
+                trigger_name: Some("Nightly review".into()),
+                actor_email: None,
+            }),
+        )
+        .await;
+        set_trigger_grant(&engine, false);
+        let state = crate::api::permission_requests::tests::permission_test_state(
+            engine.clone(),
+            workspace.path().to_path_buf(),
+        )
+        .await;
+        let app = router().with_state(state);
+        // A Codex slot is accepted and then reported unavailable, so an allowed
+        // call answers 200 without starting a real agent.
+        let body = |parent: Uuid| {
+            serde_json::json!({
+                "parent_thread_id": parent.to_string(),
+                "repo_id": repo.id.to_string(),
+                "base": base,
+                "head": head,
+                "slots": [{ "coding_agent": "codex", "model": "gpt-6.2-sol", "effort": "high" }],
+            })
+        };
+        let mut trigger_only = agent_headers(None);
+        trigger_only.insert(
+            HEADER_AGENT_ORIGIN_TOKEN,
+            mint_agent_origin_token(None, 0, Some(TRIGGER))
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        let post = |headers: HeaderMap, parent: Uuid| {
+            let request = agent_post_request("/review/spawn", headers, &body(parent));
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8(bytes.to_vec()).unwrap())
+            }
+        };
+
+        for (who, headers, parent) in [
+            ("another thread", agent_headers(Some(fired)), owned),
+            ("a trigger-only token", trigger_only, owned),
+            ("no token", HeaderMap::new(), owned),
+            ("an ungranted trigger", agent_headers(Some(fired)), fired),
+        ] {
+            let (status, text) = post(headers, parent).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{who}: {text}");
+            let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM thread_queue")
+                .fetch_one(engine.pool())
+                .await
+                .unwrap();
+            let children: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM thread_summaries WHERE parent_thread_id IS NOT NULL",
+            )
+            .fetch_one(engine.pool())
+            .await
+            .unwrap();
+            assert_eq!((queued, children), (0, 0), "{who}");
+        }
+
+        let (status, text) = post(agent_headers(Some(owned)), owned).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        set_trigger_grant(&engine, true);
+        let (status, text) = post(agent_headers(Some(fired)), fired).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+
+        drop(engine);
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
     #[tokio::test]
     async fn review_spawn_refuses_app_parent_and_folder_param() {
         let (_pool, db) = crate::test_support::setup_test_db().await;
@@ -1406,14 +1571,7 @@ mod tests {
         });
         let resp = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/review/spawn")
-                    .header("content-type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
+            .oneshot(spawn_request(Some(app_parent), &body))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -1424,14 +1582,7 @@ mod tests {
             "folder": "data/apps/demo",
         });
         let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/review/spawn")
-                    .header("content-type", "application/json")
-                    .body(Body::from(folder_body.to_string()))
-                    .unwrap(),
-            )
+            .oneshot(spawn_request(Some(app_parent), &folder_body))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -1864,7 +2015,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Seed a clean prior review at `base` so scope=delta would skip without explicit_override.
+        // An explicit panel runs even on an empty delta from a clean base.
         let clean_child = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO thread_summaries \
@@ -1957,37 +2108,21 @@ mod tests {
         ] {
             let resp = app
                 .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/review/spawn")
-                        .header("content-type", "application/json")
-                        .body(Body::from(bad_body.to_string()))
-                        .unwrap(),
-                )
+                .oneshot(spawn_request(Some(parent), &bad_body))
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body={bad_body}");
         }
 
-        // Non-empty slots on scope=delta sets explicit_override=true (does NOT skip),
-        // and enforces the Codex ban by reporting Codex in unavailable.
         let codex_delta_body = serde_json::json!({
             "parent_thread_id": parent.to_string(),
             "base": base,
-            "head": head,
+            "head": base,
             "scope": "delta",
             "slots": [{ "coding_agent": "codex", "model": "gpt-6.2-sol", "effort": "high" }],
         });
         let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/review/spawn")
-                    .header("content-type", "application/json")
-                    .body(Body::from(codex_delta_body.to_string()))
-                    .unwrap(),
-            )
+            .oneshot(spawn_request(Some(parent), &codex_delta_body))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);

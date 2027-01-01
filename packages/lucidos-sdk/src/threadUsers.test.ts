@@ -1,10 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, it } from 'vitest';
 import type { ThreadUsersList, ThreadUsers } from './threadUsers';
-import { people } from './threadUsers';
-
-const LIST: ThreadUsersList = { items: [], user: { id: 'kim', name: 'Kim' } };
-
-vi.mock('./_fetch', () => ({ request: () => Promise.resolve(LIST) }));
 
 describe('ThreadUsers matches the engine wire format', () => {
   it('names the root, a nullable driver and the watchers', () =>
@@ -36,12 +31,4 @@ describe('ThreadUsersList matches the engine wire format', () => {
       ],
       user: { id: 'kim', name: 'Kim' },
     }) satisfies ThreadUsersList);
-});
-
-describe('the deprecated threads.people alias', () => {
-  it('also names the caller person', async () => {
-    const list = await people.list();
-    expect(list.person).toEqual({ id: 'kim', name: 'Kim' });
-    expect(list.user).toEqual(list.person);
-  });
 });

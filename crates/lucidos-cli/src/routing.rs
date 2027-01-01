@@ -376,8 +376,8 @@ fn liveness(ws: &Workspace, route: &Selection, thread: Option<&str>) {
         route,
         request(ReadKind::ThreadLiveness, Some(thread.into()), Vec::new()),
     ) {
-        if let Some(line) = crate::events::liveness_header_line(&value) {
-            eprintln!("{line}");
+        if let Some(output) = crate::events::liveness_stderr(&value) {
+            eprintln!("{output}");
         }
     }
 }

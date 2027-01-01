@@ -974,7 +974,7 @@ export async function clickChangeAction(
   const opener = page.locator(
     '.thread-action-buttons:visible .split-button-caret, .thread-action-buttons:visible .split-button-whole',
   ).first();
-  await expect(direct.or(opener)).toBeVisible({ timeout });
+  await expect(direct.or(opener).first()).toBeVisible({ timeout });
   if (await direct.isVisible()) {
     await direct.click();
     return;

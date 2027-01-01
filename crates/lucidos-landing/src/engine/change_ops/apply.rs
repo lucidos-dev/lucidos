@@ -3,14 +3,14 @@ use super::emitters::RecordedLandingFailure;
 use super::*;
 use crate::core::changes::{ChangeStatus, ChangeStatusData};
 use crate::engine::git_ops::{
-    auto_commit_safe_files_if_dirty, bounded_fix_refusal_for, branch_changed_files_checked,
-    branch_head_sha, catchup_and_ff_to_main_pinned, clear_temp_merge_state, commit_worktree_or_err,
+    bounded_fix_refusal_for, branch_changed_files_checked, branch_head_sha,
+    catchup_and_ff_to_main_pinned, clear_temp_merge_state, commit_worktree_or_err,
     commits_in_range, default_local_branch, ff_main_to_branch, ff_main_to_locked,
     files_have_client_update, find_branch_merge_in_main, find_worktree_for_branch, git_cmd,
-    git_ran_ok, has_branch_commits, is_same_checkout, main_history_touches_files,
+    git_ran_ok, has_branch_commits, is_same_checkout, lock_clean_main, main_history_touches_files,
     primary_checkout_refusal_message, push_main_in_background, recover_no_commits_branch,
     worktree_add, worktree_dirtiness, worktree_dirty_files, worktrees_dir, BoundedFixInputs,
-    GitAnswer, HardenCertificate, HardenTier, NoCommitsRecovery, PlanMarkerKind,
+    GitAnswer, HardenCertificate, HardenTier, MainRefusal, NoCommitsRecovery, PlanMarkerKind,
     PlanMarkerSnapshot, PlanMarkerState, WorktreeLookup, MAIN_LOCKS,
 };
 use crate::engine::in_place_merge::InPlaceMergeStart;
@@ -334,6 +334,7 @@ impl LandingServiceImpl {
         self.maybe_emit_app_ui_refresh(kind_ctx, landed_files, actor.as_ref())
             .await;
         self.emit_entity_events_for_change_apply(
+            repo_root,
             landed_files,
             Some(&merge.pre),
             Some(&merge.post),
@@ -405,6 +406,7 @@ impl LandingServiceImpl {
         self.maybe_emit_app_ui_refresh(kind_ctx, &change.files, actor.as_ref())
             .await;
         self.emit_entity_events_for_change_apply(
+            repo_root,
             &change.files,
             Some(&pre_sha),
             Some(&post_sha),
@@ -2196,56 +2198,25 @@ impl LandingServiceImpl {
         actor: &Option<MessageOrigin>,
         batch_id: Option<Uuid>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // INVARIANT: Auto-commit safe files (docs) if they're the only dirty files, then
-        // reject if the workspace tree still has genuine uncommitted changes.
-        //
-        // Both of `main`'s locks, since a safe-file commit moves `main`. They
-        // keep a concurrent merge's ref move and tree sync wholly before or
-        // after this check. Between them the tree looks dirty, and the gate
-        // would refuse a valid apply (app_coding_agent_concurrent_apply).
-        // They drop at the end of this block, so no tier holds them across a
-        // coding-agent subprocess, which would stall every data write.
-        let _main = apply_step(
+        let msg = match apply_step(
             change.id,
             "lock_main_for_clean_check",
-            MAIN_LOCKS.lock_main_named("apply:repo_clean_check"),
+            lock_clean_main(&MAIN_LOCKS, &self.engine().artifact_manager, repo_root,
+                Some(&change.branch_name), "apply:repo_clean_check"),
+        ).await {
+            Ok(_) => return Ok(()),
+            Err(MainRefusal::PrimaryCheckout) => primary_checkout_refusal_message(&change.branch_name, repo_root),
+            Err(MainRefusal::Dirty) => "Cannot merge: the repository has uncommitted changes. Commit or stash them first, then try again.".to_owned(),
+        };
+        self.emit_apply_failed(
+            change.thread_id.unwrap_or(change.id),
+            change.id,
+            &msg,
+            actor.clone(),
+            batch_id,
         )
         .await;
-        if crate::engine::git_ops::worktree_current_branch(repo_root)
-            .await
-            .as_deref()
-            == Some(change.branch_name.as_str())
-        {
-            let msg = primary_checkout_refusal_message(&change.branch_name, repo_root);
-            self.emit_apply_failed(
-                change.thread_id.unwrap_or(change.id),
-                change.id,
-                &msg,
-                actor.clone(),
-                batch_id,
-            )
-            .await;
-            return Err(msg.into());
-        }
-        if apply_step(
-            change.id,
-            "auto_commit_safe_files",
-            auto_commit_safe_files_if_dirty(repo_root),
-        )
-        .await
-        {
-            let msg = "Cannot merge: the repository has uncommitted changes. Commit or stash them first, then try again.";
-            self.emit_apply_failed(
-                change.thread_id.unwrap_or(change.id),
-                change.id,
-                msg,
-                actor.clone(),
-                batch_id,
-            )
-            .await;
-            return Err(msg.into());
-        }
-        Ok(())
+        Err(msg.into())
     }
 
     async fn can_reconcile_plan_only_noop(

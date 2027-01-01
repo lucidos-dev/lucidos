@@ -9,6 +9,7 @@ import { groupIntoExchanges } from '../exchange-grouping';
 import {
   CONTINUATION_AUTO_RECOVERY_REASON,
   CONTINUATION_AUTO_RESUME_AFTER_API_ERROR_REASON,
+  CONTINUATION_LANE_MODEL_RETRY_REASON,
   CONTINUATION_AUTO_RESUME_AFTER_SWITCH_REASON,
   CONTINUATION_USER_CLICKED_REASON,
   continuationCause,
@@ -69,6 +70,7 @@ describe('cancellation and continuation semantics', () => {
   it.each([
     [CONTINUATION_AUTO_RECOVERY_REASON, 'Resumed after the session stopped responding', 'Stopped responding'],
     [CONTINUATION_AUTO_RESUME_AFTER_API_ERROR_REASON, 'Resumed after the model connection dropped', 'Connection dropped'],
+    [CONTINUATION_LANE_MODEL_RETRY_REASON, 'Tried again to reach the AI model', 'Model unreachable'],
   ])('labels %s as a distinct local interruption rather than using the actor fallback', (reason, summary, cause) => {
     for (const actor of [undefined, device]) {
       expect(continuationStartedSummary(reason, actor)).toBe(summary);

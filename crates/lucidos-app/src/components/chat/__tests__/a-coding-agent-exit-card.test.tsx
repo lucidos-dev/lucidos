@@ -64,7 +64,7 @@ describe('the coding-agent exit card', () => {
     expect(card?.querySelector('strong')?.textContent).toBe('Claude Code could not start');
     expect(card?.querySelector('.exchange-error-output')?.textContent).toBe(GATEWAY_WORDS);
     expect(card?.querySelector('.exchange-error-reason')?.textContent).toBe(
-      'It exited with code 1 before its session began. Lucidos did not retry, because a start failure repeats until its cause is fixed.',
+      'It exited with code 1 before its session began. A start failure usually repeats until its cause is fixed.',
     );
     expect(labels(card)).toEqual(['Report problem', 'Try again']);
   });
@@ -87,6 +87,16 @@ describe('the coding-agent exit card', () => {
 
   it('offers Try again only on the latest turn, since a later turn means it was already tried', () => {
     expect(labels(mount({ agentExit: { stage: 'startup', code: 1 }, isLast: false }))).toEqual(['Report problem']);
+  });
+
+  it.each([
+    'This landing batch landed. Start a new coding-agent thread for follow-up work.',
+    'This landing batch failed: 402 Payment Required. Apply its changes again in this workspace to start a new landing batch.',
+  ])('never invites another turn on a closed lane: %s', error => {
+    const card = mount({ response: [{ type: 'ResponseFailed', error, created: TS, _eventId: 'e-2' }] });
+    expect(card?.textContent).toContain(error);
+    expect(card?.textContent).not.toContain('try again');
+    expect(labels(card)).not.toContain('Try again');
   });
 
   it('keeps the old card for a failure with no agent_exit', () => {

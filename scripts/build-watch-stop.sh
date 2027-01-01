@@ -51,41 +51,28 @@ _leader_target() {
     if _leads_own_group "$1"; then echo "group $1"; else echo "pid $1"; fi
 }
 
-# leader_now: "<kind> <pid>" for the process leading the watch, read fresh:
-#   recorded  the leader matching pid.start, or the explicit wrapper;
-#   legacy    a watcher started before start tokens. It recorded no children,
-#             so it is signalled alone, never its group.
+# leader_now: the pid leading the watch, read fresh: the leader matching
+# pid.start, or the explicit wrapper.
 leader_now() {
     local pid
     pid="$(build_watch_leader_pid "$DIR")"
     if [ -z "$pid" ] && [ -n "$EXPLICIT_PID" ] && _bw_matches "$EXPLICIT_PID" "$EXPLICIT_TOKEN"; then
         pid="$EXPLICIT_PID"
     fi
-    if [ -n "$pid" ]; then
-        echo "recorded $pid"
-        return 0
-    fi
-    [ -z "$(build_watch_matching_children "$DIR")" ] || return 0
-    if [ "$(build_watch_leader_state "$DIR")" = legacy ]; then
-        pid="$(_bw_pid "$DIR/pid")"
-        [ -n "$pid" ] && echo "legacy $pid"
-    fi
-    return 0
+    echo "$pid"
 }
 
 # targets: one "group <pid>" or "pid <pid>" line per process to signal now.
 targets() {
     local leader child
     leader="$(leader_now)"
-    case "$leader" in
-        "recorded "*) _leader_target "${leader#recorded }" ;;
-        "legacy "*) echo "pid ${leader#legacy }" ;;
-        *)
-            for child in $(build_watch_matching_children "$DIR"); do
-                echo "pid $child"
-            done
-            ;;
-    esac
+    if [ -n "$leader" ]; then
+        _leader_target "$leader"
+        return 0
+    fi
+    for child in $(build_watch_matching_children "$DIR"); do
+        echo "pid $child"
+    done
 }
 
 send() { # <signal> <target-lines>
@@ -115,8 +102,8 @@ wait_settled() { # <seconds>
 
 leader="$(leader_now)"
 if [ -n "$leader" ]; then
-    echo "build-watch-stop: SIGUSR2 to the build-watch (PID ${leader#* })"
-    send USR2 "pid ${leader#* }"
+    echo "build-watch-stop: SIGUSR2 to the build-watch (PID $leader)"
+    send USR2 "pid $leader"
     wait_settled 10
 fi
 
@@ -137,7 +124,7 @@ fi
 case "$(build_watch_leader_state "$DIR")" in
     gone) exit 0 ;;
     held_outside)
-        echo "build-watch-stop: lock still held: a process outside the build-watch's record holds $DIR/watch.lock" >&2
+        echo "build-watch-stop: lock still held: a process outside the build-watch's record holds $DIR/watch.lock. Run lsof $DIR/watch.lock to find it, stop it, then launch again." >&2
         exit 1
         ;;
     *)

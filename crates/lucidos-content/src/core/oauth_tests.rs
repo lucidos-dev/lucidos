@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::oauth_callback::BrowserOrigin;
 
 fn default_authorize_params() -> AuthorizeParams {
     AuthorizeParams::parse(None).expect("the default parses")
@@ -151,17 +152,16 @@ fn make_env_account(provider: &str, email: Option<&str>, token: &str) -> OAuthAc
 
 #[test]
 fn account_env_vars_injects_access_token_and_email() {
-    let accounts = vec![make_env_account(
-        "google",
-        Some("user@gmail.com"),
-        "ya29.test-token",
-    )];
-    let map: std::collections::HashMap<_, _> = account_env_vars(accounts).into_iter().collect();
+    let mut account = make_env_account("google", Some("user@example.com"), "fixture-access");
+    account.refresh_token = Some("fixture-refresh".into());
+    let vars = account_env_vars(vec![account]);
+    assert_eq!(vars.len(), 2, "refresh tokens are never exported");
+    let map: std::collections::HashMap<_, _> = vars.into_iter().collect();
     assert_eq!(
         map.get("OAUTH_GOOGLE_ACCESS_TOKEN").unwrap(),
-        "ya29.test-token"
+        "fixture-access"
     );
-    assert_eq!(map.get("OAUTH_GOOGLE_EMAIL").unwrap(), "user@gmail.com");
+    assert_eq!(map.get("OAUTH_GOOGLE_EMAIL").unwrap(), "user@example.com");
 }
 
 #[test]
@@ -377,6 +377,53 @@ async fn connect_announces_and_a_token_refresh_does_not() {
         "second delete removes nothing and therefore announces nothing"
     );
 
+    crate::test_support::teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn token_refresh_keeps_event_history_generation() {
+    use lucidos_store::core::store::EventHistoryStamp;
+
+    let (pool, db_name) = crate::test_support::setup_test_db().await;
+    let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
+    let generation = || async { EventHistoryStamp::read(&pool).await.unwrap().generation };
+    let connect = |token| {
+        OAuthStore::connect(
+            &pool,
+            &bus,
+            "google",
+            Some("user@example.com"),
+            None,
+            token,
+            Some("initial-refresh"),
+            None,
+            "openid email",
+            "openid email",
+            None,
+        )
+    };
+    let empty = generation().await;
+    let id = connect("initial-access").await.unwrap().id;
+    let connected = generation().await;
+    assert!(connected > empty, "connect must invalidate history");
+
+    let reconnected = connect("reconnected-access").await.unwrap().id;
+    assert_eq!(id, reconnected, "reconnect must update the same account");
+    let before = generation().await;
+    assert!(before > connected, "reconnect must invalidate history");
+
+    assert!(
+        OAuthStore::update_tokens(&pool, id, "rotated-access", None, Some("rotated-refresh"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(generation().await, before, "refresh must preserve history");
+
+    assert!(OAuthStore::delete(&pool, &bus, id, None).await.unwrap());
+    assert!(
+        generation().await > before,
+        "delete must invalidate history"
+    );
     crate::test_support::teardown_test_db(&db_name).await;
 }
 
@@ -848,11 +895,15 @@ fn authorize_url_and_token_exchange_send_an_identical_redirect_uri() {
 
 const WEB_URI: &str = "https://host.example/~/oauth/callback";
 
-fn gateway_route(local: bool, origin: Option<&str>) -> CallbackRoute {
+fn gateway_route(local: bool, origin: &str) -> CallbackRoute {
+    route_with(local, BrowserOrigin::Known(origin.into()))
+}
+
+fn route_with(local: bool, origin: BrowserOrigin) -> CallbackRoute {
     CallbackRoute::Gateway(crate::core::oauth_callback::BrowserContext {
         prefix: "/dev/".into(),
         local,
-        origin: origin.map(Into::into),
+        origin,
     })
 }
 
@@ -867,7 +918,7 @@ fn a_local_browser_or_no_gateway_keeps_the_loopback_redirect() {
     let config = web_config(&[WEB_URI], Some("s"));
     for route in [
         CallbackRoute::OwnListener,
-        gateway_route(true, Some("https://host.example")),
+        gateway_route(true, "https://host.example"),
     ] {
         assert_eq!(
             redirect_uri_for("acme", &route, &config).unwrap(),
@@ -878,7 +929,7 @@ fn a_local_browser_or_no_gateway_keeps_the_loopback_redirect() {
 
 #[test]
 fn a_remote_browser_gets_its_listed_web_redirect_uri() {
-    let route = gateway_route(false, Some("https://host.example"));
+    let route = gateway_route(false, "https://host.example");
     let config = web_config(
         &[" https://other.example/~/oauth/callback ", WEB_URI],
         Some("s"),
@@ -894,7 +945,7 @@ fn a_remote_browser_never_gets_a_loopback_redirect() {
             .to_string()
     };
     let unlisted = refusal(
-        gateway_route(false, Some("https://host.example")),
+        gateway_route(false, "https://host.example"),
         web_config(&[], Some("s")),
     );
     assert!(
@@ -904,7 +955,7 @@ fn a_remote_browser_never_gets_a_loopback_redirect() {
     assert!(unlisted.contains("Web redirect URIs"), "{unlisted}");
 
     let plain = refusal(
-        gateway_route(false, Some("http://192.168.1.20:8080")),
+        gateway_route(false, "http://192.168.1.20:8080"),
         web_config(&["http://192.168.1.20:8080/~/oauth/callback"], Some("s")),
     );
     assert!(plain.contains("https"), "{plain}");
@@ -913,22 +964,44 @@ fn a_remote_browser_never_gets_a_loopback_redirect() {
         assert!(toast.len() <= 200, "fits an error toast: {toast}");
     }
 
-    let no_origin = refusal(
-        gateway_route(false, None),
-        web_config(&[WEB_URI], Some("s")),
-    );
-    assert!(no_origin.contains("computer running"), "{no_origin}");
-
     let public = refusal(
-        gateway_route(false, Some("https://host.example")),
+        gateway_route(false, "https://host.example"),
         web_config(&[WEB_URI], None),
     );
     assert!(public.contains("client secret"), "{public}");
 }
 
 #[test]
+fn a_refusal_advises_a_retry_only_when_a_retry_can_work() {
+    let refusal = |origin: BrowserOrigin| {
+        let refusal = redirect_uri_for(
+            "acme",
+            &route_with(false, origin),
+            &web_config(&[WEB_URI], Some("s")),
+        )
+        .expect_err("an unknown origin has no redirect")
+        .to_string();
+        let toast = format!("OAuth flow failed: {refusal}");
+        assert!(toast.len() <= 200, "fits an error toast: {toast}");
+        refusal
+    };
+    let not_seen = refusal(BrowserOrigin::NotSeen);
+    assert!(not_seen.contains("Send a message"), "{not_seen}");
+    assert!(not_seen.contains("try again"), "{not_seen}");
+
+    let not_confirmed = refusal(BrowserOrigin::NotConfirmed);
+    assert!(not_confirmed.contains("both computers"), "{not_confirmed}");
+    let no_key = refusal(BrowserOrigin::NoSharedKey);
+    assert!(no_key.contains("Restart it"), "{no_key}");
+    for refusal in [not_confirmed, no_key] {
+        assert!(!refusal.contains("try again"), "{refusal}");
+        assert!(refusal.contains("computer running Lucidos"), "{refusal}");
+    }
+}
+
+#[test]
 fn a_web_redirect_uri_is_byte_identical_on_both_legs() {
-    let route = gateway_route(false, Some("https://host.example"));
+    let route = gateway_route(false, "https://host.example");
     let config = web_config(&[WEB_URI], Some("client-secret"));
     let redirect_uri = redirect_uri_for("acme", &route, &config).unwrap();
     let auth = ClientAuth::from_secret(config["client_secret"].as_str());
@@ -1127,6 +1200,7 @@ fn token_error_surfaces_the_providers_own_words() {
         reqwest::StatusCode::BAD_REQUEST,
         body,
         None,
+        &[],
     );
     assert!(msg.contains("400 Bad Request"), "{msg}");
     assert!(msg.contains("invalid_request"), "{msg}");
@@ -1146,6 +1220,7 @@ fn token_error_falls_back_to_the_raw_body_when_it_is_not_an_oauth_error() {
         reqwest::StatusCode::BAD_GATEWAY,
         "<html><body>Bad gateway</body></html>",
         None,
+        &[],
     );
     assert!(msg.contains("502 Bad Gateway"), "{msg}");
     assert!(msg.contains("Bad gateway"), "{msg}");
@@ -1155,6 +1230,7 @@ fn token_error_falls_back_to_the_raw_body_when_it_is_not_an_oauth_error() {
         reqwest::StatusCode::FORBIDDEN,
         "   ",
         None,
+        &[],
     );
     assert!(empty.contains("empty response body"), "{empty}");
 }
@@ -1167,11 +1243,41 @@ fn token_error_truncates_a_huge_body_on_a_char_boundary() {
         reqwest::StatusCode::BAD_REQUEST,
         &body,
         None,
+        &[],
     );
     assert!(
         msg.len() < body.len(),
         "an oversized body must be truncated"
     );
+}
+
+#[tokio::test]
+async fn refresh_error_does_not_serialize_the_request_secrets() {
+    const REFRESH: &str = "fixture-opaque-\"refresh";
+    const CLIENT: &str = "fixture-client-secret";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(|| async {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": format!("Provider diagnostic: {REFRESH}; {CLIENT}"),
+                    "error_codes": [90023, CLIENT, {"echo": REFRESH}],
+                })),
+            )
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let error = refresh_access_token("fixture", &url, "fixture-id", Some(CLIENT), REFRESH).await;
+    server.abort();
+    let Err(error) = error else {
+        panic!("fixture provider unexpectedly refreshed the token");
+    };
+    let error = error.to_string();
+    assert_eq!(error, "Token refresh failed (400 Bad Request): invalid_grant — Provider diagnostic: [REDACTED]; [REDACTED] — error_codes: [90023]");
 }
 
 const INVALID_CLIENT_BODY: &str =
@@ -1180,7 +1286,13 @@ const INVALID_CLIENT_BODY: &str =
 #[test]
 fn an_invalid_client_error_gains_the_hint_and_other_errors_do_not() {
     let status = reqwest::StatusCode::BAD_REQUEST;
-    let hinted = describe_token_error("Token exchange", status, INVALID_CLIENT_BODY, Some("HINT"));
+    let hinted = describe_token_error(
+        "Token exchange",
+        status,
+        INVALID_CLIENT_BODY,
+        Some("HINT"),
+        &[],
+    );
     assert_eq!(
         hinted,
         "Token exchange failed (400 Bad Request): invalid_client — HINT — \
@@ -1192,6 +1304,7 @@ fn an_invalid_client_error_gains_the_hint_and_other_errors_do_not() {
         status,
         r#"{"error":"invalid_grant"}"#,
         Some("HINT"),
+        &[],
     );
     assert!(!other.contains("HINT"), "{other}");
 }
@@ -1918,8 +2031,11 @@ fn client_provider_name_keeps_derived_provider_names_distinct() {
 }
 
 async fn serve_one_token_grant(access_token: &'static str) -> String {
-    let grant =
-        serde_json::json!({"access_token": access_token, "token_type": "bearer"}).to_string();
+    serve_one_grant(serde_json::json!({"access_token": access_token, "token_type": "bearer"})).await
+}
+
+async fn serve_one_grant(grant: serde_json::Value) -> String {
+    let grant = grant.to_string();
     serve_one_response(format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{grant}",
@@ -2005,7 +2121,7 @@ async fn a_flow_started_with_a_legacy_prefix_connects_the_canonical_account() {
         "oauth:Dropbox",
         "files.content.read",
         None,
-        gateway_route(true, None),
+        route_with(true, BrowserOrigin::NotSeen),
         open_auth_url,
     )
     .await
@@ -2050,7 +2166,7 @@ async fn a_gateway_flow_completes_by_delivery_without_binding_the_port() {
     let route = CallbackRoute::Gateway(BrowserContext {
         prefix: "/dev@cloud/".into(),
         local: true,
-        origin: None,
+        origin: BrowserOrigin::NotSeen,
     });
     let open_auth_url = async |auth_url: &str, request_id: uuid::Uuid| -> Result<(), BoxError> {
         let state = authorize_param(auth_url, "state").expect("the URL carries a state");
@@ -2090,6 +2206,274 @@ async fn a_gateway_flow_completes_by_delivery_without_binding_the_port() {
     crate::test_support::teardown_test_db(&db_name).await;
 }
 
+async fn connect_answering(
+    pool: &PgPool,
+    provider: &str,
+    requested: &str,
+    answered: &str,
+) -> (String, OAuthFlowOutcome) {
+    use crate::core::oauth_callback::{deliver_callback, BrowserContext, CallbackDelivery};
+    let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
+    let token_url = serve_one_grant(serde_json::json!({
+        "access_token": "granted-token",
+        "token_type": "bearer",
+        "scope": answered,
+    }))
+    .await;
+    sqlx::query("DELETE FROM credentials WHERE service_name = $1")
+        .bind(provider)
+        .execute(pool)
+        .await
+        .unwrap();
+    crate::test_support::seed_credential(
+        pool,
+        provider,
+        "https://api.example.com",
+        crate::core::AuthType::OauthClient,
+        &serde_json::json!({
+            "client_id": "cid",
+            "client_secret": "secret",
+            "auth_url": "https://oauth.example.com/authorize",
+            "token_url": token_url,
+        })
+        .to_string(),
+    )
+    .await;
+    let route = CallbackRoute::Gateway(BrowserContext {
+        prefix: "/dev@cloud/".into(),
+        local: true,
+        origin: BrowserOrigin::NotSeen,
+    });
+    let asked = std::sync::Mutex::new(String::new());
+    let open_auth_url = async |auth_url: &str, _request_id: uuid::Uuid| -> Result<(), BoxError> {
+        *asked.lock().unwrap() = authorize_param(auth_url, "scope").expect("the URL asks a scope");
+        let state = authorize_param(auth_url, "state").expect("the URL carries a state");
+        let query = format!("code=granted-code&state={}", urlencoding::encode(&state));
+        assert!(matches!(
+            deliver_callback(&query).await,
+            CallbackDelivery::Accepted { .. }
+        ));
+        Ok(())
+    };
+    let outcome = run_oauth_flow(pool, &bus, provider, requested, None, route, open_auth_url)
+        .await
+        .expect("the flow completes");
+    let asked = asked.into_inner().unwrap();
+    (asked, outcome)
+}
+
+fn shortfall(outcome: &OAuthFlowOutcome) -> Vec<String> {
+    missing_requested_scopes(
+        &outcome.requested_scopes,
+        &outcome.granted_scopes,
+        NO_REFRESH,
+    )
+}
+
+#[tokio::test]
+async fn a_comma_joined_answer_is_stored_as_the_scopes_requested() {
+    let (pool, db_name) = crate::test_support::setup_test_db().await;
+
+    let (_, outcome) = connect_answering(&pool, "acme", "repo read:user", "repo,read:user").await;
+    assert_eq!(shortfall(&outcome), Vec::<String>::new());
+    let account = OAuthStore::get_by_provider(&pool, "acme")
+        .await
+        .unwrap()
+        .expect("the account is stored");
+    assert_eq!(account.scopes, "repo read:user");
+    assert_eq!(account.desired_scopes.as_deref(), Some("repo read:user"));
+
+    let (asked, outcome) = connect_answering(&pool, "acme", "gist", "gist,read:user,repo").await;
+    assert_eq!(asked, "repo read:user gist", "no joined scope is requested");
+    assert_eq!(shortfall(&outcome), Vec::<String>::new());
+
+    crate::test_support::teardown_test_db(&db_name).await;
+}
+
+#[test]
+fn a_comma_joined_answer_is_read_against_the_request() {
+    for (requested, echoed, expected) in [
+        ("repo read:user", "repo,read:user", "repo read:user"),
+        ("repo read:user", "read:user, repo", "repo read:user"),
+        ("repo read:user", "repo,gist", "repo gist"),
+        ("repo", "repo,gist", "repo gist"),
+        (
+            "read,activity:read",
+            "read,activity:read",
+            "read,activity:read",
+        ),
+        (
+            "read,activity:read",
+            "activity:read,read",
+            "read,activity:read",
+        ),
+        (
+            "read,activity:read",
+            "activity:read, read",
+            "read,activity:read",
+        ),
+        (
+            "read,activity:read",
+            "activity:read,  read",
+            "read,activity:read",
+        ),
+        ("a,b c,d a,d", "a,b c,d", "a,b c,d"),
+        (
+            "repo,read:user repo read:user",
+            "repo,read:user",
+            "repo,read:user repo read:user",
+        ),
+        ("write", "a,b", "a,b"),
+        ("repo", "", ""),
+    ] {
+        assert_eq!(
+            granted_scopes(requested, echoed),
+            expected,
+            "{requested:?} answered {echoed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_scope_refused_in_a_comma_joined_answer_is_still_missing() {
+    let requested = "repo read:user gist";
+    assert_eq!(
+        missing_requested_scopes(
+            requested,
+            &granted_scopes(requested, "repo,gist"),
+            NO_REFRESH
+        ),
+        vec!["read:user".to_string()],
+    );
+}
+
+#[test]
+fn an_answer_without_commas_is_kept_as_received() {
+    let requested = "a,b a b";
+    let granted = granted_scopes(requested, "a  b");
+    assert_eq!(granted, "a  b");
+    assert_eq!(
+        missing_requested_scopes(requested, &granted, NO_REFRESH),
+        vec!["a,b".to_string()],
+    );
+}
+
+const GITHUB_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+
+async fn store_client(pool: &PgPool, provider: &str, token_url: &str) {
+    crate::test_support::seed_credential(
+        pool,
+        provider,
+        token_url,
+        crate::core::AuthType::OauthClient,
+        &serde_json::json!({"client_id": "cid", "token_url": token_url}).to_string(),
+    )
+    .await;
+}
+
+async fn store_scopes(pool: &PgPool, provider: &str, email: &str, held: &str, asked: Option<&str>) {
+    let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
+    OAuthStore::connect(
+        pool,
+        &bus,
+        provider,
+        Some(email),
+        None,
+        "access",
+        None,
+        None,
+        held,
+        asked.unwrap_or(""),
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE oauth_accounts SET desired_scopes = $1 WHERE provider = $2 AND email = $3")
+        .bind(asked)
+        .bind(provider)
+        .bind(email)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stored_scopes_are_split_for_githubs_token_endpoint_and_no_other() {
+    let (pool, db_name) = crate::test_support::setup_test_db().await;
+    let foreign = "https://idp.example.test/token";
+    for (provider, token_url) in [
+        ("hub", GITHUB_TOKEN_URL),
+        ("work-github", GITHUB_TOKEN_URL),
+        ("github", foreign),
+        ("acme", foreign),
+    ] {
+        store_client(&pool, provider, token_url).await;
+    }
+    let joined = "repo,read:user";
+    let split = "repo read:user";
+    let rejoined = "repo,read:user repo read:user";
+    let extra = "gist,repo,read:user";
+    let extra_split = "gist repo read:user";
+    let cases = [
+        ("hub", "first", joined, Some(split), split, Some(split)),
+        ("hub", "again", joined, Some(rejoined), split, Some(split)),
+        (
+            "hub",
+            "extra",
+            extra,
+            Some("gist,repo,read:user repo"),
+            extra_split,
+            Some(extra_split),
+        ),
+        ("hub", "legacy", joined, None, split, None),
+        ("hub", "clean", split, Some("a  b"), split, Some("a  b")),
+        ("work-github", "second", joined, None, split, None),
+        ("github", "literal", "a,b", Some("a b"), "a,b", Some("a b")),
+        ("acme", "custom", "a,b", Some("a,b"), "a,b", Some("a,b")),
+        ("orphan", "no-client", joined, None, joined, None),
+    ];
+    for (provider, email, held, asked, _, _) in cases {
+        store_scopes(&pool, provider, email, held, asked).await;
+    }
+
+    for expected in [5, 0] {
+        assert_eq!(
+            OAuthStore::split_joined_github_scopes(&pool).await.unwrap(),
+            expected
+        );
+    }
+
+    for (_, email, _, _, held, asked) in cases {
+        let stored: (String, Option<String>) =
+            sqlx::query_as("SELECT scopes, desired_scopes FROM oauth_accounts WHERE email = $1")
+                .bind(email)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored,
+            (held.to_string(), asked.map(str::to_string)),
+            "{email}"
+        );
+    }
+
+    crate::test_support::teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn a_corrected_github_account_reports_only_the_scope_refused_next() {
+    let (pool, db_name) = crate::test_support::setup_test_db().await;
+    store_client(&pool, "github", GITHUB_TOKEN_URL).await;
+    store_scopes(&pool, "github", "me@example.com", "repo,read:user", None).await;
+    OAuthStore::split_joined_github_scopes(&pool).await.unwrap();
+
+    let (asked, outcome) = connect_answering(&pool, "github", "repo", "repo").await;
+    assert_eq!(asked, "repo read:user");
+    assert_eq!(shortfall(&outcome), vec!["read:user".to_string()]);
+
+    crate::test_support::teardown_test_db(&db_name).await;
+}
+
 #[tokio::test]
 async fn a_gateway_flow_whose_exchange_is_refused_shows_the_failure_page() {
     use crate::core::oauth_callback::{deliver_callback, BrowserContext, CallbackDelivery};
@@ -2120,7 +2504,7 @@ async fn a_gateway_flow_whose_exchange_is_refused_shows_the_failure_page() {
     let route = CallbackRoute::Gateway(BrowserContext {
         prefix: "/dev@cloud/".into(),
         local: true,
-        origin: None,
+        origin: BrowserOrigin::NotSeen,
     });
     let open_auth_url = async |auth_url: &str, _request_id: uuid::Uuid| -> Result<(), BoxError> {
         let state = authorize_param(auth_url, "state").expect("the URL carries a state");

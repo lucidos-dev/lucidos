@@ -1,6 +1,7 @@
 import {
   showToast,
   applyingNowThreadIds,
+  applyingChangeThreadIds,
   applyNowRequests,
   discardingCCThreadIds,
   threadMap,
@@ -9,6 +10,7 @@ import {
 import { archiveRequestInFlight } from '../rowIntents';
 import { applyNow, discardCCChanges, ApiError } from '../../api/client';
 import { changeToastMessage } from './changeToast';
+import { refreshChangesState } from './chat-changes';
 import { focusThread } from './threads';
 import { errorDetail } from '../../utils/errorDetail';
 
@@ -32,6 +34,7 @@ function refusalMeansApplying(e: ApiError): boolean {
 
 export async function endClaudeCodeAndApply(threadId: string): Promise<void> {
   if (applyingNowThreadIds.value.has(threadId)) return;
+  if (applyingChangeThreadIds.value.has(threadId)) return;
   if (archiveRequestInFlight(threadId)) return;
   if (discardingCCThreadIds.value.has(threadId)) return;
   const legacyVersion = (threadMap.value.get(threadId)?.meta.summaryVersion ?? 0) + 1;
@@ -45,6 +48,7 @@ export async function endClaudeCodeAndApply(threadId: string): Promise<void> {
       const key = `applying-${threadId}`;
       const onClick = () => focusThread(threadId);
       if (refusalMeansApplying(e)) {
+        void refreshChangesState();
         showToast(changeToastMessage('Already applying', threadId, e.reason), 'info', { key, onClick, autoDismissMs: TOAST_AUTO_DISMISS_MS });
       } else {
         showToast(changeToastMessage('Not applied', threadId, e.reason), 'warning', { key, onClick });
@@ -60,6 +64,7 @@ export async function endClaudeCodeAndApply(threadId: string): Promise<void> {
 export async function handleDiscardCCChanges(threadId: string): Promise<void> {
   if (discardingCCThreadIds.value.has(threadId)) return;
   if (applyingNowThreadIds.value.has(threadId)) return;
+  if (applyingChangeThreadIds.value.has(threadId)) return;
   if (archiveRequestInFlight(threadId)) return;
   discardingCCThreadIds.value = new Set([...discardingCCThreadIds.value, threadId]);
   showToast(changeToastMessage('Discarding changes', threadId), 'info', { key: `discarding-${threadId}`, onClick: () => focusThread(threadId), spinning: true, autoDismissMs: 30_000 });

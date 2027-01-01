@@ -235,3 +235,27 @@ the wildcard alternatives it rejects and the two surfaces that now edit the set.
 The `base_url` column of `.lucidos/approved-handshake-scripts` is a different
 field and stays single-valued, so the consequence above about a handshake script
 serving two hosts still holds.
+
+## Amendment (2026-12-28): a revoke keeps the bindings
+
+Decision 3 binds a script once, and only the owner moves it. The file tools broke
+that. An edit or a delete removed the script's whole line, so its server and
+secrets went with it. The next approval then bound to whatever `apis.json` named.
+
+**A revoke now cancels the hash and keeps both columns.** The hash becomes 64
+zeros, which match no file. An older engine reads that line as a changed script
+and refuses it. A line with neither column set is removed, since it holds
+nothing. Deleting a line by hand stays the way to forget a script completely.
+
+**A record that cannot be read whole is never rewritten.** A read error used to
+count as an empty record, and a mistyped line was dropped. The next write then
+erased those bindings. Every writer now fails and names the file and the line.
+Readers still skip a bad line, so the other scripts keep running.
+
+**One key names a script.** The runner looked an approval up under a path with
+backslashes folded into slashes. The scope gate did not fold them. So a file
+named `auth\x.py` ran on the approval of `auth/x.py`, with no binding checked.
+Both now use `config_path_key`.
+
+Rejected: a flag that moves a script to another server. The hand edit in the
+consequences above is still the only way, for the reason given there.

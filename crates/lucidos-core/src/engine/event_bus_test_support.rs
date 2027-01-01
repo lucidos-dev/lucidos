@@ -20,6 +20,7 @@ pub async fn spawn_parent_child_with_mode(
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do something".into(),
@@ -56,6 +57,7 @@ pub async fn spawn_child_of(
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode,
             text: "child task".into(),
@@ -119,6 +121,7 @@ pub fn thread_message(thread_id: Uuid, parent: Option<Uuid>, text: &str) -> BusE
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: text.into(),
@@ -227,6 +230,7 @@ pub async fn emit_cc_message_received(
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: text.into(),

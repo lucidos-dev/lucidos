@@ -235,3 +235,9 @@ html[data-theme-mode="dark"] .section-count-badge {
     padding-top: var(--space-md);
     padding-bottom: var(--space-md);
 }
+
+@media (--phone-layout) {
+    .list-rows-divided .list-row {
+        padding-block: max(var(--space-md), var(--compact-control-reach));
+    }
+}

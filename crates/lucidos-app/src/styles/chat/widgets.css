@@ -149,30 +149,7 @@
 }
 
 .widget-size-pill {
-    display: flex;
     flex-shrink: 0;
-    gap: 0.125rem;
-    padding: 0.125rem;
-    border: 1px solid var(--border-color);
-    border-radius: var(--radius-round);
-    background: var(--bg-primary);
-}
-
-.widget-size-pill button {
-    min-width: 1.25rem;
-    padding: 0 0.25rem;
-    border: none;
-    border-radius: var(--radius-round);
-    background: none;
-    color: var(--text-secondary);
-    font-size: var(--font-size-xs);
-    font-weight: 600;
-    cursor: pointer;
-}
-
-.widget-size-pill button.is-current {
-    background: var(--accent);
-    color: var(--text-on-accent);
 }
 
 .widget-frame {

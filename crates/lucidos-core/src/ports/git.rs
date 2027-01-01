@@ -1,9 +1,10 @@
 //! Service ports and shared value types for `lucidos-git` (Wave C).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -32,6 +33,46 @@ pub fn register_main_landed_hook(hook: fn()) {
 pub fn notify_main_landed() {
     if let Some(hook) = MAIN_LANDED_HOOK.get() {
         hook();
+    }
+}
+
+tokio::task_local! {
+    static GIT_WORKSPACE: (PathBuf, PgPool);
+}
+
+/// Bind a publication and its pre-push hook to the initiating workspace.
+/// A shared checkout is not a workspace identifier. Spawned tasks must opt in.
+pub async fn with_git_workspace<T>(
+    root: &Path,
+    pool: &PgPool,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    GIT_WORKSPACE
+        .scope((root.to_owned(), pool.clone()), work)
+        .await
+}
+
+pub fn git_workspace(root: &Path) -> Option<PgPool> {
+    GIT_WORKSPACE
+        .try_with(|(repo, pool)| (repo == root).then(|| pool.clone()))
+        .ok()
+        .flatten()
+}
+
+type MainPushHook = fn(PathBuf, String) -> BoxFuture<'static, Result<(), String>>;
+
+static MAIN_PUSH_HOOK: OnceLock<MainPushHook> = OnceLock::new();
+
+/// Register what must hear of a commit before it goes to origin's `main`. Its
+/// error refuses the push.
+pub fn register_main_push_hook(hook: MainPushHook) {
+    let _ = MAIN_PUSH_HOOK.set(hook);
+}
+
+pub(crate) async fn announce_main_push(repo_root: &Path, sha: &str) -> Result<(), String> {
+    match MAIN_PUSH_HOOK.get() {
+        Some(hook) => hook(repo_root.to_path_buf(), sha.to_string()).await,
+        None => Ok(()),
     }
 }
 

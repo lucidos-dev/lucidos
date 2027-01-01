@@ -446,20 +446,119 @@ fi
 echo "an iteration successor retains its review head"
 new_repo successor
 mkdir -p .lucidos
-printf '%s\n' "$H" > .lucidos/harden-review-head
+git rev-parse HEAD^ > .lucidos/harden-review-head
 commit_file fix.txt fix "feature: post-review fix"
 C=$(git rev-parse HEAD)
-# A fresh shell stands in for successor entry: no in-memory review state.
-OUT=$(bash -c '"$1" "$(cat .lucidos/harden-review-head 2>/dev/null)"' _ "$CLI")
-expect_eq "successor reviews only the committed fix" "INCREMENTAL
+cat > "$TMP/coverage" <<'COVERAGE'
+#!/bin/sh
+cat "$(dirname "$0")/answer"
+COVERAGE
+chmod +x "$TMP/coverage"
+export HS_COVERAGE_CMD="$TMP/coverage"
+answer() {
+    printf '{"state":"%s","head_sha":"%s","covered_head":"%s","reason":"fixture","links":[]}\n' "${2:-uncovered}" "$C" "$1" > "$TMP/answer"
+}
+answer "$H"
+OUT=$(scope --coverage main)
+expect_eq "S5 successor uses covered_head, not the stale local file" "INCREMENTAL
 commit $C
 other-model-base $H" "$OUT"
 expect_lacks "reviewed work is excluded" "commit $H" "$OUT"
-expect_has "missing continuation widens review" "FULL no harden marker" \
-    "$(bash -c '"$1" "$(cat .lucidos/missing-review-head 2>/dev/null)"' _ "$CLI")"
-printf '%s\n' 0123456789abcdef0123456789abcdef01234567 > .lucidos/harden-review-head
-expect_has "invalid continuation widens review" "FULL hardened commit not found" \
-    "$(bash -c '"$1" "$(cat .lucidos/harden-review-head 2>/dev/null)"' _ "$CLI")"
+answer "$C" covered
+expect_eq "exact coverage needs no new review" "COVERED $C" "$(scope --coverage main)"
+printf '{"state":"covered","head_sha":"%s","covered_head":"%s","links":[{"rule":"verdict","sha":"%s","event_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]}\n' "$C" "$C" "$C" > "$TMP/answer"
+expect_has "a verdict without its triage history needs a new panel" "FULL " "$(unset LUCIDOS_DATABASE_URL; scope --coverage main)"
+(
+    set -e
+    mkdir -p scripts bin
+    cp "$SCRIPT_DIR/../harden-gates.sh" scripts/
+    export PATH="$PWD/bin:$PATH"
+    cat > bin/lucidos <<'STUB'
+#!/bin/sh
+case "$1 $2" in
+    'events query') cat events.json ;;
+    'events emit') : ;;
+    *) exit 1 ;;
+esac
+STUB
+    chmod +x bin/lucidos
+    rounds=.lucidos/harden-rounds
+    mkdir -p "$rounds/spawns"
+    echo 2026-01-01T00:00:00Z > "$rounds/since"
+    cp "$TMP/answer" "$TMP/blocked"
+    for decision in 'continue' 'done'; do
+        if [ "$decision" = 'done' ]; then
+            commit_file resolved.txt resolved 'fix: resolve the blocker'
+        fi
+        python3 - "$H" "$C" "$(git rev-parse HEAD)" "$decision" "$TMP/answer" "$rounds" <<'PY'
+import json, sys
+from pathlib import Path
+base, blocked, head, decision, answer, rounds = sys.argv[1:]
+spawns = Path(rounds) / 'spawns'
+number = 1 if decision == 'continue' else 2
+peer = f'peer-{number}'
+key = dict(parent_thread_id='parent', cycle='harden', round=number, base_sha=base if number == 1 else blocked, head_sha=head)
+(spawns / f'{number}.json').write_text(json.dumps(dict(**key, spawned=[dict(thread_id=peer, coding_agent='pi')])))
+issue = dict(file='a', line=1, category='correctness', severity='blocking', summary='wrong', failure_scenario='fails')
+verdict = dict(status='reviewed', findings=[issue] if decision == 'continue' else [])
+data = dict(**key, review_thread_id=peer, family='pi', verdict=verdict)
+proof = json.loads(Path(answer).read_text())
+events = []
+if number == 2:
+    events = json.loads(Path('events.json').read_text())
+    finding = json.loads((Path(rounds) / 'report.json').read_text())['unresolved'][0]
+    resolution = dict(status='fixed', round=1, fixed_sha=head, reason='resolved')
+    (spawns / 'resolutions.json').write_text(json.dumps({finding['id']: resolution}))
+    proof.update(head_sha=head, covered_head=head)
+    proof['links'].insert(0, dict(rule='verdict', sha=head, event_id='bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee'))
+    Path(answer).write_text(json.dumps(proof))
+events.append(dict(id=proof['links'][0]['event_id'], event_type='ReviewVerdictRecorded', payload=dict(data=data)))
+Path('events.json').write_text(json.dumps(events))
+PY
+        actual=$("$SCRIPT_DIR/../review-rounds.sh" decide --spawns "$rounds/spawns" --since "$(<"$rounds/since")" --cap 3 --report "$rounds/report.json")
+        [ "$actual" = "$decision" ]
+        if [ "$decision" = continue ]; then
+            [[ $(scope --coverage main) = FULL* ]]
+        fi
+    done
+    fixed=$(git rev-parse HEAD)
+    cp "$TMP/answer" "$TMP/fixed"
+    g checkout -q -b rollback "$C"
+    cp "$TMP/blocked" "$TMP/answer"
+    live=$(scope --coverage main)
+    ./scripts/harden-gates.sh reset-rounds
+    [ ! -e "$rounds" ]
+    saved=$(scope --coverage main)
+    g checkout -q feature
+    cp "$TMP/fixed" "$TMP/answer"
+    retained=$(scope --coverage main)
+    g checkout -q -B feature "$C"
+    echo "rollback live: $live; saved: $saved; retained: $retained"
+    [[ $live = FULL* && $saved = FULL* && $retained = "COVERED $fixed" ]]
+)
+result=$?
+if [ "$result" = 0 ]; then pass "fresh runs reuse only completed triage"; else fail "fresh runs reuse only completed triage"; fi
+answer "$C"
+expect_has "contradictory state widens review" "FULL " "$(scope --coverage main)"
+answer "$H" unknown
+expect_has "unknown coverage widens review" "FULL " "$(scope --coverage main)"
+rm "$TMP/answer"
+expect_has "missing continuation widens review" "FULL " "$(scope --coverage main)"
+answer 0123456789abcdef0123456789abcdef01234567
+expect_has "invalid continuation widens review" "FULL " "$(scope --coverage main)"
+g checkout -q main && commit_file elsewhere.txt upstream "main: advance"
+g checkout -q feature && g merge -q --no-edit main
+expect_has "stale answer widens review" "FULL " "$(scope --coverage main)"
+C=$(git rev-parse HEAD)
+answer "$H"
+expect_has "merge context keeps the frozen delta base" "other-model-base $H" "$(scope --coverage main)"
+answer "$(git merge-base "$H" main)"
+expect_has "first discovery excludes upstream changes after catch-up" "other-model-base $(git rev-parse main)" "$(scope --coverage main)"
+
+for prompt in "$SCRIPT_DIR"/../../.claude/review-prompts/harden-{full,delta}.md; do
+    expect_lacks "reviewers need no writable object store" '--remerge-diff' "$(<"$prompt")"
+    expect_has "reviewers compare each parent" 'git diff --no-ext-diff --no-textconv' "$(<"$prompt")"
+done
 
 echo
 echo "harden_scope: $PASS passed, $FAIL failed"

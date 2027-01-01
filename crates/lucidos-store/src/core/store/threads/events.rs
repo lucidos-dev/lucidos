@@ -334,7 +334,7 @@ impl EventStore {
         thread_id: &str,
     ) -> Result<Vec<SessionMessage>, Box<dyn std::error::Error + Send + Sync>> {
         let events = self.get_thread_events(thread_id).await?;
-        Ok(self.build_messages_now(&events).await)
+        Ok(self.build_public_messages(events).await?)
     }
 
     pub async fn get_thread_timeline_events(
@@ -356,6 +356,7 @@ impl EventStore {
         .await?;
 
         let mut result = Vec::new();
+        let mut secrets = None;
         for (event_type, created, payload) in rows {
             let change_id = payload
                 .get("change_id")
@@ -372,7 +373,21 @@ impl EventStore {
                 .fetch_optional(&self.pool)
                 .await?
                 .flatten()
-                .map(|d| d.lines().next().unwrap_or(&d).to_string())
+            } else {
+                None
+            };
+
+            let description = if let Some(text) = description {
+                if secrets.is_none() {
+                    secrets =
+                        Some(crate::core::credentials::stored_oauth_values(&self.pool).await?);
+                }
+                let masked = crate::core::oauth_event_content::mask_text(
+                    &text,
+                    secrets.as_deref().unwrap_or_default(),
+                )?
+                .unwrap_or(text);
+                Some(masked.lines().next().unwrap_or(&masked).to_string())
             } else {
                 None
             };

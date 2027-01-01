@@ -1,6 +1,7 @@
 ---
 paths:
   - "system-knowhow/**"
+  - "scripts/lib/chat_tool_templates_test.sh"
   - "docs/taxonomy.md"
   - "docs/glossary.md"
   # Widen a file's path when its module becomes a directory.
@@ -136,6 +137,7 @@ Use the registry's surface id, or `audit/<filename stem>` for an audit section.
 Each commit changing the source needs the trailer unless the branch updates the documentation.
 A trailer from an earlier commit cannot cover later source changes.
 A clean two-parent merge reuses prior trailers; its resolution edits need their own.
+A later commit's trailer can cover a merge's resolution, since a merge is never amended.
 
 `make lint-knowhow` checks forward references, retired terms and audit scans without Cargo. `/harden` runs it for every diff, plus fixtures and a fresh comparison against the committed agent surface. Domain examples declare `<!-- domain-event: Name: reason -->` in the file that uses them.
 

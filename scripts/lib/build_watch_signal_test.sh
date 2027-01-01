@@ -254,11 +254,11 @@ test_a_token_written_under_any_locale_matches_under_none() {
     wait_until 10 dead "$LEADER" || true
 }
 
-test_a_legacy_watcher_reads_legacy_and_stops_on_sigusr2() {
-    echo "test: a wrapper and watcher from before start tokens read legacy, and SIGUSR2 ends them"
-    make_fixture legacy
-    mkdir -p "$F/legacy"
-    cat >"$F/legacy/build_watch_exec.pl" <<'EOF'
+test_a_watcher_without_a_start_token_reads_held_outside() {
+    echo "test: a watcher with no start token holds the lock, so nothing starts beside it or signals it"
+    make_fixture tokenless
+    mkdir -p "$F/old"
+    cat >"$F/old/build_watch_exec.pl" <<'EOF'
 use Fcntl qw(:flock F_GETFD F_SETFD FD_CLOEXEC);
 use POSIX ();
 my ($lock, $pidfile, @cmd) = @ARGV;
@@ -273,19 +273,24 @@ my $flags = fcntl($watch, F_GETFD, 0);
 fcntl($watch, F_SETFD, $flags & ~FD_CLOEXEC);
 exec { $cmd[0] } @cmd or die;
 EOF
-    cat >"$F/legacy/dev-build-watch.mjs" <<'EOF'
+    cat >"$F/old/dev-build-watch.mjs" <<'EOF'
 process.on('SIGTERM', () => process.exit(0));
 setInterval(() => {}, 1e6);
 EOF
-    perl "$F/legacy/build_watch_exec.pl" "$BW/watch.lock" "$BW/pid" node "$F/legacy/dev-build-watch.mjs" &
+    perl "$F/old/build_watch_exec.pl" "$BW/watch.lock" "$BW/pid" node "$F/old/dev-build-watch.mjs" &
     local old=$!
     own_pid "$old"
     wait_until 10 pid_file_names "$old" || fail "the old wrapper never published"
-    wait_until 10 state_is legacy || fail "state $(state)"
-    if state_is legacy; then pass "reads legacy"; fi
+    if wait_until 10 state_is held_outside; then pass "reads held_outside"; else fail "state $(state)"; fi
+    local out rc=0
+    # shellcheck disable=SC2031 # only run_stop's own subshell changes PATH
+    out="$(PATH="$F/bin:$PATH" bash "$F/scripts/build-watch-start.sh" "$APP" 2>&1)" || rc=$?
+    if [ "$rc" = 3 ] && pid_file_names "$old"; then pass "the start spawns no second watcher"; else fail "rc $rc: $out"; fi
+    case "$out" in *"lsof $BW/watch.lock"*) pass "and says how to find the holder" ;; *) fail "out: $out" ;; esac
     run_stop "$BW"
-    if [ "$STOP_RC" = 0 ] && dead "$old"; then pass "the stop ended it"; else fail "rc $STOP_RC: $STOP_OUT"; fi
-    if [ "$(cat "$KILL_LOG")" = "USR2 $old" ]; then pass "with one SIGUSR2 to its pid, never its group"; else fail "kills: $(cat "$KILL_LOG")"; fi
+    if [ "$STOP_RC" = 1 ] && alive "$old" && [ ! -s "$KILL_LOG" ]; then pass "the stop signals nothing"; else fail "rc $STOP_RC, kills: $(cat "$KILL_LOG")"; fi
+    case "$STOP_OUT" in *"lsof $BW/watch.lock"*) pass "and says how to find the holder" ;; *) fail "out: $STOP_OUT" ;; esac
+    command kill -KILL "$old" 2>/dev/null
 }
 
 test_a_wrapper_waiting_for_the_lock_gives_up_at_its_deadline() {
@@ -400,6 +405,50 @@ test_readiness_needs_a_build_by_the_live_watcher() {
     if [ "$(build_watch_readiness "$BW")" = waiting ]; then pass "no live watcher waits"; else fail "readiness $(build_watch_readiness "$BW")"; fi
 }
 
+# ── the watch from before the store ─────────────────────────────────────
+
+# stop_checkout_build_watch, as a launch in the store of the fixture runs it.
+stop_from_the_store() {
+    (
+        export HOME="$SANDBOX/home" LUCIDOS_PRIVATE_DIR="$SANDBOX/private"
+        unset LUCIDOS_LAUNCH_TREE LUCIDOS_NO_GATEWAY
+        # shellcheck source=scripts/lib/workspace.sh
+        . "$SCRIPT_DIR/workspace.sh"
+        store="$(source_store_dir "$F")"
+        mkdir -p "$store/tree"
+        printf '%s' "$F" >"$store/checkout"
+        PROJECT_DIR="$1"
+        [ -n "$PROJECT_DIR" ] || PROJECT_DIR="$store/tree"
+        stop_checkout_build_watch
+    )
+}
+
+test_the_store_stops_an_idle_checkout_watch() {
+    echo "test: a launch in the store stops the checkout's own watch, once nothing uses it"
+    make_fixture before-store
+    mkdir -p "$SANDBOX/home" "$SANDBOX/private"
+    launch_watcher
+    wait_until 15 has_status || fail "no first build: $(cat "$F/watch.log")"
+    stop_from_the_store "$F" >/dev/null
+    if alive "$LEADER"; then pass "a stack in the checkout keeps it"; else fail "a checkout launch stopped it"; fi
+    start_lock_holder "$SANDBOX" "$BW/consumers.lock" sh
+    own_pid "$HOLDER_PID"
+    stop_from_the_store "" >/dev/null
+    if alive "$LEADER"; then pass "an engine that still serves dist/ keeps it"; else fail "it stopped a watch in use"; fi
+    release_lock_holder "$HOLDER_PID" "$HOLDER_RELEASE"
+
+    start_lock_holder "$SANDBOX" "$SANDBOX/other.lock" ex
+    own_pid "$HOLDER_PID"
+    echo "$HOLDER_PID" >"$BW/pid"
+    stop_from_the_store "" >/dev/null
+    if alive "$HOLDER_PID"; then pass "a planted pid of another program is left alone"; else fail "it signalled a planted pid"; fi
+    release_lock_holder "$HOLDER_PID" "$HOLDER_RELEASE"
+    echo "$LEADER" >"$BW/pid"
+
+    stop_from_the_store "" >/dev/null
+    if wait_until 10 dead "$LEADER"; then pass "an idle one stops"; else fail "the idle watch still runs"; fi
+}
+
 # ── one stop procedure ──────────────────────────────────────────────────
 
 test_every_build_watch_stop_goes_through_the_stop_script() {
@@ -425,6 +474,7 @@ test_every_build_watch_stop_goes_through_the_stop_script() {
 }
 
 test_sigterm_is_ignored_and_each_stop_signal_stops
+test_the_store_stops_an_idle_checkout_watch
 test_a_build_killed_mid_publish_restores_dist_and_rebuilds
 test_a_failed_install_retries_once_and_never_builds_over_it
 test_stop_reaches_a_build_child_that_outlives_its_watcher
@@ -437,7 +487,7 @@ test_a_token_written_under_any_locale_matches_under_none
 test_a_build_that_published_nothing_is_not_green
 test_the_first_build_is_recorded_once
 test_readiness_needs_a_build_by_the_live_watcher
-test_a_legacy_watcher_reads_legacy_and_stops_on_sigusr2
+test_a_watcher_without_a_start_token_reads_held_outside
 test_a_wrapper_waiting_for_the_lock_gives_up_at_its_deadline
 test_a_waiting_wrapper_is_stopped_by_its_explicit_identity
 test_every_build_watch_stop_goes_through_the_stop_script

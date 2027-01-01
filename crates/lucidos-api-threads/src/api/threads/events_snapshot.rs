@@ -6,9 +6,10 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::api::AppState;
+use crate::api::{history::history_content_unavailable, AppState};
 use crate::core::events::HasEventPayload;
 use crate::core::ThreadEventRow;
+use crate::core::{credentials::stored_oauth_values, oauth_event_content};
 use crate::engine::thread_events::billing_provider::RecordedProvider;
 
 #[derive(Deserialize)]
@@ -98,9 +99,9 @@ pub(in crate::api) async fn get_thread_events_snapshot(
     }
 
     let pool = state.engine.pool();
-    let (events_res, aggregate_res, pair_stamps_res, card_sizes_res) = tokio::join!(
+    let (events_res, secrets, pair_stamps_res, card_sizes_res) = tokio::join!(
         read_events(&state, thread_uuid, &query, before),
-        crate::core::store::fetch_thread_aggregate(pool, thread_uuid),
+        stored_oauth_values(pool),
         async {
             match query.limit {
                 Some(_) => crate::core::PreferenceStore::thread_pair_stamps(pool, thread_uuid)
@@ -141,25 +142,26 @@ pub(in crate::api) async fn get_thread_events_snapshot(
         (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
     })?;
 
+    let secrets = secrets.map_err(history_content_unavailable)?;
     for row in &mut events {
         strip_inline_image_payloads(row);
         if !query.include_context {
             strip_context_capture_sections(row);
             strip_tool_result_content(row);
-            strip_tool_call_args(row);
         }
         rename_legacy_section_size_in_row(row);
         normalize_model_call_provider(row);
+        oauth_event_content::mask_public_event(true, &row.event_type, &mut row.payload, &secrets)
+            .map_err(history_content_unavailable)?;
+        if !query.include_context {
+            strip_tool_call_args(row);
+        }
     }
 
-    let current_aggregate = aggregate_res.unwrap_or_else(|e| {
-        log_legacy!(
-            "[API] Failed to fetch ThreadAggregate for {}: {}",
-            thread_uuid,
-            e
-        );
-        None
-    });
+    let current_aggregate =
+        crate::core::store::fetch_public_thread_aggregate(pool, thread_uuid, &secrets)
+            .await
+            .map_err(history_content_unavailable)?;
 
     Ok(Json(ThreadEventsSnapshot {
         events,
@@ -333,7 +335,15 @@ pub(in crate::api) async fn get_context_capture(
         ));
     }
 
-    context_capture_from_payload(&row.payload, event_uuid).map(Json)
+    let mut capture = context_capture_from_payload(&row.payload, event_uuid)?;
+    let secrets = stored_oauth_values(&state.pool)
+        .await
+        .map_err(history_content_unavailable)?;
+    oauth_event_content::mask_json(&mut capture.sections, &secrets)
+        .map_err(history_content_unavailable)?;
+    oauth_event_content::mask_json(&mut capture.tools, &secrets)
+        .map_err(history_content_unavailable)?;
+    Ok(Json(capture))
 }
 
 pub(super) fn context_capture_from_payload(
@@ -466,10 +476,11 @@ pub(in crate::api) async fn get_tool_result(
         )
     })?;
 
-    let result = payload_obj
+    let mut result = payload_obj
         .get("result")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    mask_detail(&state.pool, &mut result).await?;
     Ok(Json(ToolResultPayload { result }))
 }
 
@@ -509,11 +520,23 @@ pub(in crate::api) async fn get_tool_args(
         )
     })?;
 
-    let args = payload_obj
+    let mut args = payload_obj
         .get("args")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    mask_detail(&state.pool, &mut args).await?;
     Ok(Json(ToolArgsPayload { args }))
+}
+
+async fn mask_detail(
+    pool: &sqlx::PgPool,
+    content: &mut serde_json::Value,
+) -> Result<(), (StatusCode, String)> {
+    let secrets = stored_oauth_values(pool)
+        .await
+        .map_err(history_content_unavailable)?;
+    oauth_event_content::mask_json(content, &secrets).map_err(history_content_unavailable)?;
+    Ok(())
 }
 
 #[derive(serde::Serialize)]

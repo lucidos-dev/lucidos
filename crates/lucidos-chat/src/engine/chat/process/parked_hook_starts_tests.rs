@@ -31,6 +31,7 @@ impl EventHookAsker for TwoQuestions {
                     })
                     .collect(),
                 knowhow: Some("work/items".into()),
+                trace: None,
             };
         };
         HookVerdict::NeedsInput {

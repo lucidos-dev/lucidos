@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Amended by**: [0820](0820-thread-terminal-for-every-thread.md) (every thread gets the terminal, lifecycle thread events, terminal suggestions)
+- **Amended by**: [0958](0958-revoked-access-ends-open-responses.md) (decision 8 now covers every open response, not only sockets)
 - **Date**: 2026-10-04
 - **Plan**: [`docs/plans/2026-10-04-built-in-terminal.md`](../plans/2026-10-04-built-in-terminal.md), with diagrams in [`2026-10-04-built-in-terminal.viz.html`](../plans/2026-10-04-built-in-terminal.viz.html)
 

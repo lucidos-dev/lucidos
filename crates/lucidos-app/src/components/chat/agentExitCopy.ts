@@ -12,7 +12,7 @@ export function agentExitCopy(exit: CodingAgentExit, agent?: CodingAgent): { hea
 
 export function agentExitReason(exit: CodingAgentExit): string {
   const exited = exit.code === undefined ? 'It exited' : `It exited with code ${exit.code}`;
-  return exit.stage === 'startup'
-    ? `${exited} before its session began. Lucidos did not retry, because a start failure repeats until its cause is fixed.`
-    : `${exited} in the middle of a reply. Lucidos did not retry it.`;
+  if (exit.stage !== 'startup') return `${exited} in the middle of a reply.`;
+  const cause = exit.code === undefined ? 'The session did not begin.' : `${exited} before its session began.`;
+  return `${cause} A start failure usually repeats until its cause is fixed.`;
 }

@@ -5,7 +5,7 @@ description: Authenticating an external API when a static header is not enough: 
 
 # Building an auth handshake
 
-The proxy auth pipeline runs on every outbound `/api/v1/proxy/<api>/...` call. A provider's `auth` block in `data/config/apis.json` is a list of **layers** that run in declared order. Each layer can attach headers, append query params, or (with explicit consent) replace the body. Then the engine forwards the request. On a 401 from upstream, layers that opted into `InvalidateAndRetry` lose their caches and the pipeline runs once more.
+The proxy auth pipeline runs on every outbound `/api/v1/proxy/<api>/...` call. A provider's `auth` block in `data/config/apis.json` is a list of **layers** that run in declared order. Each layer can attach headers, append query params, or (with explicit consent) replace the body. Then the engine forwards the request. On a 401 from upstream, layers that opted into `InvalidateAndRetry` lose their caches and the pipeline runs once more. A `--single-attempt` call drops those caches but never retries; see `system-knowhow/lucidos-cli/subcommands-13.md` § `lucidos proxy`.
 
 Model route metadata reports public protocol defaults without resolving credentials
 or refreshing tokens. SDK `modelRequest` builds a payload; sending it through

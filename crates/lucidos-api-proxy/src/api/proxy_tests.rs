@@ -701,6 +701,7 @@ async fn run_method_test(method: Method, body: &str) {
         Bytes::copy_from_slice(body.as_bytes()),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -754,6 +755,7 @@ async fn upstream_does_not_see_stripped_headers() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     let recorded = slot.lock().unwrap().clone().unwrap();
@@ -786,6 +788,7 @@ async fn the_engines_own_trust_headers_never_reach_an_upstream() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     let recorded = slot.lock().unwrap().clone().unwrap();
@@ -818,6 +821,7 @@ async fn every_forward_carries_the_proxy_origin_marker() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     let recorded = slot.lock().unwrap().clone().unwrap();
@@ -864,6 +868,7 @@ async fn a_forward_aimed_at_an_engine_never_reaches_its_routes() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -905,6 +910,7 @@ async fn upstream_does_not_see_host_header_from_engine() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     let recorded = slot.lock().unwrap().clone().unwrap();
@@ -940,6 +946,7 @@ async fn forwards_arbitrary_auth_headers_to_upstream() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     let recorded = slot.lock().unwrap().clone().unwrap();
@@ -994,6 +1001,7 @@ async fn an_injected_header_replaces_the_callers_own() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     let recorded = slot.lock().unwrap().clone().unwrap();
@@ -1020,6 +1028,7 @@ async fn a_stale_caller_content_length_does_not_frame_the_body() {
         Bytes::copy_from_slice(signed.as_bytes()),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1110,6 +1119,7 @@ async fn forwards_query_param_auth_to_upstream() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     let recorded = slot.lock().unwrap().clone().unwrap();
@@ -1134,6 +1144,7 @@ async fn forwards_query_param_auth_preserves_existing_query() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     let recorded = slot.lock().unwrap().clone().unwrap();
@@ -1154,6 +1165,7 @@ async fn upstream_5xx_passes_through() {
             Bytes::new(),
             Transport::Verified,
             test_timeout(),
+            &Attempt::Retrying,
         )
         .await;
         assert_eq!(resp.status().as_u16(), status);
@@ -1214,6 +1226,7 @@ async fn forward_request_does_not_auto_follow_30x() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FOUND);
@@ -1302,6 +1315,7 @@ async fn proxied_with(headers: &'static [(&'static str, &'static str)]) -> Respo
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await
 }
@@ -1616,6 +1630,7 @@ async fn upstream_unreachable_returns_502() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
@@ -2888,6 +2903,7 @@ async fn a_provider_without_the_opt_in_refuses_an_invalid_certificate() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     assert_eq!(
@@ -2905,6 +2921,7 @@ async fn a_provider_without_the_opt_in_refuses_an_invalid_certificate() {
         Bytes::new(),
         Transport::Unverified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     assert_eq!(
@@ -2959,6 +2976,7 @@ async fn an_upstream_slower_than_the_timeout_answers_504_without_the_url() {
         Bytes::new(),
         Transport::Verified,
         std::time::Duration::from_millis(300),
+        &Attempt::Retrying,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
@@ -2984,6 +3002,7 @@ async fn an_upstream_within_the_timeout_answers_normally() {
         Bytes::new(),
         Transport::Verified,
         std::time::Duration::from_secs(5),
+        &Attempt::Retrying,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -3125,6 +3144,7 @@ async fn a_body_that_outlasts_the_timeout_answers_504() {
         Bytes::new(),
         Transport::Verified,
         std::time::Duration::from_millis(300),
+        &Attempt::Retrying,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
@@ -3452,6 +3472,7 @@ async fn a_caller_cannot_remove_or_forge_the_proxy_origin_marker() {
         Bytes::new(),
         Transport::Verified,
         test_timeout(),
+        &Attempt::Retrying,
     )
     .await;
     let recorded = slot.lock().unwrap().clone().unwrap();
@@ -3728,6 +3749,7 @@ async fn only_the_entry_flag_reaches_the_unverified_client() {
         None,
         HeaderMap::new(),
         Bytes::new(),
+        &Attempt::Retrying,
     )
     .await
     .unwrap();
@@ -3746,6 +3768,7 @@ async fn only_the_entry_flag_reaches_the_unverified_client() {
         HeaderMap::new(),
         Bytes::new(),
         crate::api::proxy_cost::CostOwner::default(),
+        &Attempt::Retrying,
     )
     .await
     .unwrap();
@@ -3761,6 +3784,7 @@ async fn only_the_entry_flag_reaches_the_unverified_client() {
         None,
         HeaderMap::new(),
         Bytes::new(),
+        &Attempt::Retrying,
     )
     .await
     .unwrap();
@@ -3901,6 +3925,7 @@ async fn an_oauth_401_refreshes_once_and_no_token_reaches_the_caller() {
         base_url: base,
         layers: vec![oauth_layer(source.clone())],
         transport: Transport::Verified,
+        attempt: Attempt::Retrying,
     };
 
     let resp = dispatch_scoped(
@@ -3940,4 +3965,75 @@ async fn a_reply_past_the_cap_is_refused_and_one_within_it_is_read() {
     let body = read_capped_body(resp, 20).await.ok().unwrap();
     assert_eq!(&body[..], b"twenty bytes of body");
     assert!(response_cap_message().contains("MiB response cap"));
+}
+
+#[tokio::test]
+async fn a_signer_resolves_a_secret_on_scope_and_is_refused_off_scope() {
+    use crate::proxy_auth_layer::{AuthLayer, LayerInput};
+    use crate::test_support::{seed_credential, setup_test_db, teardown_test_db};
+    let (pool, db) = setup_test_db().await;
+    let bus = crate::test_support::offline_event_bus();
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = offline_scope_ctx(tmp.path(), &pool, &bus);
+    for name in ["exchange-key", "exchange-secret"] {
+        seed_credential(
+            &pool,
+            name,
+            "https://api.example.test",
+            crate::core::AuthType::Secret,
+            "signing-value",
+        )
+        .await;
+    }
+    let layer: Arc<dyn AuthLayer> = Arc::new(crate::api::proxy_hmac_layer::HmacSignedLayer::new(
+        "hmac_signed".into(),
+        "exchange-key".into(),
+        "exchange-secret".into(),
+        "X-API-KEY".into(),
+        HmacAlgorithm::Sha256,
+        "signature".into(),
+        None,
+        pool.clone(),
+    ));
+
+    let signed = layer
+        .apply(&LayerInput {
+            method: &axum::http::Method::GET,
+            url: "https://api.example.test/order?symbol=A",
+            headers: &[],
+            body: crate::proxy_auth_layer::BodyView::Raw(&Bytes::new()),
+            prior_layer_outputs: &Default::default(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("the signer reads its key by name: {}", e.1));
+    assert_eq!(
+        signed.add_query,
+        vec![(
+            "signature".to_string(),
+            compute_hmac_hex(HmacAlgorithm::Sha256, b"signing-value", b"symbol=A"),
+        )]
+    );
+
+    ScopedPipeline::bind(
+        &ctx,
+        "exchange",
+        "https://api.example.test".to_string(),
+        vec![layer.clone()],
+        false,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the signer's own host is on scope: {}", e.1));
+    let refused = ScopedPipeline::bind(
+        &ctx,
+        "exchange-elsewhere",
+        "https://evil.test".to_string(),
+        vec![layer],
+        false,
+    )
+    .await
+    .expect_err("a signing key is still scope-checked");
+    assert_eq!(refused.0, StatusCode::BAD_GATEWAY);
+
+    pool.close().await;
+    teardown_test_db(&db).await;
 }

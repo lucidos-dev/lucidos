@@ -134,6 +134,31 @@ fn a_stored_block_missing_other_counts_still_reads_its_ttl() {
 }
 
 #[test]
+fn a_write_costs_its_lifetimes_rate_and_an_unknown_one_the_plain_rate() {
+    let cache = crate::llm::model_prices::CacheShares {
+        read: 0.1,
+        write_5m: 1.25,
+        write_1h: 2.0,
+        write_12h: 3.0,
+    };
+    for (ttl, share) in [
+        (CacheTtl::Reported(CacheLifetime::OneHour), cache.write_1h),
+        (CacheTtl::Requested(CacheLifetime::OneHour), cache.write_1h),
+        (
+            CacheTtl::Reported(CacheLifetime::TwelveHours),
+            cache.write_12h,
+        ),
+        (
+            CacheTtl::Reported(CacheLifetime::FiveMinutes),
+            cache.write_5m,
+        ),
+        (CacheTtl::Unknown, cache.write_5m),
+    ] {
+        assert_eq!(ttl.write_share(cache), share, "{ttl:?}");
+    }
+}
+
+#[test]
 fn a_lifetime_serializes_as_its_short_name() {
     for (lifetime, wire) in [
         (CacheLifetime::FiveMinutes, "5m"),

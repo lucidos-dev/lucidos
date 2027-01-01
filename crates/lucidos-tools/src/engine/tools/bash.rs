@@ -1,9 +1,9 @@
 use super::super::LucidosEngine;
 use super::ToolTextResult;
-use crate::core::redact_postgres_secrets;
 use crate::core::shell::{
     command_shell, finalize_stream, BashToolEnvironment, TaskOutcome, KEPT_BYTES_CAP,
 };
+use crate::core::{redact_subprocess_output, EditsBeforeCommand};
 use crate::engine::bash_background::{finalize_drain, CompletionDelivery, TaskCommand, TaskSpec};
 use crate::engine::bash_background_recovery;
 use crate::engine::event_bus::BusEvent;
@@ -270,17 +270,33 @@ async fn wait_for_shell(
     })
 }
 
-pub(super) fn background_start_result(
+fn background_start_result(
     task_id: &str,
     started_at: chrono::DateTime<chrono::Utc>,
     timeout_secs: u64,
+    earlier_edits: EditsBeforeCommand,
 ) -> String {
-    serde_json::json!({
+    let mut started = serde_json::json!({
         "task_id": task_id,
         "started_at": started_at,
         "timeout_secs": timeout_secs,
-    })
-    .to_string()
+    });
+    if let Some(note) = earlier_edits.note() {
+        started["note"] = note.into();
+    }
+    started.to_string()
+}
+
+fn redact_background_command(task: &TaskCommand<'_>, stored_masks: &[String]) -> String {
+    use crate::engine::ports::event_wait::TaskEnvironment;
+
+    let env = match task.env {
+        TaskEnvironment::Live(pairs) => pairs,
+        TaskEnvironment::BashTool(snapshot) => snapshot.pairs(),
+    };
+    let mut masks = crate::core::subprocess_secret_values(env, crate::core::inherited_secret_env());
+    masks.extend_from_slice(stored_masks);
+    redact_subprocess_output(task.command, &masks)
 }
 
 #[easy_ext::ext(BashExt)]
@@ -334,12 +350,13 @@ pub(crate) impl LucidosEngine {
             .kill_on_drop(true);
         launch.apply(&mut cmd);
 
-        let log_command = redact_postgres_secrets(command);
+        let log_command = redact_subprocess_output(command, &secrets);
         log_legacy!(
             "[Bash] Running: {}",
             &log_command[..log_command.floor_char_boundary(200)]
         );
 
+        let earlier_edits = self.artifact_manager.keep_before_command().await;
         let started = chrono::Utc::now();
         let child = spawn_shell(&mut cmd).map_err(|e| format!("Failed to spawn command: {}", e))?;
 
@@ -347,7 +364,8 @@ pub(crate) impl LucidosEngine {
         let waited = wait_for_shell(child, Duration::from_secs(timeout_secs)).await?;
         let (detached, outcome, raw_stdout, raw_stderr, stdout_total, stderr_total) = match waited {
             ShellWait::TimedOut => {
-                return Err(format!("command timed out after {}s", timeout_secs).into());
+                let timed_out = format!("command timed out after {}s", timeout_secs);
+                return Err(earlier_edits.note_after(timed_out).into());
             }
             ShellWait::Completed {
                 outcome,
@@ -411,6 +429,8 @@ pub(crate) impl LucidosEngine {
             ));
         }
 
+        let response = earlier_edits.note_after(response);
+
         // INVARIANT: Last thing before the result leaves: the caller persists it into the
         // `ToolResult` event verbatim. See `core::subprocess_secret_values`.
         match crate::core::credentials::stored_secret_values(self.pool()).await {
@@ -423,10 +443,15 @@ pub(crate) impl LucidosEngine {
         if outcome.is_success() {
             Ok(response)
         } else {
-            Err(
-                bash_exit_failure(sandbox, self.workspace_path(), outcome, &stderr, response)
-                    .into(),
+            let safe_stderr = redact_subprocess_output(&stderr, &secrets);
+            Err(bash_exit_failure(
+                sandbox,
+                self.workspace_path(),
+                outcome,
+                &safe_stderr,
+                response,
             )
+            .into())
         }
     }
 
@@ -459,27 +484,40 @@ pub(crate) impl LucidosEngine {
                 &captured
             }
         };
-        let (task_id, started_at) = self
-            .start_background_task(
-                sandbox,
-                thread_id,
-                TaskCommand {
-                    command,
-                    cwd: self.workspace_path(),
-                    env: crate::engine::ports::event_wait::TaskEnvironment::BashTool(launch),
-                },
-                TaskSpec {
-                    timeout_secs,
-                    description: args.get("description").and_then(|v| v.as_str()),
-                    delivery: CompletionDelivery::EventWait,
-                    inherited: crate::core::InheritedSecrets::Strip(
-                        crate::core::inherited_secret_env(),
-                    ),
-                },
-            )
-            .await?;
+        let command = TaskCommand {
+            command,
+            cwd: self.workspace_path(),
+            env: crate::engine::ports::event_wait::TaskEnvironment::BashTool(launch),
+        };
+        self.launch_background_tool(sandbox, thread_id, command, timeout_secs, args)
+            .await
+    }
 
-        Ok(background_start_result(&task_id, started_at, timeout_secs))
+    /// Launch what a background tool runs, and answer with its task id.
+    async fn launch_background_tool(
+        &self,
+        sandbox: &Sandbox,
+        thread_id: uuid::Uuid,
+        command: TaskCommand<'_>,
+        timeout_secs: u64,
+        args: &serde_json::Value,
+    ) -> ToolTextResult {
+        let spec = TaskSpec {
+            timeout_secs,
+            description: args.get("description").and_then(|v| v.as_str()),
+            delivery: CompletionDelivery::EventWait,
+            inherited: crate::core::InheritedSecrets::Strip(crate::core::inherited_secret_env()),
+        };
+        let earlier_edits = self.artifact_manager.keep_before_command().await;
+        let (task_id, started_at) = self
+            .start_background_task(sandbox, thread_id, command, spec)
+            .await?;
+        Ok(background_start_result(
+            &task_id,
+            started_at,
+            timeout_secs,
+            earlier_edits,
+        ))
     }
 
     async fn start_background_task(
@@ -489,22 +527,16 @@ pub(crate) impl LucidosEngine {
         task: TaskCommand<'_>,
         spec: TaskSpec<'_>,
     ) -> Result<(String, chrono::DateTime<chrono::Utc>), String> {
-        let safe_command = redact_postgres_secrets(task.command);
+        let extra_secrets = crate::core::credentials::stored_secret_values(self.pool())
+            .await
+            .map_err(|_| {
+                "Could not load credential masks. The background command was not started."
+            })?;
+        let safe_command = redact_background_command(&task, &extra_secrets);
         log_legacy!(
             "[BashBg] Spawning: {}",
             &safe_command[..safe_command.floor_char_boundary(200)]
         );
-
-        let extra_secrets = match crate::core::credentials::stored_secret_values(self.pool()).await
-        {
-            Ok(stored) => stored,
-            Err(e) => {
-                log_legacy!(
-                    "[BashBg] Could not read stored secrets to mask background task output: {e}"
-                );
-                Vec::new()
-            }
-        };
         let (task_id, finish_rx) = self
             .bash_background
             .spawn_task_with_extra_secrets(sandbox, task, Some(thread_id), spec, extra_secrets)
@@ -519,7 +551,7 @@ pub(crate) impl LucidosEngine {
                 thread_id,
                 event: ThreadEvent::BackgroundBashStarted {
                     task_id: task_id.clone(),
-                    command: safe_command.clone(),
+                    command: safe_command,
                     timeout_secs: spec.timeout_secs,
                     started_at,
                 },
@@ -1371,6 +1403,29 @@ mod tests {
         }
         pool.close().await;
         crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[test]
+    fn background_start_uses_the_launch_mask_after_oauth_rotation() {
+        use crate::engine::ports::event_wait::TaskEnvironment;
+        use std::path::Path;
+
+        let retired = "fixture-retired-opaque-access";
+        let active = "fixture-active-opaque-access";
+        let launch = BashToolEnvironment::capture(vec![(
+            "OAUTH_FIXTURE_ACCESS_TOKEN".into(),
+            retired.into(),
+        )]);
+        let command = format!("true # {retired} {active}");
+        let task = TaskCommand {
+            command: &command,
+            cwd: Path::new("."),
+            env: TaskEnvironment::BashTool(&launch),
+        };
+        assert_eq!(
+            redact_background_command(&task, &[active.into()]),
+            "true # [REDACTED] [REDACTED]"
+        );
     }
 
     #[tokio::test]

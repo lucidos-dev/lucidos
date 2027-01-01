@@ -34,6 +34,7 @@
 
     --disclosure-fade: 1.5rem;
     --icon-tap-target: 2.25rem;
+    --touch-control-height: 2.25rem;
 
     --duration-scale: 1;
     --duration-fast: calc(0.15s * var(--duration-scale));
@@ -237,6 +238,11 @@ button:where(:not(.action-btn, .icon-btn, .segmented-btn, .pill-bar-btn, .toggle
 @media (pointer: coarse) {
     button:where(:not(.action-btn, .icon-btn, .segmented-btn, .pill-bar-btn, .toggle-switch, .accent-link, .list-row-add-card, .dropdown-trigger, .dropdown-option, .control-item, .disclosure-trigger, .search-field-clear, .surface-back, .surface-close)) {
         min-height: var(--icon-tap-target);
+    }
+
+    input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], .search-field-input, .dropdown-input)),
+    select {
+        min-height: var(--touch-control-height);
     }
 }
 

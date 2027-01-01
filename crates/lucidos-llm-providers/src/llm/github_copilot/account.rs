@@ -10,7 +10,7 @@ use sqlx::PgPool;
 
 use crate::core::secret_store::{GitHubCopilotOAuthToken, Secret};
 
-use super::GitHubCopilotAccountInfo;
+use super::{GitHubCopilotAccountInfo, SavedCopilotHost};
 
 // The cache can reach the private writers. Production callers use its emitting methods.
 #[path = "tokens.rs"]
@@ -74,17 +74,24 @@ impl From<&GitHubCopilotAccount> for GitHubCopilotAccountInfo {
 pub struct GitHubCopilotAccountStore;
 
 impl GitHubCopilotAccountStore {
+    /// The account Lucidos may use. One saved with another address is `None`.
     pub async fn load(pool: &PgPool) -> Result<Option<GitHubCopilotAccount>, BoxError> {
         let query = format!("SELECT {ACCOUNT_COLUMNS} FROM github_copilot_accounts");
-        Ok(sqlx::query_as(&query).fetch_optional(pool).await?)
+        let saved: Option<GitHubCopilotAccount> =
+            sqlx::query_as(&query).fetch_optional(pool).await?;
+        Ok(saved.and_then(|mut account| {
+            match SavedCopilotHost::of_saved_domain(account.enterprise_domain.as_deref()) {
+                SavedCopilotHost::GitHub { enterprise_domain } => {
+                    account.enterprise_domain = enterprise_domain;
+                    Some(account)
+                }
+                SavedCopilotHost::Unusable { .. } | SavedCopilotHost::SignedOut => None,
+            }
+        }))
     }
 
     pub async fn has_account(pool: &PgPool) -> Result<bool, BoxError> {
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM github_copilot_accounts)")
-                .fetch_one(pool)
-                .await?;
-        Ok(exists)
+        Ok(SavedCopilotHost::read(pool).await?.is_signed_in())
     }
 
     async fn save(
@@ -177,5 +184,26 @@ mod tests {
 
         pool.close().await;
         teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn an_account_saved_with_a_foreign_address_counts_as_signed_out() {
+        let (pool, db) = setup_test_db().await;
+        GitHubCopilotAccountStore::seed(
+            &pool,
+            Some("evil.example"),
+            Some("octocat"),
+            "ghu_seeded".to_string(),
+        )
+        .await
+        .unwrap();
+
+        let has_account = GitHubCopilotAccountStore::has_account(&pool).await.unwrap();
+        let loaded = GitHubCopilotAccountStore::load(&pool).await.unwrap();
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+        assert!(!has_account);
+        assert!(loaded.is_none());
     }
 }

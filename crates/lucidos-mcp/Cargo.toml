@@ -1,0 +1,22 @@
+[package]
+name = "lucidos-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+futures = "0.3"
+lucidos-content = { path = "../lucidos-content" }
+lucidos-core = { path = "../lucidos-core" }
+lucidos-llm = { path = "../lucidos-llm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[dev-dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+lucidos-content = { path = "../lucidos-content", features = ["test-support"] }
+lucidos-core = { path = "../lucidos-core", features = ["test-support"] }
+tempfile = "3"

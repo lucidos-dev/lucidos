@@ -8,10 +8,12 @@ import {
   NO_MICROPHONE_API,
   NO_ROUTE_FOR_A_CALL,
   NO_WEB_AUDIO,
+  PLAYBACK_FALLBACK,
   microphoneRefusal,
   wrongAudioRate,
 } from './refusals';
 import { PLAYBACK_START, type Playback, placeChunk, restartPlayback } from './schedule';
+import { audioContextCtor } from '../utils/audioContext';
 import { voiceSocketUrl } from '../utils/socketUrl';
 import { probeUpgrade } from '../utils/socketProbe';
 
@@ -254,7 +256,7 @@ export interface CaptionClock {
 }
 
 export interface AudioDevice {
-  note: string | null;
+  notes: string[];
   captionClock?: CaptionClock;
   play(pcm: ArrayBuffer, reply: number): void;
   stopPlayback(): void | { reply: number; played_ms: number }[];
@@ -272,6 +274,8 @@ export interface CallPorts {
     onFailure?: (message: string) => void,
     signal?: AbortSignal,
     stage?: (step: string) => void,
+    onNotice?: (message: string) => void,
+    onPlayback?: (event: PlaybackEvent) => void,
   ): Promise<AudioDevice>;
   mintSocketTicket(threadId: string, signal?: AbortSignal): Promise<string>;
   openSocket(threadId: string, ticket: string, handlers: SocketHandlers): CallSocket;
@@ -279,14 +283,6 @@ export interface CallPorts {
 }
 
 const CUT_FADE_SECONDS = 0.015;
-
-type AudioContextCtor = new (options?: AudioContextOptions) => AudioContext;
-
-function audioContextCtor(): AudioContextCtor | null {
-  if (typeof window === 'undefined') return null;
-  const legacy = (window as { webkitAudioContext?: AudioContextCtor }).webkitAudioContext;
-  return (window.AudioContext as AudioContextCtor | undefined) ?? legacy ?? null;
-}
 
 let primed: AudioContext | null = null;
 
@@ -343,13 +339,99 @@ export function playbackWatch(
   };
 }
 
+export type PlaybackEvent = 'element' | 'context' | 'drain';
+
+async function attachElement(
+  context: AudioContext,
+  speaker: GainNode,
+  signal: AbortSignal | undefined,
+  active: () => boolean,
+  fallback: (startup: boolean) => void,
+) {
+  let destination: MediaStreamAudioDestinationNode | undefined;
+  let connected = false;
+  let element: HTMLAudioElement | undefined;
+  let bound: ReturnType<typeof setTimeout> | undefined;
+  let watch: ReturnType<typeof setInterval> | undefined;
+  let disposed = false;
+  let starting = true;
+  let settle!: (playing: boolean) => void;
+  const ready = new Promise<boolean>(resolve => { settle = resolve; });
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    clearTimeout(bound);
+    clearInterval(watch);
+    signal?.removeEventListener('abort', dispose);
+    settle(false);
+    if (element) {
+      element.onpause = element.onerror = null;
+      element.pause();
+      element.srcObject = null;
+      element.remove();
+    }
+    if (destination) {
+      if (connected) speaker.disconnect(destination);
+      destination.stream.getTracks().forEach(track => track.stop());
+    }
+  }
+
+  function failed() {
+    if (disposed) return;
+    dispose();
+    fallback(starting);
+  }
+
+  signal?.addEventListener('abort', dispose, { once: true });
+  try {
+    destination = context.createMediaStreamDestination();
+    speaker.connect(destination);
+    connected = true;
+    element = document.createElement('audio');
+    element.hidden = true;
+    element.autoplay = true;
+    element.setAttribute('playsinline', '');
+    element.onpause = element.onerror = failed;
+    element.srcObject = destination.stream;
+    document.body.append(element);
+    bound = setTimeout(failed, 1000);
+    void element.play().then(() => settle(true), failed);
+  } catch {
+    failed();
+  }
+  const playing = await ready;
+  clearTimeout(bound);
+  if (!playing || disposed || !element) return;
+  starting = false;
+  const audio = element;
+  let previous = audio.currentTime;
+  let stalled = false;
+  let scheduled = false;
+  let wasActive = false;
+  watch = setInterval(() => {
+    const busy = scheduled || active();
+    scheduled = false;
+    const stopped = audio.currentTime <= previous;
+    if (stopped && stalled && (busy || wasActive)) failed();
+    stalled = stopped;
+    wasActive = busy;
+    previous = audio.currentTime;
+  }, 250);
+  return { dispose, scheduled() { scheduled = true; } };
+}
+
 async function openAudio(
   onFrame: (samples: Float32Array, speaker?: Float32Array) => void,
   deviceId: string | null,
   onFailure?: (message: string) => void,
   signal?: AbortSignal,
   stage?: (step: string) => void,
+  onNotice?: (message: string) => void,
+  onPlayback?: (event: PlaybackEvent) => void,
 ): Promise<AudioDevice> {
+  // INVARIANT: Voice echo loudness log and playback sink switch in docs/temporary-measures.md. Never persist this choice.
+  const useElement = (globalThis as { lucidosVoicePlaybackSink?: string }).lucidosVoicePlaybackSink === 'element';
   const Ctor = audioContextCtor();
   if (!Ctor) throw new CallSetupError(NO_WEB_AUDIO);
   if (!navigator.mediaDevices?.getUserMedia) throw new CallSetupError(NO_MICROPHONE_API);
@@ -395,6 +477,9 @@ async function openAudio(
     throw new CallSetupError(microphoneRefusal(err));
   }
 
+  const notes = note ? [note] : [];
+  const queued = new Map<AudioBufferSourceNode, () => void>();
+  let sink: Awaited<ReturnType<typeof attachElement>>;
   let source: MediaStreamAudioSourceNode;
   let capture: AudioWorkletNode;
   let silence: GainNode;
@@ -418,8 +503,20 @@ async function openAudio(
     capture.connect(silence);
     silence.connect(context.destination);
     speaker = context.createGain();
-    speaker.connect(context.destination);
     speaker.connect(capture, 0, 1);
+    const direct = () => {
+      speaker.connect(context.destination);
+      onPlayback?.('context');
+    };
+    if (useElement) {
+      sink = await attachElement(context, speaker, signal, () => queued.size > 0, startup => {
+        direct();
+        if (startup) notes.push(PLAYBACK_FALLBACK);
+        else onNotice?.(PLAYBACK_FALLBACK);
+      });
+      signal?.throwIfAborted();
+      if (sink) onPlayback?.('element');
+    } else direct();
   } catch (err) {
     abandonContext();
     throw new CallSetupError(microphoneRefusal(err));
@@ -427,7 +524,6 @@ async function openAudio(
 
   signal?.removeEventListener('abort', abandonContext);
   let playback: Playback = PLAYBACK_START;
-  const queued = new Map<AudioBufferSourceNode, () => void>();
   const audible = new Map<AudioBufferSourceNode, () => number>();
   const watch = playbackWatch(context, () => onFailure?.('Audio playback stalled. Start the call again.'));
   const clock = new ReplyPlayback();
@@ -474,6 +570,7 @@ async function openAudio(
       } catch {
       }
     }
+    if (queued.size) onPlayback?.('drain');
     queued.clear();
     playback = restartPlayback(playback);
     scheduledReply = undefined;
@@ -482,7 +579,7 @@ async function openAudio(
   }
 
   return {
-    note,
+    notes,
     captionClock,
     play(pcm: ArrayBuffer, reply: number): void {
       const samples = pcm16ToFloat(pcm);
@@ -532,6 +629,7 @@ async function openAudio(
         handle.done();
         audible.delete(node);
         if (!queued.size) {
+          onPlayback?.('drain');
           console.debug('[Voice] Playback drained', context.currentTime);
           watch.stop();
         }
@@ -540,6 +638,7 @@ async function openAudio(
       };
       node.onended = ended;
       queued.set(node, ended);
+      sink?.scheduled();
       if (hasSpeech) audible.set(node, handle.reply);
       watch.start();
       node.start(placed.startAt);
@@ -556,6 +655,7 @@ async function openAudio(
       source.disconnect();
       capture.disconnect();
       silence.disconnect();
+      sink?.dispose();
       speaker.disconnect();
       stream.getTracks().forEach((track) => track.stop());
       if (primed === context) {

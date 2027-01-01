@@ -303,6 +303,8 @@ Check both capability entries when diagnosing this failure.
 
 After every forwarded request, the pipeline asks each layer two things: did your `apply` come from a cache, and do you want a retry on 401? If upstream returns 401 AND any cache-hit layer opted into `InvalidateAndRetry`, the engine invalidates those caches and runs the pipeline once more. `script_handshake` opts in (cached headers might have rotated), and so does `oauth`, which force-refreshes the token before the retry. `wasm_signer`, `hmac_signed`, and `static_credential` are stateless: a fresh signature that still fails is a real auth failure, surfaced as-is (`proxy_pipeline.rs`).
 
+A single-attempt call (`lucidos proxy --single-attempt`) never runs the pipeline twice. On its 401, every opted-in layer drops its cache, whether the token came from the cache or was minted during the call. The 401 goes back to the caller, and the next separate call authenticates afresh.
+
 ## Pitfalls
 
 - **Reaching for a heavier layer than needed.** A Bearer token that doesn't rotate is `static_credential`, not a script. A "Binance-shape" service (sign the query string, append timestamp + signature) is `hmac_signed`, not a signer.

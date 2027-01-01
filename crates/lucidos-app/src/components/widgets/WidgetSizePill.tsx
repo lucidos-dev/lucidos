@@ -17,7 +17,7 @@ export function WidgetSizePill({ name, sizes, current, onPick }: {
   const offered = offeredSizes(sizes);
   if (offered.length === 0) return null;
   return (
-    <div class="widget-size-pill" role="radiogroup" aria-label={`Size of ${name}`}>
+    <div class="segmented-control widget-size-pill" role="radiogroup" aria-label={`Size of ${name}`}>
       {offered.map((size) => (
         <button
           key={size}
@@ -25,7 +25,7 @@ export function WidgetSizePill({ name, sizes, current, onPick }: {
           role="radio"
           aria-checked={current === size}
           aria-label={size}
-          class={current === size ? 'is-current' : undefined}
+          class={`segmented-btn${current === size ? ' active' : ''}`}
           onClick={() => onPick(size)}
         >
           {SIZE_LETTERS[size]}

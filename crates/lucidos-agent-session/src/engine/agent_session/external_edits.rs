@@ -38,17 +38,7 @@ impl std::fmt::Display for BranchMismatch {
 impl std::error::Error for BranchMismatch {}
 
 pub(crate) async fn git_head_sha(worktree_path: &Path) -> Option<String> {
-    match git_cmd(&["rev-parse", "HEAD"], worktree_path).await {
-        Ok(o) if o.status.success() => {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if s.is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        }
-        _ => None,
-    }
+    git_stdout(&["rev-parse", "HEAD"], worktree_path).await
 }
 
 async fn git_status_lines(worktree_path: &Path) -> Vec<String> {
@@ -184,6 +174,57 @@ pub(crate) async fn verify_branch(
             })
         }
     }
+}
+
+/// A worktree whose HEAD names a branch that no longer exists.
+#[derive(Debug)]
+pub(crate) struct DeletedBranch {
+    branch: String,
+    last_commit: Option<String>,
+}
+
+impl std::fmt::Display for DeletedBranch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The worktree is on branch '{0}', which no longer exists. To restore it, run \
+             `git branch {0} {1}` in the repository, then send the message again.",
+            self.branch,
+            self.last_commit.as_deref().unwrap_or("<commit>")
+        )
+    }
+}
+
+/// INVARIANT: `Some` only when git says the ref is missing. No answer is `None`.
+pub(crate) async fn deleted_checked_out_branch(worktree_path: &Path) -> Option<DeletedBranch> {
+    let head = git_stdout(&["symbolic-ref", "-q", "HEAD"], worktree_path).await?;
+    let branch = head.strip_prefix("refs/heads/")?.to_string();
+    let exists = git_answer(&["show-ref", "--verify", "--quiet", &head], worktree_path).await;
+    if exists.or_unknown(true) {
+        return None;
+    }
+    Some(DeletedBranch {
+        branch,
+        last_commit: last_logged_head(worktree_path).await,
+    })
+}
+
+/// Reads the log file itself: `git reflog` refuses a HEAD whose branch is gone.
+async fn last_logged_head(worktree_path: &Path) -> Option<String> {
+    let path = git_stdout(&["rev-parse", "--git-path", "logs/HEAD"], worktree_path).await?;
+    let log = tokio::fs::read(worktree_path.join(path)).await.ok()?;
+    let log = String::from_utf8_lossy(&log);
+    let mut shas = log.lines().next_back()?.split(' ');
+    let (old, new) = (shas.next()?, shas.next()?);
+    let logged = |sha: &&str| sha.bytes().any(|b| b != b'0');
+    let commit = [new, old].into_iter().find(logged)?;
+    Some(commit.to_string())
+}
+
+async fn git_stdout(args: &[&str], dir: &Path) -> Option<String> {
+    let out = git_cmd(args, dir).await.ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
 }
 
 pub(crate) async fn is_ancestor(
@@ -385,6 +426,21 @@ async fn worktree_created_the_branch(worktree_path: &Path, branch: &str) -> bool
             && e.at == created.at
             && e.new_sha == created.new_sha
     })
+}
+
+/// The commit `worktree` was created at. `None` when main holds that commit,
+/// or when git cannot say.
+pub(crate) async fn fork_point_off_main(repo_root: &Path, worktree: &Path) -> Option<String> {
+    let created_at = reflog_entries(worktree, "HEAD").await?.pop()?.new_sha;
+    let main = crate::engine::git_ops::default_local_branch(repo_root).await;
+    let in_main = git_cmd(
+        &["merge-base", "--is-ancestor", &created_at, &main],
+        repo_root,
+    )
+    .await;
+    // INVARIANT: Exit 1 is git's "no". Every other failure is no answer.
+    let off_main = matches!(in_main, Ok(o) if o.status.code() == Some(1));
+    off_main.then_some(created_at)
 }
 
 struct ReflogEntry {

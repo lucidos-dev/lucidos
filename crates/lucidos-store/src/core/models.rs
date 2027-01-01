@@ -1981,7 +1981,3 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 }
-
-#[cfg(test)]
-#[path = "retired_models_tests.rs"]
-mod retired_models_tests;

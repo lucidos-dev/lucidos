@@ -55,6 +55,11 @@ thread.
 - A future Claude Code tool that promises later work joins the list in
   `DISALLOWED_TOOLS`. A test pins that the list never names a tool a Lucidos
   session needs.
+- `Monitor` joined it: it streams a command's output into later messages, which
+  the ended process can never send.
+- `PowerShell` joined it for another reason. The command check reads POSIX shell
+  and would misread it. Both still count as shell commands in the permission
+  check, should a call arrive.
 
 ## Alternatives considered
 

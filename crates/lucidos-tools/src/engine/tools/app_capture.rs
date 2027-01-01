@@ -69,7 +69,7 @@ async fn save_capture(
             target.format.mime()
         ));
     }
-    artifacts
+    let saved = artifacts
         .write_and_commit(
             &crate::engine::git_ops::lock_workspace_repo().await,
             bus,
@@ -95,11 +95,11 @@ async fn save_capture(
             String::new()
         }
     };
-    Ok(format!(
+    Ok(saved.not_kept.note_after(format!(
         "Saved the screenshot to {path} ({}, {size}{}).",
         target.format.mime(),
         crate::core::format_byte_size(bytes.len())
-    ))
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]

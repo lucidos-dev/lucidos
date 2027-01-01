@@ -130,7 +130,7 @@ run:
   intent: "Send me a push notification with the failure error."
 ```
 
-`ResponseFailed` fires for both chat and coding-agent failures. See "The error gap" above for what "error" means here, and for finer-grained alternatives.
+`ResponseFailed` fires for both chat and coding-agent failures. Add `SupersededRunFailed` to also hear about a run that failed after a newer one was asked for. See "The error gap" above for what "error" means here, and for finer-grained alternatives.
 
 ## A human Stop holds automatic wakes
 

@@ -14,6 +14,7 @@ import { fitWidgetSize, widgetBoxCss } from '../../utils/dashboardGeometry';
 import type { WidgetMenuTarget } from './WidgetMenu';
 import { WidgetMenuItems } from './widgetMenuChunks';
 import { WidgetBox } from './WidgetBox';
+import { useVideoSize } from './useVideoSize';
 
 export const WIDGET_UNAVAILABLE_TEXT = 'This widget is not available';
 
@@ -72,8 +73,6 @@ function WidgetCard({ style, stamp, target, frame }: {
   );
 }
 
-const UNREAD_BOX_SIZE: WidgetSize = 'medium';
-
 type InlineWidgetProps = {
   threadId: string;
   appId: string;
@@ -103,13 +102,15 @@ function InlineWidgetInstance({ instance, threadId, appId, params, label, eventI
     : app === null
       ? `No widget '${appId}' exists.`
       : app ? refusal(app) ?? (sizes.length === 0 ? `Widget '${appId}' declares no sizes.` : null) : null;
+  const picked = widgetCardSize(threadId, appId, params);
+  const cached = suggested && sizes.includes(suggested) ? suggested : undefined;
+  const video = useVideoSize(instance, reason || picked || cached ? undefined : app ?? undefined, params);
   if (reason !== null) {
     return <UnavailableWidget appId={appId} stamp={stamp} reason={reason} />;
   }
-  const picked = widgetCardSize(threadId, appId, params);
-  const defaultSize = sizes[0] ?? UNREAD_BOX_SIZE;
-  const dashboardSize = picked && sizes.length > 0 ? fitWidgetSize(picked, sizes) : defaultSize;
-  const size = picked === undefined && suggested && sizes.includes(suggested) ? suggested : dashboardSize;
+  if (!app || video.waiting) return null;
+  const dashboardSize = picked ? fitWidgetSize(picked, sizes) : sizes[0];
+  const size = picked ? dashboardSize : cached ?? video.size ?? dashboardSize;
   const onPreferSize = (suggestion: WidgetSize) => {
     if (picked !== undefined || !sizes.includes(suggestion) || suggested === suggestion) return;
     rememberWidgetSize(instance, suggestion);
@@ -119,10 +120,10 @@ function InlineWidgetInstance({ instance, threadId, appId, params, label, eventI
     appId,
     params,
     label,
-    name: label ?? app?.name ?? '',
-    reusable: app?.reusable ?? false,
-    originPluginId: app?.origin_plugin_id,
-    builtIn: app?.built_in ?? false,
+    name: label ?? app.name,
+    reusable: app.reusable ?? false,
+    originPluginId: app.origin_plugin_id,
+    builtIn: app.built_in ?? false,
     sizes,
     size,
     dashboardSize,
@@ -133,7 +134,7 @@ function InlineWidgetInstance({ instance, threadId, appId, params, label, eventI
       style={{ '--widget-box-width': box.width, '--widget-box-height': box.height }}
       stamp={stamp}
       target={target}
-      frame={(onMenu) => (app ? (
+      frame={(onMenu) => (
         <WidgetBox
           appId={appId}
           params={params}
@@ -144,9 +145,7 @@ function InlineWidgetInstance({ instance, threadId, appId, params, label, eventI
           onMenu={onMenu}
           onPreferSize={onPreferSize}
         />
-      ) : (
-        <div class="widget-box" data-size={size} />
-      ))}
+      )}
     />
   );
 }

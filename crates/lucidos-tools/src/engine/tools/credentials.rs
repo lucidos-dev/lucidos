@@ -456,11 +456,7 @@ pub(crate) impl LucidosEngine {
                 // a client that missed the frame still finds it on its next
                 // stream open, for as long as the flow is listening.
                 let page_device = self.last_used_device(thread_id, device_id).await;
-                let route = oauth::CallbackRoute::for_browser(
-                    page_device
-                        .as_deref()
-                        .and_then(crate::core::oauth_callback::browser_for_device),
-                );
+                let route = oauth::CallbackRoute::for_device(page_device.as_deref());
                 let actor = page_device.map(|id| crate::engine::thread_events::device_actor(&id));
                 let open_auth_url = async |auth_url: &str, request_id: uuid::Uuid| {
                     let payload = serde_json::json!({
@@ -1431,68 +1427,6 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    struct NoopProxyPort;
-
-    #[async_trait::async_trait]
-    impl crate::engine::ports::proxy::ProxyPort for NoopProxyPort {
-        fn handshake_script_paths(&self, _workspace_path: &std::path::Path) -> Vec<String> {
-            Vec::new()
-        }
-
-        async fn reload_proxy_modules(
-            &self,
-            _engine: &LucidosEngine,
-            _workspace_path: &std::path::Path,
-        ) -> Result<Vec<String>, String> {
-            Ok(Vec::new())
-        }
-
-        fn builtin_proxy_name_for_service(&self, _service_name: &str) -> Option<&'static str> {
-            None
-        }
-
-        async fn builtin_proxy_state_by_name(
-            &self,
-            _engine: &std::sync::Arc<LucidosEngine>,
-            _proxy_name: &str,
-        ) -> crate::engine::ports::proxy::BuiltinProxyState {
-            crate::engine::ports::proxy::BuiltinProxyState::NotConfigured
-        }
-
-        async fn render_builtin_proxies_block(
-            &self,
-            _engine: &std::sync::Arc<LucidosEngine>,
-        ) -> String {
-            String::new()
-        }
-
-        fn model_proxy_info(
-            &self,
-            _provider: &str,
-            _wire_id: &str,
-        ) -> Option<crate::api_shared::ModelProxyInfo> {
-            None
-        }
-
-        async fn dispatch_named_proxy(
-            &self,
-            _engine: &std::sync::Arc<LucidosEngine>,
-            _workspace_path: &std::path::Path,
-            _name: &str,
-            _method: axum::http::Method,
-            _path: String,
-            _query: Option<String>,
-            _headers: axum::http::HeaderMap,
-            _body: axum::body::Bytes,
-            _cost_owner: crate::engine::ports::proxy::CostOwner,
-        ) -> Result<axum::response::Response, (axum::http::StatusCode, String)> {
-            Err((
-                axum::http::StatusCode::NOT_IMPLEMENTED,
-                "noop proxy port".to_string(),
-            ))
-        }
-    }
-
     #[tokio::test]
     async fn a_failed_lookup_is_reported_and_never_reopens_the_modal() {
         use crate::test_support::{setup_test_db, teardown_test_db, test_db_url};
@@ -1518,7 +1452,9 @@ mod tests {
         )
         .await
         .unwrap();
-        engine.register_proxy_port(std::sync::Arc::new(NoopProxyPort));
+        engine.register_proxy_port(std::sync::Arc::new(
+            crate::engine::tools::proxy_port_fixture::RecordingProxyPort::default(),
+        ));
         engine.pool.close().await;
 
         let args = serde_json::json!({

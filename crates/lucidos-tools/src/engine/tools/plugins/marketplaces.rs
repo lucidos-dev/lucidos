@@ -1,9 +1,11 @@
 use std::path::Path;
 
+use crate::core::keep_before_change::{keep_before_change, KeptBefore, UpcomingChange};
+use crate::core::pinned_path::PinnedPath;
 use crate::core::plugin_marketplaces::{
     add_marketplace, load_registry, remove_marketplace, save_registry, MARKETPLACES_DATA_PATH,
 };
-use crate::core::ArtifactManager;
+use crate::core::{ArtifactManager, DATA_DIR};
 use crate::engine::event_bus::{BusEvent, EventBusEmitter, SystemEvent};
 use crate::engine::git_ops::WorkspaceRepoLock;
 use crate::engine::thread_events::MessageOrigin;
@@ -19,6 +21,17 @@ async fn announce(bus: &dyn EventBusEmitter, event: BusEvent, ctx: &str) {
     }
 }
 
+async fn keep_registry<'held>(
+    held: &'held WorkspaceRepoLock,
+    workspace_path: &Path,
+) -> Result<KeptBefore<'held>, String> {
+    let file = PinnedPath::resolve(workspace_path.join(DATA_DIR).join(MARKETPLACES_DATA_PATH))
+        .map_err(|e| format!("open marketplace registry: {e}"))?;
+    keep_before_change(workspace_path, held, &[file], UpcomingChange::Replace)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) async fn register_with_bus(
     held: &WorkspaceRepoLock,
     workspace_path: &Path,
@@ -32,6 +45,9 @@ pub(crate) async fn register_with_bus(
         .map_err(|e| MarketplaceWriteError::Failed(format!("read marketplace registry: {e}")))?;
     let (marketplace, created) = add_marketplace(&mut registry, source, name)
         .map_err(MarketplaceWriteError::InvalidSource)?;
+    let kept = keep_registry(held, workspace_path)
+        .await
+        .map_err(MarketplaceWriteError::Failed)?;
     save_registry(workspace_path, &registry)
         .map_err(|e| MarketplaceWriteError::Failed(format!("write marketplace registry: {e}")))?;
 
@@ -65,7 +81,7 @@ pub(crate) async fn register_with_bus(
         marketplace,
         marketplaces: registry.marketplaces,
         created,
-        commit,
+        saved: kept.finish(commit),
     })
 }
 
@@ -82,6 +98,7 @@ pub(crate) async fn unregister_with_bus(
     if !remove_marketplace(&mut registry, id) {
         return Ok(None);
     }
+    let kept = keep_registry(held, workspace_path).await?;
     save_registry(workspace_path, &registry)
         .map_err(|e| format!("write marketplace registry: {e}"))?;
     if let Err(e) = crate::core::plugin_media::remove_marketplace_cache(workspace_path, id) {
@@ -106,7 +123,7 @@ pub(crate) async fn unregister_with_bus(
 
     Ok(Some(MarketplaceRemoval {
         marketplaces: registry.marketplaces,
-        commit,
+        saved: kept.finish(commit),
     }))
 }
 

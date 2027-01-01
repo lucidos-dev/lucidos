@@ -52,6 +52,7 @@ async fn open_turn(pool: &sqlx::PgPool, caller: Uuid, origin: MessageOrigin) -> 
             thread_id: caller,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "instruction".into(),
@@ -711,8 +712,19 @@ mod guard_tests {
         )
         .await
         .unwrap();
-        for backend in ["claude-code", "codex"] {
+        let edited = workspace.path().join("data/artifacts/edited.md");
+        let kept_edits = || {
+            let log = std::process::Command::new("git")
+                .args(["log", "--format=%s", "--", "data/artifacts/edited.md"])
+                .current_dir(workspace.path())
+                .output()
+                .unwrap();
+            let log = String::from_utf8(log.stdout).unwrap();
+            log.matches("before a command runs").count()
+        };
+        for (round, backend) in ["claude-code", "codex"].into_iter().enumerate() {
             let mut prepared = fixture(&pool).await;
+            std::fs::write(&edited, format!("an edit before the first {backend} turn")).unwrap();
             let old_text = format!("Take 60 seconds. Say exactly: \"old-{backend}\"");
             sqlx::query("UPDATE thread_summaries SET state='composing',compose_text=$2,compose_mode='claude_code',compose_selection=$3 WHERE thread_id=$1")
                 .bind(prepared.request.thread_id).bind(old_text).bind(json!({"scope":{"kind":"app","appId":"example"},"codingAgent":backend})).execute(&pool).await.unwrap();
@@ -749,6 +761,8 @@ mod guard_tests {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
             }).await.expect("fake coding process reads the first input before the redirect");
+            assert_eq!(kept_edits(), round * 2 + 1, "{backend} first turn");
+            std::fs::write(&edited, format!("an edit before the next {backend} turn")).unwrap();
             let text = format!("Say exactly: \"new-{backend}\"");
             sqlx::query("UPDATE thread_summaries SET compose_text=$2,compose_mode='claude_code',compose_selection=$3 WHERE thread_id=$1")
                 .bind(prepared.request.thread_id).bind(&text).bind(json!({"scope":{"kind":"app","appId":"example"},"codingAgent":backend})).execute(&pool).await.unwrap();
@@ -811,6 +825,7 @@ mod guard_tests {
                     "Claude Code forwards the accepted input while the old turn is live"
                 );
             }
+            assert_eq!(kept_edits(), round * 2 + 2, "{backend} next turn");
             assert_eq!(recorded.1["text"], text);
             assert_eq!(recorded.1["origin"]["kind"], "saved_draft");
             let replies: Vec<(i64, String)> = sqlx::query_as("SELECT sequence,payload->>'text' FROM events WHERE aggregate_id=$1 AND event_type='ResponseGenerated' ORDER BY sequence")

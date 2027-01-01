@@ -66,6 +66,7 @@ impl EventBus {
             ),
             _ => None,
         };
+        let masks = lucidos_store::core::credentials::stored_oauth_values(self.pool()).await?;
         let mut append = self.begin_append().await?;
         // INVARIANT: Caller authority and target compose state share one lock ordering.
         // Opposite-direction sends must not each hold the other's thread.
@@ -311,13 +312,15 @@ impl EventBus {
             self.input_order.join(receipt.thread_id),
             &self.input_order,
         );
-        let event = SystemEvent::DraftSubmissionAccepted {
+        let mut event = SystemEvent::DraftSubmissionAccepted {
             receipt: receipt.clone(),
             snapshot: current.report().clone(),
             request: Box::new(queue_request),
             authority: prepared.authority,
             actor: Some(prepared.actor),
         };
+        super::oauth_redaction::redact_admission_event(&mut event, &masks)?;
+        drop(masks);
         let committed = self
             .commit_system_event(
                 append,

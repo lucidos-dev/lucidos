@@ -34,6 +34,10 @@ User-only message delivery intents and transport receipts are internal bookkeepi
 Thread deletion also rebuilds the affected turn state and open tool call
 projections from surviving events in the same transaction.
 
+Thread deletion removes each record the thread owns, and each trigger's copy of its
+events. `ThreadsDeleted` commits with that removal. A record that only mentions the
+thread is no leftover: ADR 0192 lists what stays.
+
 ## Diagnostic evidence
 
 Run `lucidos diagnostic-log query` for runtime evidence and check the reported status of each requested source.

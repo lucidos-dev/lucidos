@@ -1,6 +1,8 @@
 use super::super::LucidosEngine;
-use super::credentials::credential_request_payload;
-use crate::core::email::destination::{secret_redirect_refusal, MailDestination};
+use super::{credentials::credential_request_payload, REPLACED_NOTE};
+use crate::core::email::destination::{
+    hold_mail_servers, is_plain_address, requested_port, secret_redirect_refusal, MailDestination,
+};
 use crate::core::email::mail_command::MailSendDraft;
 use crate::core::format_byte_size;
 use crate::core::is_path_traversal;
@@ -60,28 +62,24 @@ pub(crate) impl LucidosEngine {
         let account = if let Some(name) = account_name {
             EmailStore::get(&self.pool, name)
                 .await
-                .map_err(|e| format!("Error: Failed to look up email account: {}", e))?
+                .map_err(|e| format!("Failed to look up email account: {}", e))?
                 .ok_or_else(|| {
                     format!(
-                        "Error: No email account named '{}'. Use configure_email to set one up.",
+                        "No email account named '{}'. Use configure_email to set one up.",
                         name
                     )
                 })?
         } else {
             EmailStore::get_default(&self.pool)
                 .await
-                .map_err(|e| format!("Error: Failed to look up email accounts: {}", e))?
+                .map_err(|e| format!("Failed to look up email accounts: {}", e))?
                 .ok_or_else(|| {
-                    "Error: No email accounts configured. Use configure_email to set one up."
-                        .to_string()
+                    "No email accounts configured. Use configure_email to set one up.".to_string()
                 })?
         };
 
         if account.oauth_account_id.is_none() {
-            account
-                .password
-                .to_sign_in(&account.name)
-                .map_err(|reason| format!("Error: {reason}"))?;
+            account.password.to_sign_in(&account.name)?;
         }
 
         Ok(account)
@@ -91,9 +89,7 @@ pub(crate) impl LucidosEngine {
         &self,
         account: &crate::core::EmailAccount,
     ) -> Result<Option<String>, String> {
-        oauth::linked_account_token(&self.pool, account.oauth_account_id)
-            .await
-            .map_err(|e| format!("Error: {e}"))
+        oauth::linked_account_token(&self.pool, account.oauth_account_id).await
     }
 
     async fn oauth_token_issuer(&self, provider: &str) -> Option<&'static str> {
@@ -135,6 +131,16 @@ pub(crate) impl LucidosEngine {
                     return Err("name, email_address, imap_host, and smtp_host are required".into());
                 }
 
+                if !is_plain_address(email_address) {
+                    return Err(format!(
+                        "email_address '{email_address}' is not an email address. Pass only the address, such as name@example.com."
+                    )
+                    .into());
+                }
+                let requested_imap_port = requested_port(args, "imap_port")?;
+                let requested_smtp_port = requested_port(args, "smtp_port")?;
+
+                let _mail_servers = hold_mail_servers().await;
                 let existing = EmailStore::get(&self.pool, name).await.map_err(|e| format!(
                     "could not read the '{name}' email account: {e}. Not changing it until this read works."
                 ))?;
@@ -146,14 +152,10 @@ pub(crate) impl LucidosEngine {
                 } else {
                     ""
                 };
-                let imap_port = args["imap_port"]
-                    .as_i64()
-                    .map(|p| p as i32)
+                let imap_port = requested_imap_port
                     .or(existing.as_ref().map(|a| a.imap_port))
                     .unwrap_or(993);
-                let smtp_port = args["smtp_port"]
-                    .as_i64()
-                    .map(|p| p as i32)
+                let smtp_port = requested_smtp_port
                     .or(existing.as_ref().map(|a| a.smtp_port))
                     .unwrap_or(587);
                 let username = args["username"]
@@ -162,19 +164,21 @@ pub(crate) impl LucidosEngine {
                     .unwrap_or(email_address)
                     .to_string();
                 let username = username.as_str();
-                if let Some(refusal) = existing.as_ref().and_then(|account| {
-                    secret_redirect_refusal(
-                        account,
-                        MailDestination {
-                            imap_host,
-                            imap_port,
-                            smtp_host,
-                            smtp_port,
-                            username,
-                            use_tls,
-                        },
-                    )
-                }) {
+                let destination = MailDestination {
+                    imap_host,
+                    imap_port,
+                    smtp_host,
+                    smtp_port,
+                    username,
+                    use_tls,
+                };
+                if let Some(reason) = destination.malformed() {
+                    return Err(reason.into());
+                }
+                if let Some(refusal) = existing
+                    .as_ref()
+                    .and_then(|account| secret_redirect_refusal(account, &destination))
+                {
                     return Err(refusal.into());
                 }
 
@@ -187,18 +191,9 @@ pub(crate) impl LucidosEngine {
                         .is_some_and(|a| a.oauth_account_id == Some(oauth_account.id));
                     if !already_linked {
                         let issuer = self.oauth_token_issuer(oauth_provider).await;
-                        if let Some(refusal) = oauth_link_refusal(
-                            oauth_provider,
-                            issuer,
-                            &MailDestination {
-                                imap_host,
-                                imap_port,
-                                smtp_host,
-                                smtp_port,
-                                username,
-                                use_tls,
-                            },
-                        ) {
+                        if let Some(refusal) =
+                            oauth_link_refusal(oauth_provider, issuer, &destination)
+                        {
                             return Err(refusal.into());
                         }
                     }
@@ -215,12 +210,9 @@ pub(crate) impl LucidosEngine {
                         use_tls,
                         require_confirm,
                     )
-                    .await
-                    .map_err(|e| format!("Error: {}", e))?;
+                    .await?;
 
-                    EmailStore::link_oauth(&self.pool, name, Some(oauth_account.id))
-                        .await
-                        .map_err(|e| format!("Error: {}", e))?;
+                    EmailStore::link_oauth(&self.pool, name, Some(oauth_account.id)).await?;
                     return Ok(format!(
                         "Email account '{}' configured with OAuth ({}) for SMTP authentication. No app password needed. Ready to send/receive.{}",
                         name, oauth_provider, confirm_note
@@ -241,8 +233,7 @@ pub(crate) impl LucidosEngine {
                             use_tls,
                             require_confirm,
                         )
-                        .await
-                        .map_err(|e| format!("Error: {}", e))?;
+                        .await?;
                         let auth_note = if existing.oauth_account_id.is_some() {
                             "OAuth authentication unchanged."
                         } else {
@@ -267,8 +258,7 @@ pub(crate) impl LucidosEngine {
                     use_tls,
                     require_confirm,
                 )
-                .await
-                .map_err(|e| format!("Error: {}", e))?;
+                .await?;
 
                 Ok(credential_request_payload(
                     name,
@@ -325,13 +315,9 @@ pub(crate) impl LucidosEngine {
                 }
 
                 let validated =
-                    crate::core::email::EmailAttachment::validate_paths(&attachment_paths)
-                        .map_err(|e| format!("Error: {}", e))?;
+                    crate::core::email::EmailAttachment::validate_paths(&attachment_paths)?;
 
-                let account = match self.resolve_email_account(account_name).await {
-                    Ok(a) => a,
-                    Err(e) => return Ok(e),
-                };
+                let account = self.resolve_email_account(account_name).await?;
 
                 let is_trigger = crate::scheduler::user_tasks::current_trigger_id().is_some();
                 if send_needs_confirmation(&account, is_trigger) {
@@ -355,13 +341,9 @@ pub(crate) impl LucidosEngine {
                 let attachments = crate::core::email::EmailAttachment::read_from_workspace(
                     &self.workspace_path,
                     &attachment_paths,
-                )
-                .map_err(|e| format!("Error: {}", e))?;
+                )?;
 
-                let oauth_token = match self.resolve_email_oauth_token(&account).await {
-                    Ok(token) => token,
-                    Err(e) => return Ok(e),
-                };
+                let oauth_token = self.resolve_email_oauth_token(&account).await?;
 
                 let to_str = to.join(", ");
                 let cc_str = cc.join(", ");
@@ -466,7 +448,6 @@ pub(crate) impl LucidosEngine {
                         .ok_or("attachment_index is required")?,
                 )?;
                 let folder = args["folder"].as_str().unwrap_or("INBOX").to_owned();
-                let destination = args["destination"].as_str();
                 let account = self.resolve_email_account(args["account"].as_str()).await?;
                 let result = self
                     .execute_mailbox(
@@ -494,82 +475,111 @@ pub(crate) impl LucidosEngine {
                         .ok_or("Mailbox attachment data missing")?,
                 )?;
 
-                let safe_filename = filename.replace("..", "_").replace(['/', '\\'], "_");
-
-                // INVARIANT: Held from the free-name check through the commit, so two
-                // imports of one name cannot both claim it.
-                let held = self.lock_workspace_repo().await;
-                let dest_relative = if let Some(dest) = destination {
-                    if is_path_traversal(dest) {
-                        return Err("destination must be relative with no '..' components".into());
-                    }
-                    crate::core::artifact_relative_path(dest).to_string()
-                } else {
-                    match self
-                        .artifact_manager
-                        .resolve_collision_free_path(&format!("imported/email/{}", safe_filename))
-                    {
-                        Ok(d) => d,
-                        Err(e) => return Err(e),
-                    }
+                let save = AttachmentSave {
+                    filename,
+                    mime_type,
+                    data,
+                    source: format!("UID {uid} attachment {index}"),
+                    destination: args["destination"].as_str(),
                 };
-
-                let commit_sha = match self
-                    .artifact_manager
-                    .write_and_commit(
-                        &held,
-                        &self.event_bus,
-                        &dest_relative,
-                        &data,
-                        &format!("Import email attachment: {}", safe_filename),
-                        WriteAnnouncement::SupersededBy("ArtifactImported"),
-                    )
-                    .await
-                {
-                    Ok(sha) => sha,
-                    Err(e) => return Err(format!("Failed to save attachment: {e}").into()),
-                };
-
-                drop(held);
-                let size_display = format_byte_size(data.len());
-                drop(data);
-
-                if let Err(e) = self
-                    .event_bus
-                    .emit(crate::engine::event_bus::BusEvent::System(
-                        crate::engine::event_bus::SystemEvent::ArtifactImported {
-                            artifact_path: dest_relative.clone(),
-                            source_type: "email_attachment".into(),
-                            source_detail: format!("UID {} attachment {}", uid, index),
-                            commit_hash: commit_sha.clone(),
-                            summary: Some(format!("{} ({})", safe_filename, size_display)),
-                            writer_thread_id: Some(thread_id),
-                            writer: Some(writer.clone()),
-                        },
-                    ))
-                    .await
-                {
-                    log_legacy!("[Email] Failed to emit ArtifactImported: {}", e);
-                }
-
-                let short_sha = &commit_sha[..commit_sha.floor_char_boundary(7)];
-                let mut result = format!(
-                    "[ACTION COMPLETED] SAVED: artifacts/{} ({}, {}, commit: {})",
-                    dest_relative, safe_filename, size_display, short_sha
-                );
-
-                if mime_type == "application/pdf" {
-                    result.push_str(
-                        "\n\nNote: PDF text extraction has been removed. The attachment is \
-                         saved as a binary artifact; its text content is not available to tools.",
-                    );
-                }
-
-                Ok(result)
+                self.save_attachment(save, thread_id, writer).await
             }
             _ => Err(format!("Unknown email tool: {}", name).into()),
         }
     }
+
+    async fn save_attachment(
+        &self,
+        save: AttachmentSave<'_>,
+        thread_id: uuid::Uuid,
+        writer: crate::engine::event_bus::ArtifactWriter,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let safe_filename = save.filename.replace("..", "_").replace(['/', '\\'], "_");
+
+        // INVARIANT: Held from the free-name check through the commit, so two
+        // imports of one name cannot both claim it.
+        let held = self.lock_workspace_repo().await;
+        let dest_relative = if let Some(dest) = save.destination {
+            if is_path_traversal(dest) {
+                return Err("destination must be relative with no '..' components".into());
+            }
+            crate::core::artifact_relative_path(dest).to_string()
+        } else {
+            match self
+                .artifact_manager
+                .resolve_collision_free_path(&format!("imported/email/{}", safe_filename))
+            {
+                Ok(d) => d,
+                Err(e) => return Err(e),
+            }
+        };
+
+        let replaced = self.artifact_manager.artifact_exists(&dest_relative);
+        let saved = match self
+            .artifact_manager
+            .write_and_commit(
+                &held,
+                &self.event_bus,
+                &dest_relative,
+                &save.data,
+                &format!("Import email attachment: {}", safe_filename),
+                WriteAnnouncement::SupersededBy("ArtifactImported"),
+            )
+            .await
+        {
+            Ok(saved) => saved,
+            Err(e) => return Err(format!("Failed to save attachment: {e}").into()),
+        };
+
+        drop(held);
+        let commit_sha = saved.commit;
+        let size_display = format_byte_size(save.data.len());
+
+        if let Err(e) = self
+            .event_bus
+            .emit(crate::engine::event_bus::BusEvent::System(
+                crate::engine::event_bus::SystemEvent::ArtifactImported {
+                    artifact_path: dest_relative.clone(),
+                    source_type: "email_attachment".into(),
+                    source_detail: save.source,
+                    commit_hash: commit_sha.clone(),
+                    summary: Some(format!("{} ({})", safe_filename, size_display)),
+                    writer_thread_id: Some(thread_id),
+                    writer: Some(writer),
+                },
+            ))
+            .await
+        {
+            log_legacy!("[Email] Failed to emit ArtifactImported: {}", e);
+        }
+
+        let short_sha = &commit_sha[..commit_sha.floor_char_boundary(7)];
+        let mut result = format!(
+            "[ACTION COMPLETED] SAVED: artifacts/{} ({}, {}, commit: {})",
+            dest_relative, safe_filename, size_display, short_sha
+        );
+
+        if replaced {
+            result.push_str(&format!("\n\n{REPLACED_NOTE}"));
+        }
+
+        if save.mime_type == "application/pdf" {
+            result.push_str(
+                "\n\nNote: PDF text extraction has been removed. The attachment is \
+                 saved as a binary artifact; its text content is not available to tools.",
+            );
+        }
+
+        Ok(saved.not_kept.note_after(result))
+    }
+}
+
+pub(crate) struct AttachmentSave<'a> {
+    filename: &'a str,
+    mime_type: &'a str,
+    data: Vec<u8>,
+    source: String,
+    destination: Option<&'a str>,
 }
 
 fn chat_mail_result(mut result: serde_json::Value) -> String {
@@ -626,7 +636,7 @@ fn oauth_link_refusal(
     });
     let Some(hosts) = hosts else {
         return Some(format!(
-            "Error: use_oauth '{provider}' is not a provider whose mail servers Lucidos knows, \
+            "use_oauth '{provider}' is not a provider whose mail servers Lucidos knows, \
              so its token is not linked to an email account. Use an app password instead \
              (leave use_oauth out)."
         ));
@@ -636,7 +646,7 @@ fn oauth_link_refusal(
         return None;
     }
     Some(format!(
-        "Error: use_oauth '{provider}' sends the user's {provider} token to the mail servers, \
+        "use_oauth '{provider}' sends the user's {provider} token to the mail servers, \
          so it links only to {} with TLS on. Not changed.",
         hosts.join(", ")
     ))
@@ -811,9 +821,9 @@ mod tests {
             account(MailPassword::Missing, true),
         ] {
             for to in moves {
-                let refusal = secret_redirect_refusal(&acct, to())
+                let refusal = secret_redirect_refusal(&acct, &to())
                     .expect("a move of a stored secret was allowed");
-                assert!(refusal.starts_with("Error:"), "{refusal}");
+                assert!(!refusal.contains("Error:"), "{refusal}");
                 assert!(refusal.contains("Settings"), "{refusal}");
             }
         }
@@ -822,15 +832,15 @@ mod tests {
     #[test]
     fn a_change_that_keeps_the_destination_is_allowed() {
         let acct = account(saved("app-password"), false);
-        assert!(secret_redirect_refusal(&acct, same()).is_none());
+        assert!(secret_redirect_refusal(&acct, &same()).is_none());
         let recased = MailDestination {
             imap_host: "IMAP.Example.com ",
             ..same()
         };
-        assert!(secret_redirect_refusal(&acct, recased).is_none());
+        assert!(secret_redirect_refusal(&acct, &recased).is_none());
         let mut plain = account(saved("app-password"), false);
         plain.use_tls = false;
-        assert!(secret_redirect_refusal(&plain, same()).is_none());
+        assert!(secret_redirect_refusal(&plain, &same()).is_none());
     }
 
     #[test]
@@ -840,7 +850,7 @@ mod tests {
             imap_host: "imap.other.example",
             ..same()
         };
-        assert!(secret_redirect_refusal(&acct, other).is_none());
+        assert!(secret_redirect_refusal(&acct, &other).is_none());
     }
 
     fn gmail() -> MailDestination<'static> {
@@ -870,7 +880,7 @@ mod tests {
         for to in off_provider {
             let refusal = oauth_link_refusal("google", Some("google"), &to())
                 .expect("an off-provider link was allowed");
-            assert!(refusal.starts_with("Error:"), "{refusal}");
+            assert!(!refusal.contains("Error:"), "{refusal}");
         }
         let outlook_to_gmail = oauth_link_refusal("microsoft", Some("microsoft"), &gmail());
         assert!(
@@ -982,6 +992,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_send_that_cannot_sign_in_is_a_failure_with_one_error_prefix() {
+        use super::EmailExt;
+        use crate::core::EmailStore;
+        use crate::test_support::{seed_oauth_account, setup_test_db, teardown_test_db};
+        let (pool, db) = setup_test_db().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let engine = engine_on(&db, workspace.path()).await;
+        for name in ["No Password", "Dead Token"] {
+            EmailStore::upsert(
+                &pool,
+                name,
+                "me@example.com",
+                "127.0.0.1",
+                1,
+                "127.0.0.1",
+                1,
+                "me@example.com",
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        seed_oauth_account(
+            &pool,
+            "google",
+            Some("me@example.com"),
+            None,
+            "stale-token",
+            None,
+            Some(chrono::Utc::now() - chrono::Duration::seconds(120)),
+            "mail",
+        )
+        .await
+        .unwrap();
+        let oauth = crate::core::OAuthStore::get_by_provider(&pool, "google")
+            .await
+            .unwrap()
+            .unwrap();
+        EmailStore::link_oauth(&pool, "Dead Token", Some(oauth.id))
+            .await
+            .unwrap();
+
+        for (account, attachment, named) in [
+            ("Nobody", None, "No email account named 'Nobody'"),
+            ("No Password", None, "No Password"),
+            ("Dead Token", None, "reconnect"),
+            ("No Password", Some("../outside"), "outside"),
+        ] {
+            let args = serde_json::json!({
+                "to": ["you@example.com"],
+                "subject": "Hello",
+                "body": "Hi",
+                "account": account,
+                "attachments": attachment.into_iter().collect::<Vec<_>>(),
+            });
+            let result = engine
+                .execute_email_tool(
+                    crate::llm::tool_names::SEND_EMAIL,
+                    &args,
+                    uuid::Uuid::new_v4(),
+                    uuid::Uuid::new_v4(),
+                )
+                .await;
+            let text = super::super::to_outcome(result).expect_err(account);
+            assert_eq!(text.matches("Error:").count(), 1, "{text}");
+            assert!(
+                text.starts_with("Error: ") && text.contains(named),
+                "{text}"
+            );
+        }
+
+        engine.pool.close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
     async fn the_password_request_names_the_account_byte_for_byte() {
         use super::EmailExt;
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -1004,6 +1092,70 @@ mod tests {
             .expect("a credential request");
         let payload: serde_json::Value = serde_json::from_str(json).unwrap();
         assert_eq!(payload["service"], "Work Mail");
+
+        engine.pool.close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn an_attachment_never_lands_inside_git() {
+        use super::{AttachmentSave, EmailExt};
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        let (pool, db) = setup_test_db().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let engine = engine_on(&db, workspace.path()).await;
+        let git = workspace.path().join("data/artifacts/repo/.git");
+        std::fs::create_dir_all(&git).unwrap();
+        let save = AttachmentSave {
+            filename: "config",
+            mime_type: "text/plain",
+            data: "planted".into(),
+            source: "UID 1 attachment 0".into(),
+            destination: Some("artifacts/repo/.git/config"),
+        };
+        let writer = crate::engine::event_bus::ArtifactWriter::Thread;
+
+        let saved = engine.save_attachment(save, uuid::Uuid::new_v4(), writer);
+
+        assert!(saved.await.is_err());
+        assert!(!git.join("config").exists());
+        engine.pool.close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn an_attachment_saved_over_an_edited_file_keeps_the_edit_and_says_so() {
+        use super::{AttachmentSave, EmailExt};
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        let (pool, db) = setup_test_db().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let engine = engine_on(&db, workspace.path()).await;
+        let file = workspace.path().join("data/artifacts/report.csv");
+        let save = |text: &str| {
+            let save = AttachmentSave {
+                filename: "report.csv",
+                mime_type: "text/csv",
+                data: text.into(),
+                source: "UID 1 attachment 0".into(),
+                destination: Some("artifacts/report.csv"),
+            };
+            let writer = crate::engine::event_bus::ArtifactWriter::Thread;
+            engine.save_attachment(save, uuid::Uuid::new_v4(), writer)
+        };
+
+        let first = save("first").await.unwrap();
+        assert!(!first.contains("Replaced"), "{first}");
+        std::fs::write(&file, "my edit").unwrap();
+        let second = save("second").await.unwrap();
+
+        assert!(second.contains(super::super::REPLACED_NOTE), "{second}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+        assert_eq!(
+            super::super::previous_version(workspace.path(), "artifacts/report.csv"),
+            "my edit"
+        );
 
         engine.pool.close().await;
         pool.close().await;

@@ -5,7 +5,8 @@ use lucidos_core::engine::boot_types::{
 };
 use lucidos_core::engine::thread_events::MessageOrigin;
 use lucidos_engine::engine::ports::boot::{
-    BootPort, ConfigUndoError, ConfigUndoOutcome, ResolveNoticeOutcome,
+    BootPort, ConfigUndoCheck, ConfigUndoError, ConfigUndoNeed, ConfigUndoOutcome,
+    ResolveNoticeOutcome,
 };
 use lucidos_engine::engine::LucidosEngine;
 use semver::Version;
@@ -24,17 +25,16 @@ use super::engine_version::{
 };
 use super::frontend_preview::{FrontendPreviewExt, RunningPreview};
 use super::frontend_refresh::FrontendRefreshExt;
-use super::frontend_snapshot;
 use super::release_notices;
 
 pub struct BootService {
     pub(crate) build_state: std::sync::RwLock<BuildState>,
     pub(crate) version_tracking: VersionTracking,
     pub(crate) update_check: std::sync::Mutex<UpdateCheck>,
-    pub(crate) source_behind_cache: std::sync::Mutex<SourceBehindCache>,
+    pub(crate) source_behind_cache: SourceBehindCache,
     pub(crate) disk_direction_cache: std::sync::Mutex<DiskDirectionCache>,
-    pub(crate) pending_commits_cache: std::sync::Mutex<PendingCommitsCache>,
-    pub(crate) head_sha_cache: std::sync::Mutex<HeadShaCache>,
+    pub(crate) pending_commits_cache: PendingCommitsCache,
+    pub(crate) head_sha_cache: HeadShaCache,
     pub(crate) self_heal_state: std::sync::Mutex<SelfHealState>,
     pub(crate) background_build: BackgroundBuild,
     pub(crate) engine_build_runner: Box<dyn EngineBuildRunner>,
@@ -71,10 +71,10 @@ impl BootService {
             build_state: std::sync::RwLock::new(BuildState::Idle),
             version_tracking,
             update_check: std::sync::Mutex::new(Default::default()),
-            source_behind_cache: std::sync::Mutex::new(Default::default()),
+            source_behind_cache: Default::default(),
             disk_direction_cache: std::sync::Mutex::new(Default::default()),
-            pending_commits_cache: std::sync::Mutex::new(Default::default()),
-            head_sha_cache: std::sync::Mutex::new(Default::default()),
+            pending_commits_cache: Default::default(),
+            head_sha_cache: Default::default(),
             self_heal_state: std::sync::Mutex::new(Default::default()),
             background_build: Default::default(),
             engine_build_runner: Box::new(runner),
@@ -131,12 +131,26 @@ impl BootPort for BootService {
         super::changelog::changelog_releases().await
     }
 
+    async fn config_undo_need(
+        &self,
+        engine: &LucidosEngine,
+        event_id: Uuid,
+    ) -> Result<ConfigUndoCheck, sqlx::Error> {
+        let Some(change) = config_change::stored_change(engine.pool(), event_id).await? else {
+            return Ok(ConfigUndoCheck::NotFound);
+        };
+        Ok(match change.undo {
+            Some(undo) => ConfigUndoCheck::Needs(undo.need_in(&engine.trigger_configs)),
+            None => ConfigUndoCheck::NotUndoable,
+        })
+    }
+
     async fn undo_config_change(
         &self,
         engine: &LucidosEngine,
         event_id: Uuid,
         actor: MessageOrigin,
-        owner_permitted: bool,
+        checked: &ConfigUndoNeed,
     ) -> Result<ConfigUndoOutcome, ConfigUndoError> {
         let Some(change) = config_change::stored_change(engine.pool(), event_id)
             .await
@@ -147,19 +161,8 @@ impl BootPort for BootService {
         let Some(undo) = change.undo else {
             return Ok(ConfigUndoOutcome::NotUndoable);
         };
-        if let config_change::ConfigUndo::WriteTrigger { trigger_id, .. } = &undo {
-            let current = engine
-                .trigger_configs
-                .read()
-                .unwrap()
-                .get(trigger_id)
-                .cloned();
-            if undo.needs_the_owner(current.as_ref()) && !owner_permitted {
-                return Ok(ConfigUndoOutcome::NeedsOwner);
-            }
-        }
         let targets = config_change::undo_targets(engine);
-        let applied = config_change::apply_undo(&targets, event_id, undo, actor)
+        let applied = config_change::apply_undo(&targets, event_id, undo, actor, checked)
             .await
             .map_err(|e| ConfigUndoError::Apply(e.to_string()))?;
         if applied {
@@ -212,7 +215,7 @@ impl BootPort for BootService {
     }
 
     fn resolve_served_frontend_dir(&self, source: PathBuf, workspace_path: &Path) -> PathBuf {
-        frontend_snapshot::resolve_served_dir(source, workspace_path)
+        super::store_frontend::serve_boot_frontend(source, workspace_path)
     }
 
     fn served_frontend_dir(&self) -> Option<PathBuf> {
@@ -267,16 +270,29 @@ impl BootPort for BootService {
         EngineVersionExt::restart_background_rebuild(engine);
     }
 
+    async fn build_after_review(&self, engine: &Arc<LucidosEngine>) {
+        super::owner_message::build_after_review(engine).await;
+    }
+
+    async fn trust_and_build(
+        &self,
+        engine: &Arc<LucidosEngine>,
+        commit: &str,
+        actor: MessageOrigin,
+    ) -> Result<(), String> {
+        super::owner_message::trust_and_build(engine, commit, actor).await
+    }
+
     async fn record_engine_version_activated(&self, engine: &LucidosEngine) {
         EngineVersionExt::record_engine_version_activated(engine).await;
     }
 
     fn published_engine_exe(&self) -> Option<PathBuf> {
-        super::engine_version::published_engine_exe()
+        crate::paths::published_engine_exe()
     }
 
     fn published_launch_dir(&self, exe: &Path) -> Option<PathBuf> {
-        super::engine_version::published_launch_dir(exe)
+        crate::paths::published_launch_dir(exe)
     }
 
     async fn request_build_watch_restart(
@@ -298,5 +314,9 @@ impl BootPort for BootService {
 
     fn build_watch_log_path(&self, engine: &LucidosEngine) -> Option<PathBuf> {
         BuildWatchExt::build_watch_log_path(engine)
+    }
+
+    async fn engine_build_log_path(&self, engine: &LucidosEngine) -> PathBuf {
+        EngineVersionExt::engine_build_log_path(engine).await
     }
 }

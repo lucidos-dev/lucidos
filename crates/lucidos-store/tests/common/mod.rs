@@ -9,8 +9,15 @@ pub(crate) fn set_agent_database_url(url: String) {
 }
 
 #[allow(dead_code)]
+pub mod threads;
+
+#[allow(dead_code)]
 #[path = "../../src/test_support_db.rs"]
 mod db;
+
+#[allow(dead_code)]
+#[path = "../../src/test_support_git.rs"]
+pub mod history;
 
 #[allow(unused_imports)]
 pub use db::{

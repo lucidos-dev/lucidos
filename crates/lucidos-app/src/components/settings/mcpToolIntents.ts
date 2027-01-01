@@ -3,21 +3,22 @@ import { patchToolDisabled } from './mcpCost';
 
 export interface ToolIntent {
   serverId: string;
-  wireName: string;
+  toolName: string;
+  wireName: string | null;
   disabled: boolean;
   ackedAt: number | null;
 }
 
 export type ToolIntents = ReadonlyMap<string, ToolIntent>;
 
-export function toolIntentKey(serverId: string, wireName: string): string {
-  return `${serverId}\u0000${wireName}`;
+export function toolIntentKey(serverId: string, toolName: string): string {
+  return `${serverId}\u0000${toolName}`;
 }
 
 export function withToolIntents(data: McpServersResponse, intents: ToolIntents): McpServersResponse {
   let shown = data;
   for (const intent of intents.values()) {
-    shown = patchToolDisabled(shown, intent.serverId, intent.wireName, intent.disabled);
+    shown = patchToolDisabled(shown, intent.serverId, intent.toolName, intent.disabled);
   }
   return shown;
 }

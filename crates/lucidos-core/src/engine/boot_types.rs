@@ -91,6 +91,44 @@ pub struct BuildFailure {
     pub repeatable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<BuildFailureKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<Box<PendingReview>>,
+}
+
+/// The commits of `main` that wait for the owner, up to `commit`. `newest`
+/// names the first few as "subject (author)".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PendingReview {
+    pub commit: String,
+    pub total: usize,
+    pub newest: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<OriginGuide>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct OriginGuide {
+    pub address: String,
+    pub host: String,
+    pub repository: String,
+    pub finding: OriginFinding,
+    pub token_page: Option<TokenPage>,
+    pub references: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TokenPage {
+    pub name: String,
+    pub url: String,
+    pub steps: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OriginFinding {
+    Missing,
+    Refused,
+    NoRepository,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -98,6 +136,14 @@ pub struct BuildFailure {
 pub enum BuildFailureKind {
     NotDelivered,
     UnsupportedLaunch,
+    /// The engine still runs from the checkout, which agents can write.
+    RelaunchNeeded,
+    /// `main` holds a commit that only the owner can accept.
+    AwaitsReview,
+    /// The checkout's git files do not hold what their ids promise.
+    SourceMismatch,
+    /// The engine is built, and the frontend that fits it is not.
+    FrontendFailed,
 }
 
 impl BuildFailure {
@@ -107,7 +153,16 @@ impl BuildFailure {
             remedy: None,
             repeatable: false,
             kind: Some(kind),
+            review: None,
         }
+    }
+
+    /// Whether only an act of the owner ends it. No build and no landing does.
+    pub fn needs_owner(&self) -> bool {
+        matches!(
+            self.kind,
+            Some(BuildFailureKind::RelaunchNeeded | BuildFailureKind::AwaitsReview)
+        )
     }
 
     pub fn plain(summary: String) -> Self {
@@ -116,6 +171,7 @@ impl BuildFailure {
             remedy: None,
             repeatable: false,
             kind: None,
+            review: None,
         }
     }
 }

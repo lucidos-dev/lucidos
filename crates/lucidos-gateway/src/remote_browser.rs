@@ -318,6 +318,33 @@ pub fn data_response(
     route: &str,
     cors_resource: bool,
 ) -> Response {
+    let sandbox = relay_sandbox_csp(request, route);
+    let mut out = filtered_response(response, request, route, Some(sandbox));
+    if cors_resource {
+        out.headers_mut().insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
+    out
+}
+
+/// INVARIANT: Only a trusted pairing's preview may use this. It runs at this
+/// gateway's own origin, because a sandboxed page can load none of its modules (ADR 0828).
+pub fn trusted_preview_response(
+    response: reqwest::Response,
+    request: &str,
+    route: &str,
+) -> Response {
+    filtered_response(response, request, route, None)
+}
+
+fn filtered_response(
+    response: reqwest::Response,
+    request: &str,
+    route: &str,
+    sandbox: Option<&'static str>,
+) -> Response {
     let location = match response.headers().get(header::LOCATION) {
         None => None,
         Some(value) => match value
@@ -366,16 +393,12 @@ pub fn data_response(
     for name in remove {
         headers.remove(name);
     }
-    if cors_resource {
+    if let Some(sandbox) = sandbox {
         headers.insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static("*"),
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(sandbox),
         );
     }
-    headers.insert(
-        "content-security-policy",
-        HeaderValue::from_static(relay_sandbox_csp(request, route)),
-    );
     for policy in remote_csp {
         headers.append(header::CONTENT_SECURITY_POLICY, policy);
     }

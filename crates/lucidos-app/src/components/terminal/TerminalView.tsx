@@ -9,7 +9,7 @@ import {
 } from '../../api/client/terminal';
 import { errorDetail } from '../../utils/errorDetail';
 import { isTextInput } from '../../utils/dom';
-import { focusedPane, showConfirm, threadMap } from '../../store/store';
+import { focusedPane, showConfirm, showToast, threadMap } from '../../store/store';
 import { appearanceVersion, currentTerminalEnabled } from '../../store/actions/preferences';
 import { openSettingsSubview } from '../../store/actions/menu';
 import { takeTerminalOpenIntent, threadCanHaveTerminal } from '../../store/actions/terminal';
@@ -24,7 +24,7 @@ import { terminalTheme } from '../../terminal/theme';
 import { installHyperlinks, labelShowsTarget } from '../../terminal/hyperlinks';
 import { openUrlOutsideApp } from '../../store/actions/artifacts';
 import { CTRL_KEY_ID, PASTE_KEY_ID, withControl, type KeyRowKey } from '../../terminal/keyRow';
-import { exitCauseText, terminalStatusText, type TerminalPhase } from '../../terminal/phase';
+import { exitCauseText, inputRefusalText, terminalStatusText, type TerminalPhase } from '../../terminal/phase';
 import { hostCanFit, waitForPaneSettle } from '../../terminal/layout';
 
 const RESIZE_DEBOUNCE_MS = 100;
@@ -134,6 +134,7 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
           if (colsChanged) term.clearSelection();
         },
         attachments: () => {},
+        inputRefused: (reason) => showToast(inputRefusalText(reason), 'error'),
         state: (state: ConnectionState) => {
           if (state.kind === 'attached') term.clearSelection();
           if (state.kind === 'ended' || state.kind === 'gone') term.reset();

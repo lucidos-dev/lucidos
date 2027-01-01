@@ -193,7 +193,15 @@ def main():
                                                    '--name-only', '-z', commit).split(b'\0') if p}
         else:
             contribution = set.intersection(*(changed(parent, commit) for parent in parents))
-        commits.append((contribution, exemptions))
+        commits.append((commit, len(parents) == 2, contribution, exemptions))
+    by_sha = {commit: exemptions for commit, _, _, exemptions in commits}
+    # A merge commit can come from a tool that writes no trailers, and it is
+    # never amended. A descendant commit in the range may vouch for it.
+    for commit, merge, _, exemptions in commits:
+        if merge:
+            for later in git('rev-list', '--ancestry-path', f'{commit}..HEAD').decode().split():
+                exemptions |= by_sha.get(later, set())
+    commits = [(contribution, exemptions) for _, _, contribution, exemptions in commits]
     failures = set()
     for rules in versions:
         for name, (sources, targets, guidance) in rules.items():

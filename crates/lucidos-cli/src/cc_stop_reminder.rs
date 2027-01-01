@@ -86,7 +86,10 @@ pub(crate) fn detect_plaintext_question(
         .get("text")
         .and_then(|t| t.as_str())
         .unwrap_or("");
-    if !text.trim_end().ends_with('?') {
+    if !lucidos_turn_markers::strip_trailing_markers(text)
+        .trim_end()
+        .ends_with('?')
+    {
         return Ok(None);
     }
 
@@ -225,6 +228,37 @@ mod tests {
             detect_plaintext_question(&path).unwrap(),
             Some("msg-uuid-1".to_string())
         );
+    }
+
+    #[test]
+    fn redirect_still_applies_to_an_interactive_question_with_turn_markers() {
+        for (text, is_question) in [
+            ("Should I proceed?\n<!-- read:yes -->", true),
+            ("Should I proceed?\n<!-- commit: fix: example -->", true),
+            (
+                "Should I proceed?\n<!-- commit: fix: example -->\n<!-- read:no -->\n",
+                true,
+            ),
+            ("Work is done.\n<!-- read:no -->", false),
+            ("```\nExample?\n<!-- read:yes -->", false),
+        ] {
+            let (_dir, path) = write_transcript(&[serde_json::json!({
+                "type": "assistant",
+                "uuid": "question-with-markers",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": text}]
+                }
+            })]);
+            let input = serde_json::json!({ "transcript_path": path }).to_string();
+            assert_eq!(
+                redirect_question(Some(SESSION_KIND_INTERACTIVE), &input).as_deref(),
+                is_question.then_some("question-with-markers"),
+                "{text}"
+            );
+            assert_eq!(redirect_question(None, &input), None);
+        }
     }
 
     #[test]

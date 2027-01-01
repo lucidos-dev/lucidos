@@ -9,10 +9,11 @@ use sqlx::{postgres::PgConnectOptions, PgPool};
 use tokio::{sync::OnceCell, time::Instant};
 use uuid::Uuid;
 
-use super::thread_events::ThreadEvent;
+use super::thread_events::{ThreadEvent, WakeMode};
 use crate::engine::handoff_state::MAX_HANDOFF_HOPS;
 use crate::engine::question_park_sql::{closes_question_sql, turn_moved_on_event_types_sql};
 use crate::engine::session_capture_sql::MAIN_SESSION_CAPTURE;
+use crate::engine::todo_state::CHILD_RESOLUTION_EVENT_TYPES;
 
 const MIN_SAMPLES: usize = 3;
 
@@ -28,14 +29,15 @@ pub const FRESH_CALL: i64 = 10;
 
 /// INVARIANT: A SQL predicate: the `CodingAgentIdled` row aliased `idle` is a *clean
 /// turn end*. Its turn finished on a `ResponseGenerated`, and at the idle no
-/// question is open, no event wait is live and no message is unread. A
+/// question is open, no event wait is live, no sub-thread is awaited and no
+/// message is unread. A
 /// question stays open until a park-ending event, as the restart preserve
 /// guard reads it. Unread follows the composer's `agentHoldsUnreadMessage`:
 /// newer than the newest input read, and a thread with no reads holds none.
 /// The idle of a session that handed off is none: its successor session
 /// carries the work on.
 ///
-/// Queries the per-thread `te` and `input_reads` CTEs rather than `events`
+/// Queries the per-thread `te`, `input_reads` and `child_waits` CTEs rather than `events`
 /// directly: without a `(thread_id, event_type, sequence)` index, Postgres
 /// plans correlated `CodingAgentInputRead` lookups as a `BitmapAnd` against
 /// `idx_events_type_created` across the whole table on every `(idle, m)` pair.
@@ -62,6 +64,9 @@ pub(crate) fn clean_turn_end_sql(idle: &str) -> String {
                      AND r.event_type IN ('EventWaitDelivered', 'EventWaitExpired', \
                                           'EventWaitCanceled') \
                      AND r.payload->>'wait_id' = w.payload->>'wait_id')) \
+         AND NOT EXISTS (SELECT 1 FROM child_waits cw \
+               WHERE cw.spawned_at < {idle}.created \
+                 AND cw.resolved_seq > {idle}.sequence) \
          AND NOT EXISTS (SELECT 1 FROM te m WHERE {m_before} \
                AND m.event_type = 'MessageReceived' \
                AND NOT EXISTS (SELECT 1 FROM te x WHERE {x_before} \
@@ -87,6 +92,62 @@ pub(crate) fn clean_turn_end_sql(idle: &str) -> String {
     )
 }
 
+/// INVARIANT: The children `$1` waited on, each with its spawn time and the
+/// sequence of its first resolution here. One still awaited reads as resolved
+/// after every event.
+///
+/// The resolution itself proves parentage, because a detachment clears the
+/// child's parent link. Only a child awaited now is found by that link.
+///
+/// A child held in the *Thread Queue* has no summary row before admission, and
+/// never gets one if the entry is dropped. Its `ThreadQueued` event dates the spawn.
+fn child_waits_sql() -> String {
+    let queued = |child: &str| {
+        format!(
+            "LEFT JOIN LATERAL ( \
+               SELECT e.created, e.payload->'data'->'request'->>'wake_mode' AS wake_mode \
+                 FROM events e WHERE e.event_type = 'ThreadQueued' \
+                  AND ((e.payload->'data')->>'thread_id') = {child}::text \
+                ORDER BY e.sequence LIMIT 1 \
+             ) q ON TRUE"
+        )
+    };
+    format!(
+        "resolved AS MATERIALIZED ( \
+           SELECT (payload->>'child_thread_id')::uuid AS child, min(sequence) AS seq FROM te \
+            WHERE event_type IN ({resolutions}) GROUP BY 1 \
+         ), \
+         child_waits AS MATERIALIZED ( \
+           SELECT LEAST(k.created_at, q.created) AS spawned_at, r.seq AS resolved_seq \
+             FROM resolved r LEFT JOIN thread_summaries k ON k.thread_id = r.child \
+             {queued_resolved} \
+            WHERE COALESCE(k.wake_mode, q.wake_mode) IS DISTINCT FROM '{no_wake}' \
+           UNION ALL \
+           SELECT LEAST(k.created_at, q.created), 9223372036854775807 FROM thread_summaries k \
+             {queued_awaited} \
+            WHERE k.parent_thread_id = $1 AND k.awaited_by_parent \
+              AND k.wake_mode IS DISTINCT FROM '{no_wake}' \
+              AND NOT EXISTS (SELECT 1 FROM resolved r WHERE r.child = k.thread_id) \
+           UNION ALL \
+           SELECT w.queued_at, 9223372036854775807 FROM thread_queue w \
+            WHERE w.thread_id IS NOT NULL AND w.request->>'parent_thread_id' = $1::text \
+              AND w.request->>'wake_mode' IS DISTINCT FROM '{no_wake}' \
+              AND NOT EXISTS (SELECT 1 FROM resolved r WHERE r.child = w.thread_id) \
+              AND NOT EXISTS (SELECT 1 FROM thread_summaries k WHERE k.thread_id = w.thread_id) \
+         )",
+        resolutions = child_resolution_types_sql(),
+        queued_resolved = queued("r.child"),
+        queued_awaited = queued("k.thread_id"),
+        no_wake = WakeMode::NoWake.as_str(),
+    )
+}
+
+fn child_resolution_types_sql() -> String {
+    CHILD_RESOLUTION_EVENT_TYPES
+        .map(|t| format!("'{t}'"))
+        .join(",")
+}
+
 fn sample_calls_lifecycle_types_sql() -> String {
     let terminators = ThreadEvent::TERMINATOR_EVENT_TYPES
         .iter()
@@ -94,8 +155,9 @@ fn sample_calls_lifecycle_types_sql() -> String {
         .collect::<Vec<_>>()
         .join(",");
     let moved_on = turn_moved_on_event_types_sql();
+    let resolutions = child_resolution_types_sql();
     format!(
-        "{terminators}, {moved_on}, \
+        "{terminators}, {moved_on}, {resolutions}, \
          'CodingAgentIdled', 'UserQuestionAsked', 'UserQuestionAnswered', \
          'CodingAgentToolResult', 'EventWaitStarted', 'EventWaitDelivered', \
          'EventWaitExpired', 'EventWaitCanceled', 'MessageReceived', \
@@ -308,7 +370,7 @@ pub async fn sample_calls(
 ) -> Result<Option<i64>, sqlx::Error> {
     let sql = format!(
         "WITH te AS MATERIALIZED ( \
-           SELECT id, thread_id, sequence, event_type, payload FROM events \
+           SELECT id, thread_id, sequence, created, event_type, payload FROM events \
             WHERE thread_id = $1 AND event_type IN ({lifecycle_types}) \
          ), \
          input_reads AS MATERIALIZED ( \
@@ -316,6 +378,7 @@ pub async fn sample_calls(
              JOIN events src ON src.id = (h.payload->>'input_event_id')::uuid \
             WHERE h.event_type = 'CodingAgentInputRead' \
          ), \
+         {child_waits}, \
          turn_end AS ( \
            SELECT idle.sequence AS seq FROM te idle \
             WHERE idle.sequence > $2 AND {clean} \
@@ -333,6 +396,7 @@ pub async fn sample_calls(
                                             (SELECT seq FROM turn_end), 9223372036854775807) \
                    AND {MAIN_SESSION_CAPTURE})",
         lifecycle_types = sample_calls_lifecycle_types_sql(),
+        child_waits = child_waits_sql(),
         clean = clean_turn_end_sql("idle"),
     );
     let (mut thread, mut after, mut calls) = (thread_id, after, 0_i64);

@@ -378,80 +378,6 @@ async fn trigger_update_rejects_unknown_side_effect_category() {
     delete_trigger(&client, &trigger_id).await;
 }
 
-#[tokio::test]
-async fn command_checkpoint_undo_unknown_id_returns_error() {
-    let client = user_client().await;
-    let unknown_id = uuid::Uuid::new_v4().to_string();
-
-    let resp = client
-        .post(format!("{}/api/v1/command-checkpoint/undo", base_url()))
-        .json(&json!({ "checkpoint_id": unknown_id }))
-        .send()
-        .await
-        .expect("POST /command-checkpoint/undo failed");
-
-    assert_eq!(
-        resp.status().as_u16(),
-        400,
-        "Unknown checkpoint id must return 400 Bad Request"
-    );
-    let body = resp.text().await.expect("Failed to read body");
-    assert!(
-        body.starts_with("[ERROR]"),
-        "Error body must use the [ERROR] prefix, got: {body:?}"
-    );
-    assert!(
-        body.contains("no command checkpoint"),
-        "Error body should name the missing checkpoint, got: {body:?}"
-    );
-}
-
-#[tokio::test]
-async fn command_checkpoint_undo_missing_id_is_rejected() {
-    let client = user_client().await;
-    let resp = client
-        .post(format!("{}/api/v1/command-checkpoint/undo", base_url()))
-        .json(&json!({}))
-        .send()
-        .await
-        .expect("POST /command-checkpoint/undo failed");
-    let status = resp.status().as_u16();
-    assert!(
-        (400..500).contains(&status),
-        "Missing checkpoint_id should return 4xx, got {status}"
-    );
-}
-
-#[tokio::test]
-async fn command_checkpoint_diff_rejects_a_non_uuid_id() {
-    let client = user_client().await;
-    for id in ["../../heads/main", "not-a-uuid", ""] {
-        let resp = client
-            .get(format!("{}/api/v1/command-checkpoint/diff", base_url()))
-            .query(&[("checkpoint_id", id)])
-            .send()
-            .await
-            .expect("GET /command-checkpoint/diff failed");
-        assert_eq!(
-            resp.status().as_u16(),
-            400,
-            "checkpoint_id {id:?} must be rejected as malformed"
-        );
-    }
-}
-
-#[tokio::test]
-async fn command_checkpoint_diff_unknown_id_is_not_found() {
-    let client = user_client().await;
-    let resp = client
-        .get(format!("{}/api/v1/command-checkpoint/diff", base_url()))
-        .query(&[("checkpoint_id", uuid::Uuid::new_v4().to_string())])
-        .send()
-        .await
-        .expect("GET /command-checkpoint/diff failed");
-    assert_eq!(resp.status().as_u16(), 404);
-}
-
 async fn get_preference(client: &reqwest::Client, key: &str) -> Option<String> {
     let resp = client
         .get(format!("{}/api/v1/preferences?key={key}", base_url()))
@@ -480,25 +406,81 @@ async fn set_preference(client: &reqwest::Client, key: &str, value: Option<&str>
     );
 }
 
-fn checkpoint_ref_set() -> std::collections::BTreeSet<String> {
-    let out = crate::support::git_in(
-        &crate::support::workspace_path(),
-        &["for-each-ref", "--format=%(refname)", "refs/lucidos/"],
-    );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
+const TURN_END_EVENTS: &[&str] = &[
+    "ResponseGenerated",
+    "ResponseFailed",
+    "ResponseAborted",
+    "ResponseCanceled",
+];
+
+struct GuardedTurn {
+    result: String,
+    asked: bool,
 }
 
+/// Run one scripted tool call as a chat turn. `call` is a mock provider line.
+async fn guarded_turn(pool: &sqlx::PgPool, client: &reqwest::Client, call: &str) -> GuardedTurn {
+    let marker = unique_marker("api-command-guard");
+    let resp = client
+        .post(format!("{}/api/v1/chat/stream", base_url()))
+        .json(&json!({ "message": format!("{marker} {call}"), "mode": "human" }))
+        .send()
+        .await
+        .expect("chat request failed");
+    assert_eq!(resp.status(), 200, "chat/stream should accept the message");
+    let thread_id = crate::support::poll_thread_summary_by_marker(pool, &marker, 25)
+        .await
+        .thread_id
+        .to_string();
+    poll_thread_event(pool, &thread_id, TURN_END_EVENTS, 30)
+        .await
+        .expect("the guarded turn never ended");
+    let asked = poll_thread_event(pool, &thread_id, &["CommandPermissionRequested"], 0).await;
+    let result = poll_thread_event(pool, &thread_id, &["ToolResult"], 0)
+        .await
+        .expect("the scripted call should have produced a ToolResult");
+    GuardedTurn {
+        result: result["result"].as_str().unwrap_or_default().to_string(),
+        asked: asked.is_some(),
+    }
+}
+
+async fn wait_until_gone(path: &std::path::Path) -> bool {
+    for _ in 0..120 {
+        if !path.exists() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    false
+}
+
+/// A background tool returns when its command starts, so this delete runs well
+/// after the turn ended.
 #[tokio::test]
-async fn a_command_destroying_only_ignored_content_leaves_no_undo_card() {
+async fn a_file_deleted_late_in_the_background_comes_back_from_the_safety_copy() {
     let pool = sqlx::PgPool::connect(&crate::support::db_url())
         .await
         .expect("connect to the e2e workspace database");
+
+    let dir = format!(
+        "artifacts/e2e-safety-copy-{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let fixture = format!("{dir}/notes.md");
+    let deleted_rel = format!("data/{fixture}");
+    let deleted = crate::support::workspace_path().join(&deleted_rel);
+    let scratch_rel = format!(".lucidos/tmp/e2e-ckpt-{}", uuid::Uuid::new_v4().simple());
+    let scratch = crate::support::workspace_path().join(&scratch_rel);
+
+    let tree_quiet = crate::support::workspace_tree_lock().write().await;
+    // INVARIANT: The client's stamp lasts 60 seconds, so no wait for the lock may use it up.
     let client = crate::support::user_client().await;
+    crate::support::write_data_fixture(&client, &fixture, "keep me")
+        .await
+        .expect("write the file to delete");
+    std::fs::create_dir_all(&scratch).expect("create scratch dir");
+    std::fs::write(scratch.join("f.txt"), "scratch").expect("write scratch file");
 
     let guard = prefs::COMMAND_GUARD.key();
     let judge = prefs::COMMAND_GUARD_JUDGE.key();
@@ -507,90 +489,57 @@ async fn a_command_destroying_only_ignored_content_leaves_no_undo_card() {
     set_preference(&client, guard, Some("true")).await;
     set_preference(&client, judge, Some("false")).await;
 
-    let scratch_rel = format!(".lucidos/tmp/e2e-ckpt-{}", uuid::Uuid::new_v4().simple());
-    let scratch = crate::support::workspace_path().join(&scratch_rel);
-    std::fs::create_dir_all(&scratch).expect("create scratch dir");
-    std::fs::write(scratch.join("f.txt"), "scratch").expect("write scratch file");
-
-    let _tree_quiet = crate::support::workspace_tree_lock().write().await;
-
-    let refs_before = checkpoint_ref_set();
-    let marker = crate::support::unique_marker("api-command-guard");
-    let code = format!("import shutil; shutil.rmtree('{scratch_rel}')");
-    let resp = client
-        .post(format!("{}/api/v1/chat/stream", base_url()))
-        .json(&json!({
-            "message": format!("{marker} MOCK_RUN_PYTHON:{code}"),
-            "mode": "human",
-        }))
-        .send()
-        .await
-        .expect("chat request failed");
-    assert_eq!(resp.status(), 200, "chat/stream should accept the message");
-
-    let thread_id = crate::support::poll_thread_summary_by_marker(&pool, &marker, 25)
-        .await
-        .thread_id;
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let done: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM events WHERE aggregate = 'thread' AND aggregate_id = $1 \
-               AND event_type IN ('ResponseGenerated', 'ResponseFailed', 'ResponseAborted')",
+    let turns = async {
+        let ignored = guarded_turn(
+            &pool,
+            &client,
+            &format!("MOCK_RUN_PYTHON:import shutil; shutil.rmtree('{scratch_rel}')"),
         )
-        .bind(thread_id.to_string())
-        .fetch_one(&pool)
-        .await
-        .expect("DB query failed");
-        if done > 0 {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the guarded turn never terminated"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
+        .await;
+        let args = json!({ "command": format!("sleep 5; rm {deleted_rel}") });
+        let delete = guarded_turn(
+            &pool,
+            &client,
+            &format!("MOCK_TOOL_CALL: run_bash_background {args}"),
+        )
+        .await;
+        let outlived_its_turn = deleted.exists();
+        let gone = wait_until_gone(&deleted).await;
+        let command = delete
+            .result
+            .split('`')
+            .find(|code| code.starts_with("git --literal-pathspecs restore"))
+            .unwrap_or_default()
+            .replace("<path>", &deleted_rel);
+        let args = json!({ "command": command });
+        let restore =
+            guarded_turn(&pool, &client, &format!("MOCK_TOOL_CALL: run_bash {args}")).await;
+        (ignored, delete, outlived_its_turn, gone, restore)
+    };
+    let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(turns)).await;
 
-    let tool_results: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM events WHERE aggregate = 'thread' AND aggregate_id = $1 \
-           AND event_type = 'ToolResult'",
-    )
-    .bind(thread_id.to_string())
-    .fetch_one(&pool)
-    .await
-    .expect("DB query failed");
-    let checkpoints: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM events WHERE aggregate = 'thread' AND aggregate_id = $1 \
-           AND event_type = 'CommandCheckpointed'",
-    )
-    .bind(thread_id.to_string())
-    .fetch_one(&pool)
-    .await
-    .expect("DB query failed");
-
+    let restored = std::fs::read_to_string(&deleted).ok();
     set_preference(&client, guard, prior_guard.as_deref()).await;
     set_preference(&client, judge, prior_judge.as_deref()).await;
+    drop(tree_quiet);
+    crate::support::remove_data_fixtures(&client, &dir, &[fixture]).await;
 
-    assert_eq!(
-        tool_results, 1,
-        "the scripted run_python should have produced exactly one ToolResult"
-    );
+    let (ignored, delete, outlived_its_turn, gone, restore) =
+        outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(!scratch.exists(), "the command deletes its scratch dir");
     assert!(
-        !scratch.exists(),
-        "the command should have destroyed its scratch dir at {scratch_rel}"
+        ignored
+            .result
+            .contains("Git-ignored files are not in the copy"),
+        "the note never promises an ignored file: {}",
+        ignored.result
     );
-    assert_eq!(
-        checkpoints, 0,
-        "a command whose destruction was gitignored must leave no undo card"
-    );
-    let leaked: Vec<String> = checkpoint_ref_set()
-        .difference(&refs_before)
-        .cloned()
-        .collect();
+    assert!(outlived_its_turn, "the delete ran before the turn ended");
+    assert!(gone, "the background delete never ran");
+    assert_eq!(restored.as_deref(), Some("keep me"), "{}", restore.result);
     assert!(
-        leaked.is_empty(),
-        "the empty-diff path should have deleted both checkpoint refs, but these survived: {leaked:?}"
+        !(ignored.asked || delete.asked || restore.asked),
+        "neither the deletes nor the restore ask"
     );
 }
 

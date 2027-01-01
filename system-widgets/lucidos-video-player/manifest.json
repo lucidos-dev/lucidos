@@ -6,12 +6,13 @@
   "reusable": true,
   "sizes": [
     "medium",
-    "tall",
     "large",
+    "tall",
     "xl"
   ],
   "params": {
     "clip": {
+      "media": "video",
       "description": "The clip to play: a workspace path such as artifacts/films/ending-a.mp4, or an https URL",
       "required": true
     }

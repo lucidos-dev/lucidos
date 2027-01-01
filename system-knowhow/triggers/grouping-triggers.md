@@ -58,8 +58,9 @@ Ask for grants when you create or edit a trigger, before its first run needs the
 Pass `folder_grants` and `program_grants` as lists of absolute folder paths and
 program names on the trigger create or update call. Lucidos posts one permission
 card in the thread you are working in, Home included, and saves only the listed
-access when the owner taps Allow. When the owner asks in Home, ask in Home: the
-card appears inline there, so never open another thread just to host it.
+access when the owner taps Allow. An update may carry only the grants.
+When the owner asks in Home, ask in Home: the card appears inline there, so never
+open another thread just to host it.
 A folder path must name an existing directory. Lucidos refuses relative paths,
 paths with `..`, the filesystem root and the home directory itself.
 

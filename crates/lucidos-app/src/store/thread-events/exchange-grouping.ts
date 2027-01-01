@@ -5,7 +5,7 @@ import { isCacheKeepAliveAnchor, isCacheKeepAliveIdle, isCallerUtterance, KEEP_A
 export { claimUtteranceRows, handleEvent, isCacheKeepAliveAnchor, isCacheKeepAliveIdle, isCallerUtterance, offerCallerUtterance, recordCallerUtterance, retireUnsentExchange, type HandleEventResult } from './apply-event';
 import { changePanelHasContinuation, findQuestionAnswer, isAgentReplyText, isChangeLifecycleEvent, modeToInitiator, parentToolUseIdOf } from './exchange';
 import { isOneUtterance, joinSpoken } from './spokenMerge';
-import { CONTINUATION_EFFORT_RESTART_REASON, SIDE_QUESTION_TYPES, LEGACY_WIDGET_PIN_TYPES, isChildNote, isEngineRaisedCard, isFormRequest, isRedirectCancel, isTurnlessBoundary, isUserStoppedWait, wakesNoAgent } from './thread-event-types';
+import { CONTINUATION_EFFORT_RESTART_REASON, SIDE_QUESTION_TYPES, LEGACY_CHECKPOINT_TYPES, LEGACY_WIDGET_PIN_TYPES, isChildNote, isEngineRaisedCard, isFormRequest, isRedirectCancel, isTurnlessBoundary, isUserStoppedWait, wakesNoAgent } from './thread-event-types';
 import type { Exchange, TypedAnswer } from './exchange';
 import type { MessageOrigin, SequencedEvent, StoredEvent, ThreadEvent } from './thread-event-types';
 import { QUESTION_OVERTAKEN_EVENT_TYPES } from '@lucidos/engine-constants';
@@ -485,6 +485,7 @@ const NON_EXCHANGE_METADATA_EVENTS: ReadonlySet<string> = new Set([
   'WorktreeCleaned',
   ...SIDE_QUESTION_TYPES,
   ...LEGACY_WIDGET_PIN_TYPES,
+  ...LEGACY_CHECKPOINT_TYPES,
   'InlineWidgetSized',
   'AgentPaused',
   'AgentResumed',
@@ -618,8 +619,6 @@ const REQUEST_ID_ROUTED_TYPES: ReadonlySet<string> = new Set([
   'ResponseCanceled',
   'ResponseAborted',
   'ResponseFailed',
-  'CommandCheckpointed',
-  'CommandCheckpointReverted',
 ]);
 
 function shouldRouteByRequestId(event: StoredEvent): boolean {
@@ -686,6 +685,7 @@ function grownSpokenRow(prev: StoredEvent, next: StoredEvent): StoredEvent | nul
 export const TERMINAL_EVENT_TYPES: ReadonlySet<string> = new Set([
   'ResponseGenerated',
   'ResponseFailed',
+  'SupersededRunFailed',
   'ResponseCanceled',
   'ResponseAborted',
   'CodingAgentIdled',
@@ -811,6 +811,52 @@ function handOverTheTurn(
   if (anchorId) state.reqIdRedirect.set(anchorId, next);
 }
 
+type LateFailure = Extract<StoredEvent, { type: 'SupersededRunFailed' }>;
+
+function turnWasAnswered(exchange: Exchange): boolean {
+  return latestRunSteps(exchange).some(({ event }) =>
+    TERMINAL_EVENT_TYPES.has(event.type) && event.type !== 'CodingAgentIdled');
+}
+
+function newerRunWorksIn(exchange: Exchange, starterId: string): boolean {
+  const starterAt = exchange.steps.findIndex(({ event }) => event._eventId === starterId);
+  return exchange.steps.slice(starterAt + 1).some(({ event }) =>
+    event.type === 'CodingAgentPromptSent' && !event.input_event_id && !!event.text);
+}
+
+function turnOfFailedRun(state: GroupFoldState, starterId: string): Exchange | null {
+  const turn = state.continuedTurns.get(starterId)
+    ?? findExchangeByAnchorId(state.exchanges, starterId)
+    ?? state.exchanges.find(ex => ex.steps.some(({ event }) => event._eventId === starterId));
+  return turn && !turnWasAnswered(turn) && !newerRunWorksIn(turn, starterId) ? turn : null;
+}
+
+function foldLateFailure(state: GroupFoldState, seq: number, event: LateFailure, touched: Set<Exchange> | null): void {
+  const starterId = requestEventIdOf(event);
+  let turn = starterId ? turnOfFailedRun(state, starterId) : null;
+  if (!turn) {
+    turn = { userEvent: event, userSeq: seq, steps: [] };
+    state.exchanges.push(turn);
+  }
+  appendStep(turn, seq, event);
+  touched?.add(turn);
+  state.lateFailure = { turn, starterId };
+}
+
+function restatedLateFailure(state: GroupFoldState, event: StoredEvent): Exchange | null {
+  const late = state.lateFailure;
+  if (event.type !== 'ResponseFailed' || !late) return null;
+  const starterId = requestEventIdOf(event);
+  if (late.starterId !== starterId) return null;
+  return starterId || state.previousType === 'QueuedMessageRemoved' ? late.turn : null;
+}
+
+function unreadMessageThatFailed(state: GroupFoldState, event: StoredEvent): Exchange | undefined {
+  if (event.type !== 'ResponseFailed') return undefined;
+  const messageId = requestEventIdOf(event);
+  return messageId ? state.unreadMessages.find(ex => ex.userEvent._eventId === messageId) : undefined;
+}
+
 function findExchangeByAnchorId(exchanges: Exchange[], anchorId: string): Exchange | null {
   for (let i = exchanges.length - 1; i >= 0; i--) {
     if (exchanges[i].userEvent._eventId === anchorId) return exchanges[i];
@@ -894,6 +940,9 @@ interface GroupFoldState {
   keepAliveAnchors: Set<string>;
   keepAliveRun: { card: Exchange; beats: number; step: SequencedEvent | null } | null;
   lastChatTurnReqId?: string;
+  continuedTurns: Map<string, Exchange>;
+  lateFailure: { turn: Exchange; starterId: string | undefined } | null;
+  previousType: string | null;
   paged: boolean;
 }
 
@@ -920,6 +969,9 @@ function newFoldState(paged: boolean): GroupFoldState {
     abortReqIds: new Set(),
     keepAliveAnchors: new Set(),
     keepAliveRun: null,
+    continuedTurns: new Map(),
+    lateFailure: null,
+    previousType: null,
   };
 }
 
@@ -1278,6 +1330,9 @@ function foldEvent(
 ): void {
   const { exchanges, toolCallOwners, chatToolCallOwners, questionDividerOwners, permissionDividerOwners, reqIdRedirect } = state;
   let current = state.current;
+  if (event.type === 'ReactionRemoved' || event.type === 'ReactionContextAttached' || event.type === 'ReactionWakeFolded'
+    || (event.type === 'ReactionAdded' && event.reactor.type !== 'agent')
+    || (event.type === 'ReactionJoined' && event.actor?.kind !== 'agent')) return;
   if (event.type === 'ScriptTriggerRetryFinished') {
     const report = { userEvent: event, userSeq: seq, steps: [] };
     exchanges.push(report);
@@ -1396,6 +1451,25 @@ function foldEvent(
     if (event.type === 'ChatTurnSettingsResolved') {
       const owner = event.request_event_id ? requestOwner(state, event.request_event_id) : null;
       if (owner) markTurnWorking(owner, touched);
+      return;
+    }
+    if (event.type === 'SupersededRunFailed') {
+      foldLateFailure(state, seq, event, touched);
+      return;
+    }
+    const restated = restatedLateFailure(state, event);
+    if (restated) {
+      appendStep(restated, seq, event);
+      touched?.add(restated);
+      return;
+    }
+    const refused = unreadMessageThatFailed(state, event);
+    if (refused) {
+      state.unreadMessages.splice(state.unreadMessages.indexOf(refused), 1);
+      refused.awaitingRead = undefined;
+      if (!current || !stillRunning(current)) current = takeTurnFromQueue(state, refused);
+      appendStep(refused, seq, event);
+      touched?.add(refused);
       return;
     }
     if (NON_EXCHANGE_METADATA_EVENTS.has(event.type)) return;
@@ -1697,8 +1771,7 @@ function foldEvent(
       if (current && current.userEvent.type === 'MessageReceived' && !hasNonChildStep(current)) {
         return;
       }
-      const text = (event as { text: string }).text;
-      current = { userEvent: { type: 'MessageReceived', text } as StoredEvent, userSeq: seq, steps: [] };
+      current = { userEvent: { ...event, type: 'MessageReceived' }, userSeq: seq, steps: [] };
       exchanges.push(current);
       touched?.add(current);
     } else if (event.type === 'CodingAgentPromptSent' && !current) {
@@ -1760,6 +1833,11 @@ function foldEvent(
   };
   step();
   state.current = current;
+  state.previousType = event.type;
+  if (event.type === 'ContinuationStarted' && current) {
+    const requestId = requestEventIdOf(event);
+    if (requestId) state.continuedTurns.set(requestId, current);
+  }
   if (event.type === 'MessageReceived' && event.mode === 'agent') pairHeldDelivery(state, event, touched);
 }
 

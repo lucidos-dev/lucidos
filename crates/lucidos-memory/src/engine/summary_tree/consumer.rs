@@ -294,8 +294,8 @@ impl CompactorDeps for HostDeps {
     }
 
     fn read_artifact(&self, path: &str, commit: &str) -> Option<String> {
-        match self.0.read_artifact_at_commit_string(path, commit) {
-            Ok(content) => Some(content),
+        match self.0.read_artifact_text_at_commit(path, commit) {
+            Ok(content) => content,
             Err(e) => {
                 log_legacy!(
                     "[SummaryTree] Could not read {} at {}, so its leaf names the write only: {}",

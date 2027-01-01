@@ -810,8 +810,12 @@ impl PiTracker {
                 TurnEndStatus::Interrupted,
                 Some(UNREQUESTED_ABORT_ERROR.to_string()),
             ),
-            (false, Some(error)) => (TurnEndStatus::Failed, Some(error)),
-            (false, None) => (TurnEndStatus::Completed, None),
+            // INVARIANT: A submitted verdict is the review's whole answer, so a
+            // model call that fails after it does not fail the review.
+            (false, Some(error)) if turn.submitted_verdict.is_none() => {
+                (TurnEndStatus::Failed, Some(error))
+            }
+            (false, _) => (TurnEndStatus::Completed, None),
         };
         out.push(Step::RecordCalls { api_call_id: None });
         out.push(Step::Emit(result(&turn, status, error)));

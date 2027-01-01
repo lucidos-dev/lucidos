@@ -456,6 +456,7 @@ async fn handle_event_ignores_unrelated_events() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "hi".to_string(),
@@ -669,6 +670,7 @@ async fn spawn_child(bus: &EventBus, parent: Uuid, child: Uuid, wake_mode: Optio
         thread_id: child,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode,
             text: "child task".to_string(),

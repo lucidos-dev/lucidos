@@ -1,9 +1,13 @@
 use super::*;
 use crate::core::changes::{ChangeStatus, ChangeStatusData};
+use crate::core::git::guarded_checkout;
 use crate::engine::git_ops::{
-    auto_commit_safe_files_if_dirty, find_worktree_for_branch, is_merge_of_branch_into_main,
-    MainLocks, WorktreeLookup, MAIN_LOCKS,
+    branch_head_sha, ff_main_to_locked, find_worktree_for_branch, git_alone_cannot_write,
+    is_merge_of_branch_into_main, lock_clean_main, remove_snapshot_and_prune,
+    worktree_add_detached, MainLocks, WorktreeLookup, MAIN_LOCKS,
 };
+use crate::engine::source_trust::settle_source_main_in_background;
+use crate::engine::source_trust::{announce_undo, has_source_store};
 
 /// Clear a discarded change's branch state, given what git said about it.
 ///
@@ -421,10 +425,19 @@ impl LandingServiceImpl {
                 branch_name: &change.branch_name,
             },
         };
-        let result = revert_on_main(&MAIN_LOCKS, &repo_root, target).await;
+        let result = revert_on_main(
+            &MAIN_LOCKS,
+            &self.engine().artifact_manager,
+            &repo_root,
+            target,
+        )
+        .await;
 
         match result {
             Ok(()) => {
+                if !self.origin_isolated {
+                    settle_source_main_in_background(&repo_root, self.pool());
+                }
                 log_legacy!(
                     "[Changes] Reverted change {} (branch {})",
                     change_id,
@@ -470,25 +483,111 @@ pub(crate) enum RevertTarget<'a> {
 /// check runs under them too.
 pub(crate) async fn revert_on_main(
     locks: &MainLocks,
+    artifacts: &crate::core::ArtifactManager,
     repo_root: &Path,
     target: RevertTarget<'_>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let _main = locks.lock_main_named("discard:revert_on_main").await;
-    // Auto-commit safe files (docs) if they're the only dirty files
-    if auto_commit_safe_files_if_dirty(repo_root).await {
-        return Err(
-            "Cannot revert: the repository has uncommitted changes. Commit or stash them first."
-                .into(),
-        );
+    let (_merge, held) =
+        lock_clean_main(locks, artifacts, repo_root, None, "discard:revert_on_main")
+            .await
+            .map_err(|_| {
+                "Cannot revert: the repository has uncommitted changes. Commit or stash them first."
+            })?;
+    // The store has to know the new commit before `main` moves to it.
+    if !has_source_store(repo_root) && !target.needs_own_checkout(repo_root).await? {
+        return target.revert_in(repo_root).await;
     }
-    match target {
-        RevertTarget::LandingMerge(landing) => revert_landing_merge(repo_root, landing).await,
-        RevertTarget::Range {
-            pre_sha,
-            post_sha,
-            branch_name,
-        } => revert_with_shas(repo_root, pre_sha, post_sha, branch_name).await,
-        RevertTarget::Legacy { branch_name } => revert_legacy(repo_root, branch_name).await,
+    // `git revert` cannot write every file of this checkout. So it runs in a
+    // checkout of its own, and `main` then moves to the commit it made.
+    let main_sha = branch_head_sha(repo_root, "main")
+        .await
+        .ok_or("Revert error: cannot read the tip of main")?;
+    let scratch = tempfile::tempdir()?;
+    let checkout = scratch.path().join("main");
+    std::fs::create_dir(&checkout)?;
+    let undone = target.undone();
+    let reverted = revert_in_checkout(repo_root, &checkout, &main_sha, target).await;
+    let landed = match reverted {
+        Ok(commit) => {
+            let announced = match undone {
+                Some((landed, before)) => {
+                    Some(announce_undo(repo_root, &main_sha, &commit, landed, before).await)
+                }
+                None => None,
+            };
+            let moved = ff_main_to_locked(&held, repo_root, &commit, &main_sha).await;
+            if let (Err(_), Some(announced)) = (&moved, announced) {
+                announced.withdraw().await;
+            }
+            moved
+        }
+        Err(e) => Err(e),
+    };
+    remove_snapshot_and_prune(repo_root, &checkout).await;
+    landed.map(drop)
+}
+
+async fn revert_in_checkout(
+    repo_root: &Path,
+    checkout: &Path,
+    main_sha: &str,
+    target: RevertTarget<'_>,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let added = worktree_add_detached(repo_root, checkout, main_sha).await?;
+    if !added.status.success() {
+        return Err(format!(
+            "Revert error: {}",
+            String::from_utf8_lossy(&added.stderr).trim()
+        )
+        .into());
+    }
+    target.revert_in(checkout).await?;
+    branch_head_sha(checkout, "HEAD")
+        .await
+        .ok_or_else(|| "Revert error: cannot read the revert commit".into())
+}
+
+impl<'a> RevertTarget<'a> {
+    /// The landed commit, and what it changed from when that is not its first
+    /// parent. `None` for a legacy change, whose merge is found only by name.
+    fn undone(&self) -> Option<(&'a str, Option<&'a str>)> {
+        match self {
+            Self::LandingMerge(landing) => Some((landing, None)),
+            Self::Range {
+                pre_sha, post_sha, ..
+            } => Some((post_sha, Some(pre_sha))),
+            Self::Legacy { .. } => None,
+        }
+    }
+
+    async fn needs_own_checkout(&self, repo_root: &Path) -> Result<bool, String> {
+        match self {
+            Self::LandingMerge(landing) => {
+                git_alone_cannot_write(repo_root, landing, &format!("{landing}^1")).await
+            }
+            Self::Range {
+                pre_sha, post_sha, ..
+            } => git_alone_cannot_write(repo_root, post_sha, pre_sha).await,
+            Self::Legacy { .. } => {
+                let tree = guarded_checkout(repo_root).await?;
+                Ok(tree.is_some_and(|tree| tree.needs_placement()))
+            }
+        }
+    }
+
+    async fn revert_in(
+        self,
+        checkout: &Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match self {
+            Self::LandingMerge(landing) => revert_landing_merge(checkout, landing).await,
+            Self::Range {
+                pre_sha,
+                post_sha,
+                branch_name,
+            } => revert_with_shas(checkout, pre_sha, post_sha, branch_name).await,
+            Self::Legacy { branch_name } => revert_legacy(checkout, branch_name).await,
+        }
     }
 }
 

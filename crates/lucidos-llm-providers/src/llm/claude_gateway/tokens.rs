@@ -1,14 +1,22 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use sqlx::PgPool;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::time::Instant;
 
 use super::account::{ClaudeGatewayAccount, ClaudeGatewayAccountStore, RejectedToken};
-use super::discovery::discover;
+use super::discovery::{DiscoveryAttempts, DiscoveryTransport, DiscoveryUnreachable};
 use super::gateway_managed_settings::{self, GatewayManagedSettings};
 use super::revocation::{self, EndedSignIn};
-use super::token_endpoint::{post_token_form, TokenReply};
-use super::{GatewayAccess, GatewayOrigin, SIGN_IN_LOCATION};
+use super::token_endpoint::{post_token_form, OAuthRefusal, TokenReply};
+use super::{GatewayAccess, GatewayOrigin, GrantedTokens, SIGN_IN_LOCATION};
 use crate::engine::event_bus::EventBus;
+use crate::engine::model_reachability::GATEWAY_UNREACHABLE_ADVICE;
+use crate::llm::renewal::{
+    bounded_transaction, persist_with_retry, renew_detached, settle_commit, Bounded, HeldLock,
+    Persisted, RenewalBudget,
+};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -18,14 +26,37 @@ pub struct StoredGatewayAccess {
     pool: PgPool,
     event_bus: EventBus,
     origin: GatewayOrigin,
+    discovery: DiscoveryTransport,
     /// INVARIANT: Serialises refreshes. A gateway may rotate the refresh token, so two
     /// turns refreshing at once would leave one holding a spent token. Every
     /// source the engine builds shares one, since a provider rebuild makes a
     /// new source while turns on the old one still run.
     refresh_lock: Arc<RefreshLock>,
+    budget: RenewalBudget,
 }
 
-pub type RefreshLock = tokio::sync::Mutex<()>;
+type Exhaustions = HashMap<String, (Instant, DiscoveryUnreachable)>;
+
+/// The refresh lock as a renewal holds it, from the wait through the detached task.
+type RefreshGuard = OwnedMutexGuard<Exhaustions>;
+
+/// INVARIANT: Serialises refreshes and remembers each origin's latest discovery
+/// exhaustion for the callers queued behind it. Shared through an `Arc`, so a
+/// renewal can move its guard into the task that outlives its caller.
+#[derive(Default)]
+pub struct RefreshLock(Arc<Mutex<Exhaustions>>);
+
+impl RefreshLock {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn discovery_exhaustion(&self, origin: &GatewayOrigin) -> Option<String> {
+        self.0
+            .lock()
+            .await
+            .get(origin.as_str())
+            .map(|(_, failure)| failure.to_string())
+    }
+}
 
 impl StoredGatewayAccess {
     pub fn new(
@@ -39,7 +70,37 @@ impl StoredGatewayAccess {
             event_bus,
             origin,
             refresh_lock,
+            discovery: DiscoveryTransport::default(),
+            budget: RenewalBudget::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_budget(mut self, budget: RenewalBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_discovery_resolver(
+        mut self,
+        resolver: Arc<super::mock_gateway::ScriptedResolver>,
+        clock: Arc<super::mock_gateway::ManualClock>,
+    ) -> Self {
+        self.discovery = DiscoveryTransport::with_clock(resolver.client(), clock);
+        self
+    }
+
+    async fn wait_for_refresh(&self) -> (Instant, RefreshGuard) {
+        let wait_started = self.discovery.now();
+        let lock = self.refresh_lock.0.clone();
+        if let Ok(mut recent) = lock.clone().try_lock_owned() {
+            // INVARIANT: No one is queued when try_lock succeeds. Previous failures are spent.
+            recent.clear();
+            return (wait_started, recent);
+        }
+        (wait_started, lock.lock_owned().await)
     }
 
     async fn account_for_origin(&self) -> Result<ClaudeGatewayAccount, BoxError> {
@@ -58,62 +119,48 @@ impl StoredGatewayAccess {
         Ok(account)
     }
 
-    async fn refresh(&self, account: ClaudeGatewayAccount) -> Result<String, BoxError> {
-        let Some(refresh_token) = account.refresh_token.as_deref() else {
+    /// INVARIANT: Everything before the handoff runs here and is cancellable: it spends
+    /// nothing. From the handoff on, [`Renewal::run`] owns the lock and the
+    /// outcome, whether or not this caller is still waiting.
+    async fn refresh(
+        &self,
+        account: ClaudeGatewayAccount,
+        wait_started: Instant,
+        mut recent: RefreshGuard,
+    ) -> Result<String, BoxError> {
+        let Some(refresh_token) = account.refresh_token.clone() else {
             return Err(sign_in_again());
         };
-        let endpoints = discover(&self.origin)
-            .await
-            .map_err(|e| unreachable_gateway(&*e))?;
-        let form = [
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-        ];
-        let refusal = match post_token_form(&endpoints.token, &form).await {
-            Ok(TokenReply::Granted(tokens)) => {
-                let stored = ClaudeGatewayAccountStore::update_tokens(
-                    &self.pool,
-                    &account.issuer,
-                    refresh_token,
-                    &tokens,
-                )
-                .await
-                .map_err(|e| format!("Could not store the renewed Claude gateway sign-in: {e}"))?;
-                if !stored {
-                    tokio::spawn(revocation::revoke(EndedSignIn::unkept(
-                        &self.origin,
-                        &tokens,
-                    )));
-                    return Err(not_signed_in());
-                }
-                crate::log_legacy!("[ClaudeGateway] Refreshed the token for {}", account.issuer);
-                let (pool, event_bus, bearer) = (
-                    self.pool.clone(),
-                    self.event_bus.clone(),
-                    tokens.access_token.clone(),
-                );
-                tokio::spawn(async move {
-                    gateway_managed_settings::refresh(&pool, &event_bus, &account, &bearer).await;
-                });
-                return Ok(tokens.access_token);
+        if let Some((ended, failure)) = recent.get(self.origin.as_str()) {
+            if wait_started < *ended {
+                return Err(unreachable_gateway(failure));
             }
-            Ok(TokenReply::Refused(refusal)) => refusal,
-            Err(e) => return Err(unreachable_gateway(&*e)),
-        };
-        crate::log_legacy!(
-            "[ClaudeGateway] {} refused the token refresh: {}",
-            account.issuer,
-            refusal
-        );
-        if refusal.error != "invalid_grant" {
-            return Err(format!(
-                "The Claude gateway refused to renew the sign-in ({refusal}). Sign in again in \
-                 {SIGN_IN_LOCATION}."
-            )
-            .into());
         }
-        self.forget(RejectedToken::Refresh(refresh_token)).await;
-        Err(sign_in_again())
+        let endpoints = match self
+            .discovery
+            .discover(&self.origin, DiscoveryAttempts::WithinRecoveryWindow)
+            .await
+        {
+            Ok(endpoints) => endpoints,
+            Err(error) => {
+                let report = unreachable_gateway(&*error);
+                if let Ok(failure) = error.downcast::<DiscoveryUnreachable>() {
+                    recent.insert(failure.origin.to_string(), (self.discovery.now(), *failure));
+                    crate::log_legacy!("[ClaudeGateway] {report}");
+                }
+                return Err(report);
+            }
+        };
+        let renewal = Renewal {
+            pool: self.pool.clone(),
+            event_bus: self.event_bus.clone(),
+            origin: self.origin.clone(),
+            account,
+            refresh_token,
+            token_url: endpoints.token,
+            budget: self.budget,
+        };
+        renew_detached(recent, move |held| renewal.run(held)).await
     }
 
     async fn forget(&self, rejected: RejectedToken<'_>) {
@@ -128,6 +175,156 @@ impl StoredGatewayAccess {
     }
 }
 
+/// One renewal from the send on: a self-contained task, so the caller can go.
+struct Renewal {
+    pool: PgPool,
+    event_bus: EventBus,
+    origin: GatewayOrigin,
+    /// INVARIANT: Already checked against `origin` by `account_for_origin`.
+    account: ClaudeGatewayAccount,
+    refresh_token: String,
+    token_url: String,
+    budget: RenewalBudget,
+}
+
+impl Renewal {
+    /// INVARIANT: Spend the refresh token once, then store, revoke or forget.
+    async fn run(self, held: HeldLock<RefreshGuard>) -> Result<String, BoxError> {
+        let form = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", self.refresh_token.as_str()),
+        ];
+        match post_token_form(&self.token_url, &form).await {
+            Ok(TokenReply::Granted(tokens)) => self.store(tokens).await,
+            Ok(TokenReply::Refused(refusal)) => self.refused(refusal, held).await,
+            Err(e) => Err(unreachable_gateway(&*e)),
+        }
+    }
+
+    async fn store(self, tokens: GrantedTokens) -> Result<String, BoxError> {
+        let (pool, issuer, spent) = (&self.pool, &self.account.issuer, &self.refresh_token);
+        let persisted = persist_with_retry(
+            self.budget,
+            || ClaudeGatewayAccountStore::update_tokens(pool, issuer, spent, &tokens),
+            || ClaudeGatewayAccountStore::row_state(pool, issuer, spent, &tokens),
+        )
+        .await;
+        let failure = match persisted {
+            Persisted::Stored => {
+                crate::log_legacy!("[ClaudeGateway] Refreshed the token for {}", issuer);
+                let bearer = tokens.access_token.clone();
+                let Self {
+                    pool,
+                    event_bus,
+                    account,
+                    ..
+                } = self;
+                tokio::spawn(async move {
+                    gateway_managed_settings::refresh(&pool, &event_bus, &account, &bearer).await;
+                });
+                return Ok(tokens.access_token);
+            }
+            Persisted::Unkept { failure } => {
+                self.revoke_unkept(&tokens).await;
+                let Some(failure) = failure else {
+                    return Err(not_signed_in());
+                };
+                failure
+            }
+            Persisted::Unknown { failure } => {
+                crate::log_legacy!(
+                    "[ClaudeGateway] The renewed sign-in for {issuer} may or may not be stored, \
+                     so it is not revoked: {failure}"
+                );
+                failure
+            }
+        };
+        Err(format!("Could not store the renewed Claude gateway sign-in: {failure}").into())
+    }
+
+    /// INVARIANT: Revoke what the gateway granted, except a token the stored sign-in
+    /// still holds. Unsure what it holds, revoke nothing. The read runs under the
+    /// refresh lock, so it gets the check budget.
+    async fn revoke_unkept(&self, tokens: &GrantedTokens) {
+        let held = tokio::time::timeout(
+            self.budget.check,
+            ClaudeGatewayAccountStore::held_tokens(&self.pool),
+        )
+        .await
+        .map_or_else(
+            |_| Err("the read did not finish in time".to_string()),
+            |read| read.map_err(|e| e.to_string()),
+        );
+        match held {
+            Ok((access, refresh)) => {
+                let ended = EndedSignIn::unkept(&self.origin, tokens)
+                    .unheld(&[access.as_deref(), refresh.as_deref()]);
+                tokio::spawn(revocation::revoke(ended));
+            }
+            Err(e) => crate::log_legacy!(
+                "[ClaudeGateway] Could not read the sign-in, so the unkept renewal is not \
+                 revoked: {e}"
+            ),
+        }
+    }
+
+    async fn refused(
+        self,
+        refusal: OAuthRefusal,
+        held: HeldLock<RefreshGuard>,
+    ) -> Result<String, BoxError> {
+        let issuer = &self.account.issuer;
+        crate::log_legacy!(
+            "[ClaudeGateway] {} refused the token refresh: {}",
+            issuer,
+            refusal
+        );
+        if refusal.error != "invalid_grant" {
+            return Err(format!(
+                "The Claude gateway refused to renew the sign-in ({refusal}). Sign in again in \
+                 {SIGN_IN_LOCATION}."
+            )
+            .into());
+        }
+        let (pool, spent) = (&self.pool, self.refresh_token.as_str());
+        let removed = bounded_transaction(self.budget.write, |probe| async move {
+            ClaudeGatewayAccountStore::remove_rejected(pool, RejectedToken::Refresh(spent), &probe)
+                .await
+        })
+        .await;
+        if let Some(issuer) = self.settle_removal(removed).await {
+            // INVARIANT: The removal committed. Free the lock before announcing it, so a
+            // stalled event write cannot hold up the next renewal.
+            held.release();
+            ClaudeGatewayAccountStore::announce_rejected(&self.event_bus, &issuer).await;
+        }
+        Err(sign_in_again())
+    }
+
+    /// INVARIANT: The issuer of a rejected sign-in this renewal removed, so it is
+    /// announced once. A failure before `COMMIT` removed nothing. One at or
+    /// after it is settled by asking whether that transaction committed: a row a
+    /// concurrent sign-out removed is not this renewal's. An unsure answer
+    /// announces nothing.
+    async fn settle_removal(&self, removed: Bounded<Option<String>>) -> Option<String> {
+        let failure = match removed {
+            Bounded::Done(issuer) => return issuer,
+            Bounded::Unchanged(failure) => failure,
+            Bounded::Ambiguous(failure, id) => {
+                if settle_commit(&self.pool, id, self.budget.check).await == Some(true) {
+                    return Some(self.account.issuer.clone());
+                }
+                failure
+            }
+        };
+        crate::log_legacy!(
+            "[ClaudeGateway] Could not forget the rejected sign-in: {}",
+            failure
+        );
+        None
+    }
+}
+
 #[async_trait::async_trait]
 impl GatewayAccess for StoredGatewayAccess {
     async fn bearer(&self) -> Result<String, BoxError> {
@@ -135,13 +332,13 @@ impl GatewayAccess for StoredGatewayAccess {
         if !expiring(&account) {
             return Ok(account.access_token);
         }
-        let _refreshing = self.refresh_lock.lock().await;
+        let (wait_started, recent) = self.wait_for_refresh().await;
         // INVARIANT: Another turn may have refreshed while this one waited.
         let account = self.account_for_origin().await?;
         if !expiring(&account) {
             return Ok(account.access_token);
         }
-        self.refresh(account).await
+        self.refresh(account, wait_started, recent).await
     }
 
     async fn managed_settings(&self) -> Result<Option<GatewayManagedSettings>, BoxError> {
@@ -149,7 +346,7 @@ impl GatewayAccess for StoredGatewayAccess {
     }
 
     async fn renew_rejected(&self, rejected: &str) -> Result<String, BoxError> {
-        let _refreshing = self.refresh_lock.lock().await;
+        let (wait_started, recent) = self.wait_for_refresh().await;
         let account = self.account_for_origin().await?;
         // INVARIANT: Another turn may have renewed it while this one waited.
         if account.access_token != rejected {
@@ -159,7 +356,7 @@ impl GatewayAccess for StoredGatewayAccess {
             self.forget(RejectedToken::Access(rejected)).await;
             return Err(sign_in_again());
         }
-        self.refresh(account).await
+        self.refresh(account, wait_started, recent).await
     }
 }
 
@@ -177,480 +374,19 @@ fn sign_in_again() -> BoxError {
     format!("The Claude gateway sign-in has expired. Sign in to the Claude gateway again in {SIGN_IN_LOCATION}.").into()
 }
 
-fn unreachable_gateway(e: &(dyn std::error::Error + Send + Sync)) -> BoxError {
+fn unreachable_gateway(e: &(dyn std::error::Error + Send + Sync + 'static)) -> BoxError {
+    let advice = if e.is::<DiscoveryUnreachable>() {
+        GATEWAY_UNREACHABLE_ADVICE
+    } else {
+        "check that you are connected to it"
+    };
     format!(
         "Could not renew the Claude gateway sign-in: {e}. If the gateway is on a private \
-         network, check that you are connected to it."
+         network, {advice}."
     )
     .into()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::secret_store::SEALED_PREFIX;
-    use crate::llm::claude_gateway::account::ClaudeGatewaySignOutReason;
-    use crate::llm::claude_gateway::mock_gateway::MockGateway;
-    use crate::llm::claude_gateway::GrantedTokens;
-    use crate::test_support::{setup_test_db, teardown_test_db};
-    use axum::http::StatusCode;
-    use chrono::{Duration, Utc};
-
-    fn granted(access: &str, refresh: Option<&str>, expires_in: i64) -> GrantedTokens {
-        GrantedTokens {
-            access_token: access.into(),
-            refresh_token: refresh.map(str::to_string),
-            token_expiry: Some(Utc::now() + Duration::seconds(expires_in)),
-            email: Some("user@example.com".into()),
-        }
-    }
-
-    struct Fixture {
-        pool: PgPool,
-        db_name: String,
-        bus: EventBus,
-        gateway: MockGateway,
-        refresh_lock: Arc<RefreshLock>,
-    }
-
-    impl Fixture {
-        async fn new() -> Self {
-            let (pool, db_name) = setup_test_db().await;
-            let (bus, _callback_rx) = EventBus::new(pool.clone());
-            let gateway = MockGateway::start().await;
-            Self {
-                pool,
-                db_name,
-                bus,
-                gateway,
-                refresh_lock: Arc::default(),
-            }
-        }
-
-        async fn sign_in(&self, issuer: &GatewayOrigin, tokens: GrantedTokens) {
-            ClaudeGatewayAccountStore::sign_in(&self.pool, &self.bus, issuer, &tokens, None)
-                .await
-                .unwrap();
-        }
-
-        fn source(&self) -> StoredGatewayAccess {
-            StoredGatewayAccess::new(
-                self.pool.clone(),
-                self.bus.clone(),
-                self.gateway.origin.clone(),
-                self.refresh_lock.clone(),
-            )
-        }
-
-        async fn emitted(&self, event_type: &str) -> i64 {
-            sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = $1")
-                .bind(event_type)
-                .fetch_one(&self.pool)
-                .await
-                .unwrap()
-        }
-
-        async fn done(self) {
-            self.pool.close().await;
-            teardown_test_db(&self.db_name).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn a_fresh_token_is_presented_without_a_refresh() {
-        let f = Fixture::new().await;
-        f.sign_in(&f.gateway.origin, granted("fresh", Some("r"), 3600))
-            .await;
-        assert_eq!(f.source().bearer().await.unwrap(), "fresh");
-        assert!(f.gateway.paths().is_empty(), "no refresh, no request");
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn no_sign_in_says_where_to_sign_in() {
-        let f = Fixture::new().await;
-        let err = f.source().bearer().await.unwrap_err().to_string();
-        assert!(
-            err.contains("not signed in") && err.contains(SIGN_IN_LOCATION),
-            "{err}"
-        );
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn a_sign_in_to_another_gateway_is_refused() {
-        let f = Fixture::new().await;
-        let other = GatewayOrigin::parse("https://gateway.example").unwrap();
-        f.sign_in(&other, granted("theirs", Some("r"), 3600)).await;
-        let err = f.source().bearer().await.unwrap_err().to_string();
-        assert!(
-            err.contains("https://gateway.example") && err.contains("Sign in again"),
-            "{err}"
-        );
-        assert!(f.gateway.paths().is_empty());
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn an_expired_token_refreshes_before_the_call() {
-        let f = Fixture::new().await;
-        f.sign_in(&f.gateway.origin, granted("stale", Some("r1"), -10))
-            .await;
-        f.gateway.reply_to_token(
-            StatusCode::OK,
-            serde_json::json!({"access_token": "renewed", "refresh_token": "r2", "expires_in": 3600}),
-        );
-
-        assert_eq!(f.source().bearer().await.unwrap(), "renewed");
-        let forms = f.gateway.token_forms();
-        assert_eq!(forms.len(), 1);
-        assert_eq!(forms[0]["grant_type"], "refresh_token");
-        assert_eq!(forms[0]["refresh_token"], "r1");
-        assert!(
-            !forms[0].contains_key("client_id"),
-            "a public client sends none"
-        );
-
-        let stored = ClaudeGatewayAccountStore::get(&f.pool)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.access_token, "renewed");
-        assert_eq!(stored.refresh_token.as_deref(), Some("r2"));
-        assert_eq!(
-            f.emitted("ClaudeGatewaySignedIn").await,
-            1,
-            "a refresh is silent"
-        );
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn the_stored_tokens_are_sealed() {
-        let f = Fixture::new().await;
-        let raw = || async {
-            sqlx::query_as::<_, (String, Option<String>)>(
-                "SELECT access_token, refresh_token FROM claude_gateway_accounts",
-            )
-            .fetch_one(&f.pool)
-            .await
-            .unwrap()
-        };
-        let sealed = |(access, refresh): (String, Option<String>)| {
-            access.starts_with(SEALED_PREFIX)
-                && refresh.is_some_and(|refresh| refresh.starts_with(SEALED_PREFIX))
-        };
-        f.sign_in(&f.gateway.origin, granted("stale", Some("r1"), -10))
-            .await;
-        assert!(sealed(raw().await), "after the sign-in");
-        f.gateway.reply_to_token(
-            StatusCode::OK,
-            serde_json::json!({"access_token": "renewed", "refresh_token": "r2", "expires_in": 3600}),
-        );
-        assert_eq!(f.source().bearer().await.unwrap(), "renewed");
-        assert!(sealed(raw().await), "after the refresh");
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn concurrent_calls_refresh_once() {
-        let f = Fixture::new().await;
-        f.sign_in(&f.gateway.origin, granted("stale", Some("r1"), 30))
-            .await;
-        f.gateway.reply_to_token(
-            StatusCode::OK,
-            serde_json::json!({"access_token": "renewed", "expires_in": 3600}),
-        );
-        let (first, second) = (f.source(), f.source());
-        let (a, b) = tokio::join!(first.bearer(), second.bearer());
-        assert_eq!(
-            (a.unwrap(), b.unwrap()),
-            ("renewed".into(), "renewed".into())
-        );
-        assert_eq!(f.gateway.token_forms().len(), 1);
-        let stored = ClaudeGatewayAccountStore::get(&f.pool)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            stored.refresh_token.as_deref(),
-            Some("r1"),
-            "kept when none is rotated in"
-        );
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn invalid_grant_signs_out_and_says_sign_in_again() {
-        let f = Fixture::new().await;
-        f.sign_in(&f.gateway.origin, granted("stale", Some("r1"), -10))
-            .await;
-        f.gateway.refuse_token("invalid_grant");
-
-        let err = f.source().bearer().await.unwrap_err().to_string();
-        assert!(err.contains("Sign in to the Claude gateway again"), "{err}");
-        assert!(ClaudeGatewayAccountStore::get(&f.pool)
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(f.emitted("ClaudeGatewaySignedOut").await, 1);
-        assert!(ClaudeGatewayAccountStore::rejected_last(&f.pool)
-            .await
-            .unwrap());
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn another_refusal_keeps_the_sign_in() {
-        let f = Fixture::new().await;
-        f.sign_in(&f.gateway.origin, granted("stale", Some("r1"), -10))
-            .await;
-        f.gateway.refuse_token("temporarily_unavailable");
-        let err = f.source().bearer().await.unwrap_err().to_string();
-        assert!(err.contains("temporarily_unavailable"), "{err}");
-        assert!(ClaudeGatewayAccountStore::get(&f.pool)
-            .await
-            .unwrap()
-            .is_some());
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn an_expired_token_with_no_refresh_token_says_sign_in_again() {
-        let f = Fixture::new().await;
-        f.sign_in(&f.gateway.origin, granted("stale", None, -10))
-            .await;
-        let err = f.source().bearer().await.unwrap_err().to_string();
-        assert!(err.contains("again"), "{err}");
-        assert!(f.gateway.paths().is_empty());
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn forgetting_a_rejected_token_keeps_a_newer_sign_in() {
-        let f = Fixture::new().await;
-        f.sign_in(&f.gateway.origin, granted("new", Some("r-new"), 3600))
-            .await;
-        let forgot = ClaudeGatewayAccountStore::forget_rejected(
-            &f.pool,
-            &f.bus,
-            RejectedToken::Refresh("r-old"),
-        )
-        .await
-        .unwrap();
-        assert!(!forgot);
-        assert!(ClaudeGatewayAccountStore::get(&f.pool)
-            .await
-            .unwrap()
-            .is_some());
-        assert_eq!(f.emitted("ClaudeGatewaySignedOut").await, 0);
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn a_rejected_token_renews() {
-        let f = Fixture::new().await;
-        f.sign_in(&f.gateway.origin, granted("ended", Some("r1"), 3600))
-            .await;
-        f.gateway.reply_to_token(
-            StatusCode::OK,
-            serde_json::json!({"access_token": "renewed", "expires_in": 3600}),
-        );
-        let source = f.source();
-        assert_eq!(source.renew_rejected("ended").await.unwrap(), "renewed");
-        assert_eq!(
-            source.renew_rejected("ended").await.unwrap(),
-            "renewed",
-            "a second turn takes the renewed token"
-        );
-        assert_eq!(f.gateway.token_forms().len(), 1);
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn a_rejected_token_with_no_refresh_token_signs_out() {
-        let f = Fixture::new().await;
-        f.sign_in(&f.gateway.origin, granted("ended", None, 3600))
-            .await;
-        let err = f.source().renew_rejected("ended").await.unwrap_err();
-        assert!(err.to_string().contains("again"), "{err}");
-        assert!(ClaudeGatewayAccountStore::get(&f.pool)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(ClaudeGatewayAccountStore::rejected_last(&f.pool)
-            .await
-            .unwrap());
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn a_refresh_never_overwrites_a_newer_sign_in() {
-        let f = Fixture::new().await;
-        f.sign_in(&f.gateway.origin, granted("new", Some("r-new"), 3600))
-            .await;
-        let stored = ClaudeGatewayAccountStore::update_tokens(
-            &f.pool,
-            f.gateway.origin.as_str(),
-            "r-old",
-            &granted("from-old", Some("r-old-2"), 3600),
-        )
-        .await
-        .unwrap();
-        assert!(!stored);
-        let account = ClaudeGatewayAccountStore::get(&f.pool)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(account.access_token, "new");
-        assert_eq!(account.refresh_token.as_deref(), Some("r-new"));
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn sign_in_and_sign_out_announce_without_tokens() {
-        let f = Fixture::new().await;
-        f.sign_in(
-            &f.gateway.origin,
-            granted("secret-access", Some("secret-refresh"), 3600),
-        )
-        .await;
-        assert!(ClaudeGatewayAccountStore::sign_out(
-            &f.pool,
-            &f.bus,
-            ClaudeGatewaySignOutReason::SignedOut,
-            None,
-        )
-        .await
-        .unwrap());
-        assert!(!ClaudeGatewayAccountStore::sign_out(
-            &f.pool,
-            &f.bus,
-            ClaudeGatewaySignOutReason::SignedOut,
-            None,
-        )
-        .await
-        .unwrap());
-        assert_eq!(f.emitted("ClaudeGatewaySignedIn").await, 1);
-        assert_eq!(f.emitted("ClaudeGatewaySignedOut").await, 1);
-        assert!(!ClaudeGatewayAccountStore::rejected_last(&f.pool)
-            .await
-            .unwrap());
-        let payloads: Vec<String> = sqlx::query_scalar(
-            "SELECT payload::text FROM events WHERE event_type LIKE 'ClaudeGateway%'",
-        )
-        .fetch_all(&f.pool)
-        .await
-        .unwrap();
-        assert!(
-            payloads.iter().all(|p| !p.contains("secret")),
-            "{payloads:?}"
-        );
-        assert!(
-            payloads
-                .iter()
-                .all(|p| p.contains(f.gateway.origin.as_str())),
-            "{payloads:?}"
-        );
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn a_sign_out_revokes_and_a_rejection_does_not() {
-        let f = Fixture::new().await;
-        f.sign_in(&f.gateway.origin, granted("access", Some("refresh"), 3600))
-            .await;
-        ClaudeGatewayAccountStore::sign_out(
-            &f.pool,
-            &f.bus,
-            ClaudeGatewaySignOutReason::SignedOut,
-            None,
-        )
-        .await
-        .unwrap();
-        let revoked = || {
-            f.gateway
-                .seen()
-                .into_iter()
-                .filter(|s| s.path == "/oauth/revoke")
-                .map(|s| s.form["token"].clone())
-                .collect::<Vec<_>>()
-        };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while revoked().len() < 2 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(revoked(), vec!["access", "refresh"]);
-
-        f.sign_in(&f.gateway.origin, granted("ended", Some("r2"), 3600))
-            .await;
-        ClaudeGatewayAccountStore::forget_rejected(&f.pool, &f.bus, RejectedToken::Refresh("r2"))
-            .await
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert_eq!(revoked().len(), 2, "a rejected sign-in is not revoked");
-        f.done().await;
-    }
-
-    #[tokio::test]
-    async fn no_generic_oauth_reader_sees_the_gateway_token() {
-        let f = Fixture::new().await;
-        f.sign_in(
-            &f.gateway.origin,
-            granted("secret-access", Some("secret-refresh"), 3600),
-        )
-        .await;
-        assert!(crate::core::OAuthStore::list_all_with_tokens(&f.pool)
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(crate::core::OAuthStore::list(&f.pool)
-            .await
-            .unwrap()
-            .is_empty());
-        f.done().await;
-    }
-
-    #[test]
-    fn debug_never_shows_a_token() {
-        let account = ClaudeGatewayAccount {
-            issuer: "https://gateway.example".into(),
-            email: None,
-            access_token: "secret-access".into(),
-            refresh_token: Some("secret-refresh".into()),
-            token_expiry: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            managed_settings: None,
-            managed_settings_etag: None,
-            managed_settings_fetched_at: None,
-            managed_telemetry_since: None,
-        };
-        let shown = format!("{account:?}");
-        assert!(!shown.contains("secret"), "{shown}");
-    }
-
-    #[test]
-    fn the_reported_account_falls_back_to_the_access_token_email() {
-        use crate::llm::claude_gateway::account::ClaudeGatewayAccountInfo;
-        use crate::llm::claude_gateway::token_endpoint::tests::id_token;
-        let mut account = ClaudeGatewayAccount {
-            issuer: "https://gateway.example".into(),
-            email: None,
-            access_token: id_token(serde_json::json!({"email": "access@example.com"})),
-            refresh_token: None,
-            token_expiry: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            managed_settings: None,
-            managed_settings_etag: None,
-            managed_settings_fetched_at: None,
-            managed_telemetry_since: None,
-        };
-        let info = ClaudeGatewayAccountInfo::from(&account);
-        assert_eq!(info.email.as_deref(), Some("access@example.com"));
-        account.email = Some("stored@example.com".into());
-        let info = ClaudeGatewayAccountInfo::from(&account);
-        assert_eq!(info.email.as_deref(), Some("stored@example.com"));
-    }
-}
+#[path = "tokens_tests.rs"]
+mod tests;

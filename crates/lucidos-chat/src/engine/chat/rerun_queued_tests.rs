@@ -9,6 +9,7 @@ const NOTE: &str = "[Engine note] Your previous attempt was interrupted.";
 fn message(text: &str) -> ThreadEvent {
     ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.to_string(),
@@ -625,6 +626,7 @@ async fn a_recovered_attachment_reaches_the_resumed_turn() {
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "what is wrong with this?".into(),

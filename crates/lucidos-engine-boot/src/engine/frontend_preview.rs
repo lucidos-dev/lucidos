@@ -138,19 +138,17 @@ pub fn classify_worktree(
     Ok(())
 }
 
-pub fn sidecar_pid_is_reapable(
-    pid: u32,
-    self_pid: u32,
-    command_line: Option<&str>,
-    worktree: &str,
-) -> bool {
-    if pid == 0 || pid == self_pid {
-        return false;
-    }
-    let Some(cmd) = command_line else {
-        return false;
-    };
-    cmd.contains("vite") && cmd.contains(worktree)
+/// Whether the process group that `pid` led still runs the recorded preview.
+/// `group` holds the command line of each member.
+///
+/// INVARIANT: The leader alone proves nothing. On Linux it is the sandbox helper,
+/// whose command line names no program.
+pub fn sidecar_pid_is_reapable(pid: u32, self_pid: u32, group: &[String], worktree: &str) -> bool {
+    pid != 0
+        && pid != self_pid
+        && group
+            .iter()
+            .any(|cmd| cmd.contains("vite") && cmd.contains(worktree))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,24 +255,26 @@ fn take_sidecar(workspace: &Path) -> Option<PreviewSidecar> {
     }
 }
 
-/// INVARIANT: A live process's argv as one string, or `None` when it is gone or `ps`
-/// failed. The distinction matters: `None` must never be read as "not ours" and
-/// must never be read as "ours" either, so [`sidecar_pid_is_reapable`] refuses
-/// on it.
-fn process_command_line(pid: u32) -> Option<String> {
+/// The command line of each live process in the group `leader`. Empty when it
+/// is gone or `ps` failed, and [`sidecar_pid_is_reapable`] then refuses.
+fn group_command_lines(leader: u32) -> Vec<String> {
     let out = std::process::Command::new("ps")
-        .args(["-o", "command=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+        .args(["-A", "-ww", "-o", "pgid=", "-o", "command="])
+        .output();
+    match out {
+        Ok(out) if out.status.success() => {
+            members_of(leader, &String::from_utf8_lossy(&out.stdout))
+        }
+        _ => Vec::new(),
     }
-    let cmd = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if cmd.is_empty() {
-        None
-    } else {
-        Some(cmd)
-    }
+}
+
+fn members_of(leader: u32, listed: &str) -> Vec<String> {
+    let members = listed.lines().filter_map(|line| {
+        let (group, command) = line.trim_start().split_once(' ')?;
+        (group.parse() == Ok(leader)).then(|| command.trim().to_string())
+    });
+    members.collect()
 }
 
 fn open_owned_socket_dir(dir: &Path) -> Result<std::fs::File, String> {
@@ -739,8 +739,8 @@ pub fn reap_orphaned_preview(workspace: &Path) {
         return;
     };
     let self_pid = std::process::id();
-    let cmd = process_command_line(sidecar.pid);
-    if !sidecar_pid_is_reapable(sidecar.pid, self_pid, cmd.as_deref(), &sidecar.worktree) {
+    let group = group_command_lines(sidecar.pid);
+    if !sidecar_pid_is_reapable(sidecar.pid, self_pid, &group, &sidecar.worktree) {
         log_legacy!(
             "[FrontendPreview] not reaping pid {}, it is not the preview we recorded",
             sidecar.pid
@@ -793,9 +793,9 @@ mod tests {
         assert!(sidecar_pid_is_reapable(
             4242,
             99,
-            Some(&format!(
+            &[format!(
                 "node {WT}/crates/lucidos-app/vite/frontendPreviewSocket.mjs"
-            )),
+            )],
             WT
         ));
     }
@@ -1024,7 +1024,7 @@ mod tests {
     #[test]
     fn the_reaper_kills_only_a_vite_rooted_in_the_recorded_worktree() {
         let ours = format!("node {WT}/node_modules/.bin/vite --port 6173");
-        assert!(sidecar_pid_is_reapable(4242, 99, Some(&ours), WT));
+        assert!(sidecar_pid_is_reapable(4242, 99, &[ours], WT));
     }
 
     #[test]
@@ -1032,27 +1032,59 @@ mod tests {
         assert!(!sidecar_pid_is_reapable(
             4242,
             99,
-            Some("/usr/bin/node /some/other/server.js"),
+            &["/usr/bin/node /some/other/server.js".to_string()],
             WT
         ));
         assert!(!sidecar_pid_is_reapable(
             4242,
             99,
-            Some("node /ws/.lucidos/worktrees/thread-99999999/node_modules/.bin/vite"),
+            &["node /ws/.lucidos/worktrees/thread-99999999/node_modules/.bin/vite".to_string()],
             WT
         ));
     }
 
     #[test]
     fn the_reaper_refuses_when_the_probe_could_not_run() {
-        assert!(!sidecar_pid_is_reapable(4242, 99, None, WT));
+        assert!(!sidecar_pid_is_reapable(4242, 99, &[], WT));
     }
 
     #[test]
     fn the_reaper_never_signals_this_process_or_pid_zero() {
-        let ours = format!("node {WT}/node_modules/.bin/vite");
-        assert!(!sidecar_pid_is_reapable(99, 99, Some(&ours), WT));
-        assert!(!sidecar_pid_is_reapable(0, 99, Some(&ours), WT));
+        let ours = [format!("node {WT}/node_modules/.bin/vite")];
+        assert!(!sidecar_pid_is_reapable(99, 99, &ours, WT));
+        assert!(!sidecar_pid_is_reapable(0, 99, &ours, WT));
+    }
+
+    #[test]
+    fn the_reaper_knows_a_preview_below_the_sandbox_helper() {
+        let listed = format!(
+            "    1 /sbin/init\n 4242 lucidos-confine 0a1b\n 4242 node {WT}/node_modules/.bin/vite\n\
+             42 node /other/vite\n"
+        );
+        let group = members_of(4242, &listed);
+        assert_eq!(group.len(), 2);
+        assert!(sidecar_pid_is_reapable(4242, 99, &group, WT));
+        assert!(!sidecar_pid_is_reapable(
+            42,
+            99,
+            &members_of(42, &listed),
+            WT
+        ));
+    }
+
+    #[test]
+    fn a_live_group_is_read_from_the_real_ps() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 60; true", "a-preview-to-find"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = group_command_lines(child.id());
+        crate::runtime::spawn_env::kill_child_process_group_now(child.id());
+        child.wait().unwrap();
+        let found = group.iter().any(|cmd| cmd.contains("a-preview-to-find"));
+        assert!(found, "{group:?}");
     }
 
     #[test]

@@ -14,8 +14,8 @@ use lucidos_core::core::{
     apply_to_subprocess_env, inherited_secret_env, redact_subprocess_output,
     subprocess_secret_values, InheritedSecrets,
 };
+use lucidos_core::runtime::executable_file::write_executable;
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -261,12 +261,18 @@ async fn write_launcher(repo_root: &Path, scratch: &Path, blob: &str) -> Result<
         ));
     }
     let path = scratch.join(LAUNCHER_FILE);
-    let write = async {
-        tokio::fs::create_dir_all(scratch).await?;
-        tokio::fs::write(&path, &out.stdout).await?;
-        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).await
+    let write = {
+        let (scratch, path) = (scratch.to_path_buf(), path.clone());
+        move || {
+            std::fs::create_dir_all(scratch)?;
+            write_executable(&path, &out.stdout)
+        }
     };
-    write.await.map_err(|e| {
+    let written = match tokio::task::spawn_blocking(write).await {
+        Ok(written) => written,
+        Err(e) => Err(std::io::Error::other(e)),
+    };
+    written.map_err(|e| {
         format!(
             "could not write the landing check to {}: {e}",
             path.display()

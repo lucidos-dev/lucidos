@@ -187,10 +187,22 @@ repo lock stays busy for 20 seconds, the engine refuses the mutation.
 The SDK throws an HTTP 503 `SdkError` with a message that it is safe to retry.
 A client timeout leaves the outcome unknown.
 
+`write`, `edit` and `delete` first commit any edit the file holds that nobody
+committed, so the file's history keeps it. If that commit fails, the call throws
+and the file stays as it was. A file Git ignores is replaced or deleted without
+a copy. The reply then holds `previous_version_kept: false` and a `note`.
+Only `write` returns that reply. To read it for a delete or an edit, call
+`lucidos.request` on the same route.
+
 ### Types
 
 ```ts
-interface WriteResult { success: boolean; commit?: string }
+interface WriteResult {
+  success: boolean;
+  commit?: string;
+  previous_version_kept?: false;  // Present only when an old version was lost
+  note?: string;                  // Says which one, and why
+}
 interface UploadResult { success: boolean; filename?: string; error?: string }
 interface EditOperation {
   json_path?: string;   // JSON path edit (see syntax below)

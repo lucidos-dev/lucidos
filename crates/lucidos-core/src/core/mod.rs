@@ -1,16 +1,17 @@
 pub mod changes;
 pub mod changes_projection;
 pub use lucidos_events::core::{
-    base_path, codegen, coding_agent, contained_path, data_prefixes, hex, home_path, host_sleep,
-    keep_awake, model_types, plan_status, proxy_timeout_bounds, shipped_dir, slug,
-    technical_literacy, user_dir, user_path, workspace_origin,
+    base_path, codegen, coding_agent, contained_path, data_prefixes, git_metadata, hex, home_path,
+    host_sleep, keep_awake, model_types, pinned_path, plain_text, plan_status,
+    proxy_timeout_bounds, shipped_dir, slug, technical_literacy, user_path, workspace_origin,
 };
 pub use lucidos_store::core::{
-    agent_role, agent_sandbox, credentials, db_retry, device_presence, devices,
-    environment_variables, events, git, grants, handshake_approvals, migration_marker, models,
-    pinned_apps, pref_domain, preference_catalog, preferences, raw_credential_grants,
-    repository_lock, secret_reference, secret_store, store, subprocess_origin, subprocess_secrets,
-    sweep_schedule, trigger_folder_grant, url_scope,
+    agent_role, agent_sandbox, credentials, data_access, db_retry, device_presence, devices,
+    environment_variables, events, git, grants, handshake_approvals, keep_before_change,
+    migration_marker, models, oauth_event_content, pinned_apps, pref_domain, preference_catalog,
+    preferences, raw_credential_grants, repository_lock, secret_reference, secret_store, store,
+    subprocess_origin, subprocess_secrets, sweep_schedule, trigger_folder_grant, url_scope,
+    user_dir, worktree_pin,
 };
 pub use preference_catalog as prefs;
 
@@ -26,10 +27,10 @@ pub use lucidos_store::core::{
     add_path_unless_ignored, artifact_relative_path, blob_index_entry, commit_data_paths_added,
     commit_data_paths_removed, commit_data_paths_with_overrides, commit_index,
     commit_index_unless_unchanged, database_is_gateway_managed, database_passfile, database_url,
-    ensure_state_dir_excluded_from_file_backup, ensure_workspace_gitignore_entries,
-    env_var_segment, format_byte_size, is_binary_extension, is_path_traversal, is_tmp_path,
-    is_transient_repo_contention, load_database_environment, lucidos_database_url_env,
-    mask_json_strings, migrate_prompts_to_intents, parse_md_frontmatter, pin_workspace_vite_port,
+    echo_forms, ensure_state_dir_excluded_from_file_backup, ensure_workspace_gitignore_entries,
+    env_var_segment, format_byte_size, header_echo_forms, is_binary_extension, is_path_traversal,
+    is_tmp_path, is_transient_repo_contention, lucidos_database_url_env, mask_json_strings,
+    migrate_prompts_to_intents, parse_md_frontmatter, pin_workspace_vite_port,
     redact_postgres_secrets, redact_postgres_secrets_in_json, redact_secret_bytes,
     redact_secret_values, reset_index_to_head, retry_while_repo_contended, sanitize_for_jsonb,
     scrub_database_url_from_process_env, set_agent_database_url, split_md_frontmatter,
@@ -57,9 +58,9 @@ pub use store::{
     ThreadEventRow, ThreadSummary,
 };
 pub use subprocess_secrets::{
-    argv_secret_values, inherited_secret_env, is_secret_env_name, redact_argv,
-    redact_subprocess_output, redact_subprocess_output_in_json, subprocess_secret_values,
-    InheritedSecretEnv, InheritedSecrets,
+    argv_secret_values, inherited_secret_env, is_secret_env_name, known_secret_forms, redact_args,
+    redact_argv, redact_subprocess_output, redact_subprocess_output_in_json,
+    subprocess_secret_values, InheritedSecretEnv, InheritedSecrets,
 };
 pub use webhook_deliveries::DeliveryLedger;
 

@@ -652,9 +652,7 @@ impl StorageState {
             let fingerprint = self
                 .current_fingerprint(context, peers, &workspace, retained_branches.clone())
                 .await
-                .map_err(|e| {
-                    ApiError::conflict(format!("{}: observation unavailable: {e}", workspace.name))
-                })?;
+                .map_err(|e| ApiError::conflict(format!("{}: {e}", workspace.name)))?;
             summaries.push(WorkspaceDeletionMember {
                 id: workspace.id.clone(),
                 name: workspace.name.clone(),
@@ -707,6 +705,13 @@ impl StorageState {
             let name = postgres::database_name(&workspace.id)?;
             crate::cleanup::registered_resources(&other_workspaces, &app_data, &peers)?
                 .require_unowned(&dir, &name)?;
+            postgres::require_removable_database(
+                &backend,
+                &app_data,
+                &workspace.id,
+                &dir,
+                postgres::Removal::New,
+            )?;
             let db = postgres::cleanup_workspace_observation(&backend, &app_data, &workspace.id)?;
             let running =
                 lucidos_owner_lock::is_held(&lucidos_owner_lock::engine::lock_path(&dir))?;
@@ -1076,7 +1081,7 @@ mod tests {
         }
         let mut ws = Workspace::gateway_provisioned("anchor".into(), "Anchor".into(), 9100);
         ws.dir = anchor.to_str().unwrap().into();
-        let report = crate::cleanup::scan(vec![ws], &fixture.app_data, vec![]);
+        let report = crate::cleanup::scan(vec![ws], &fixture.app_data, Ok(vec![]));
         let row = report
             .rows
             .iter()

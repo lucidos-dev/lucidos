@@ -10,6 +10,10 @@ pub struct ParsedQuestion {
     pub multi_select: bool,
 }
 
+pub fn synth_question_id(outer: &str, index: usize) -> String {
+    format!("{outer}#q{index}")
+}
+
 pub fn parse_ask_user_question_inputs(
     input: &serde_json::Value,
 ) -> Result<Vec<ParsedQuestion>, String> {

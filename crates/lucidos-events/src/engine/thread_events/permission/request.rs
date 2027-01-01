@@ -50,19 +50,15 @@ impl PermissionCardText {
     }
 
     pub fn payload(mut self, language: &str, body: &str) -> Self {
-        let fence = "`".repeat(longest_backtick_run(body).saturating_add(1).max(3));
-        self.text
-            .push_str(&format!("\n\n{fence}{language}\n{body}\n{fence}"));
+        self.text.push_str("\n\n");
+        self.text.push_str(&code_block(language, body));
         self
     }
 
     pub fn finish(mut self, reason: Option<&str>) -> String {
         if let Some(reason) = reason {
-            self.text
-                .push_str(&format!("\n\n> **{REASON_HEADING}**\n>\n"));
-            for line in reason.split(['\n', '\r']) {
-                self.text.push_str(&format!("> {line}\n"));
-            }
+            self.text.push_str("\n\n");
+            self.text.push_str(&quoted_reason(reason));
         } else {
             self.text.push('\n');
         }
@@ -85,6 +81,21 @@ pub fn inline_code(text: &str) -> String {
 /// of backticks inside it, and at least three.
 pub fn code_fence(text: &str) -> String {
     "`".repeat((longest_backtick_run(text) + 1).max(3))
+}
+
+/// `body` in a fence no line of it can close.
+pub fn code_block(language: &str, body: &str) -> String {
+    let fence = code_fence(body);
+    format!("{fence}{language}\n{body}\n{fence}")
+}
+
+/// The agent's reason as a quote under its heading, ending in a newline.
+pub fn quoted_reason(reason: &str) -> String {
+    let mut quote = format!("> **{REASON_HEADING}**\n>\n");
+    for line in reason.split(['\n', '\r']) {
+        quote.push_str(&format!("> {line}\n"));
+    }
+    quote
 }
 
 fn longest_backtick_run(text: &str) -> usize {

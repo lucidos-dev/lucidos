@@ -369,26 +369,21 @@ impl EmailClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn send_email_with_timeout(
-        account: &EmailAccount,
+    pub(super) fn build_message(
+        from: &str,
         to: &str,
         subject: &str,
         body: &str,
         cc: Option<&str>,
         bcc: Option<&str>,
         in_reply_to: Option<&str>,
-        oauth_access_token: Option<&str>,
         attachments: &[EmailAttachment],
-        send_timeout: std::time::Duration,
-    ) -> Result<String, BoxError> {
+    ) -> Result<lettre::Message, BoxError> {
         use lettre::message::Mailbox;
-        use lettre::transport::smtp::authentication::{Credentials, Mechanism};
-        use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
-        let from_mailbox: Mailbox = account
-            .email_address
+        let from_mailbox: Mailbox = from
             .parse()
-            .map_err(|e| format!("Invalid from address '{}': {}", account.email_address, e))?;
+            .map_err(|e| format!("Invalid from address '{}': {}", from, e))?;
 
         let mut builder = lettre::Message::builder()
             .from(from_mailbox)
@@ -427,8 +422,10 @@ impl EmailClient {
             }
         }
 
-        if let Some(reply_id) = in_reply_to {
-            builder = builder.in_reply_to(reply_id.to_string());
+        let parent = in_reply_to.map(super::mailbox::normalized_id);
+        if let Some(parent) = parent.filter(|id| !id.is_empty()) {
+            let parent = format!("<{parent}>");
+            builder = builder.in_reply_to(parent.clone()).references(parent);
         }
 
         let text_part = lettre::message::SinglePart::builder()
@@ -437,8 +434,8 @@ impl EmailClient {
             )
             .body(body.to_string());
 
-        let message = if attachments.is_empty() {
-            builder.singlepart(text_part)?
+        if attachments.is_empty() {
+            Ok(builder.singlepart(text_part)?)
         } else {
             let mut multipart = lettre::message::MultiPart::mixed().singlepart(text_part);
 
@@ -453,8 +450,36 @@ impl EmailClient {
                 multipart = multipart.singlepart(attachment_part);
             }
 
-            builder.multipart(multipart)?
-        };
+            Ok(builder.multipart(multipart)?)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_email_with_timeout(
+        account: &EmailAccount,
+        to: &str,
+        subject: &str,
+        body: &str,
+        cc: Option<&str>,
+        bcc: Option<&str>,
+        in_reply_to: Option<&str>,
+        oauth_access_token: Option<&str>,
+        attachments: &[EmailAttachment],
+        send_timeout: std::time::Duration,
+    ) -> Result<String, BoxError> {
+        use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+        use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+
+        let message = Self::build_message(
+            &account.email_address,
+            to,
+            subject,
+            body,
+            cc,
+            bcc,
+            in_reply_to,
+            attachments,
+        )?;
 
         let message_id = message
             .headers()

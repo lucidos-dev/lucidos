@@ -247,7 +247,7 @@ describe('a request naming a row renders against that stored credential', () => 
   });
 
   it('opens the endpoint section when the repair reopened the form for it', () => {
-    expect(source).toContain('open={!hasPrefilledEndpoints || repairNamedEndpoints}');
+    expect(source).toContain('open={!hasPrefilledEndpoints || !endpointsAreKnown || repairNamedEndpoints}');
   });
 
   it('does not write the base URLs through a ref behind a controlled input', () => {

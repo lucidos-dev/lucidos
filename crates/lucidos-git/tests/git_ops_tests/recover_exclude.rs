@@ -1,5 +1,6 @@
 use super::common::make_test_repo;
 use super::*;
+use crate::engine::worktree_artifacts::WORKTREE_EXCLUDE_PATHS;
 
 async fn make_empty_branch(repo: &Path, branch: &str) {
     let _ = git_cmd(&["branch", branch, "main"], repo).await;
@@ -286,14 +287,16 @@ async fn read_exclude_file(wt_path: &std::path::Path) -> String {
 }
 
 #[tokio::test]
-async fn add_paths_to_worktree_exclude_writes_each_path_to_empty_file() {
+async fn add_paths_to_repo_exclude_writes_each_path_to_empty_file() {
     let (_tmp, repo) = make_test_repo().await;
 
-    add_paths_to_worktree_exclude(
+    add_paths_to_repo_exclude(
+        &repo,
         &repo,
         &[".lucidos-workspace", ".claude/skills/lucidos-cli/"],
     )
-    .await;
+    .await
+    .unwrap();
 
     let body = read_exclude_file(&repo).await;
     let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
@@ -308,7 +311,7 @@ async fn add_paths_to_worktree_exclude_writes_each_path_to_empty_file() {
 }
 
 #[tokio::test]
-async fn add_paths_to_worktree_exclude_preserves_existing_entries() {
+async fn add_paths_to_repo_exclude_preserves_existing_entries() {
     let (_tmp, repo) = make_test_repo().await;
 
     let exclude = repo.join(".git/info/exclude");
@@ -319,7 +322,9 @@ async fn add_paths_to_worktree_exclude_preserves_existing_entries() {
         .await
         .unwrap();
 
-    add_paths_to_worktree_exclude(&repo, &[".lucidos-workspace"]).await;
+    add_paths_to_repo_exclude(&repo, &repo, &[".lucidos-workspace"])
+        .await
+        .unwrap();
 
     let body = tokio::fs::read_to_string(&exclude).await.unwrap();
     assert!(
@@ -337,13 +342,19 @@ async fn add_paths_to_worktree_exclude_preserves_existing_entries() {
 }
 
 #[tokio::test]
-async fn add_paths_to_worktree_exclude_is_idempotent() {
+async fn add_paths_to_repo_exclude_is_idempotent() {
     let (_tmp, repo) = make_test_repo().await;
 
     let paths = &[".lucidos-workspace", ".claude/skills/lucidos-cli/"];
-    add_paths_to_worktree_exclude(&repo, paths).await;
-    add_paths_to_worktree_exclude(&repo, paths).await;
-    add_paths_to_worktree_exclude(&repo, paths).await;
+    add_paths_to_repo_exclude(&repo, &repo, paths)
+        .await
+        .unwrap();
+    add_paths_to_repo_exclude(&repo, &repo, paths)
+        .await
+        .unwrap();
+    add_paths_to_repo_exclude(&repo, &repo, paths)
+        .await
+        .unwrap();
 
     let body = read_exclude_file(&repo).await;
     let marker_count = body
@@ -359,13 +370,15 @@ async fn add_paths_to_worktree_exclude_is_idempotent() {
 }
 
 #[tokio::test]
-async fn add_paths_to_worktree_exclude_has_written_every_entry_when_it_returns() {
+async fn add_paths_to_repo_exclude_has_written_every_entry_when_it_returns() {
     let (_tmp, repo) = make_test_repo().await;
     let exclude = repo.join(".git/info/exclude");
 
     for i in 0..200 {
         let entry = format!("entry-{i}/");
-        add_paths_to_worktree_exclude(&repo, &[entry.as_str()]).await;
+        add_paths_to_repo_exclude(&repo, &repo, &[entry.as_str()])
+            .await
+            .unwrap();
 
         let body = std::fs::read_to_string(&exclude).unwrap_or_default();
         assert!(
@@ -376,7 +389,7 @@ async fn add_paths_to_worktree_exclude_has_written_every_entry_when_it_returns()
 }
 
 #[tokio::test]
-async fn add_paths_to_worktree_exclude_makes_git_status_honor_paths_in_worktree() {
+async fn add_paths_to_repo_exclude_makes_git_status_honor_paths_in_worktree() {
     let (_tmp, repo) = make_test_repo().await;
 
     let wt = _tmp.path().join("wt");
@@ -426,8 +439,13 @@ async fn add_paths_to_worktree_exclude_makes_git_status_honor_paths_in_worktree(
         "test setup: marker should be untracked before exclude write: {status_before}"
     );
 
-    add_paths_to_worktree_exclude(&wt, &[".lucidos-workspace", ".claude/skills/lucidos-cli/"])
-        .await;
+    add_paths_to_repo_exclude(
+        &repo,
+        &repo,
+        &[".lucidos-workspace", ".claude/skills/lucidos-cli/"],
+    )
+    .await
+    .unwrap();
 
     let body = read_exclude_file(&wt).await;
     assert!(
@@ -459,8 +477,6 @@ async fn add_paths_to_worktree_exclude_makes_git_status_honor_paths_in_worktree(
 
 #[tokio::test]
 async fn worktree_exclude_paths_hide_deep_app_lucidos_cli_skill_from_git_status() {
-    use crate::engine::worktree_artifacts::WORKTREE_EXCLUDE_PATHS;
-
     let (_tmp, repo) = make_test_repo().await;
 
     let wt = _tmp.path().join("wt-app");
@@ -494,7 +510,9 @@ async fn worktree_exclude_paths_hide_deep_app_lucidos_cli_skill_from_git_status(
         "test setup: deep skill file should be untracked before exclude write: {status_before}"
     );
 
-    add_paths_to_worktree_exclude(&wt, WORKTREE_EXCLUDE_PATHS).await;
+    add_paths_to_repo_exclude(&repo, &repo, WORKTREE_EXCLUDE_PATHS)
+        .await
+        .unwrap();
 
     let status_after = String::from_utf8_lossy(
         &git_cmd(&["status", "--porcelain", "-uall"], &wt)
@@ -512,15 +530,19 @@ async fn worktree_exclude_paths_hide_deep_app_lucidos_cli_skill_from_git_status(
 }
 
 #[tokio::test]
-async fn add_paths_to_worktree_exclude_appends_only_missing_paths() {
+async fn add_paths_to_repo_exclude_appends_only_missing_paths() {
     let (_tmp, repo) = make_test_repo().await;
 
-    add_paths_to_worktree_exclude(&repo, &[".lucidos-workspace"]).await;
-    add_paths_to_worktree_exclude(
+    add_paths_to_repo_exclude(&repo, &repo, &[".lucidos-workspace"])
+        .await
+        .unwrap();
+    add_paths_to_repo_exclude(
+        &repo,
         &repo,
         &[".lucidos-workspace", ".claude/skills/lucidos-cli/"],
     )
-    .await;
+    .await
+    .unwrap();
 
     let body = read_exclude_file(&repo).await;
     let marker_count = body
@@ -1058,4 +1080,126 @@ async fn hide_phantom_tracked_skill_noop_when_untracked() {
         String::from_utf8_lossy(&tracked.stdout).trim().is_empty(),
         "guard must not start tracking a previously-untracked injected skill"
     );
+}
+
+/// A file that no sandbox policy names, because a trigger may write less than
+/// the shared policy says.
+fn outside_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let file = dir.join("outside-file");
+    std::fs::write(&file, "outside\n").unwrap();
+    file
+}
+
+#[tokio::test]
+async fn an_exclude_file_linked_out_of_the_git_folder_is_refused_unless_it_lists_the_paths() {
+    let (tmp, repo) = make_test_repo().await;
+    let outside = outside_file(tmp.path());
+    let info = repo.join(".git/info");
+    std::fs::remove_dir_all(&info).unwrap();
+    std::fs::create_dir(&info).unwrap();
+    std::os::unix::fs::symlink(&outside, info.join("exclude")).unwrap();
+
+    let refused = add_paths_to_repo_exclude(&repo, &repo, WORKTREE_EXCLUDE_PATHS)
+        .await
+        .unwrap_err();
+    for line in WORKTREE_EXCLUDE_PATHS {
+        assert!(refused.contains(line), "{refused}");
+    }
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside\n");
+
+    let own_list = tmp.path().join("main-checkout-only");
+    std::fs::write(&own_list, WORKTREE_EXCLUDE_PATHS.join("\n")).unwrap();
+    std::fs::copy(&own_list, repo.join(".gitignore")).unwrap();
+    for args in [
+        &["config", "extensions.worktreeConfig", "true"][..],
+        &[
+            "config",
+            "--worktree",
+            "core.excludesFile",
+            own_list.to_str().unwrap(),
+        ],
+    ] {
+        assert!(git_cmd(args, &repo).await.unwrap().status.success());
+    }
+    add_paths_to_repo_exclude(&repo, &repo, WORKTREE_EXCLUDE_PATHS)
+        .await
+        .expect_err("a new worktree has neither of the main checkout's lists");
+
+    let all_but_one = WORKTREE_EXCLUDE_PATHS[1..].join("\n");
+    std::fs::write(&outside, &all_but_one).unwrap();
+    add_paths_to_repo_exclude(&repo, &repo, WORKTREE_EXCLUDE_PATHS)
+        .await
+        .unwrap_err();
+    let by_hand = WORKTREE_EXCLUDE_PATHS.join("\n");
+    std::fs::write(&outside, &by_hand).unwrap();
+    add_paths_to_repo_exclude(&repo, &repo, WORKTREE_EXCLUDE_PATHS)
+        .await
+        .expect("git reads the lines through the link");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), by_hand);
+
+    let folder = tmp.path().join("outside-folder");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::remove_dir_all(&info).unwrap();
+    std::os::unix::fs::symlink(&folder, &info).unwrap();
+    add_paths_to_repo_exclude(&repo, &repo, WORKTREE_EXCLUDE_PATHS)
+        .await
+        .unwrap_err();
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn an_unreadable_exclude_list_is_refused_without_advice_to_add_lines() {
+    let (_tmp, repo) = make_test_repo().await;
+    let exclude = repo.join(".git/info/exclude");
+    let _ = std::fs::remove_file(&exclude);
+    std::fs::create_dir_all(&exclude).unwrap();
+
+    let refused = add_paths_to_repo_exclude(&repo, &repo, WORKTREE_EXCLUDE_PATHS)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("cannot read"), "{refused}");
+    assert!(!refused.contains("Add these lines"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_worktree_whose_git_file_was_rewritten_redirects_no_exclude_line() {
+    let (tmp, repo) = make_test_repo().await;
+    let other = tmp.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    git_cmd(&["init"], &other).await.unwrap();
+    let before = read_exclude_file(&other).await;
+    let wt = tmp.path().join("wt");
+    let added = git_cmd(&["worktree", "add", wt.to_str().unwrap(), "-b", "b"], &repo)
+        .await
+        .unwrap();
+    assert!(added.status.success());
+    let forged = format!("gitdir: {}", other.join(".git").display());
+    std::fs::write(wt.join(".git"), forged).unwrap();
+
+    add_paths_to_repo_exclude(&repo, &repo, WORKTREE_EXCLUDE_PATHS)
+        .await
+        .unwrap();
+    assert_eq!(read_exclude_file(&other).await, before);
+    assert!(read_exclude_file(&repo)
+        .await
+        .contains(WORKTREE_EXCLUDE_PATHS[0]));
+}
+
+#[tokio::test]
+async fn two_exclude_writers_at_once_lose_no_line() {
+    let (_tmp, repo) = make_test_repo().await;
+    let exclude = repo.join(".git/info/exclude");
+    for i in 0..50 {
+        let (a, b) = (format!("a-{i}/"), format!("b-{i}/"));
+        let (one, two) = ([a.as_str()], [b.as_str()]);
+        tokio::try_join!(
+            add_paths_to_repo_exclude(&repo, &repo, &one),
+            add_paths_to_repo_exclude(&repo, &repo, &two),
+        )
+        .unwrap();
+        let body = std::fs::read_to_string(&exclude).unwrap();
+        for line in [&a, &b] {
+            assert!(body.lines().any(|l| l == line), "{line} is gone: {body}");
+        }
+    }
 }

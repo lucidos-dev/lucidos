@@ -183,6 +183,16 @@ pub fn workspace_path() -> PathBuf {
     root.join("workspaces/e2e-test")
 }
 
+/// A temporary folder for the workspace of an engine that a test starts itself.
+///
+/// INVARIANT: Never in the OS temp folder. The Linux sandbox adds a rule for each
+/// entry beside a workspace on every git call, and that folder can hold 100,000.
+pub fn temp_workspace() -> tempfile::TempDir {
+    let beside = workspace_path();
+    tempfile::tempdir_in(beside.parent().expect("the e2e workspaces folder"))
+        .expect("temp workspace")
+}
+
 pub fn db_url() -> String {
     let ws = workspace_path();
     let db_slug = ws
@@ -709,6 +719,56 @@ pub fn commit_on_new_branch(branch: &str, file: &str, contents: &str) {
     git_in(wt_dir, &["add", file]);
     git_in(wt_dir, &["commit", "-m", &format!("e2e: {file}")]);
     git(&["worktree", "remove", "--force", wt_dir.to_str().unwrap()]);
+}
+
+pub async fn seed_review(
+    repo: &Path,
+    parent: uuid::Uuid,
+    base: &str,
+    head: &str,
+    cycle: &str,
+) -> String {
+    let resolve = |reference| {
+        String::from_utf8(git_in(repo, &["rev-parse", reference]).stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let base = resolve(base);
+    let head = resolve(head);
+    let paths = String::from_utf8(
+        git_in(
+            repo,
+            &[
+                "diff",
+                "--no-renames",
+                "--name-only",
+                &format!("{base}...{head}"),
+                "--",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    let response = local_process_client()
+        .post(format!(
+            "{}/api/v1/internal/seed-review-for-test",
+            base_url()
+        ))
+        .json(&serde_json::json!({
+            "parent_thread_id": parent,
+            "range": {"base_sha":base, "head_sha":head, "cycle":cycle, "round":1},
+            "changed_files": paths.lines().collect::<Vec<_>>(),
+        }))
+        .send()
+        .await
+        .expect("seed review verdict");
+    assert!(
+        response.status().is_success(),
+        "seed review: {:?}",
+        response.text().await
+    );
+    head
 }
 
 pub async fn insert_session_started(pool: &sqlx::PgPool, thread_id: uuid::Uuid, branch: &str) {

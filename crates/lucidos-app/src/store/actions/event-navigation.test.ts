@@ -28,7 +28,7 @@ const releaseLandingHold = vi.hoisted(() => vi.fn());
 const holdReadSeenWhileLanding = vi.hoisted(() => vi.fn(() => releaseLandingHold));
 vi.mock('./seen-target', () => ({
   holdReadSeenWhileLanding,
-  threadPaneOnScreen: () => paneOnScreen.value,
+  conversationPaneOnScreen: () => paneOnScreen.value,
 }));
 
 const {

@@ -908,6 +908,7 @@ async fn attribution_without_linkage_counts_no_child_and_wakes_nobody() {
         thread_id: spawning_thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "spawn something independent".into(),
@@ -933,6 +934,7 @@ async fn attribution_without_linkage_counts_no_child_and_wakes_nobody() {
         thread_id: spawned_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "independent work".into(),

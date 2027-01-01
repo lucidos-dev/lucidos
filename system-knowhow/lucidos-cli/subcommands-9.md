@@ -62,12 +62,28 @@ If the id names an engine card already on screen, end your turn and let the
 owner answer it. An unknown id requires a fresh `lucidos permissions batch`
 (or `lucidos ask-permission` for one act).
 
-Lucidos words the card itself, one line per item. A card answer names the
-thread, the question and the pick. A permission request line names the act,
-its target and the scope from the request itself, never from your question. A trigger grant names the trigger, the first
-12 characters of its *definition digest*, what it runs, the grants and its MCP
-servers. The owner picks **Run all** or **Don't run**. Only the owner's pick
-runs it, once.
+Lucidos words the card itself, one entry per item:
+
+- A question card answer names the thread, the question and the pick.
+- A tool permission card answer names the thread and the pick. It then shows
+  the card's note and its whole command, file list or arguments. **Allow for
+  this thread** also names the pattern it grants.
+- A permission request answer names the act, its target and the scope from the
+  request itself, never from your question.
+- A trigger grant names the trigger, the first 12 characters of its
+  *definition digest*, its whole intent, the grants and its MCP servers.
+
+Nothing in a tool card or a trigger grant is cut. An entry over 4,000
+characters is refused:
+
+- For a card, leave it to the owner's tap on that card in its own thread.
+- For a trigger, ask the owner to turn on **Allow coding agents** in its
+  settings.
+
+A batch over 20,000 characters in all is refused too. Split it.
+
+The owner picks **Run all** or **Don't run**. Only the owner's pick runs it,
+once.
 
 Lucidos then checks each item again, and skips it when any of these changed:
 
@@ -276,9 +292,12 @@ None of its tools can ever be called, `start` refuses it with a 422, and
 tool, which takes the command and args this surface does not.
 
 Switching one tool off or back on is `PATCH /api/v1/mcp/servers/<id>/disabled-tools`
-with `{"wire_name": "<wire name>", "disabled": true}`. It answers with the stored
-set. Each call names one tool, so two clients switching different tools both
-land. No CLI flag for it.
+with `{"tool_name": "<name>", "disabled": true}`. Send the tool's `name` from
+the list, never its `wire_name`, which moves when a colliding sibling appears.
+It answers with the tools switched off by name. Read each tool's `disabled` in
+the list for what is off, since a switch stored before the upgrade can hold a
+tool off too. Each call names one tool, so two clients switching different
+tools both land. No CLI flag for it.
 
 ### `lucidos changes list [--sub-threads-of <uuid> | --my-sub-threads]`
 

@@ -1082,6 +1082,7 @@ fn two_callers_in_one_workspace_get_a_byte_identical_array() {
             judgment_provider: false,
             context_mode: false,
             memory_tree: false,
+            reactions: false,
             coding_agents: Vec::new(),
         },
     ] {
@@ -1200,6 +1201,7 @@ const FROZEN_WIRE_ORDER: &[&str] = &[
     "generate_image",
     "request_read",
     "expect_wake",
+    "react",
 ];
 
 fn chat_wire_order(caps: &ToolCapabilities) -> Vec<String> {
@@ -1378,6 +1380,17 @@ mod guard_tests {
             exists,
             "load_knowhow schema example must resolve to a shipped system knowhow doc"
         );
+    }
+
+    #[test]
+    fn react_tool_is_gated_on_reactions_capability() {
+        let closed = chat_tail_tools(&ToolCapabilities::default());
+        assert!(!closed.iter().any(|t| t.name == "react"));
+        let open = chat_tail_tools(&ToolCapabilities {
+            reactions: true,
+            ..ToolCapabilities::default()
+        });
+        assert!(open.iter().any(|t| t.name == "react"));
     }
 
     #[test]

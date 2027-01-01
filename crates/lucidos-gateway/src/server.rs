@@ -5,6 +5,7 @@
 //! the first path segment is unambiguous with no reserved-word list.
 
 use crate::hook_socket;
+use crate::live_connections::{Access, LiveConnections};
 use crate::net_config;
 use crate::pairing;
 use crate::pairing_qr;
@@ -338,6 +339,12 @@ mod restore_result_tests {
     }
 }
 
+/// The database a restore fills, and whether this gateway provisioned it.
+struct RestoreDatabase<'a> {
+    url: &'a str,
+    managed: bool,
+}
+
 fn remove_claimed_restore_archive(path: &Path) {
     if let Err(error) = std::fs::remove_file(path) {
         lucidos_gateway_base::log_legacy!(
@@ -561,8 +568,8 @@ struct GatewayInner {
     peer_connection: crate::peer_connection::PeerConnection,
     /// Relayed requests in flight per route, for the slow-relay lines.
     relay_traffic: Arc<crate::relay_timing::RelayTraffic>,
-    /// The live socket splices of each paired device, aborted on revocation.
-    device_splices: Arc<crate::device_splices::DeviceSplices>,
+    /// The open responses and sockets, each ended when its access is.
+    live_connections: Arc<LiveConnections>,
     /// Owner-approval ephemeral keys, WebAuthn credentials, and OOB codes.
     approval_keys: Arc<crate::approval_keys::ApprovalKeyRegistry>,
     /// B's compatibility verdicts per relayed workspace, as A.
@@ -762,7 +769,7 @@ impl GatewayState {
         .unwrap();
         remote_gateways.attach_badge_events(badge_events.clone());
         let storage = lucidos_gateway_storage::storage_state::StorageState::new(
-            PgBackend::Docker,
+            PgBackend::unreachable_for_tests(),
             scratch.join("workspaces.json"),
             lucidos_home::workspaces_dir_in(&fixture),
             snapshot_home,
@@ -804,7 +811,7 @@ impl GatewayState {
                 ),
                 peer_connection: crate::peer_connection::PeerConnection::new().unwrap(),
                 relay_traffic: Arc::default(),
-                device_splices: Arc::default(),
+                live_connections: Arc::default(),
                 approval_keys: Arc::default(),
                 relay_probes: Default::default(),
                 remote_navigations: Default::default(),
@@ -847,6 +854,7 @@ impl GatewayState {
                     exe: None,
                     app_data: scratch.clone(),
                     default_prefix: None,
+                    units: Vec::new(),
                     config_path: Some(scratch.join("updates.toml")),
                 }),
                 slowness: slowness::Slowness::default(),
@@ -1087,18 +1095,23 @@ impl GatewayState {
                 .as_ref()
                 .ok_or("missing recovery identity")?
                 .operation;
+            let workspace_id = &entry
+                .workspace
+                .as_ref()
+                .ok_or("not a registered workspace")?
+                .id;
             postgres::cleanup_restore(
                 &backend,
                 &app_data,
-                &entry
-                    .workspace
-                    .as_ref()
-                    .ok_or("not a registered workspace")?
-                    .id,
+                workspace_id,
                 operation,
                 dump,
                 entry.deletion_operation.as_deref(),
-            )
+            )?;
+            // The folder came to Trash with a marker that can name another Docker.
+            let root = dump.parent().ok_or("Trash dump has no folder")?;
+            let folder = entry.recovery_location(root)?;
+            postgres::record_database(&backend, &app_data, workspace_id, &folder)
         })
         .await
     }
@@ -1320,12 +1333,20 @@ impl GatewayState {
                     .transpose()?;
                 entry.begin_recovery_at(&root, destination.clone())?;
                 restore(&entry, &dump)?;
-                if let Some(destination) = &destination {
-                    let present = entry.recovery_location(&root)?;
+                // INVARIANT: once the folder has left Trash, the transcript
+                // check has passed. Its sources may be gone, so never repeat it.
+                let unmoved = root.join("workspace");
+                let undecided = match &destination {
+                    Some(destination) if entry.recovery_location(&root)? == unmoved => {
+                        Some(destination)
+                    }
+                    _ => None,
+                };
+                if let Some(destination) = undecided {
                     let paths = workspace_native_resume::MovePaths {
                         recorded_source: &entry.original_dir,
                         source: &destination.source,
-                        present: &present,
+                        present: &unmoved,
                         target: &destination.target,
                     };
                     if let Err(error) = state
@@ -1425,7 +1446,9 @@ impl GatewayState {
                 let own = state.inner.registry.lock().unwrap().workspaces.clone();
                 let app_data = state.app_data().clone();
                 let backend = state.inner.storage.pg_backend.clone();
-                let peers = state.cleanup_peer_paths();
+                let peers = state
+                    .peer_registries()
+                    .and_then(|peers| peers.require_all());
                 let result = tokio::task::spawn_blocking(move || {
                     let mut report =
                         lucidos_gateway_storage::cleanup::scan(own.clone(), &app_data, peers);
@@ -1763,7 +1786,7 @@ impl GatewayState {
             return Ok(PairingOutcome::Rejected);
         }
         if renewal_id.is_some() {
-            self.inner.device_splices.abort_device(&device_id);
+            self.inner.live_connections.abort_device(&device_id);
         }
         lucidos_gateway_base::log_legacy!("[Gateway] paired a device: {label}");
         let owner_proven = intent.minter == pairing::Minter::AttestedDevice
@@ -1842,8 +1865,25 @@ impl GatewayState {
         Ok(device || self.inner.paired_gateways.answer(id, answer)?)
     }
 
-    pub fn device_splices(&self) -> &Arc<crate::device_splices::DeviceSplices> {
-        &self.inner.device_splices
+    pub fn live_connections(&self) -> &Arc<LiveConnections> {
+        &self.inner.live_connections
+    }
+
+    pub(crate) fn access_is_held(&self, access: &Access) -> bool {
+        match access {
+            Access::Device(id) => self.device_is_paired(id),
+            Access::Pairing(id) => self.paired_gateways().contains(id),
+            Access::Remote { name, pairing_id } => {
+                self.remote_gateways().contains_pairing(name, pairing_id)
+            }
+        }
+    }
+
+    /// Serve the rest of `response` only while `access` is held.
+    pub(crate) fn while_held(&self, access: Access, response: Response) -> Response {
+        let still_held = || self.access_is_held(&access);
+        self.live_connections()
+            .hold(access.clone(), response, still_held)
     }
 
     pub fn approval_keys(&self) -> &Arc<crate::approval_keys::ApprovalKeyRegistry> {
@@ -2011,7 +2051,7 @@ impl GatewayState {
         for event in &logged {
             match &event.event {
                 GatewayEvent::DeviceRevoked { device_id } => {
-                    self.inner.device_splices.abort_device(device_id);
+                    self.inner.live_connections.abort_device(device_id);
                     self.inner.approval_keys.revoke_device(device_id);
                     self.inner.remote_gateways.wake_revocations();
                 }
@@ -2925,6 +2965,9 @@ impl GatewayState {
         let Some(exe) = self.inner.exe_path.clone() else {
             return false;
         };
+        if !lucidos_gateway_base::build_id::may_start(&exe, self.inner.packaged) {
+            return false;
+        }
         let mtime = gateway_binary_mtime(&exe);
         // Fast path: mtime unchanged since the last check → reuse the verdict.
         {
@@ -3006,7 +3049,7 @@ impl GatewayState {
             PgBackend::Embedded { .. } => {
                 postgres::read_postmaster_pid(&postgres::embedded_data_dir(self.app_data()))
             }
-            PgBackend::Docker => None,
+            PgBackend::Docker { .. } => None,
         };
         std::iter::once(std::process::id())
             .chain(engines)
@@ -3096,6 +3139,7 @@ impl GatewayState {
                         relaunch from the real checkout"
                 .into());
         }
+        refuse_bypassed_store(&exe)?;
         let mut first = ReloadRequest::default();
         prepare(&mut first);
         *scheduled = Some(first);
@@ -4201,11 +4245,17 @@ impl GatewayState {
         )
     }
 
-    pub(crate) fn storage_peer_paths(&self) -> Result<Vec<PathBuf>, BoxError> {
-        lucidos_gateway_storage::workspace_storage::peer_registry_paths(
+    pub(crate) fn peer_registries(
+        &self,
+    ) -> Result<lucidos_gateway_storage::workspace_storage::PeerRegistries, BoxError> {
+        lucidos_gateway_storage::workspace_storage::peer_registries(
             self.app_data(),
             self.install_inventory(),
         )
+    }
+
+    pub(crate) fn storage_peer_paths(&self) -> Result<Vec<PathBuf>, BoxError> {
+        Ok(self.peer_registries()?.present)
     }
 
     fn recover_archive_storage(&self) -> Result<(), BoxError> {
@@ -4742,6 +4792,7 @@ impl GatewayState {
             postgres::ensure(
                 &self.inner.storage.pg_backend,
                 &ws.id,
+                &resolved_dir,
                 self.app_data(),
                 postgres::DatabaseStartup::Restore,
             )
@@ -4757,7 +4808,15 @@ impl GatewayState {
 
         self.set_restore_phase("restoring");
         let warnings = match self
-            .run_restore_cli(&resolved_dir, &prov.database_url, archive_tmp, backup_key)
+            .run_restore_cli(
+                &resolved_dir,
+                RestoreDatabase {
+                    url: &prov.database_url,
+                    managed: prov.is_managed(),
+                },
+                archive_tmp,
+                backup_key,
+            )
             .await
         {
             Ok(warnings) => warnings,
@@ -4768,15 +4827,22 @@ impl GatewayState {
             }
         };
 
-        let published = directory
-            .record(&mut ws, &self.inner.gateway_id)
-            .and_then(|()| {
-                self.inner
-                    .registry
-                    .lock()
-                    .unwrap()
-                    .add_and_save(ws.clone(), &self.inner.storage.registry_path)
-            });
+        // Before the workspace is registered: a later start on another Docker
+        // must know where this data went, even if no engine ever ran on it.
+        let published = postgres::record_database(
+            &self.inner.storage.pg_backend,
+            self.app_data(),
+            &ws.id,
+            &resolved_dir,
+        )
+        .and_then(|()| directory.record(&mut ws, &self.inner.gateway_id))
+        .and_then(|()| {
+            self.inner
+                .registry
+                .lock()
+                .unwrap()
+                .add_and_save(ws.clone(), &self.inner.storage.registry_path)
+        });
         if let Err(e) = published {
             prov.handle.teardown();
             cleanup();
@@ -4843,32 +4909,44 @@ impl GatewayState {
     }
 
     /// Shell out to `lucidos-engine restore-archive` to decrypt, unpack and
-    /// pg_restore the archive. The key and database URL go via env, out of
-    /// argv. Stdout `LUCIDOS_RESTORE_PHASE=<phase>:<pct>` lines drive the
+    /// pg_restore the archive. The database URL goes via env, out of argv. The
+    /// key goes on standard input. Stdout `LUCIDOS_RESTORE_PHASE=<phase>:<pct>` lines drive the
     /// picker's phase, and `LUCIDOS_RESTORE_WARNING=<text>` lines come back as
     /// warnings. The tail of stderr is the failure message.
     async fn run_restore_cli(
         &self,
         ws_dir: &Path,
-        database_url: &str,
+        database: RestoreDatabase<'_>,
         archive_tmp: &Path,
         backup_key: &str,
     ) -> Result<Vec<String>, String> {
         use std::process::Stdio;
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-        let mut child = tokio::process::Command::new(&self.inner.engine_bin)
+        let mut command = tokio::process::Command::new(&self.inner.engine_bin);
+        stack::managed_database_handoff(command.as_std_mut(), database.managed);
+        let mut child = command
             .arg("restore-archive")
             .arg("--file")
             .arg(archive_tmp)
             .arg("--workspace-dir")
             .arg(ws_dir)
-            .env("LUCIDOS_RESTORE_KEY", backup_key)
-            .env("DATABASE_URL", database_url)
+            .env("DATABASE_URL", database.url)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("spawn restore-archive: {e}"))?;
+
+        // An engine that refuses early closes its input. Its own message then
+        // says more than this write error, so the exit below reports it.
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(format!("{backup_key}\n").as_bytes()).await {
+                lucidos_gateway_base::log_legacy!(
+                    "[Gateway] could not hand the restore its key: {e}"
+                );
+            }
+        }
 
         // Stream stdout for coarse phase updates and the warnings.
         let stdout_reader = child.stdout.take().map(|stdout| {
@@ -4929,6 +5007,7 @@ impl GatewayState {
         postgres::ensure(
             &self.inner.storage.pg_backend,
             &ws.id,
+            &ws.resolve_dir(self.app_data()),
             self.app_data(),
             postgres::DatabaseStartup::Open {
                 legacy_url: ws.database_url.as_deref(),
@@ -4937,9 +5016,14 @@ impl GatewayState {
         .await
     }
 
-    async fn teardown_postgres(&self, ws: &Workspace) -> Result<(), BoxError> {
+    async fn drop_removed_postgres(
+        &self,
+        ws: &Workspace,
+        folder: &std::path::Path,
+    ) -> Result<(), BoxError> {
         let _guard = self.inner.storage.pg_lock.lock().await;
-        postgres::teardown_workspace(&self.inner.storage.pg_backend, &ws.id, self.app_data()).await
+        let backend = &self.inner.storage.pg_backend;
+        postgres::drop_removed_database(backend, &ws.id, folder, self.app_data()).await
     }
 
     /// Rename edits the display name only, in the registry and the runtime. No
@@ -5355,7 +5439,7 @@ impl GatewayState {
         ws: &Workspace,
         audit: &lucidos_gateway_base::cleanup_audit::Audit,
     ) -> Result<(), BoxError> {
-        self.delete_confirmed_workspace_with_peers(ws, audit, &self.cleanup_peer_paths())
+        self.delete_confirmed_workspace_with_peers(ws, audit, &self.storage_peer_paths()?)
             .await
     }
 
@@ -5371,10 +5455,13 @@ impl GatewayState {
         }
         let dir = ws.resolve_dir(self.app_data());
         self.require_unowned_by_others(ws, &dir, peers)?;
+        self.require_removable(ws, &dir, postgres::Removal::New)
+            .await?;
         let _owner = self.stop_for_deletion(id, &dir).await?;
         let backend = self.inner.storage.pg_backend.clone();
         let app_data = self.app_data().to_owned();
         let workspace = ws.clone();
+        let folder = dir.clone();
         let (mut entry, root) = tokio::task::spawn_blocking(move || {
             lucidos_gateway_storage::trash::Entry::prepare(
                 &app_data.join("deleted"),
@@ -5382,7 +5469,7 @@ impl GatewayState {
                 dir,
                 |path| {
                     if workspace.cleanup.backs_up_database_on_delete() {
-                        postgres::cleanup_dump(&backend, &app_data, &workspace.id, path)?;
+                        postgres::cleanup_dump(&backend, &app_data, &workspace.id, &folder, path)?;
                     }
                     Ok(())
                 },
@@ -5462,7 +5549,7 @@ impl GatewayState {
                 // attempt's number.
                 s.health =
                     self.respawn_failure_health(&s.ws.id, &e, s.restart_attempts, first_boot);
-                s.last_error = Some(format!("postgres: {}", e.message));
+                s.last_error = Some(e.message);
                 return;
             }
         };
@@ -6009,6 +6096,28 @@ fn validate_engine_bin(path: &Path) -> Result<(), BoxError> {
     validate_engine_file(path)
 }
 
+/// A checkout with a source store starts nothing long-lived outside it.
+fn refuse_bypassed_store(program: &Path) -> Result<(), BoxError> {
+    match lucidos_gateway_base::build_id::bypassed_checkout(program)? {
+        Some(checkout) => Err(format!(
+            "{} is outside the protected build of {}, so agents can replace it. \
+             Relaunch from a terminal: ./scripts/web-dev.sh -w <workspace> -b",
+            program.display(),
+            checkout.display()
+        )
+        .into()),
+        None => Ok(()),
+    }
+}
+
+/// The e2e harness keeps its own gateway's data inside the workspace it made
+/// (`e2e_gateway_dir` in `scripts/lib/e2e_gateway.sh`). Both end with the run.
+fn is_e2e_harness_data(app_data: &Path) -> bool {
+    app_data.ends_with(E2E_GATEWAY_SUBPATH)
+}
+
+const E2E_GATEWAY_SUBPATH: &str = ".lucidos/e2e-gateway";
+
 fn validate_engine_file(path: &Path) -> Result<(), BoxError> {
     let meta = std::fs::metadata(path).map_err(|e| {
         format!(
@@ -6101,9 +6210,6 @@ pub async fn run(
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default();
     let desktop_data = std::env::var_os(lucidos_diagnostic_log::DESKTOP_GATEWAY_DATA_ENV);
-    if disposable.is_none() {
-        let _ = dotenvy::dotenv();
-    }
     raise_fd_limit();
 
     lucidos_home::ensure()?;
@@ -6151,6 +6257,9 @@ pub async fn run(
         validate_engine_file(&engine_bin)?;
     } else {
         validate_engine_bin(&engine_bin)?;
+        if !is_e2e_harness_data(&app_data) {
+            refuse_bypassed_store(&engine_bin)?;
+        }
     }
     let static_dir = resolve_static_dir(
         std::env::var_os("LUCIDOS_STATIC_DIR").map(PathBuf::from),
@@ -6270,6 +6379,19 @@ pub async fn run(
         Some(scope) => scope.workspaces(),
         None => lucidos_home::workspaces_dir().ok_or("Lucidos home unavailable")?,
     };
+    if let (None, Some(exe)) = (&disposable, exe_path.as_deref()) {
+        match lucidos_installs::records::record_running(exe, &app_data) {
+            Ok(Some(record)) => lucidos_gateway_base::log_legacy!(
+                "[Installs] recorded the install under {}, so new agents cannot write its runtime",
+                record.prefix.display()
+            ),
+            Ok(None) => {}
+            Err(e) => lucidos_gateway_base::log_legacy!(
+                "[Installs] WARNING: could not record this install, so agents of other \
+                 Lucidos installs can still write its runtime: {e}"
+            ),
+        }
+    }
     let install_roots = if disposable.is_none() {
         lucidos_installs::ScanRoots::for_machine()
     } else {
@@ -6320,7 +6442,7 @@ pub async fn run(
                 workspace_order,
                 peer_connection: crate::peer_connection::PeerConnection::new()?,
                 relay_traffic: Arc::default(),
-                device_splices: Arc::default(),
+                live_connections: Arc::default(),
                 approval_keys,
                 relay_probes: Default::default(),
                 remote_navigations: Default::default(),
@@ -6596,6 +6718,10 @@ pub(crate) fn gateway_router(state: GatewayState) -> Router {
         .nest("/~/updates/local", crate::local_updates::router())
         .nest("/~/api/v1/control", crate::control::router())
         .nest("/~/api/v1/auth", crate::auth_api::router())
+        .nest(
+            crate::client_log::CLIENT_LOG_ROOT,
+            crate::client_log::router(),
+        )
         .merge(crate::diagnostic_report::router())
         .nest(
             "/~/api/v1/remote-gateways",
@@ -7046,7 +7172,7 @@ pub(crate) fn instance_id() -> &'static str {
 ///   * `/<slug>/…`, proxied to the matching engine.
 async fn fallback(State(state): State<GatewayState>, mut req: axum::extract::Request) -> Response {
     let path = req.uri().path().to_string();
-    crate::oauth_callback::stamp_locality(&mut req);
+    crate::oauth_callback::note_browser(&mut req);
 
     if path.starts_with("/~preview/") {
         let Some((key, slug)) = crate::frontend_preview::route(&path) else {
@@ -7237,7 +7363,7 @@ pub(crate) async fn serve_workspace(
                 &proxy::Hop {
                     local_token: state.local_token(),
                     stamp_key: stamp_key.as_deref(),
-                    splices: state.device_splices(),
+                    connections: state.live_connections(),
                     still_paired: &paired,
                     approval_keys: Some(state.approval_keys()),
                 },
@@ -8518,6 +8644,10 @@ mod routing_topology_tests;
 mod workspace_relocation_wiring_tests;
 
 #[cfg(test)]
+#[path = "docker_switch_tests.rs"]
+mod docker_switch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
@@ -8758,7 +8888,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoking_a_device_aborts_its_live_splices() {
+    async fn revoking_a_device_ends_its_live_connections() {
+        use futures::FutureExt as _;
         let dir = tempfile::tempdir().unwrap();
         let state = GatewayState::for_tests_with_static_dir(Some(dir.path().to_path_buf()));
         state
@@ -8771,18 +8902,20 @@ mod tests {
             })
             .unwrap();
         assert!(state.device_is_paired("device-1"));
-        let splice = tokio::spawn(std::future::pending::<()>());
-        let _registration =
-            state
-                .device_splices()
-                .register("device-1", None, splice.abort_handle(), |id| {
-                    state.device_is_paired(id)
-                });
-        assert!(!splice.is_finished(), "a paired device keeps its splice");
+        let access = Access::Device("device-1".into());
+        let mut registration = state
+            .live_connections()
+            .register(vec![access.clone()], || state.access_is_held(&access));
+        assert!(
+            registration.ended().now_or_never().is_none(),
+            "a paired device keeps its connection"
+        );
 
         state.revoke_device("device-1").unwrap();
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(1), splice).await;
-        assert!(ended.expect("the splice ends").unwrap_err().is_cancelled());
+        assert!(
+            registration.ended().now_or_never().is_some(),
+            "the connection ends"
+        );
         assert!(!state.device_is_paired("device-1"));
     }
 
@@ -9205,6 +9338,52 @@ mod tests {
             .join(lucidos_home::WORKSPACES_DIR_NAME)
             .exists());
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep me");
+    }
+
+    /// Another account can read a program's launch arguments, and on macOS a
+    /// program of the same account can read its launch environment.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restore_hands_over_the_key_on_standard_input_and_the_database_provenance() {
+        use std::os::unix::fs::PermissionsExt;
+        for managed in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let state = GatewayState::for_tests_with_static_dir(Some(root.path().to_path_buf()));
+            let engine = state.engine_bin().to_path_buf();
+            let seen = root.path().join("seen");
+            std::fs::create_dir_all(engine.parent().unwrap()).unwrap();
+            let script = format!(
+                "#!/bin/sh\nread -r key\nprintf 'key=%s\\n' \"$key\" > '{0}.key'\n{{ echo \"$*\"; env; }} > '{0}'\necho LUCIDOS_RESTORE_WARNING=noted\n",
+                seen.display()
+            );
+            std::fs::write(&engine, script).unwrap();
+            std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let warnings = state
+                .run_restore_cli(
+                    root.path(),
+                    RestoreDatabase {
+                        url: "postgres:///fixture",
+                        managed,
+                    },
+                    &root.path().join("archive.enc"),
+                    "the-restore-key",
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(warnings, ["noted"]);
+            let key = std::fs::read_to_string(root.path().join("seen.key")).unwrap();
+            assert_eq!(key, "key=the-restore-key\n");
+            let launch = std::fs::read_to_string(&seen).unwrap();
+            assert!(!launch.contains("the-restore-key"), "{launch}");
+            assert!(launch.contains("DATABASE_URL=postgres:///fixture"));
+            assert_eq!(
+                launch.contains("LUCIDOS_MANAGED_DATABASE=1"),
+                managed,
+                "{launch}"
+            );
+        }
     }
 
     /// The lock check and the `kill` are two steps, and the OS reuses pids. A
@@ -9794,9 +9973,19 @@ mod tests {
         }
         let dir = name(build_watch::dir(Path::new("/app")));
         assert!(
-            workspace_sh.contains(&format!("/crates/lucidos-app/{dir}\"; }}")),
+            workspace_sh.contains(&format!("echo \"$(frontend_source_dir)/{dir}\"; }}")),
             "workspace.sh's build_watch_dir must name {dir}"
         );
+        let source_store_sh = include_str!("../../../scripts/lib/source_store.sh");
+        for app in [
+            "$store/frontend/crates/lucidos-app",
+            "$checkout/crates/lucidos-app",
+        ] {
+            assert!(
+                source_store_sh.contains(&format!("echo \"{app}\"\n")),
+                "source_store.sh's frontend_source_dir must name {app}"
+            );
+        }
         for path in [
             build_watch::watch_lock_path(Path::new("/app")),
             build_watch::pid_path(Path::new("/app")),
@@ -9821,6 +10010,23 @@ mod tests {
             )),
             "gateway_supervisor.sh must carry ALREADY_RUNNING_EXIT"
         );
+    }
+
+    #[test]
+    fn only_the_harness_gateway_may_run_a_build_in_place() {
+        let script = include_str!("../../../scripts/lib/e2e_gateway.sh");
+        let folder =
+            format!("e2e_gateway_dir() {{ echo \"$E2E_WORKSPACE/{E2E_GATEWAY_SUBPATH}\"; }}");
+        for line in [
+            folder.as_str(),
+            "\"LUCIDOS_GATEWAY_DATA=$data\"",
+            "$(e2e_gateway_env \"$dir\" ",
+        ] {
+            assert!(script.contains(line), "no {line} in e2e_gateway.sh");
+        }
+        assert!(is_e2e_harness_data(Path::new("/ws/.lucidos/e2e-gateway")));
+        let shared = Path::new("/home/u/.lucidos/private/gateway");
+        assert!(!is_e2e_harness_data(shared));
     }
 
     /// A pidfile with no owner lock behind it names nobody. The holder that
@@ -10068,7 +10274,6 @@ mod tests {
         for path in [
             "/~/api/v1/control/workspaces/adopt",
             "/~/api/v1/control/gateway/reload",
-            "/~/api/v1/control/workspaces/restore",
             "/~/api/v1/remote-gateways",
         ] {
             let response = app
@@ -10085,6 +10290,204 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+
+    /// The disposable boundary admits these mutations, and authentication
+    /// behind it must still refuse an unpaired caller without side effects.
+    #[tokio::test]
+    async fn disposable_router_refuses_unauthenticated_mutations_without_state_change() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = lucidos_home::disposable::Scope::create(&root.path().join("run")).unwrap();
+        let mut state = GatewayState::for_tests_with_static_dir(Some(root.path().to_path_buf()));
+        Arc::get_mut(&mut state.inner).unwrap().disposable = Some(scope);
+        register_stopped(&state, root.path(), "smoke");
+        state
+            .seed_device_for_test(auth::PairedDevice {
+                id: "device-1".into(),
+                label: "My iPhone".into(),
+                credential_digest: auth::digest("cred-abc"),
+                paired_at: "2020-01-01T00:00:00Z".into(),
+                last_seen_at: None,
+            })
+            .unwrap();
+        let registry_before = state.registered_workspaces();
+        let app = gateway_router(state.clone());
+        for (method, path, content_type, body) in [
+            (
+                "POST",
+                "/~/api/v1/control/restore-uploads",
+                "application/offset+octet-stream",
+                "",
+            ),
+            (
+                "PATCH",
+                "/~/api/v1/control/restore-uploads/0123abcd",
+                "application/offset+octet-stream",
+                "chunk",
+            ),
+            (
+                "POST",
+                "/~/api/v1/control/workspaces/restore",
+                "application/json",
+                r#"{"upload":"0123abcd","name":"restored"}"#,
+            ),
+            (
+                "POST",
+                "/~/api/v1/auth/pairing-requests/req-1/allow",
+                "application/json",
+                "",
+            ),
+            (
+                "DELETE",
+                "/~/api/v1/auth/devices/device-1",
+                "application/json",
+                "",
+            ),
+            (
+                "POST",
+                "/~/api/v1/control/workspaces/smoke/restart",
+                "application/json",
+                "",
+            ),
+            (
+                "PUT",
+                "/~/api/v1/auth/devices/device-1/name",
+                "application/json",
+                r#"{"name":"Renamed"}"#,
+            ),
+            (
+                "POST",
+                "/~/api/v1/auth/device-names/import",
+                "application/json",
+                r#"{"devices":[{"device_id":"device-1","name":"Imported"}]}"#,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("content-type", content_type)
+                        .header("upload-length", "5")
+                        .header("upload-offset", "0")
+                        .header("tus-resumable", "1.0.0")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
+        }
+        assert_eq!(state.paired_devices().devices.len(), 1);
+        assert!(state
+            .directory()
+            .device_identities()
+            .iter()
+            .all(|device| device.name.is_none()));
+        assert!(state.pairing_requests().is_empty());
+        assert!(!crate::restore_upload::restore_uploads_path(state.app_data()).exists());
+        assert_eq!(state.registered_workspaces(), registry_before);
+        assert!(state.route("smoke").is_none());
+    }
+
+    #[tokio::test]
+    async fn disposable_router_admits_shell_and_device_name_reads_only_for_a_paired_caller() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = lucidos_home::disposable::Scope::create(&root.path().join("run")).unwrap();
+        let mut state = GatewayState::for_tests();
+        Arc::get_mut(&mut state.inner).unwrap().disposable = Some(scope);
+        let app = gateway_router(state);
+        for path in [
+            "/~/api/v1/control/badge-events",
+            "/~/api/v1/control/slowness",
+            "/~/api/v1/auth/device-names",
+            "/~/api/v1/auth/device-directory",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+
+    /// The 0.70.1 disposable picker answered its document and refused every
+    /// resource the document names, so the page could never render.
+    #[tokio::test]
+    async fn disposable_router_serves_every_resource_the_picker_names() {
+        let root = tempfile::tempdir().unwrap();
+        let dist = root.path().join("dist");
+        for (file, body) in [
+            (
+                "index.html",
+                r#"<!DOCTYPE html><html><head><link rel="icon" href="favicon.svg"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><link rel="apple-touch-startup-image" href="splash/splash-750x1334.png"><link rel="stylesheet" href="assets/index-AbC.css"><script type="module" src="assets/index-AbC.js"></script></head><body></body></html>"#,
+            ),
+            ("favicon.svg", "<svg/>"),
+            ("icons/apple-touch-icon.png", "png"),
+            ("splash/splash-750x1334.png", "png"),
+            ("assets/index-AbC.css", "body{}"),
+            ("assets/index-AbC.js", "export {}"),
+            (
+                "manifest.json",
+                r#"{"name":"Lucidos","icons":[{"src":"icons/apple-touch-icon.png"}]}"#,
+            ),
+        ] {
+            let path = dist.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let scope = lucidos_home::disposable::Scope::create(&root.path().join("run")).unwrap();
+        let mut state = GatewayState::for_tests_with_static_dir(Some(dist));
+        Arc::get_mut(&mut state.inner).unwrap().disposable = Some(scope);
+        let app = gateway_router(state);
+        let get = |path: String| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        axum::http::Request::get(&path)
+                            .header("sec-fetch-dest", "document")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let (status, html) = get("/~/".into()).await;
+        assert_eq!(status, StatusCode::OK);
+        let named: Vec<String> = html
+            .split(['"', '\''])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|pair| pair[0].ends_with("href=") || pair[0].ends_with("src="))
+            .map(|pair| pair[1].to_string())
+            .filter(|value| !value.starts_with('/') && !value.contains(':'))
+            .collect();
+        assert!(named.len() >= 5, "{named:?}");
+        for path in named
+            .into_iter()
+            .chain(["manifest.json".into(), "api/v1/auth/session".into()])
+        {
+            let (status, body) = get(format!("/~/{path}")).await;
+            assert_eq!(status, StatusCode::OK, "/~/{path}: {body}");
         }
     }
 
@@ -12094,7 +12497,7 @@ mod tests {
         let crash_root = root.clone();
         assert!(state
             .restore_trash_with(id, move |entry, _| {
-                entry.recover_folder(&crash_root)?;
+                entry.clone().recover_folder(&crash_root)?;
                 Err("injected crash after folder publication".into())
             })
             .await
@@ -12189,7 +12592,7 @@ mod tests {
             .await
             .unwrap();
         let before = std::fs::read(&state.inner.storage.registry_path).unwrap();
-        let report = lucidos_gateway_storage::cleanup::scan(vec![ws], state.app_data(), vec![]);
+        let report = lucidos_gateway_storage::cleanup::scan(vec![ws], state.app_data(), Ok(vec![]));
         state.inner.storage.cleanup_review.lock().unwrap().report = report;
         let response = crate::control::router()
             .with_state(state.clone())
@@ -12606,16 +13009,29 @@ mod tests {
     /// launcher's adopt on the new one a 409.
     #[tokio::test]
     async fn a_spawn_moves_a_stopped_workspace_off_its_legacy_dev_port() {
+        use lucidos_gateway_constants::{
+            translate_legacy_dev_engine_port, DEV_ENGINE_PORT_WALK_LIMIT,
+            DEV_LEGACY_ENGINE_PORT_BASE,
+        };
+        // A dev workspace on this machine may hold any one of the new ports.
+        let (legacy, free) = (0..DEV_ENGINE_PORT_WALK_LIMIT)
+            .map(|offset| DEV_LEGACY_ENGINE_PORT_BASE + offset)
+            .filter_map(|old| Some((old, translate_legacy_dev_engine_port(old)?)))
+            .find(|(_, new)| {
+                let target = SocketAddr::from((Ipv4Addr::LOCALHOST, *new));
+                lucidos_loopback_listener::bind(&[target]).is_ok()
+            })
+            .expect("a free dev engine port");
         let (state, root) = adopting_state();
         let dir = a_directory(root.path(), "dev");
-        let ws = adopted(&state, json!({ "dir": dir, "port": 5175 })).await;
+        let ws = adopted(&state, json!({ "dir": dir, "port": legacy })).await;
 
         let moved = state.move_off_legacy_dev_port(ws).await;
 
-        assert_eq!(moved.port, 17175);
-        assert_eq!(registered(&state)[0].port, 17175);
+        assert_eq!(moved.port, free);
+        assert_eq!(registered(&state)[0].port, free);
         let saved = Registry::load(&state.inner.storage.registry_path).unwrap();
-        assert_eq!(saved.get("dev").unwrap().port, 17175);
+        assert_eq!(saved.get("dev").unwrap().port, free);
     }
 
     #[tokio::test]

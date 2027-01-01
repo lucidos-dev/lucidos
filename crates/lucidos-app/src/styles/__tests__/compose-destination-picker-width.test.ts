@@ -9,22 +9,24 @@ import { dirname, resolve } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const INPUT_CSS = resolve(here, '../chat/input-messages.css');
+const REACTIONS_CSS = resolve(here, '../chat/reactions.css');
 
 const ROW = '.compose-destination-row';
 const PICKER = '.compose-destination-row .compose-destination-picker';
 const TRIGGER = '.compose-destination-row .compose-destination-picker .dropdown-trigger';
 
-type Layout = 'any' | 'phone';
+type Layout = 'any' | 'phone' | 'touch';
 
 function layoutOf(rule: Rule): Layout | 'other' {
   const parent = rule.parent;
   if (parent?.type === 'root') return 'any';
   if (parent?.type === 'atrule' && (parent as AtRule).params.trim() === '(--phone-layout)') return 'phone';
+  if (parent?.type === 'atrule' && (parent as AtRule).params.trim() === '(pointer: coarse)') return 'touch';
   return 'other';
 }
 
-function declarationsOf(selector: string, layout: Layout): Record<string, string> {
-  const root = postcss.parse(readFileSync(INPUT_CSS, 'utf8'));
+function declarationsOf(selector: string, layout: Layout, sheet = INPUT_CSS): Record<string, string> {
+  const root = postcss.parse(readFileSync(sheet, 'utf8'));
   const out: Record<string, string> = {};
   root.walkRules((rule: Rule) => {
     if (rule.selector.trim() !== selector || layoutOf(rule) !== layout) return;
@@ -92,5 +94,45 @@ describe('the compose destination picker on a phone', () => {
     expect(pills['display']).toBe('flex');
     expect(pills['overflow-x']).toBe('auto');
     expect(pills['padding']).toContain('var(--focus-ring-width)');
+  });
+
+  it('sizes the composer toggle and dropdown to the shared touch control height, with no face of its own', () => {
+    const row = declarationsOf(ROW, 'touch');
+    expect(row['--compose-destination-control-height']).toBe('var(--touch-control-height)');
+    expect(row['--compose-toggle-track-padding']).toBe('0.1875rem');
+
+    const trigger = declarationsOf(TRIGGER, 'phone');
+    expect(trigger['font-size']).toBeUndefined();
+    expect(trigger['padding']).toBeUndefined();
+
+    const segmented = declarationsOf('.compose-coding-agent-pills > .segmented-control', 'phone');
+    expect(segmented['--coding-agent-pill-icon']).toBe('var(--icon-size-md)');
+  });
+});
+
+describe('chat icon controls on a phone', () => {
+  it('gives queued message and reaction buttons full tap targets on a phone', () => {
+    const actions = declarationsOf('.reaction-row .queued-message-actions', 'phone', REACTIONS_CSS);
+    expect(actions['gap']).toBe('0');
+
+    const btn = declarationsOf('.reaction-row .icon-btn.inline-icon', 'phone', REACTIONS_CSS);
+    expect(btn['width']).toBe('var(--icon-tap-target)');
+    expect(btn['height']).toBe('var(--icon-tap-target)');
+  });
+
+  it('scales turn controls to 1.125rem glyphs in a uniform pressed chip centred on the turn-header line on a phone', () => {
+    const controls = declarationsOf('.turn-controls', 'phone');
+    expect(controls['height']).toBe('var(--turn-header-line)');
+    expect(controls['margin-left']).toBe('0');
+
+    const btn = declarationsOf('.turn-controls .icon-btn', 'phone');
+    expect(btn['padding']).toBe('0.1875rem');
+
+    const baseBtn = declarationsOf('.turn-controls .icon-btn', 'any');
+    expect(baseBtn['padding']).toBe('0.125rem');
+
+    const svg = declarationsOf('.turn-controls .icon-btn svg', 'phone');
+    expect(svg['width']).toBe('1.125rem');
+    expect(svg['height']).toBe('1.125rem');
   });
 });

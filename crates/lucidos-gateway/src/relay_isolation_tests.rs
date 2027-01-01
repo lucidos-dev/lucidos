@@ -195,7 +195,7 @@ async fn remote_oauth_callback_cannot_reintroduce_foreign_html_at_the_gateway_or
     let p = paired_with_engine(malicious_engine).await;
     let response = p
         .device_get(
-            "/~/oauth/callback?code=c&state=%2Fdev%40cloud%2F~nonce",
+            "/~/oauth/callback?code=c&state=%2Fdev%40cloud%2F~nonce&code_verifier=leak&scope=x",
             &[],
         )
         .await;
@@ -204,6 +204,11 @@ async fn remote_oauth_callback_cannot_reintroduce_foreign_html_at_the_gateway_or
     assert!(!page.contains("foreign-document"));
     assert!(!page.contains("<script>"));
     assert!(page.contains("Authorization complete"));
+    assert_eq!(
+        *p.seen.lock().unwrap(),
+        ["/api/v1/internal/oauth/callback?code=c&state=%2Fdev%40cloud%2F~nonce"],
+        "only the callback fields reach B's engine"
+    );
 }
 
 #[tokio::test]

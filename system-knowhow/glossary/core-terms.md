@@ -43,7 +43,7 @@ The Chrome the Lucidos Agent drives through its `browser_*` tools, headless or i
 **It always runs inside Chrome's sandbox**, so a page that exploits Chrome stays confined. There is no setting to turn the sandbox off. A machine where Chrome cannot start one gets no agent browser and an error naming the fix: run Lucidos as a non-root user, or give Chrome a usable sandbox (ADR 0457).
 
 ### Agent sandbox
-The OS sandbox every agent-steered process runs in: the Lucidos Agent's commands and scripts, triggers, coding agents, background tasks and MCP servers. It hides Lucidos's own secrets and keeps each workspace's permission lists read-only. Everything else stays as reachable as before, except that a trigger's subprocesses can write only inside its write scope. macOS uses a seatbelt profile, Linux uses Landlock. For a trigger, Linux also mounts everything outside the scope read-only, where the kernel allows unprivileged user namespaces.
+The OS sandbox every agent-steered process runs in: the Lucidos Agent's commands and scripts, triggers, coding agents, background tasks and MCP servers. It hides Lucidos's own secrets and keeps each workspace's permission lists read-only. Agents also cannot change your shell startup files or user services, or start programs through them. Everything else stays as reachable as before, except that a trigger's subprocesses can write only inside its write scope. macOS uses a seatbelt profile, Linux uses Landlock. For a trigger, Linux also mounts everything outside the scope read-only, where the kernel allows unprivileged user namespaces.
 
 Where the machine cannot apply it, those processes do not start.
 The owner gets one notification, and a banner names the reason.
@@ -155,7 +155,7 @@ The configurable caps governing the *Thread Queue*. The fields:
 - Per-*trigger* concurrency, plus a per-trigger queue ceiling with a choice of overflow behavior. Overflow either drops the oldest waiting fire and notifies, or pauses the trigger and notifies.
 - `reserved_background`: slots background can reclaim ahead of user-initiated work, so user priority can't starve triggers/cron. 0 = pure user priority.
 - `max_event_trigger_depth`: how many trigger fires one *event chain* may make before the rest are stopped and the user is notified. Default 5. A spawn does not consume a hop, so a fire's sub-thread, coding agent or script runs at the fire's own depth.
-- `max_concurrent_children_per_thread`: how many *live children* one thread may have at the same time. Default 10. `run_thread` is refused at the cap, and a finished child frees its slot. Not a pool cap: admission never reads it.
+- `max_concurrent_children_per_thread`: how many *live children* one thread may have at the same time. Default 10. The panel labels it *Max concurrent workers per parent thread*. `run_thread` is refused at the cap, and a finished child frees its slot. Not a pool cap: admission never reads it.
 
 Concurrency caps of 0 mean "hold": admission pauses and the queue accumulates until the cap is raised. `max_queued_per_trigger`, `max_event_trigger_depth` and `max_concurrent_children_per_thread` must be at least 1. Edited in the Thread Queue panel (`PUT /api/v1/thread-queue/policy`). Stored event-sourced, so the latest `CapacityPolicyChanged` event IS the policy.
 

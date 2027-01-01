@@ -474,6 +474,17 @@ async fn cache_warmth_counts_down_a_fresh_cache_write() {
     let warm = Uuid::new_v4();
     let silent = Uuid::new_v4();
     let unsplit = Uuid::new_v4();
+    let read_only = Uuid::new_v4();
+    seed_cc_thread_summary(&pool, read_only, "idle").await;
+    insert_capture(
+        &pool,
+        read_only,
+        json!({
+            "model": "claude-opus-5-5",
+            "usage": {"input_tokens": 1000, "cache_read_tokens": 900, "cache_creation_tokens": 0},
+        }),
+    )
+    .await;
     seed_cc_thread_summary(&pool, warm, "idle").await;
     seed_cc_thread_summary(&pool, silent, "idle").await;
     seed_cc_thread_summary(&pool, unsplit, "idle").await;
@@ -521,7 +532,13 @@ async fn cache_warmth_counts_down_a_fresh_cache_write() {
         .json::<serde_json::Value>()
         .await
         .expect("not JSON");
+    let reads_no_write = warmth(read_only)
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .expect("not JSON");
     let unknown = warmth(Uuid::new_v4()).await;
+    delete_thread_rows(&pool, read_only).await;
     delete_thread_rows(&pool, warm).await;
     delete_thread_rows(&pool, silent).await;
     delete_thread_rows(&pool, unsplit).await;
@@ -555,6 +572,10 @@ async fn cache_warmth_counts_down_a_fresh_cache_write() {
         lifetime_unknown["keep_alive"],
         json!({"state": "not_kept", "reason": "off"}),
         "an unknown lifetime still says what the keep-alive does"
+    );
+    assert_eq!(
+        reads_no_write, lifetime_unknown,
+        "cache reads with no reported write are unknown, never cold"
     );
     assert!(
         cold["keep_alive"].is_null(),
@@ -1480,6 +1501,11 @@ async fn a_checkpoint_run_is_recorded_under_any_name() {
     assert_eq!(handoff["pays"], true, "a 900k context pays: {verdict}");
     assert_eq!(handoff["estimate"]["units_left"], 2, "{verdict}");
     assert!(handoff["estimate"]["saving_usd"].is_number(), "{verdict}");
+    assert!(handoff["estimate"]["floor_tokens"].is_number(), "{verdict}");
+    assert!(
+        handoff.get("stay_reason").is_none(),
+        "a verdict that pays has no reason to stay: {verdict}"
+    );
     assert!(verdict["implementer"].is_object(), "{verdict}");
     assert_eq!(bad.status().as_u16(), 400);
     assert_eq!(recorded, 1, "the malformed run records nothing");

@@ -1,11 +1,26 @@
 import { describe, it, expect } from 'vitest';
 import { makeExchange, step } from '../../__tests__/fixtures';
-import { exchangeResponseEvents, exchangeStatus, resumeEngineNote } from '../exchange-render';
+import { groupIntoExchanges } from '../exchange-grouping';
+import { exchangeResponseEvents, exchangeStatus, exchangeSteps, resumeEngineNote } from '../exchange-render';
 import type { StoredEvent } from '../../thread-events';
 
 const msg = (text = 'go'): StoredEvent => ({ type: 'MessageReceived', text } as StoredEvent);
 
 describe('exchange render edges', () => {
+  it('draws an auto-commit failure on the completed exchange', () => {
+    const request = { ...msg(), _eventId: 'request' };
+    const reason = 'git commit: pre-commit rejected the change';
+    const [exchange] = groupIntoExchanges(new Map<number, StoredEvent>([
+      [1, request],
+      [2, { type: 'ResponseGenerated', request_event_id: 'request', text: 'Made the edits.' }],
+      [3, { type: 'CodingAgentAutoCommitFailed', request_event_id: 'request', reason }],
+      [4, { type: 'CodingAgentIdled', request_event_id: 'request', coding_agent: 'pi', has_changes: true, is_external_repo: false, requires_restart: false }],
+    ]));
+    const step = { description: `Auto-commit failed: ${reason}`, outcome: 'error' };
+    expect(exchangeResponseEvents(exchange)).toContainEqual(expect.objectContaining({ type: 'step', ...step }));
+    expect(exchangeSteps(exchange)).toContainEqual(expect.objectContaining(step));
+  });
+
   it('draws no empty note when a ResponseGenerated carries text the stream never sent', () => {
     const exchange = makeExchange(msg(), [
       step(1, { type: 'ToolCalled', name: 'proxy_request', args: {} } as StoredEvent),

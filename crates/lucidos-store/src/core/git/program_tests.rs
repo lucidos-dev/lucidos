@@ -37,7 +37,7 @@ fn an_unusable_probe_falls_back_to_bare_git() {
 #[tokio::test]
 async fn a_vanished_binary_falls_back_to_bare_git() {
     let gone = tempfile::tempdir().unwrap().path().join("git");
-    let output = run_git(&gone, &["--version"], Path::new("."), &[], false)
+    let output = run_git(&gone, &["--version"], Path::new("."), GitCall::default())
         .await
         .expect("bare git runs in its place");
     assert!(output.status.success());
@@ -58,4 +58,93 @@ fn only_the_macos_xcrun_shim_is_bypassed() {
         "a PATH wrapper keeps running"
     );
     assert!(!is_xcrun_git_shim(None, true));
+}
+
+const INHERITED_GIT_DIR_CHILD: &str = "LUCIDOS_TEST_INHERITED_GIT_DIR_REPO";
+
+#[tokio::test]
+async fn a_commit_lands_in_the_named_repo_under_an_inherited_git_dir() {
+    if let Some(repo) = std::env::var_os(INHERITED_GIT_DIR_CHILD) {
+        let repo = PathBuf::from(repo);
+        std::fs::write(repo.join("note.txt"), "text\n").unwrap();
+        git_ran_ok(&["add", "note.txt"], &repo).await.unwrap();
+        let commit = ["commit", "-m", "note"];
+        let output = git_cmd_env(&commit, &repo, &lucidos_identity_env())
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        return;
+    }
+    let named = tempfile::tempdir().unwrap();
+    let inherited = tempfile::tempdir().unwrap();
+    for dir in [named.path(), inherited.path()] {
+        git_ran_ok(&["init"], dir).await.unwrap();
+    }
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture"])
+        .arg(
+            "core::git::program_tests::a_commit_lands_in_the_named_repo_under_an_inherited_git_dir",
+        )
+        .env(INHERITED_GIT_DIR_CHILD, named.path())
+        .env("GIT_DIR", inherited.path().join(".git"))
+        .env("GIT_INDEX_FILE", inherited.path().join(".git/index"))
+        .output()
+        .unwrap();
+
+    let report = String::from_utf8_lossy(&child.stdout);
+    assert!(report.contains("1 passed"), "the child ran: {report}");
+    let head = ["rev-parse", "--verify", "HEAD"];
+    assert!(git_ran_ok(&head, named.path()).await.is_ok());
+    assert!(
+        git_ran_ok(&head, inherited.path()).await.is_err(),
+        "the inherited repository gained a commit"
+    );
+}
+
+#[tokio::test]
+async fn every_engine_git_call_passes_auto_maintenance_off_as_arguments() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let record = seen.clone();
+    let choose = move |args: &[&str]| {
+        record
+            .lock()
+            .unwrap()
+            .extend(args.iter().map(|arg| arg.to_string()));
+        Ok(crate::core::agent_sandbox::Sandbox::unsandboxed())
+    };
+    let output = with_git_sandbox(choose, git_cmd(&["--version"], Path::new(".")))
+        .await
+        .expect("git runs");
+    assert!(output.status.success());
+    let args = seen.lock().unwrap().clone();
+    for (key, value) in AUTO_MAINTENANCE_OFF {
+        let pair = format!("{key}={value}");
+        assert!(
+            args.windows(2).any(|w| w[0] == "-c" && w[1] == pair),
+            "argv {args:?} lacks -c {pair}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn repository_config_cannot_turn_auto_maintenance_back_on() {
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "maintenance.auto", "true"]);
+    git(&["config", "gc.auto", "6700"]);
+    for (key, value) in AUTO_MAINTENANCE_OFF {
+        let out = git_cmd(&["config", "--get", key], repo.path())
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), value, "{key}");
+    }
 }

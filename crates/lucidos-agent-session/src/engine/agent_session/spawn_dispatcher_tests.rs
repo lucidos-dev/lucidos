@@ -26,6 +26,7 @@ fn cc_meta() -> EventMeta {
 fn user_message(text: &str) -> ThreadEvent {
     ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.into(),
@@ -232,6 +233,45 @@ async fn dispatcher_skips_trigger_already_followed_by_cc_event() {
         dispatcher.already_spawned(trig_id).await,
         "trigger followed by CC lifecycle event must register as already spawned"
     );
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn another_continues_start_does_not_hide_a_request() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread_id = Uuid::new_v4();
+    start_cc_session(&bus, thread_id, "claude-code/x", None).await;
+    let request = || continuation(AUTO_RESUME_AFTER_SWITCH_REASON);
+    let first = emit_cc_thread(&bus, thread_id, request()).await;
+    let second = emit_cc_thread(&bus, thread_id, request()).await;
+    let session_started = serde_json::json!({
+        "coding_agent": "claude-code", "session_id": "", "branch": "claude-code/x",
+    });
+    for (event_type, payload) in [
+        ("ContinuationStarted", serde_json::json!({ "branch": "" })),
+        ("SessionStarted", session_started),
+    ] {
+        bus.emit(BusEvent::Thread {
+            thread_id,
+            event: ThreadEvent::from_stored(event_type, payload).unwrap(),
+            meta: EventMeta {
+                request_event_id: Some(first),
+                ..cc_meta()
+            },
+        })
+        .await
+        .unwrap();
+
+        let (dispatcher, _spawn_rx) = make_dispatcher(pool.clone());
+        assert!(dispatcher.already_spawned(first).await);
+        assert!(
+            !dispatcher.already_spawned(second).await,
+            "{event_type} names the first request"
+        );
+    }
 
     pool.close().await;
     teardown_test_db(&db_name).await;

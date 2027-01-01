@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use crate::core::agent_sandbox::FileAccessCheck;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Intent {
     pub id: String,
@@ -18,7 +20,7 @@ fn parse_frontmatter(text: &str) -> Option<(String, Vec<String>, String)> {
 const APP_INTENT_SUBDIRS: &[&str] = &["intents", "triggers"];
 
 impl IntentStore {
-    pub fn load_all(data_dir: &Path) -> Vec<Intent> {
+    pub fn load_all(access: &FileAccessCheck, data_dir: &Path) -> Vec<Intent> {
         let mut intents = Vec::new();
 
         let apps_dir = data_dir.join("apps");
@@ -29,7 +31,7 @@ impl IntentStore {
                     for subdir in APP_INTENT_SUBDIRS {
                         let dir = entry.path().join(subdir);
                         if dir.is_dir() {
-                            Self::collect_md_files(&dir, &app_id, &mut intents);
+                            Self::collect_md_files(access, &dir, &app_id, &mut intents);
                         }
                     }
                 }
@@ -42,7 +44,7 @@ impl IntentStore {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.is_dir() {
-                        Self::collect_md_files(&path, "", &mut intents);
+                        Self::collect_md_files(access, &path, "", &mut intents);
                     }
                 }
             }
@@ -51,7 +53,7 @@ impl IntentStore {
         intents
     }
 
-    pub fn load(data_dir: &Path, id: &str) -> Option<Intent> {
+    pub fn load(access: &FileAccessCheck, data_dir: &Path, id: &str) -> Option<Intent> {
         if crate::core::is_path_traversal(id) {
             log_legacy!("[Intents] Rejected invalid intent id: {}", id);
             return None;
@@ -76,7 +78,7 @@ impl IntentStore {
                     .join(app_id)
                     .join(subdir)
                     .join(format!("{}.md", intent_name));
-                if let Some(intent) = Self::load_from_path(&path, id) {
+                if let Some(intent) = Self::load_from_path(access, &path, id) {
                     return Some(intent);
                 }
             }
@@ -86,14 +88,14 @@ impl IntentStore {
         let trigger_dir = data_dir.join("triggers").join(id);
         if trigger_dir.is_dir() {
             let exact = trigger_dir.join(format!("{}.md", id));
-            if let Some(intent) = Self::load_from_path(&exact, id) {
+            if let Some(intent) = Self::load_from_path(access, &exact, id) {
                 return Some(intent);
             }
             if let Ok(entries) = std::fs::read_dir(&trigger_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.extension().and_then(|e| e.to_str()) == Some("md") {
-                        if let Some(intent) = Self::load_from_path(&path, id) {
+                        if let Some(intent) = Self::load_from_path(access, &path, id) {
                             return Some(intent);
                         }
                     }
@@ -104,7 +106,12 @@ impl IntentStore {
         None
     }
 
-    fn collect_md_files(dir: &Path, app_id: &str, intents: &mut Vec<Intent>) {
+    fn collect_md_files(
+        access: &FileAccessCheck,
+        dir: &Path,
+        app_id: &str,
+        intents: &mut Vec<Intent>,
+    ) {
         let entries = match std::fs::read_dir(dir) {
             Ok(e) => e,
             Err(e) => {
@@ -127,15 +134,15 @@ impl IntentStore {
                 } else {
                     format!("{}/{}", app_id, stem)
                 };
-                if let Some(intent) = Self::load_from_path(&path, &id) {
+                if let Some(intent) = Self::load_from_path(access, &path, &id) {
                     intents.push(intent);
                 }
             }
         }
     }
 
-    fn load_from_path(path: &Path, id: &str) -> Option<Intent> {
-        let text = match std::fs::read_to_string(path) {
+    fn load_from_path(access: &FileAccessCheck, path: &Path, id: &str) -> Option<Intent> {
+        let text = match crate::core::data_access::read_note(access, path) {
             Ok(t) => t,
             Err(e) => {
                 log_legacy!("[Intents] Failed to read {}: {}", path.display(), e);
@@ -166,6 +173,10 @@ impl IntentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn access(data_dir: &Path) -> FileAccessCheck {
+        FileAccessCheck::for_workspace(data_dir.parent().unwrap())
+    }
 
     #[test]
     fn parse_intent_with_single_knowhow() {
@@ -203,7 +214,7 @@ mod tests {
     fn load_returns_none_for_missing() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
-        let result = IntentStore::load(&dir, "nonexistent");
+        let result = IntentStore::load(&access(&dir), &dir, "nonexistent");
         assert!(result.is_none());
     }
 
@@ -219,7 +230,7 @@ mod tests {
         )
         .unwrap();
 
-        let intent = IntentStore::load(&dir, "my-trigger").unwrap();
+        let intent = IntentStore::load(&access(&dir), &dir, "my-trigger").unwrap();
         assert_eq!(intent.id, "my-trigger");
         assert_eq!(intent.name, "My Trigger");
         assert_eq!(intent.content, "Do the thing.");
@@ -237,7 +248,7 @@ mod tests {
         )
         .unwrap();
 
-        let intent = IntentStore::load(&dir, "my-app/my-recipe").unwrap();
+        let intent = IntentStore::load(&access(&dir), &dir, "my-app/my-recipe").unwrap();
         assert_eq!(intent.id, "my-app/my-recipe");
         assert_eq!(intent.name, "My Recipe");
     }
@@ -254,7 +265,7 @@ mod tests {
         )
         .unwrap();
 
-        let intent = IntentStore::load(&dir, "my-app/daily-check").unwrap();
+        let intent = IntentStore::load(&access(&dir), &dir, "my-app/daily-check").unwrap();
         assert_eq!(intent.id, "my-app/daily-check");
         assert_eq!(intent.name, "Daily Check");
     }
@@ -280,7 +291,7 @@ mod tests {
         )
         .unwrap();
 
-        let all = IntentStore::load_all(&dir);
+        let all = IntentStore::load_all(&access(&dir), &dir);
         assert_eq!(all.len(), 3);
 
         let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();

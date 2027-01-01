@@ -1,6 +1,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
+use crate::core::{credentials::stored_oauth_values, oauth_event_content::mask_text};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -24,9 +25,10 @@ pub async fn zoom(
     read_artifact: &(dyn Fn(&str, &str) -> Option<String> + Sync),
 ) -> Result<Vec<RecallLine>, BoxError> {
     let levels = levels.clamp(1, MAX_ZOOM_LEVELS);
+    let secrets = stored_oauth_values(pool).await?;
     match id.scope {
         SummaryScope::Thread(thread) => {
-            let tree = ThreadTree::load(pool, thread).await?;
+            let tree = ThreadTree::load(pool, thread, &secrets).await?;
             tree.check(id.addr)?;
             if id.addr.is_leaf() {
                 let entry = &tree.entries[id.addr.start as usize];
@@ -45,17 +47,18 @@ pub async fn zoom(
                 let node = nodes
                     .get(&id.addr)
                     .ok_or_else(|| format!("{id} is not summarised yet. search finds its words"))?;
-                return open_workspace_leaf(pool, id, node, read_artifact).await;
+                return open_workspace_leaf(pool, id, node, read_artifact, &secrets).await;
             }
-            Ok(workspace_lines(pool, descendants(id.addr, levels)).await?)
+            Ok(workspace_lines(pool, descendants(id.addr, levels), &secrets).await?)
         }
     }
 }
 
 pub async fn top(pool: &PgPool, scope: SummaryScope) -> Result<TreeTop, BoxError> {
+    let secrets = stored_oauth_values(pool).await?;
     match scope {
         SummaryScope::Thread(thread) => {
-            let tree = ThreadTree::load(pool, thread).await?;
+            let tree = ThreadTree::load(pool, thread, &secrets).await?;
             let entries = tree.entries.len() as u64;
             Ok(TreeTop {
                 entries,
@@ -66,7 +69,7 @@ pub async fn top(pool: &PgPool, scope: SummaryScope) -> Result<TreeTop, BoxError
             let entries = store::built_leaf_count(pool, SummaryScope::Workspace).await?;
             Ok(TreeTop {
                 entries,
-                lines: workspace_lines(pool, aligned_blocks(0, entries)).await?,
+                lines: workspace_lines(pool, aligned_blocks(0, entries), &secrets).await?,
             })
         }
     }
@@ -85,7 +88,7 @@ async fn check_workspace(pool: &PgPool, id: NodeId) -> Result<(), BoxError> {
 pub async fn date(pool: &PgPool, id: NodeId) -> Result<serde_json::Value, BoxError> {
     let (from, to) = match id.scope {
         SummaryScope::Thread(thread) => {
-            let tree = ThreadTree::load(pool, thread).await?;
+            let tree = ThreadTree::load(pool, thread, &[]).await?;
             tree.check(id.addr)?;
             let event_ids: Vec<Uuid> = tree.entries[id.addr.start as usize..id.addr.end() as usize]
                 .iter()
@@ -116,13 +119,17 @@ pub async fn search(
     limit: usize,
 ) -> Result<Vec<SearchHit>, BoxError> {
     let matches = events.search_message_events(text, limit as i64).await?;
+    if matches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let secrets = stored_oauth_values(pool).await?;
     let mut trees: HashMap<Uuid, Option<ThreadTree>> = HashMap::new();
     let mut hits = Vec::with_capacity(matches.len());
     for found in matches {
         let tree = match trees.entry(found.thread_id) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(slot) => {
-                slot.insert(ThreadTree::load_if_present(pool, found.thread_id).await?)
+                slot.insert(ThreadTree::load_if_present(pool, found.thread_id, &[]).await?)
             }
         };
         let Some(tree) = tree.as_ref() else {
@@ -141,6 +148,12 @@ pub async fn search(
                 .map(|start| format!("w/{}", NodeAddr::leaf(start))),
             None => None,
         };
+        let mut source = found.text;
+        mask_recall_text(&mut source, &secrets)?;
+        let mut title = tree.title.clone();
+        if let Some(title) = &mut title {
+            mask_recall_text(title, &secrets)?;
+        }
         hits.push(SearchHit {
             id: NodeId {
                 scope: SummaryScope::Thread(found.thread_id),
@@ -149,12 +162,19 @@ pub async fn search(
             .to_string(),
             workspace_id,
             thread_id: found.thread_id,
-            title: tree.title.clone(),
+            title,
             at: found.created.to_rfc3339(),
-            text: snippet(&found.text, text),
+            text: snippet(&source, text),
         });
     }
     Ok(hits)
+}
+
+fn mask_recall_text(text: &mut String, secrets: &[String]) -> Result<(), sqlx::Error> {
+    if let Some(masked) = mask_text(text, secrets)? {
+        *text = masked;
+    }
+    Ok(())
 }
 
 fn snippet(text: &str, query: &str) -> String {
@@ -185,18 +205,28 @@ struct ThreadTree {
 }
 
 impl ThreadTree {
-    async fn load(pool: &PgPool, thread: Uuid) -> Result<Self, BoxError> {
-        Self::load_if_present(pool, thread)
+    async fn load(pool: &PgPool, thread: Uuid, secrets: &[String]) -> Result<Self, BoxError> {
+        Self::load_if_present(pool, thread, secrets)
             .await?
             .ok_or_else(|| format!("no thread {thread}").into())
     }
 
-    async fn load_if_present(pool: &PgPool, thread: Uuid) -> Result<Option<Self>, BoxError> {
+    async fn load_if_present(
+        pool: &PgPool,
+        thread: Uuid,
+        secrets: &[String],
+    ) -> Result<Option<Self>, BoxError> {
         let Some(info) = store::thread_info(pool, thread).await? else {
             return Ok(None);
         };
-        let log = store::load_thread_log_now(pool, thread, info.kind).await?;
-        let nodes = store::load_nodes(pool, SummaryScope::Thread(thread)).await?;
+        let mut log = store::load_thread_log_now(pool, thread, info.kind).await?;
+        let mut nodes = store::load_nodes(pool, SummaryScope::Thread(thread)).await?;
+        for entry in &mut log.entries {
+            mask_recall_text(&mut entry.text, secrets)?;
+        }
+        for node in nodes.values_mut() {
+            mask_recall_text(&mut node.text, secrets)?;
+        }
         let lines = thread_lines(&log.entries, &nodes);
         Ok(Some(Self {
             thread,
@@ -288,6 +318,7 @@ fn aligned_blocks(start: u64, end: u64) -> Vec<NodeAddr> {
 async fn workspace_lines(
     pool: &PgPool,
     addrs: Vec<NodeAddr>,
+    secrets: &[String],
 ) -> Result<Vec<RecallLine>, sqlx::Error> {
     enum Slot {
         Line(RecallLine),
@@ -313,7 +344,8 @@ async fn workspace_lines(
                 next.push(slot);
                 continue;
             };
-            if let Some(node) = nodes.remove(&addr) {
+            if let Some(mut node) = nodes.remove(&addr) {
+                mask_recall_text(&mut node.text, secrets)?;
                 next.push(Slot::Line(RecallLine {
                     sender_device_id: None,
                     id: format!("w/{addr}"),
@@ -351,12 +383,13 @@ async fn open_workspace_leaf(
     id: NodeId,
     node: &StoredNode,
     read_artifact: &(dyn Fn(&str, &str) -> Option<String> + Sync),
+    secrets: &[String],
 ) -> Result<Vec<RecallLine>, BoxError> {
     let source = node
         .source_event_id
         .ok_or_else(|| format!("{id} names no source"))?;
     if let Some(thread) = node.source_thread_id {
-        let Some(tree) = ThreadTree::load_if_present(pool, thread).await? else {
+        let Some(tree) = ThreadTree::load_if_present(pool, thread, secrets).await? else {
             return Ok(vec![RecallLine {
                 sender_device_id: None,
                 id: id.to_string(),
@@ -385,6 +418,42 @@ async fn open_workspace_leaf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oauth_recall_search_masks_source_before_snippet_cut() {
+        use crate::core::secret_store::{OAuthAccessToken, OAuthRefreshToken, Secret};
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let thread = Uuid::new_v4();
+        let refresh = "fixture-search-refresh-value";
+        sqlx::query("INSERT INTO oauth_accounts (provider, access_token, refresh_token, scopes) VALUES ('fixture', $1, $2, '')")
+            .bind(Secret::<OAuthAccessToken>::new("fixture-search-access-value"))
+            .bind(Secret::<OAuthRefreshToken>::new(refresh))
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO thread_summaries (thread_id, title) VALUES ($1, $2)")
+            .bind(thread)
+            .bind(refresh)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO events (id, event_type, payload, thread_id, aggregate, aggregate_id) VALUES (gen_random_uuid(), 'MessageReceived', $1, $2, 'thread', $3)")
+            .bind(serde_json::json!({"text": format!("needle {pad}{refresh} end", pad = "x".repeat(141)), "mode":"human"}))
+            .bind(thread).bind(thread.to_string()).execute(&pool).await.unwrap();
+        let events = crate::core::EventStore::new(pool.clone());
+        let hits = search(&pool, &events, "needle", 1).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].thread_id, thread);
+        assert_eq!(hits[0].title.as_deref(), Some("[REDACTED]"));
+        assert!(hits[0].text.contains("[REDACTED]"));
+        assert!(!hits[0].text.contains("fixture-"));
+        sqlx::query("ALTER TABLE oauth_accounts RENAME TO unavailable_oauth_accounts")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(search(&pool, &events, "needle", 1).await.is_err());
+        drop(events);
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
+    }
 
     fn addr(start: u64, span: u64) -> NodeAddr {
         NodeAddr { start, span }

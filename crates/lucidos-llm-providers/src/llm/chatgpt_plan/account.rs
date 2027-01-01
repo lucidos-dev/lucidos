@@ -5,7 +5,7 @@
 //! table hands a token on, and nothing outside this module reads this one.
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use super::auth_server::AuthServer;
 use super::id_token::Identity;
@@ -15,6 +15,7 @@ use crate::core::secret_store::{
 };
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use crate::engine::thread_events::MessageOrigin;
+use crate::llm::renewal::{begin_bounded, CommitProbe, RowState, WriteOutcome};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -216,7 +217,9 @@ impl ChatGptPlanAccountStore {
         auth: &AuthServer,
         actor: Option<MessageOrigin>,
     ) -> Result<bool, BoxError> {
-        let Some(ended) = Self::clear_tokens(pool, None).await? else {
+        let Some(ended) =
+            Self::clear_tokens(pool.begin().await?, None, &CommitProbe::default()).await?
+        else {
             return Ok(false);
         };
         Self::announce_sign_out(event_bus, ChatGptPlanSignOutReason::SignedOut, actor).await;
@@ -256,21 +259,26 @@ impl ChatGptPlanAccountStore {
         .await
     }
 
-    /// INVARIANT: Clear a sign-in whose refresh token OpenAI refused for good, and
-    /// announce it. A sign-in made since, with another token, is kept.
-    pub(super) async fn forget_rejected(
+    /// INVARIANT: Clear a sign-in whose refresh token OpenAI refused for good. A sign-in
+    /// made since, with another token, is kept. The renewal announces after it
+    /// frees the refresh lock. Row locks give up after 2 s. Returns whether it
+    /// cleared the sign-in.
+    pub(super) async fn clear_rejected(
         pool: &PgPool,
-        event_bus: &EventBus,
         rejected_refresh_token: &str,
-    ) -> Result<bool, BoxError> {
-        if Self::clear_tokens(pool, Some(rejected_refresh_token))
-            .await?
-            .is_none()
-        {
-            return Ok(false);
-        }
+        probe: &CommitProbe,
+    ) -> Result<bool, sqlx::Error> {
+        let cleared = Self::clear_tokens(
+            begin_bounded(pool).await?,
+            Some(rejected_refresh_token),
+            probe,
+        )
+        .await?;
+        Ok(cleared.is_some())
+    }
+
+    pub(super) async fn announce_rejected(event_bus: &EventBus) {
         Self::announce_sign_out(event_bus, ChatGptPlanSignOutReason::Rejected, None).await;
-        Ok(true)
     }
 
     pub async fn rejected_last(pool: &PgPool) -> Result<bool, sqlx::Error> {
@@ -305,10 +313,10 @@ impl ChatGptPlanAccountStore {
     /// A sealed token carries a random nonce, so SQL cannot compare it. The
     /// row is locked, opened and compared here.
     async fn clear_tokens(
-        pool: &PgPool,
+        mut tx: Transaction<'static, Postgres>,
         rejected: Option<&str>,
+        probe: &CommitProbe,
     ) -> Result<Option<EndedSignIn>, sqlx::Error> {
-        let mut tx = pool.begin().await?;
         let Some((client_id, sealed)) = sqlx::query_as::<_, (String, String)>(
             "SELECT client_id, refresh_token FROM chatgpt_plan_accounts
              WHERE refresh_token IS NOT NULL FOR UPDATE",
@@ -336,7 +344,7 @@ impl ChatGptPlanAccountStore {
         )
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
+        probe.commit(tx).await?;
         Ok(Some(EndedSignIn {
             client_id,
             refresh_token,
@@ -369,25 +377,20 @@ impl ChatGptPlanAccountStore {
     }
 
     /// INVARIANT: Store refreshed tokens for the sign-in that held `spent_refresh_token`,
-    /// all in one write. Returns `false` when that sign-in is gone, so a
-    /// refresh racing a sign-out or a newer sign-in cannot overwrite it.
+    /// all in one write. A sign-in that is gone, or replaced by a newer one,
+    /// is `Superseded`, so a refresh racing a sign-out cannot overwrite it. A
+    /// row that already holds the grant is `AlreadyStored`, so a retry after a
+    /// lost commit acknowledgement succeeds.
     pub(super) async fn update_tokens(
         pool: &PgPool,
         spent_refresh_token: &str,
         tokens: &GrantedTokens,
-    ) -> Result<bool, sqlx::Error> {
-        let mut tx = pool.begin().await?;
-        let stored: Option<String> = sqlx::query_scalar(
-            "SELECT refresh_token FROM chatgpt_plan_accounts
-             WHERE refresh_token IS NOT NULL FOR UPDATE",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        let holds_spent = stored
-            .and_then(|sealed| secret_store::open(&ChatGptPlanRefreshToken::SPEC, &sealed).ok())
-            .is_some_and(|stored| stored == spent_refresh_token);
-        if !holds_spent {
-            return Ok(false);
+    ) -> Result<WriteOutcome, sqlx::Error> {
+        let mut tx = begin_bounded(pool).await?;
+        match Self::locked_row_state(&mut tx, spent_refresh_token, tokens).await? {
+            RowState::AlreadyStored => return Ok(WriteOutcome::AlreadyStored),
+            RowState::Superseded => return Ok(WriteOutcome::Superseded),
+            RowState::Spent => {}
         }
         sqlx::query(
             "UPDATE chatgpt_plan_accounts
@@ -416,8 +419,94 @@ impl ChatGptPlanAccountStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(WriteOutcome::Stored)
     }
+
+    /// INVARIANT: The stored row, judged against a grant, under a locking read so a
+    /// commit still in flight is waited for. Settles a write whose outcome an
+    /// error or a timeout hid.
+    pub(super) async fn row_state(
+        pool: &PgPool,
+        spent_refresh_token: &str,
+        tokens: &GrantedTokens,
+    ) -> Result<RowState, sqlx::Error> {
+        let mut tx = begin_bounded(pool).await?;
+        Self::locked_row_state(&mut tx, spent_refresh_token, tokens).await
+    }
+
+    /// The refresh token the stored sign-in holds, for leaving it out of a
+    /// revocation.
+    pub(super) async fn held_refresh_token(pool: &PgPool) -> Result<Option<String>, sqlx::Error> {
+        let sealed: Option<Option<String>> =
+            sqlx::query_scalar("SELECT refresh_token FROM chatgpt_plan_accounts")
+                .fetch_optional(pool)
+                .await?;
+        Ok(open_refresh(sealed.flatten().as_deref()))
+    }
+
+    async fn locked_row_state(
+        tx: &mut Transaction<'static, Postgres>,
+        spent_refresh_token: &str,
+        tokens: &GrantedTokens,
+    ) -> Result<RowState, sqlx::Error> {
+        let stored: Option<StoredGrant> = sqlx::query_as(
+            "SELECT access_token, refresh_token, id_token, token_expiry, refresh_due_at
+             FROM chatgpt_plan_accounts FOR UPDATE",
+        )
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(stored.map_or(RowState::Superseded, |stored| {
+            stored.state(spent_refresh_token, tokens)
+        }))
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredGrant {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+    token_expiry: Option<DateTime<Utc>>,
+    refresh_due_at: Option<DateTime<Utc>>,
+}
+
+impl StoredGrant {
+    /// INVARIANT: Grant first: `COALESCE` keeps the spent refresh token on a non-rotating
+    /// grant, so a landed write still holds it. Only every written field
+    /// matching proves the grant is stored. A token that does not open is not
+    /// one this engine wrote.
+    fn state(&self, spent_refresh_token: &str, tokens: &GrantedTokens) -> RowState {
+        let open = |spec, sealed: &Option<String>| {
+            sealed
+                .as_deref()
+                .and_then(|sealed| secret_store::open(spec, sealed).ok())
+        };
+        let refresh = open(&ChatGptPlanRefreshToken::SPEC, &self.refresh_token);
+        let kept_or = |granted: &Option<String>, stored: Option<String>| {
+            granted.is_none() || granted.as_ref() == stored.as_ref()
+        };
+        let micros = |at: Option<DateTime<Utc>>| at.map(|at| at.timestamp_micros());
+        let holds_grant = open(&ChatGptPlanAccessToken::SPEC, &self.access_token).as_deref()
+            == Some(tokens.access_token.as_str())
+            && kept_or(&tokens.refresh_token, refresh.clone())
+            && kept_or(
+                &tokens.id_token,
+                open(&ChatGptPlanIdToken::SPEC, &self.id_token),
+            )
+            && micros(self.token_expiry) == micros(tokens.token_expiry)
+            && micros(self.refresh_due_at) == micros(tokens.refresh_due_at);
+        if holds_grant {
+            RowState::AlreadyStored
+        } else if refresh.as_deref() == Some(spent_refresh_token) {
+            RowState::Spent
+        } else {
+            RowState::Superseded
+        }
+    }
+}
+
+fn open_refresh(sealed: Option<&str>) -> Option<String> {
+    sealed.and_then(|sealed| secret_store::open(&ChatGptPlanRefreshToken::SPEC, sealed).ok())
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use crate::engine::engine_version::disk_build_id_at;
+use crate::engine::engine_version::build_id_printed_by;
 use crate::engine::engine_version::{DeferredBuild, FrontendBuildWatch, QueuedBuild};
 
 #[test]
@@ -81,7 +81,7 @@ async fn watcher_ticks_read_replaced_binary_and_emit_once() {
             &counter,
             || async {
                 let mut status = watched_status();
-                status.disk_build_id = disk_build_id_at(&executable).await;
+                status.disk_build_id = build_id_printed_by(&executable).await;
                 samples.send(status.disk_build_id.clone()).unwrap();
                 status
             },

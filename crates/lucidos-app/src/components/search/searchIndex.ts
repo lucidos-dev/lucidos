@@ -6,9 +6,11 @@ import { displayBinding, bindingFor } from '../../store/actions/keybindings';
 import { isMobile } from '../../utils/viewport';
 import { isIOS, isTauri } from '../../utils/platform';
 import { WORKSPACE_ID } from '../../utils/basePath';
+import { inIosShell } from '../../utils/iosShell';
 import {
   externalLinkTargetConfigurable,
   currentMemoryModule,
+  currentReactionsEnabled,
   currentStyleOverrides,
   VOICE_RESIDENT_SECTIONS,
 } from '../../store/actions/preferences';
@@ -61,7 +63,7 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'system-overview', label: 'Overview', subview: 'system-overview', path: 'Settings → System', keywords: 'connection status workspace path api versions build uptime restart refresh' },
   { id: 'release-notices', label: 'Release Notices', subview: 'release-notices', path: 'Settings → System', anchor: 'release-notices:list', keywords: 'release notice notices after upgrade to do action needed workspace audit drift got it answered' },
   { id: 'whats-new', label: "What's New", subview: 'whats-new', path: 'Settings → System', keywords: 'changelog release notes version history whats new updates changes released' },
-  { id: 'thread-queue', label: 'Thread Queue', subview: 'thread-queue', path: 'Settings → System', keywords: 'thread queue concurrency capacity running queued' },
+  { id: 'thread-queue', label: 'Thread Queue', subview: 'thread-queue', path: 'Settings → System', keywords: 'thread queue concurrency capacity policy running queued max concurrent workers per parent thread children limit' },
   { id: 'backup', label: 'Backup', subview: 'backup', path: 'Settings → System' },
   { id: 'memory', label: 'Memory', subview: 'memory', path: 'Settings → System' },
   { id: 'memory:module', label: 'Memory module', subview: 'memory', path: 'Settings → System → Memory', anchor: 'memory:module', keywords: 'memory module classic tree summary trees compactor compaction backfill recall zoom' },
@@ -119,6 +121,7 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'intelligence:long-prompt-share', label: 'Share of long-prompt calls', subview: 'intelligence', path: 'Settings → Intelligence', anchor: 'intelligence:long-prompt-share', keywords: 'long prompt share 100k tokens slider haiku cost band measured' },
   { id: 'coding-agents:repositories', label: 'Repositories', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:repositories', keywords: 'repository repositories git local clone register external repo' },
 
+  { id: 'access:this-app', label: 'Change server', subview: 'access', path: 'Settings → Access', anchor: 'access:this-app', keywords: 'change switch server this app iphone ios connect another address host', when: inIosShell },
   { id: 'access:addresses', label: 'Other addresses', subview: 'access', path: 'Settings → Access', anchor: 'access:addresses', keywords: 'other addresses connect url lan tailnet magicdns address phone open elsewhere' },
   { id: 'access:pair-device', label: 'Pair a device', subview: 'access', path: 'Settings → Access', anchor: 'access:pair-device', keywords: 'pair pairing code qr scan phone new device enrol add' },
   { id: 'access:pair-gateway', label: 'Paired gateways', subview: 'access', path: 'Settings → Access', anchor: 'access:pair-gateway', keywords: 'pair a gateway add gateway code secret another gateway unpair relay remote permissions thread starts' },
@@ -192,6 +195,9 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'appearance:notifications', label: 'Notifications', subview: 'appearance', path: 'Settings → Appearance & Behavior', anchor: 'appearance:notifications', keywords: 'notifications push alerts banners this device' },
   { id: 'appearance:push-notifications', label: 'Push notifications', subview: 'appearance', path: 'Settings → Appearance & Behavior → Notifications', anchor: 'appearance:push-notifications', keywords: 'push notifications enable disable this device alerts banners buzz' },
   { id: 'appearance:in-app-toasts', label: 'In-app toasts', subview: 'appearance', path: 'Settings → Appearance & Behavior → Notifications', anchor: 'appearance:in-app-toasts', keywords: 'toast toasts banner banners popup pop-up in-app notifications disable turn off silence quiet distracting interruption' },
+  { id: 'appearance:threads', label: 'Threads', subview: 'appearance', path: 'Settings → Appearance & Behavior', anchor: 'appearance:threads', keywords: 'threads emoji reactions experimental' },
+  { id: 'appearance:reactions', label: 'Emoji reactions (experimental)', subview: 'appearance', path: 'Settings → Appearance & Behavior → Threads', anchor: 'appearance:reactions', keywords: 'emoji reactions experimental thumbs up react wake' },
+  { id: 'appearance:reaction-sounds', label: 'Reaction sounds', subview: 'appearance', path: 'Settings → Appearance & Behavior → Threads', anchor: 'appearance:reaction-sounds', keywords: 'emoji reaction sound sounds audio noise mute silence quiet pop swoop', when: currentReactionsEnabled },
   { id: 'appearance:links', label: 'Links', subview: 'appearance', path: 'Settings → Appearance & Behavior', anchor: 'appearance:links', keywords: 'links open external browser', when: () => externalLinkTargetConfigurable() || isTauri() },
   { id: 'appearance:external-link-target', label: 'Open links in', subview: 'appearance', path: 'Settings → Appearance & Behavior → Links', anchor: 'appearance:external-link-target', keywords: 'external links safari ask share sheet in-app browser open link default browser', iosPwaOnly: true },
   { id: 'appearance:in-app-browser', label: 'Open links in the in-app browser', subview: 'appearance', path: 'Settings → Appearance & Behavior → Links', anchor: 'appearance:in-app-browser', keywords: 'in-app browser pane experimental drawer external link', tauriOnly: true },

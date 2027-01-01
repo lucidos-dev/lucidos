@@ -61,6 +61,7 @@ function makeThreadState(info: ThreadSummary, saved: boolean, batch?: DraftBatch
       hold: info.hold ?? null,
       readRequested: info.read_requested === true,
       replySeenDevices: info.reply_seen_devices ?? [],
+      readRequestGeneration: info.read_request_generation,
       applyInFlight: info.apply_in_flight === true,
       liveEventWaitCount: info.live_event_wait_count || 0,
       codingAgentChangeState: info.coding_agent_change_state,
@@ -156,6 +157,7 @@ export function upsertThread(
       existing.meta.hold = info.hold ?? null;
       existing.meta.readRequested = info.read_requested === true;
       existing.meta.replySeenDevices = info.reply_seen_devices ?? [];
+      existing.meta.readRequestGeneration = info.read_request_generation;
       existing.meta.applyInFlight = info.apply_in_flight === true;
       existing.meta.liveEventWaitCount = info.live_event_wait_count || 0;
       if (info.live_event_waits) existing.meta.liveEventWaits = info.live_event_waits;

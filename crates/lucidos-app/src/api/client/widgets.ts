@@ -91,8 +91,14 @@ export interface DashboardTileRef {
   size?: WidgetSize;
 }
 
-export function addToDashboardApi(dashboard: Dashboard, { appId, params, label, size }: DashboardTileRef): Promise<{ made_reusable: boolean }> {
-  return post('/widgets/dashboard-add', { app_id: appId, params, label, dashboard, size }) as Promise<{ made_reusable: boolean }>;
+export interface DashboardAddReply {
+  made_reusable: boolean;
+  previous_version_kept?: false;
+  note?: string;
+}
+
+export function addToDashboardApi(dashboard: Dashboard, { appId, params, label, size }: DashboardTileRef): Promise<DashboardAddReply> {
+  return post('/widgets/dashboard-add', { app_id: appId, params, label, dashboard, size }) as Promise<DashboardAddReply>;
 }
 
 export function removeFromDashboardApi(dashboard: Dashboard, { appId, params }: DashboardTileRef): Promise<unknown> {

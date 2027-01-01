@@ -24,6 +24,7 @@ export interface GitHubCopilotAccountInfo {
 
 export interface GitHubCopilotStatus {
   account: GitHubCopilotAccountInfo | null;
+  unusable_account?: string;
   sign_in: GitHubCopilotSignInState;
 }
 

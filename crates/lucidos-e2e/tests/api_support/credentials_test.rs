@@ -105,6 +105,14 @@ async fn update_email_credential_syncs_email_accounts_row() {
             "base_url": "smtp://smtp.old.example.com",
             "auth_type": "email_password",
             "auth_value": "oldpass",
+            "mail_destination": {
+                "imap_host": "imap.old.example.com",
+                "imap_port": 993,
+                "smtp_host": "smtp.old.example.com",
+                "smtp_port": 587,
+                "username": format!("{}@old.example.com", name),
+                "use_tls": true,
+            },
         }))
         .send()
         .await

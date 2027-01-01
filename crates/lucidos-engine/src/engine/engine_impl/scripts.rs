@@ -98,7 +98,7 @@ impl LucidosEngine {
         &self,
         thread_id: Uuid,
         worktree: &std::path::Path,
-        sandbox: crate::runtime::spawn_env::AgentSandbox,
+        sandbox: &crate::runtime::agent_sandbox::Sandbox,
     ) -> Result<Vec<(String, String)>, String> {
         let depth =
             crate::scheduler::user_tasks::chain_depth_for_thread(thread_id).unwrap_or_default();
@@ -106,9 +106,14 @@ impl LucidosEngine {
             .build_env_without_secrets(subprocess_origin_env_vars(Some(thread_id), depth, None))
             .await;
         env_vars.extend(
-            crate::runtime::spawn_env::agent_compile_env(sandbox, worktree)
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), value)),
+            crate::runtime::spawn_env::agent_compile_env(
+                sandbox.compile_cache(),
+                &self.workspace_path,
+                worktree,
+                Some(sandbox),
+            )
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value)),
         );
         let class = crate::engine::ports::landing::repair_build_class(&self.pool, thread_id)
             .await
@@ -143,7 +148,7 @@ impl LucidosEngine {
         use crate::core::EnvironmentVariableStore;
 
         // INVARIANT: User-managed environment variables FIRST. The spawn applies the pairs
-        // in order, so an engine-owned var always wins a collision. `env_pairs`
+        // in order, so an engine-owned var always wins a collision. `spawn_pairs`
         // also drops reserved names, as a second backstop.
         let mut env_vars = EnvironmentVariableStore::spawn_pairs(&self.pool, "Python").await;
         let ps_shim_dir = crate::runtime::agent_sandbox::ps_shim_dir_for_workspace(
@@ -285,6 +290,7 @@ impl LucidosEngine {
             Some(id) => self.trigger_execution_sandbox(&sandbox, id),
             None => sandbox,
         };
+        let earlier_edits = self.artifact_manager.keep_before_command().await;
         let result = match extension {
             // INVARIANT: A script runs IN PLACE, from its real on-disk path — never from
             // a copy. `__file__`-relative resolution is the whole
@@ -336,7 +342,7 @@ impl LucidosEngine {
                 return Err(crate::triggers::folder_grant::script_failure(
                     &sandbox,
                     self.workspace_path(),
-                    diagnostic,
+                    earlier_edits.note_after(diagnostic),
                 ));
             }
         };
@@ -353,7 +359,8 @@ impl LucidosEngine {
             )
         });
         Ok(ScriptRun {
-            output: crate::core::redact_subprocess_output(&run.stdout, &secrets),
+            output: earlier_edits
+                .note_after(crate::core::redact_subprocess_output(&run.stdout, &secrets)),
             refused_folder,
         })
     }
@@ -399,10 +406,22 @@ pub struct ScriptEnv {
 }
 
 pub async fn stored_secret_values(pool: &sqlx::PgPool) -> Result<Vec<String>, String> {
-    use crate::core::credentials::credential_env_vars_for;
-    use crate::core::{oauth, CredentialStore, EnvironmentVariableStore, OAuthStore};
+    let mut values = stored_non_oauth_values(pool).await?;
+    values.extend(oauth_values(pool).await?);
+    Ok(values)
+}
 
-    let mut pairs = EnvironmentVariableStore::env_pairs(pool)
+async fn oauth_values(pool: &sqlx::PgPool) -> Result<Vec<String>, String> {
+    crate::core::credentials::stored_oauth_values(pool)
+        .await
+        .map_err(|_| "failed to load OAuth redaction values".into())
+}
+
+async fn stored_non_oauth_values(pool: &sqlx::PgPool) -> Result<Vec<String>, String> {
+    use crate::core::credentials::credential_env_vars_for;
+    use crate::core::{CredentialStore, EnvironmentVariableStore};
+
+    let mut pairs = EnvironmentVariableStore::pairs_to_mask(pool)
         .await
         .map_err(|e| format!("failed to load environment variables: {e}"))?;
     let creds = CredentialStore::list_all_with_secrets(pool)
@@ -415,10 +434,6 @@ pub async fn stored_secret_values(pool: &sqlx::PgPool) -> Result<Vec<String>, St
     {
         pairs.extend(credential_env_vars_for(cred, &resolver).await?);
     }
-    let accounts = OAuthStore::list_all_with_tokens(pool)
-        .await
-        .map_err(|e| format!("failed to load OAuth accounts: {e}"))?;
-    pairs.extend(oauth::account_env_vars(accounts));
     Ok(crate::core::subprocess_secret_values(
         &pairs,
         crate::core::inherited_secret_env(),
@@ -437,27 +452,39 @@ pub async fn mask_stored_events(
     if events.is_empty() {
         return Ok(());
     }
-    let secrets = stored_secret_values(pool).await?;
-    mask_event_payloads(events, secrets).await
+    let secrets = stored_non_oauth_values(pool).await?;
+    let oauth = oauth_values(pool).await?;
+    mask_event_payloads(events, secrets, oauth).await
 }
 
 async fn mask_event_payloads(
     events: &mut [crate::core::EventRow],
     secrets: Vec<String>,
+    oauth: Vec<String>,
 ) -> Result<(), String> {
+    use crate::core::oauth_event_content as content;
+
     let mut payloads: Vec<_> = events
         .iter_mut()
-        .map(|event| std::mem::take(&mut event.payload))
+        .map(|event| {
+            (
+                event.thread_id.is_some(),
+                event.event_type.clone(),
+                std::mem::take(&mut event.payload),
+            )
+        })
         .collect();
     let payloads = tokio::task::spawn_blocking(move || {
-        for payload in &mut payloads {
+        for (has_thread, kind, payload) in &mut payloads {
+            content::mask_public_event(*has_thread, kind, payload, &oauth)
+                .map_err(|_| "OAuth redaction could not preserve stored event content")?;
             crate::core::redact_subprocess_output_in_json(payload, &secrets);
         }
-        payloads
+        Ok::<_, &str>(payloads)
     })
     .await
-    .map_err(|e| format!("failed to redact stored event payloads: {e}"))?;
-    for (event, payload) in events.iter_mut().zip(payloads) {
+    .map_err(|e| format!("failed to redact stored event payloads: {e}"))??;
+    for (event, (_, _, payload)) in events.iter_mut().zip(payloads) {
         event.payload = payload;
     }
     Ok(())
@@ -606,8 +633,11 @@ mod tests {
             let (release, hold) = tokio::sync::oneshot::channel::<()>();
             let blocker = tokio::task::spawn_blocking(move || hold.blocking_recv());
             {
-                let mut mask =
-                    std::pin::pin!(mask_event_payloads(&mut events, vec![secret.into()]));
+                let mut mask = std::pin::pin!(mask_event_payloads(
+                    &mut events,
+                    vec![secret.into()],
+                    Vec::new()
+                ));
                 let queued = futures::poll!(&mut mask).is_pending();
                 release.send(()).unwrap();
                 blocker.await.unwrap().unwrap();

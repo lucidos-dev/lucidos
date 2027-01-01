@@ -24,32 +24,35 @@ paths:
 
 # Rust Conventions
 
-- **Error handling:** `Box<dyn std::error::Error + Send + Sync>`, with the following exceptions where a caller branches on the error:
+- **Error handling:** `Box<dyn std::error::Error + Send + Sync>`, except where a caller branches on the error:
   - `llm::spend_cap::SpendCapReached`: retry loops stop on a billing refusal, and background callers hold until its reset.
   - `LifecycleViolation` (`engine/thread_lifecycle.rs`): the EventBus rejection path fails fast on its typed payload.
   - `llm::ModelNotServed`: an unset default moves to its next model (ADR 0403).
   - `lucidos_engine_socket::ConnectError` and the gateway's `engine_hop::HopError`: a probe tells `Unreachable` from `Foreign` (ADR 0445).
   - `agent_session::start_failure::AgentStartFailure`: a coding-agent turn that could not begin. `agent_exit_of` attaches `agent_exit` to the `ResponseFailed` (ADR 0487).
+  - `start_failure::ResumeFailed`: only this error starts a fresh agent session.
   - `llm::prefill::PrefillRefused`: the keep-alive's first-beat guard marks a provider that refused a prefill unable to prefill (ADR 0556).
   - `llm::ProviderError`: the retry loops downcast to it and branch on `kind.is_retryable()`. Every model provider failure is built through its parser (ADR 0673).
   - `llm::chatgpt_plan::ChatGptPlanError`: the Responses retry loop refreshes or stops on its failure kind, and the limit pause reads `LimitReached` (ADR 0636).
+  - `NameLookupFailed`, `DiscoveryUnreachable`: retry tagged DNS failures and share exhaustion.
   - `agent_session::spawn_gate::StartAwaitsOwner`: a run parked on the owner's Allow once card. `ensure_run_failure_terminator_emitted` writes no failure for it, so the thread reads as waiting, and the Thread Queue completes its entry.
-  - `scheduler::user_tasks::TriggerRunAwaitsOwner`: a trigger run parked on its grant card. The scheduler sends no failure notice for it, and the executor logs no failure.
+  - `scheduler::user_tasks::TriggerRunAwaitsOwner`: a trigger run parked on its grant card. Neither the scheduler nor the executor reports a failure.
   - `agent_drafts::DraftRefusal`: the draft route answers `Invalid` with 400 and `Internal` with 500.
   - `permission::batch::BatchError`: the batch route answers `Refused` with 400 and `Unreadable` with 500.
   - `thread_hold::HoldError`: the Hold and Resume routes answer `NotFound` with 404, `Refused` with 400 and `Internal` with 500.
   - `event_bus::CardSlotTaken`: Validate refuses an agent permission prompt while another card is open, and `card_queue::post_permission_prompt` waits for a free slot and emits again.
   - `core::snapshot::store::DiskFloorRefused`: the snapshot capture job reads its `needed_bytes` to fail with the space to free. Every other caller sees the `snapshot_disk_floor` slug.
   - `core::store::ComposeRestoreRefusal`: a hook can settle a canceled starter when the compose slot cannot hold it. Database errors still propagate.
-  - `api::error::ApiError` is not an error type in this sense. It is the `/api/v1` response shape (`status` plus `{"error": msg}`), and handlers return `Result<_, ApiError>`. Internal code keeps the boxed trait object. `ApiError::with_reason` adds a `reason` slug for a refusal a client must tell apart.
-  - A new custom type needs a structural reason. If the caller only formats it to a string, use the boxed trait object.
+  - `lucidos_source_store::StoreError`: `settle` skips a move whose commits are gone (`Mismatch`) and stops on `Unavailable`.
+  - `api::error::ApiError` is not an error type in this sense. It is the `/api/v1` response shape (`status` plus `{"error": msg}`), and handlers return `Result<_, ApiError>`. `ApiError::with_reason` adds a `reason` slug for a refusal a client must tell apart.
+  - A new custom type needs a structural reason, never a caller that only formats it.
 - **Shared state:** `Arc<Mutex<T>>` for exclusive access, `Arc<RwLock<T>>` for read-heavy.
-- **Logging:** use `log!("[Module] message", args)` from `crate::lib`, never raw `println!`/`eprintln!`. Raw output is reserved for the `log!` definition itself and for user-facing CLI output that tooling parses (`--version`, `--help`). A new exception needs the same justification, in an `INVARIANT:` comment at the call site (a kept class, so the comment strip leaves it).
+- **Logging:** use `log!("[Module] message", args)` from `crate::lib`, never raw `println!`/`eprintln!`. Raw output is reserved for the `log!` definition and user-facing CLI output that tooling parses (`--version`, `--help`). A new exception needs the same justification, in an `INVARIANT:` comment at the call site (a kept class, so the comment strip leaves it).
 - **Path validation:** check user-provided paths for `..`, a leading `/` and a leading `\`.
 - **Serialization:** `#[derive(Serialize, Deserialize)]` on all API and event types, `#[derive(sqlx::FromRow)]` on DB types.
-- **Tests:** `#[cfg(test)]` modules sit beside their source. Inline `mod tests` is the default. A module where tests dominate lifts them into a sibling file: `#[cfg(test)] #[path = "foo_tests.rs"] mod tests;`, or a `foo_tests/` directory with one file per `mod`. Examples: `event_bus_tests.rs`, `context_tests/`.
+- **Tests:** `#[cfg(test)]` modules sit beside their source. Inline `mod tests` is the default. A module where tests dominate lifts them into a sibling file: `#[cfg(test)] #[path = "foo_tests.rs"] mod tests;`, or a `foo_tests/` directory with one file per `mod`.
 - **`.ok()` / `let _ =` only for truly unrecoverable cleanup** (a temp dir). Never for an operation whose failure the user should know about.
-- **A probe that could not run is UNKNOWN, never a "no".** `git_cmd` returns `Err` on a spawn failure AND on its 30s timeout, and a saturated host really does take tens of seconds. So `git_cmd(...).map(|o| o.status.success()).unwrap_or(false)` is a coin flip that lands on "gone" when the machine is busiest.
+- **A probe that could not run is UNKNOWN, never a "no".** `git_cmd` returns `Err` on a spawn failure AND on its 30s timeout, and a saturated host takes tens of seconds. So `git_cmd(...).map(|o| o.status.success()).unwrap_or(false)` is a coin flip that lands on "gone" when the machine is busiest.
   - Ask yes/no questions through **`git_answer` / `git_answer_with`** (exit status is the answer) or **`git_answer_when_ok`** (a non-zero exit is a failure, as with `git status`). Collapse the `GitAnswer` with **`or_unknown(true|false)`**, which forces you to name the fallback.
   - **Pick the side by asking which direction destroys something.** An unknown never authorizes:
     - deleting a worktree or branch, or discarding a tree,

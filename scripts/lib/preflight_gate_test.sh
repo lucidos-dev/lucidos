@@ -24,14 +24,22 @@ source "$SCRIPT_DIR/workspace.sh"
 LOG="$SCRATCH/log"
 # What the stub Postgres answers: "present", "absent" or "down".
 POSTGRES=present
+CLUSTER=7
 # shellcheck disable=SC2329 # the stubs are called by the functions under test
 shared_pg_psql() {
+    case "$POSTGRES:$*" in
+        down:*) return 1 ;;
+        *system_identifier*) echo "$CLUSTER"; return ;;
+    esac
     case "$POSTGRES" in
         present) echo 1 ;;
         absent) echo ;;
         *) return 1 ;;
     esac
 }
+# The ports file names 5433, the port of another Docker.
+# shellcheck disable=SC2329
+shared_pg_published_port() { echo 5444; }
 # shellcheck disable=SC2329
 shared_pg_password() { echo "stub-password"; }
 # shellcheck disable=SC2329
@@ -39,7 +47,7 @@ publish_all_launch_binaries() { echo publish >> "$LOG"; }
 
 WORKSPACE="$SCRATCH/ws"
 mkdir -p "$WORKSPACE/.lucidos"
-printf 'API_PORT=5100\nPG_PORT=5444\nPG_DATABASE=lucidos_stub\n' > "$WORKSPACE/.lucidos/ports"
+printf 'API_PORT=5100\nPG_PORT=5433\nPG_DATABASE=lucidos_stub\n' > "$WORKSPACE/.lucidos/ports"
 
 UPLIFT="$SCRATCH/uplift"
 mkdir -p "$UPLIFT"
@@ -120,6 +128,37 @@ else
     fail "exit $RC, log: $(tr '\n' ';' < "$LOG") out: $(cat "$SCRATCH/out")"
 fi
 POSTGRES=present
+
+echo "test: a marker for another cluster skips the preflight and still publishes"
+for recorded in 8 7; do
+    make_engine 0
+    echo "$recorded/lucidos_stub" > "$WORKSPACE/.lucidos/database-migrated"
+    run_gate
+    RC=$?
+    BOOTED=""
+    ! grep -q "^argv:" "$LOG" || BOOTED=1
+    if [ "$recorded" = 8 ] && [ "$RC" -eq 0 ] && [ -z "$BOOTED" ] && grep -qx publish "$LOG" \
+        && grep -q "Preflight skipped: this workspace's data is in another Docker" "$SCRATCH/out"; then
+        pass "another cluster: skipped with a notice"
+    elif [ "$recorded" = 7 ] && [ "$RC" -eq 0 ] && [ -n "$BOOTED" ]; then
+        pass "the same cluster: checked as usual"
+    else
+        fail "recorded $recorded, exit $RC, log: $(tr '\n' ';' < "$LOG") out: $(cat "$SCRATCH/out")"
+    fi
+done
+
+echo "test: a cluster that does not name itself warns, and never blocks the publish"
+CLUSTER=""
+run_gate
+RC=$?
+CLUSTER=7
+rm "$WORKSPACE/.lucidos/database-migrated"
+if [ "$RC" -eq 0 ] && grep -qx publish "$LOG" && ! grep -q "^argv:" "$LOG" \
+    && grep -q "^WARNING: Preflight skipped: Postgres did not name its cluster" "$SCRATCH/out"; then
+    pass "unchecked, and said so"
+else
+    fail "exit $RC, log: $(tr '\n' ';' < "$LOG") out: $(cat "$SCRATCH/out")"
+fi
 
 echo "test: an engine replaced during the preflight is not published"
 make_engine 0 replace

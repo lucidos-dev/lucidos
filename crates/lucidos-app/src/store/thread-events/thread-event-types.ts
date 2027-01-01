@@ -52,6 +52,7 @@ import {
   ENGINE_RESTART_INTERRUPT_REASON,
   HANDOFF_REQUESTED_REASON,
   HARDEN_REQUESTED_REASON,
+  LANE_MODEL_RETRY_REASON,
   PERMISSION_CARD_ANSWERED_REASON,
   PLAN_REQUESTED_REASON,
   REPORTS_REQUESTED_REASON,
@@ -127,6 +128,8 @@ export type SideQuestionEvent = Extract<
 export function isSideQuestionEvent(event: { type: string }): event is SideQuestionEvent {
   return (SIDE_QUESTION_TYPES as readonly string[]).includes(event.type);
 }
+
+export const LEGACY_CHECKPOINT_TYPES = ['CommandCheckpointed', 'CommandCheckpointReverted'] as const;
 
 export const LEGACY_WIDGET_PIN_TYPES = ['WidgetPinned', 'WidgetUnpinned', 'WidgetRestored', 'WidgetHidden'] as const;
 
@@ -224,7 +227,8 @@ export function isTurnlessBoundary(event: { type: string; cause?: string }): boo
     || event.type === 'CacheKeepAliveStatusChanged'
     || event.type === 'UserOnlyMessagePosted'
     || event.type === 'CodingAgentCommandReceived'
-    || event.type === 'AgentSignInRequested';
+    || event.type === 'AgentSignInRequested'
+    || event.type === 'SupersededRunFailed';
 }
 
 export function awaitedSubject(reason: string): string {
@@ -283,6 +287,8 @@ export const CONTINUATION_EFFORT_RESTART_REASON = EFFORT_RESTART_REASON;
 
 export const CONTINUATION_AUTO_RESUME_AFTER_API_ERROR_REASON = AUTO_RESUME_AFTER_API_ERROR_REASON;
 
+export const CONTINUATION_LANE_MODEL_RETRY_REASON = LANE_MODEL_RETRY_REASON;
+
 export const CONTINUATION_PERMISSION_CARD_ANSWERED_REASON = PERMISSION_CARD_ANSWERED_REASON;
 
 export const IDLE_ENGINE_RESTART_INTERRUPT_REASON = ENGINE_RESTART_INTERRUPT_REASON;
@@ -297,6 +303,7 @@ export function continuationStartedSummary(
   if (reason === CONTINUATION_AUTO_RESUME_AFTER_API_ERROR_REASON) {
     return 'Resumed after the model connection dropped';
   }
+  if (reason === CONTINUATION_LANE_MODEL_RETRY_REASON) return 'Tried again to reach the AI model';
   if (reason === CONTINUATION_HARDEN_REQUESTED_REASON) return 'Hardening the work';
   if (reason === CONTINUATION_PLAN_REQUESTED_REASON) return 'Returning to the plan';
   if (reason === CONTINUATION_BUILD_REQUESTED_REASON) return 'Building the approved plan';
@@ -313,6 +320,7 @@ export function continuationCause(
 ): string {
   if (reason === CONTINUATION_AUTO_RECOVERY_REASON) return 'Stopped responding';
   if (reason === CONTINUATION_AUTO_RESUME_AFTER_API_ERROR_REASON) return 'Connection dropped';
+  if (reason === CONTINUATION_LANE_MODEL_RETRY_REASON) return 'Model unreachable';
   if (reason === CONTINUATION_HARDEN_REQUESTED_REASON) return 'You asked to harden';
   if (reason === CONTINUATION_PLAN_REQUESTED_REASON) return 'You allowed the plan nudge';
   if (reason === CONTINUATION_BUILD_REQUESTED_REASON) return 'You allowed the build';

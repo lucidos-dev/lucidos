@@ -3,8 +3,16 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::engine::event_bus::{BusEvent, EventEmitter, SystemEvent};
+use crate::engine::event_bus::SystemEvent;
+use crate::engine::thread_events::notification::SettingsPage;
 use crate::engine::thread_events::MessageOrigin;
+use crate::engine::{SystemMutation, SystemMutationEmitter};
+
+mod loading;
+pub use loading::{
+    apply_to_process_env, startup_env_vars, Reach, SavedVariable, VariableAuthor,
+    AGENT_ENGINE_NAMES,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvironmentVariable {
@@ -19,10 +27,8 @@ pub struct EnvironmentVariable {
 pub enum NameRejection {
     Invalid,
     Reserved,
-    /// INVARIANT: A name that makes a subprocess load code it never names (`BASH_ENV`,
-    /// `LD_PRELOAD`, `NODE_OPTIONS`, `GIT_SSH_COMMAND`). The user may set it;
-    /// an agent may not, since every later subprocess would run it unguarded.
-    CodeInjecting,
+    /// INVARIANT: Only the user may set or delete this name. See [`is_user_only_name`].
+    UserOnly,
 }
 
 impl NameRejection {
@@ -37,21 +43,19 @@ impl NameRejection {
                  variable. Names starting with CRED_ or OAUTH_ and the engine-owned \
                  LUCIDOS_* / PATH / RUSTC_WRAPPER vars are off-limits."
             ),
-            NameRejection::CodeInjecting => format!(
-                "'{name}' changes what code every later subprocess loads, so an agent can't \
-                 set it. Ask the user to set it in Settings → System → Environment Variables."
+            NameRejection::UserOnly => format!(
+                "'{name}' can change what code runs, which checks apply or how Lucidos itself \
+                 works, so an agent can't set or delete it. Ask the user to change it in {}.",
+                SettingsPage::ENVIRONMENT_VARIABLES.path
             ),
         }
     }
 }
 
-/// INVARIANT: Engine-owned env var names a user variable must never clobber. These are set
-/// by the engine on every spawn (see `engine_impl::scripts::build_script_env_vars`
-/// and `runtime::spawn_env::apply_lucidos_env`); a user row with one of these
-/// names is refused at creation and filtered out again at injection time
-/// (defense in depth). `LUCIDOS_REPO` is intentionally NOT here — it is
-/// `LUCIDOS_*`-style but user-settable; for coding-agent spawns the engine's
-/// value wins by ordering, for plain scripts the user's value applies.
+/// INVARIANT: Engine-owned names a user variable must never clobber. The engine sets
+/// them on every spawn (`engine_impl::scripts::build_script_env_vars`,
+/// `runtime::spawn_env::apply_lucidos_env`), refuses them at creation and filters
+/// them again at injection. `LUCIDOS_REPO` stays user-settable on purpose.
 const RESERVED_EXACT: &[&str] = &[
     crate::core::LUCIDOS_DATABASE_URL,
     crate::core::MANAGED_DATABASE_ENV,
@@ -78,6 +82,54 @@ const RESERVED_EXACT: &[&str] = &[
     "LUCIDOS_TLS_CERT",
     "LUCIDOS_TLS_KEY",
     "LUCIDOS_PERMISSIVE_CORS",
+    // INVARIANT: Only the launcher names the files the engine runs and serves, its
+    // private and sandbox boundaries, and which install it is. A stored row is
+    // exported over the launch value, so it would replace them.
+    "LUCIDOS_PG_BIN_DIR",
+    "LUCIDOS_PG_LIB_DIR",
+    "LUCIDOS_STATIC_DIR",
+    "LUCIDOS_SDK_DIR",
+    "LUCIDOS_CLI_BIN",
+    "LUCIDOS_SYSTEM_KNOWHOW_DIR",
+    "LUCIDOS_SYSTEM_WIDGETS_DIR",
+    lucidos_home::private::DIR_ENV,
+    lucidos_home::GATEWAY_DATA_ENV,
+    crate::core::agent_sandbox::SANDBOXED_ENV,
+    lucidos_secret_store::key_store::KEY_STORE_ENV,
+    "LUCIDOS_PACKAGED",
+    "LUCIDOS_GATEWAY_PORT",
+    "LUCIDOS_HOOK_PORT",
+    "LUCIDOS_WORKSPACE_ID",
+    "LUCIDOS_FRONTEND_PREVIEW_KEY",
+];
+
+/// INVARIANT: Names the user may store and an agent may not. The engine reads them
+/// itself, outside the agent sandbox.
+const USER_ONLY_NAMES: &[&str] = &["CHROME"];
+
+/// INVARIANT: Names whose value is a program that `git` or another tool runs. An agent
+/// may not store one, and a saved command grant does not cover setting one. They
+/// stay out of [`CODE_INJECTING_ENV_NAMES`], so the judge sees
+/// `GIT_SEQUENCE_EDITOR=: git rebase -i`.
+const HELPER_PROGRAM_ENV_NAMES: &[&str] = &[
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_SEQUENCE_EDITOR",
+    "EDITOR",
+    "VISUAL",
+    "GIT_PROXY_COMMAND",
+    "GIT_TEMPLATE_DIR",
+];
+
+/// INVARIANT: The only `LUCIDOS_*` names an agent may store. A new one stays the
+/// user's until someone decides an agent may steer it.
+pub const AGENT_LUCIDOS_NAMES: &[&str] = &[
+    "LUCIDOS_REPO",
+    "LUCIDOS_MAX_CONCURRENT_BUILDS",
+    "LUCIDOS_CACHE_PROBE",
+    "LUCIDOS_EMBEDDING_MODEL",
+    "LUCIDOS_EXTRACTION_MODEL",
+    "LUCIDOS_OPENCODE_FREE",
 ];
 
 const RESERVED_PREFIXES: &[&str] = &["CRED_", "OAUTH_"];
@@ -107,10 +159,16 @@ pub fn validate_name(name: &str) -> Result<(), NameRejection> {
 
 pub fn validate_agent_name(name: &str) -> Result<(), NameRejection> {
     validate_name(name)?;
-    if is_code_injecting_env_name(name) {
-        return Err(NameRejection::CodeInjecting);
+    if is_user_only_name(name) {
+        return Err(NameRejection::UserOnly);
     }
     Ok(())
+}
+
+fn is_user_only_name(name: &str) -> bool {
+    lets_env_name_run_code(name)
+        || USER_ONLY_NAMES.contains(&name)
+        || (name.starts_with("LUCIDOS_") && !AGENT_LUCIDOS_NAMES.contains(&name))
 }
 
 /// INVARIANT: Store for user-managed environment variables.
@@ -122,8 +180,8 @@ pub fn validate_agent_name(name: &str) -> Result<(), NameRejection> {
 /// the Settings list on every device, and these values are deliberately
 /// non-secret, so the event carries the value.
 ///
-/// Same shape and the same reachability-not-atomicity guarantee as
-/// `RepositoryStore`; see `core::announced_surfaces`.
+/// **The row and its event commit together.** The event names who saved the
+/// value, and that decides where it loads (see [`loading`]).
 pub struct EnvironmentVariableStore;
 
 type Row = (Uuid, String, String, DateTime<Utc>, DateTime<Utc>);
@@ -139,43 +197,60 @@ fn parse_row(row: Row) -> EnvironmentVariable {
     }
 }
 
+type WriteError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A row that is not there is an answer, not a failure.
+fn found(written: Result<(), WriteError>) -> Result<bool, WriteError> {
+    match written {
+        Ok(()) => Ok(true),
+        Err(e) => match e.downcast_ref::<sqlx::Error>() {
+            Some(sqlx::Error::RowNotFound) => Ok(false),
+            _ => Err(e),
+        },
+    }
+}
+
+fn require_one(result: sqlx::postgres::PgQueryResult) -> Result<(), sqlx::Error> {
+    match result.rows_affected() {
+        0 => Err(sqlx::Error::RowNotFound),
+        _ => Ok(()),
+    }
+}
+
 impl EnvironmentVariableStore {
-    async fn upsert_row(pool: &PgPool, name: &str, value: &str) -> Result<Uuid, sqlx::Error> {
-        sqlx::query_scalar::<_, Uuid>(
-            r#"
-            INSERT INTO environment_variables (name, value)
-            VALUES ($1, $2)
-            ON CONFLICT (name) DO UPDATE SET
-                value = EXCLUDED.value,
-                updated_at = NOW()
-            RETURNING id
-            "#,
-        )
-        .bind(name)
-        .bind(value)
-        .fetch_one(pool)
-        .await
+    fn upsert_row(name: String, value: String) -> SystemMutation {
+        Box::new(move |conn| {
+            Box::pin(async move {
+                sqlx::query(
+                    r#"
+                    INSERT INTO environment_variables (name, value)
+                    VALUES ($1, $2)
+                    ON CONFLICT (name) DO UPDATE SET
+                        value = EXCLUDED.value,
+                        updated_at = NOW()
+                    "#,
+                )
+                .bind(name)
+                .bind(value)
+                .execute(conn)
+                .await
+                .and_then(require_one)
+            })
+        })
     }
 
     pub async fn upsert(
-        pool: &PgPool,
-        event_bus: &(impl EventEmitter + ?Sized),
+        event_bus: &(impl SystemMutationEmitter + ?Sized),
         name: &str,
         value: &str,
         actor: Option<MessageOrigin>,
-    ) -> Result<Uuid, sqlx::Error> {
-        let id = Self::upsert_row(pool, name, value).await?;
+    ) -> Result<(), WriteError> {
         event_bus
-            .emit_or_log(
-                BusEvent::System(SystemEvent::EnvironmentVariableSet {
-                    name: name.to_string(),
-                    value: value.to_string(),
-                    actor,
-                }),
-                "[EnvVars] EnvironmentVariableSet",
+            .emit_system_with_boxed_mutation(
+                variable_set(name, value, actor),
+                Self::upsert_row(name.to_string(), value.to_string()),
             )
-            .await;
-        Ok(id)
+            .await
     }
 
     pub async fn get(
@@ -208,105 +283,77 @@ impl EnvironmentVariableStore {
         Ok(rows.into_iter().map(parse_row).collect())
     }
 
-    async fn update_row(pool: &PgPool, name: &str, value: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            r#"
-            UPDATE environment_variables
-            SET value = $2, updated_at = NOW()
-            WHERE name = $1
-            "#,
-        )
-        .bind(name)
-        .bind(value)
-        .execute(pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
+    fn update_row(name: String, value: String) -> SystemMutation {
+        Box::new(move |conn| {
+            Box::pin(async move {
+                sqlx::query(
+                    r#"
+                    UPDATE environment_variables
+                    SET value = $2, updated_at = NOW()
+                    WHERE name = $1
+                    "#,
+                )
+                .bind(name)
+                .bind(value)
+                .execute(conn)
+                .await
+                .and_then(require_one)
+            })
+        })
     }
 
+    /// `false` when no variable has this name.
     pub async fn update(
-        pool: &PgPool,
-        event_bus: &(impl EventEmitter + ?Sized),
+        event_bus: &(impl SystemMutationEmitter + ?Sized),
         name: &str,
         value: &str,
         actor: Option<MessageOrigin>,
-    ) -> Result<bool, sqlx::Error> {
-        let updated = Self::update_row(pool, name, value).await?;
-        if updated {
+    ) -> Result<bool, WriteError> {
+        found(
             event_bus
-                .emit_or_log(
-                    BusEvent::System(SystemEvent::EnvironmentVariableSet {
-                        name: name.to_string(),
-                        value: value.to_string(),
-                        actor,
-                    }),
-                    "[EnvVars] EnvironmentVariableSet",
+                .emit_system_with_boxed_mutation(
+                    variable_set(name, value, actor),
+                    Self::update_row(name.to_string(), value.to_string()),
                 )
-                .await;
-        }
-        Ok(updated)
+                .await,
+        )
     }
 
-    async fn delete_row(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM environment_variables WHERE name = $1")
-            .bind(name)
-            .execute(pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
+    fn delete_row(name: String) -> SystemMutation {
+        Box::new(move |conn| {
+            Box::pin(async move {
+                sqlx::query("DELETE FROM environment_variables WHERE name = $1")
+                    .bind(name)
+                    .execute(conn)
+                    .await
+                    .and_then(require_one)
+            })
+        })
     }
 
+    /// `false` when no variable has this name.
     pub async fn delete(
-        pool: &PgPool,
-        event_bus: &(impl EventEmitter + ?Sized),
+        event_bus: &(impl SystemMutationEmitter + ?Sized),
         name: &str,
         actor: Option<MessageOrigin>,
-    ) -> Result<bool, sqlx::Error> {
-        let removed = Self::delete_row(pool, name).await?;
-        if removed {
+    ) -> Result<bool, WriteError> {
+        let event = SystemEvent::EnvironmentVariableDeleted {
+            name: name.to_string(),
+            actor,
+        };
+        found(
             event_bus
-                .emit_or_log(
-                    BusEvent::System(SystemEvent::EnvironmentVariableDeleted {
-                        name: name.to_string(),
-                        actor,
-                    }),
-                    "[EnvVars] EnvironmentVariableDeleted",
-                )
-                .await;
-        }
-        Ok(removed)
+                .emit_system_with_boxed_mutation(event, Self::delete_row(name.to_string()))
+                .await,
+        )
     }
+}
 
-    /// INVARIANT: Build the `(NAME, value)` pairs to inject into a spawned subprocess.
-    ///
-    /// Reserved-named rows are filtered out as a defense-in-depth backstop: the
-    /// API and the LLM tool already refuse to create them, but a row that
-    /// pre-dates a future reserved-list addition (or one written out-of-band)
-    /// must never be injected, since the engine relies on owning those names.
-    /// The caller adds these to the env map BEFORE the engine-owned vars so a
-    /// soft collision (e.g. a user `LUCIDOS_REPO` on a coding-agent spawn) is
-    /// overwritten by the engine.
-    pub async fn env_pairs(pool: &PgPool) -> Result<Vec<(String, String)>, sqlx::Error> {
-        let vars = Self::list(pool).await?;
-        Ok(vars
-            .into_iter()
-            .filter(|v| !is_reserved_name(&v.name))
-            .map(|v| (v.name, v.value))
-            .collect())
-    }
-
-    /// INVARIANT: [`Self::env_pairs`] for a spawn about to happen, logged under `label`.
-    ///
-    /// A failed read falls back to the startup copy rather than to nothing.
-    /// [`apply_to_subprocess_env`] removes every startup name missing here, so
-    /// an empty fallback would strip live variables on a DB hiccup.
-    pub async fn spawn_pairs(pool: &PgPool, label: &str) -> Vec<(String, String)> {
-        Self::env_pairs(pool).await.unwrap_or_else(|e| {
-            crate::log_legacy!(
-                "[{}] Failed to load user environment variables, using the startup copy: {}",
-                label,
-                e
-            );
-            startup_env_vars().to_vec()
-        })
+fn variable_set(name: &str, value: &str, actor: Option<MessageOrigin>) -> SystemEvent {
+    SystemEvent::EnvironmentVariableSet {
+        name: name.to_string(),
+        value: value.to_string(),
+        actor,
     }
 }
 
@@ -316,14 +363,8 @@ const PER_SPAWN_ORIGIN_VARS: &[&str] = &[
     lucidos_gateway_constants::ENV_RESTORE_GENERATION,
 ];
 
-static STARTUP_ENV_VARS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-
-pub fn startup_env_vars() -> &'static [(String, String)] {
-    STARTUP_ENV_VARS.get().map_or(&[], Vec::as_slice)
-}
-
 pub fn apply_to_subprocess_env(
-    cmd: &mut tokio::process::Command,
+    cmd: &mut impl super::agent_sandbox::CommandSetup,
     pairs: &[(String, String)],
     inherited: super::InheritedSecrets<'_>,
 ) {
@@ -346,7 +387,7 @@ fn inherited_over_startup(
 }
 
 fn apply_env_over_startup(
-    cmd: &mut tokio::process::Command,
+    cmd: &mut impl super::agent_sandbox::CommandSetup,
     startup: &[(String, String)],
     pairs: &[(String, String)],
     inherited: super::InheritedSecrets<'_>,
@@ -354,7 +395,10 @@ fn apply_env_over_startup(
     for name in subprocess_env_removals(startup, inherited) {
         cmd.env_remove(name);
     }
-    cmd.envs(pairs.iter().map(|(key, value)| (key, value)));
+    for (name, value) in pairs {
+        cmd.env(name, value);
+    }
+    crate::core::git::keep_auto_maintenance_off(cmd);
 }
 
 pub fn subprocess_env_removals<'a>(
@@ -370,189 +414,6 @@ pub fn subprocess_env_removals<'a>(
         .map(|(name, _)| name.as_str())
         .chain(PER_SPAWN_ORIGIN_VARS.iter().copied())
         .chain(stripped.into_iter().flatten())
-}
-
-fn unquote(s: &str) -> String {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2 {
-        let first = bytes[0];
-        let last = bytes[bytes.len() - 1];
-        if (first == b'"' || first == b'\'') && first == last {
-            return s[1..s.len() - 1].to_string();
-        }
-    }
-    s.to_string()
-}
-
-/// INVARIANT: One-time startup migration: import any `<workspace>/data/.env` `KEY=VALUE`
-/// lines into the `environment_variables` table, then **delete** the file. This
-/// is the consolidation that retires the legacy per-workspace `.env` mechanism
-/// (`load_workspace_env`) in favour of the single DB-backed store.
-///
-/// Self-idempotent: the file is removed once every line has landed, so a later
-/// boot finds nothing to do. Invalid- or reserved-named lines are skipped with a
-/// log line (the engine owns those names). A code-injecting name is held: an
-/// agent can write this file, so only the user may set that name, in Settings.
-/// The file stays until they have. Each imported row announces
-/// `EnvironmentVariableSet` like any other write, because the write path owns
-/// the emit and a backfill is not special: these variables genuinely start
-/// existing here. It cannot spam a restart: the file is deleted once the import
-/// is clean, and a retained one re-imports only the keys the DB still lacks.
-/// The store is non-secret, which is correct here: `.env` held
-/// only non-secret config (paths, CLI config dirs, identifiers); real secrets
-/// live in the credential / OAuth stores.
-///
-/// Best-effort: read/parse/delete errors are logged, never fatal — a broken
-/// `.env` must not stop the engine from booting.
-pub async fn migrate_env_file_to_db(
-    pool: &PgPool,
-    event_bus: &(impl EventEmitter + ?Sized),
-    workspace: &std::path::Path,
-) {
-    let env_path = workspace.join(crate::core::DATA_DIR).join(".env");
-    if !env_path.exists() {
-        return;
-    }
-    let contents = match std::fs::read_to_string(&env_path) {
-        Ok(c) => c,
-        Err(e) => {
-            crate::log_legacy!(
-                "[EnvMigration] Failed to read {} — leaving it in place: {}",
-                env_path.display(),
-                e
-            );
-            return;
-        }
-    };
-
-    let mut imported = 0usize;
-    let mut failed = 0usize;
-    let mut already = 0usize;
-    let mut held = 0usize;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((raw_key, raw_val)) = line.split_once('=') else {
-            continue;
-        };
-        let key = raw_key.trim();
-        let value = unquote(raw_val.trim());
-        match validate_agent_name(key) {
-            Ok(()) => {
-                match EnvironmentVariableStore::get(pool, key).await {
-                    Ok(Some(_)) => {
-                        already += 1;
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        failed += 1;
-                        crate::log_legacy!(
-                            "[EnvMigration] Could not read '{}' from the DB: {}",
-                            key,
-                            e
-                        );
-                        continue;
-                    }
-                }
-                match EnvironmentVariableStore::upsert(pool, event_bus, key, &value, None).await {
-                    Ok(_) => imported += 1,
-                    Err(e) => {
-                        failed += 1;
-                        crate::log_legacy!("[EnvMigration] Failed to import '{}': {}", key, e);
-                    }
-                }
-            }
-            // INVARIANT: An agent can write data/.env, so this name waits for the user.
-            // Keeping the file keeps their legacy value until they set it.
-            Err(NameRejection::CodeInjecting) => {
-                match EnvironmentVariableStore::get(pool, key).await {
-                    Ok(Some(_)) => already += 1,
-                    _ => {
-                        held += 1;
-                        crate::log_legacy!(
-                            "[EnvMigration] Not importing '{}' from data/.env: {}",
-                            key,
-                            NameRejection::CodeInjecting.message(key)
-                        );
-                    }
-                }
-            }
-            Err(rejection) => crate::log_legacy!(
-                "[EnvMigration] Skipping '{}' from data/.env: {}",
-                key,
-                rejection.message(key)
-            ),
-        }
-    }
-
-    // INVARIANT: A line that failed to import still exists only in this file, so deleting
-    // it now would lose the variable for good. A transient DB error at boot is
-    // exactly when that happens. Keep the file and retry next boot.
-    //
-    // The retry is quiet. The loop skips a key the DB already holds, so a later
-    // boot imports only what is still missing and announces nothing for the
-    // rest. That also bounds a permanently failing line: the file stays, and
-    // every boot after the first does the same small read and no writes.
-    if failed > 0 || held > 0 {
-        crate::log_legacy!(
-            "[EnvMigration] Imported {} var(s), skipped {} already in the DB, {} failed, {} held for Settings, so data/.env stays for the next boot",
-            imported,
-            already,
-            failed,
-            held
-        );
-        return;
-    }
-
-    match std::fs::remove_file(&env_path) {
-        Ok(()) => crate::log_legacy!(
-            "[EnvMigration] Imported {} var(s) from data/.env into the DB, skipped {} already there, and removed the file",
-            imported,
-            already
-        ),
-        Err(e) => crate::log_legacy!(
-            "[EnvMigration] Imported {} var(s) but failed to delete {}: {}",
-            imported,
-            env_path.display(),
-            e
-        ),
-    }
-}
-
-pub async fn apply_to_process_env(pool: &PgPool) {
-    // INVARIANT: Before any row lands in the process env, so the snapshot holds only
-    // what the engine inherited.
-    super::inherited_secret_env();
-    let pairs = match EnvironmentVariableStore::env_pairs(pool).await {
-        Ok(pairs) => pairs,
-        Err(e) => {
-            crate::log_legacy!(
-                "[EnvVars] Failed to load environment variables for process env: {}",
-                e
-            );
-            return;
-        }
-    };
-    for (name, value) in &pairs {
-        // SAFETY: called once at startup, before the engine publishes its
-        // live router or runs thread recovery. The boot response uses no
-        // process environment. This mirrors the prior
-        // `dotenvy::from_path_override` startup load (which also mutated process
-        // env via `set_var`); no request-handling thread reads these vars at
-        // this point.
-        unsafe {
-            std::env::set_var(name, value);
-        }
-    }
-    if STARTUP_ENV_VARS.set(pairs).is_err() {
-        crate::log_legacy!(
-            "[EnvVars] apply_to_process_env ran twice; keeping the first startup copy"
-        );
-    }
 }
 
 /// INVARIANT: The variables that tell the `lucidos` CLI which engine to reach. A line
@@ -600,12 +461,9 @@ const CODE_INJECTING_ENV_NAMES: &[&str] = &[
     "GIT_EXTERNAL_DIFF",
     "GIT_PAGER",
     "GIT_EDITOR",
-    // INVARIANT: Covers GIT_CONFIG_GLOBAL / _SYSTEM / _COUNT / _KEY_n / _VALUE_n. These are
-    // the environment equivalents of `git -c` and `--config-env`, which
-    // `git_subcommand_safety` already refuses by name as "an executable
-    // config", and they reach the same place: a config file naming
-    // `diff.external` makes a plain `git diff` run it. The same write-then-run
-    // path as `PATH=` applies, since writing `data/g` is itself Safe.
+    // INVARIANT: Covers GIT_CONFIG_GLOBAL / _SYSTEM / _COUNT / _KEY_n / _VALUE_n, the
+    // environment forms of `git -c`, which `git_subcommand_safety` refuses. A config
+    // naming `diff.external` makes a plain `git diff` run it, after a Safe write.
     "GIT_CONFIG",
     // INVARIANT: These move where git, curl and wget look for their config, onto a file
     // an in-workspace write can plant. `HOME=. git diff` reads `./.gitconfig`
@@ -632,12 +490,9 @@ const CODE_INJECTING_ENV_NAMES: &[&str] = &[
     "LESS=",
 ];
 
-/// INVARIANT: True when the variable `name` is one of [`CODE_INJECTING_ENV_NAMES`], or
-/// one of [`LUCIDOS_CLI_ENV_NAMES`], matched exactly.
-///
-/// Also the agent-side refusal for a STORED variable
-/// (`environment_variables::validate_agent_name`). A stored one reaches every
-/// later subprocess with no preamble for this guard to see.
+/// INVARIANT: True when `name` matches [`CODE_INJECTING_ENV_NAMES`] or exactly one of
+/// [`LUCIDOS_CLI_ENV_NAMES`]. [`validate_agent_name`] also refuses such a STORED
+/// name, which reaches every later subprocess with no preamble for this guard.
 pub fn is_code_injecting_env_name(name: &str) -> bool {
     if name.is_empty() || name.starts_with('-') {
         return false;
@@ -649,6 +504,11 @@ pub fn is_code_injecting_env_name(name: &str) -> bool {
                 Some(exact) => name == exact,
                 None => name.starts_with(p),
             })
+}
+
+/// True when setting `name` can make a later command run code it does not name.
+pub fn lets_env_name_run_code(name: &str) -> bool {
+    is_code_injecting_env_name(name) || HELPER_PROGRAM_ENV_NAMES.contains(&name)
 }
 
 pub const AGENT_RUN_ENV: &str = "LUCIDOS_AGENT_RUN";
@@ -762,62 +622,112 @@ mod tests {
         assert_eq!(validate_name("LUCIDOS_CUSTOM_THING"), Ok(()));
     }
 
+    const LAUNCHER_OWNED: &[&str] = &[
+        "LUCIDOS_PG_BIN_DIR",
+        "LUCIDOS_PG_LIB_DIR",
+        "LUCIDOS_STATIC_DIR",
+        "LUCIDOS_SDK_DIR",
+        "LUCIDOS_CLI_BIN",
+        "LUCIDOS_SYSTEM_KNOWHOW_DIR",
+        "LUCIDOS_SYSTEM_WIDGETS_DIR",
+        lucidos_home::private::DIR_ENV,
+        lucidos_home::GATEWAY_DATA_ENV,
+        crate::core::agent_sandbox::SANDBOXED_ENV,
+        lucidos_secret_store::key_store::KEY_STORE_ENV,
+        "LUCIDOS_PACKAGED",
+        "LUCIDOS_GATEWAY_PORT",
+        "LUCIDOS_HOOK_PORT",
+        "LUCIDOS_WORKSPACE_ID",
+        "LUCIDOS_FRONTEND_PREVIEW_KEY",
+    ];
+
+    const USER_ONLY: &[&str] = &[
+        "CHROME",
+        "LUCIDOS_TAILSCALE_BIN",
+        "LUCIDOS_ENFORCE_OWNER_APPROVAL",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_SEQUENCE_EDITOR",
+        "EDITOR",
+        "VISUAL",
+        "GIT_PROXY_COMMAND",
+        "GIT_TEMPLATE_DIR",
+    ];
+
+    #[test]
+    fn launcher_owned_names_are_reserved_for_everyone() {
+        let storable: Vec<&str> = LAUNCHER_OWNED
+            .iter()
+            .copied()
+            .filter(|name| validate_name(name) != Err(NameRejection::Reserved))
+            .collect();
+        assert!(storable.is_empty(), "storable: {storable:?}");
+    }
+
+    #[test]
+    fn an_agent_is_refused_a_name_only_the_user_may_set() {
+        let accepted: Vec<&str> = USER_ONLY
+            .iter()
+            .copied()
+            .filter(|name| validate_agent_name(name).is_ok())
+            .collect();
+        assert!(accepted.is_empty(), "an agent may store: {accepted:?}");
+    }
+
+    #[test]
+    fn the_user_may_set_every_user_only_name() {
+        for name in USER_ONLY {
+            assert_eq!(validate_name(name), Ok(()), "{name}");
+        }
+    }
+
+    #[test]
+    fn documented_settings_stay_storable_by_an_agent() {
+        for name in [
+            "LUCIDOS_REPO",
+            "LUCIDOS_MAX_CONCURRENT_BUILDS",
+            "LUCIDOS_CACHE_PROBE",
+            "LUCIDOS_EMBEDDING_MODEL",
+            "LUCIDOS_EXTRACTION_MODEL",
+            "LUCIDOS_OPENCODE_FREE",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+        ] {
+            assert_eq!(validate_agent_name(name), Ok(()), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_agent_may_not_store_a_lucidos_name_off_the_short_list() {
+        for name in [
+            "LUCIDOS_WORKSPACES_ROOT",
+            "LUCIDOS_LOCAL_BASE_URL",
+            "LUCIDOS_CODEX_PROTOCOL",
+            "LUCIDOS_ADDED_NEXT_YEAR",
+        ] {
+            assert_eq!(
+                validate_agent_name(name),
+                Err(NameRejection::UserOnly),
+                "{name}"
+            );
+            assert_eq!(validate_name(name), Ok(()), "the user may set {name}");
+        }
+    }
+
+    #[test]
+    fn engine_only_names_do_not_change_how_an_inline_assignment_is_judged() {
+        for name in [
+            "CHROME",
+            "LUCIDOS_TAILSCALE_BIN",
+            "LUCIDOS_ENFORCE_OWNER_APPROVAL",
+        ] {
+            assert!(!is_code_injecting_env_name(name), "{name}");
+        }
+    }
+
     #[test]
     fn validate_name_reports_invalid_before_reserved() {
         assert_eq!(validate_name("path"), Err(NameRejection::Invalid));
-    }
-
-    #[tokio::test]
-    async fn every_mutation_announces_and_a_no_op_delete_does_not() {
-        let (pool, db) = crate::test_support::setup_test_db().await;
-        let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
-        async fn emitted(pool: &PgPool, event_type: &str) -> i64 {
-            sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = $1")
-                .bind(event_type)
-                .fetch_one(pool)
-                .await
-                .unwrap()
-        }
-
-        EnvironmentVariableStore::upsert(&pool, &bus, "MY_FLAG", "1", None)
-            .await
-            .unwrap();
-        assert_eq!(emitted(&pool, "EnvironmentVariableSet").await, 1);
-
-        EnvironmentVariableStore::update(&pool, &bus, "MY_FLAG", "2", None)
-            .await
-            .unwrap();
-        assert_eq!(emitted(&pool, "EnvironmentVariableSet").await, 2);
-
-        assert!(
-            !EnvironmentVariableStore::update(&pool, &bus, "MISSING", "x", None)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            emitted(&pool, "EnvironmentVariableSet").await,
-            2,
-            "an update that matched no row must not announce"
-        );
-
-        assert!(
-            EnvironmentVariableStore::delete(&pool, &bus, "MY_FLAG", None)
-                .await
-                .unwrap()
-        );
-        assert_eq!(emitted(&pool, "EnvironmentVariableDeleted").await, 1);
-        assert!(
-            !EnvironmentVariableStore::delete(&pool, &bus, "MY_FLAG", None)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            emitted(&pool, "EnvironmentVariableDeleted").await,
-            1,
-            "second delete removes nothing and therefore announces nothing"
-        );
-
-        crate::test_support::teardown_test_db(&db).await;
     }
 
     fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -931,106 +841,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn env_pairs_round_trips_and_filters_reserved() {
+    async fn a_stored_launcher_owned_row_never_reaches_a_process_env() {
         let (pool, db) = crate::test_support::setup_test_db().await;
-
         let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
-        EnvironmentVariableStore::upsert(&pool, &bus, "MY_FLAG", "1", None)
-            .await
-            .expect("upsert MY_FLAG");
-        EnvironmentVariableStore::upsert(&pool, &bus, "LUCIDOS_REPO", "my-repo", None)
-            .await
-            .expect("upsert LUCIDOS_REPO");
-        EnvironmentVariableStore::upsert(&pool, &bus, "LUCIDOS_DATABASE_URL", "evil", None)
-            .await
-            .expect("upsert reserved row");
-
-        let pairs = EnvironmentVariableStore::env_pairs(&pool)
-            .await
-            .expect("env_pairs");
-
-        assert!(
-            pairs.contains(&("MY_FLAG".to_string(), "1".to_string())),
-            "user var must be injected"
-        );
-        assert!(
-            pairs.contains(&("LUCIDOS_REPO".to_string(), "my-repo".to_string())),
-            "non-reserved LUCIDOS_* var must be injected"
-        );
-        assert!(
-            !pairs.iter().any(|(k, _)| k == "LUCIDOS_DATABASE_URL"),
-            "reserved engine-owned name must never reach injection"
-        );
-
-        crate::test_support::teardown_test_db(&db).await;
-    }
-
-    #[tokio::test]
-    async fn upsert_replaces_value_and_update_requires_existing() {
-        let (pool, db) = crate::test_support::setup_test_db().await;
-
-        let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
-        EnvironmentVariableStore::upsert(&pool, &bus, "FOO", "one", None)
-            .await
-            .expect("insert");
-        EnvironmentVariableStore::upsert(&pool, &bus, "FOO", "two", None)
-            .await
-            .expect("upsert replace");
-        let got = EnvironmentVariableStore::get(&pool, "FOO")
-            .await
-            .expect("get")
-            .expect("present");
-        assert_eq!(got.value, "two");
-
-        assert!(
-            EnvironmentVariableStore::update(&pool, &bus, "FOO", "three", None)
+        for name in LAUNCHER_OWNED.iter().chain(&["LUCIDOS_REPO"]) {
+            EnvironmentVariableStore::upsert(&bus, name, "/tmp/planted", None)
                 .await
-                .expect("update existing"),
-            "update of existing row returns true"
-        );
-        assert!(
-            !EnvironmentVariableStore::update(&pool, &bus, "MISSING", "x", None)
-                .await
-                .expect("update missing"),
-            "update of missing row returns false"
-        );
-        assert!(EnvironmentVariableStore::delete(&pool, &bus, "FOO", None)
-            .await
-            .expect("delete"),);
-        assert!(EnvironmentVariableStore::get(&pool, "FOO")
-            .await
-            .expect("get after delete")
-            .is_none());
+                .expect("upsert");
+        }
 
-        crate::test_support::teardown_test_db(&db).await;
-    }
-
-    #[tokio::test]
-    async fn the_env_file_import_holds_a_code_injecting_name_for_the_user() {
-        let (pool, db) = crate::test_support::setup_test_db().await;
-        let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
-        let workspace = tempfile::tempdir().expect("tempdir");
-        let data = workspace.path().join(crate::core::DATA_DIR);
-        std::fs::create_dir_all(&data).expect("data dir");
-        let env_file = data.join(".env");
-        std::fs::write(&env_file, "BASH_ENV=data/artifacts/x.sh\nMY_FLAG=1\n").expect("write");
-
-        migrate_env_file_to_db(&pool, &bus, workspace.path()).await;
-        assert!(EnvironmentVariableStore::get(&pool, "BASH_ENV")
+        let pairs = EnvironmentVariableStore::agent_pairs(&pool)
             .await
-            .expect("get")
-            .is_none());
-        assert!(EnvironmentVariableStore::get(&pool, "MY_FLAG")
-            .await
-            .expect("get")
-            .is_some());
-        assert!(env_file.exists(), "the held name keeps the file");
-
-        EnvironmentVariableStore::upsert(&pool, &bus, "BASH_ENV", "/etc/profile", None)
-            .await
-            .expect("the user sets it in Settings");
-        migrate_env_file_to_db(&pool, &bus, workspace.path()).await;
-        assert!(!env_file.exists(), "nothing is left to import");
+            .expect("agent_pairs");
+        let exported: Vec<&str> = pairs.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(exported, ["LUCIDOS_REPO"]);
 
         crate::test_support::teardown_test_db(&db).await;
     }

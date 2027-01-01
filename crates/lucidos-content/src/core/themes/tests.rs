@@ -1247,3 +1247,27 @@ mod guard_tests {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn no_theme_is_read_through_a_link_out_of_the_folder() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let hidden = r#"{"name":"Hidden"}"#;
+    std::fs::write(outside.path().join("a.json"), hidden).unwrap();
+    let dir = tmp.path().join(THEMES_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    symlink(outside.path().join("a.json"), dir.join("planted.json")).unwrap();
+    assert!(get(tmp.path(), "planted").is_err());
+
+    std::fs::write(dir.join("a.json"), r#"{"name":"Mine"}"#).unwrap();
+    let (link, target) = (dir.clone(), outside.path().to_path_buf());
+    crate::core::pinned_path::swap_hook::before_next_use(&dir.join("a.json"), move || {
+        std::fs::rename(&link, link.with_extension("aside")).unwrap();
+        symlink(target, link).unwrap();
+    });
+    assert!(get(tmp.path(), "a").is_err());
+    assert!(dir.is_symlink(), "the swap never ran");
+}

@@ -19,7 +19,6 @@
 
 .disk-usage-segment {
     height: 100%;
-    min-width: 0.125rem;
     transition: filter var(--duration-fast) ease;
 }
 

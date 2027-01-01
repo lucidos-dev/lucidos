@@ -10,6 +10,7 @@ fn no_blobs() -> &'static Path {
 fn message(text: &str) -> ThreadEvent {
     ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.to_string(),
@@ -263,6 +264,7 @@ async fn a_message_sent_during_a_call_is_owed_like_any_other() {
     let during_a_call = match message("and the closed ones") {
         ThreadEvent::MessageReceived { text, mode, .. } => ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: Some(Uuid::new_v4()),
             wake_mode: None,
             text,
@@ -353,6 +355,7 @@ async fn a_recovered_message_carries_its_attachment() {
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "what is wrong with this?".into(),
@@ -400,6 +403,7 @@ async fn a_missing_blob_does_not_cost_the_message() {
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "and this one?".into(),
@@ -443,6 +447,7 @@ async fn the_rebuilt_prompt_keeps_the_message_identity() {
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "and the closed ones".into(),

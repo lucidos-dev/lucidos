@@ -32,10 +32,9 @@ paths:
   - "scripts/lib/review_{budget,roster,rounds}_test.sh"
   - "scripts/{check-skills,rules-for}.sh"
   - "scripts/lib/{agent_frontmatter.mjs,check_skills*,rules_for*}"
-  - "scripts/harden-suites.sh"
   - "scripts/lib/harden_suites*.sh"
-  - "scripts/harden-scope.sh"
-  - "scripts/lib/harden_scope_test.sh"
+  - "scripts/harden-{suites,scope,project-chunks}.sh"
+  - "scripts/lib/harden_{scope_test,project_chunks*}.{sh,py}"
   - "scripts/lib/factory_evidence*.py"
   - "scripts/lane-report.sh"
   - "scripts/scoreboard.sh"
@@ -92,20 +91,19 @@ paths:
   - "scripts/eval-comments/**"
   - "scripts/comment-strip/**"
   - "scripts/lib/build_script_path_scan*.sh"
-  - "scripts/adr-new.sh"
-  - "scripts/lib/adr_scan*.sh"
-  - "scripts/lib/context_budget*.sh"
-  - "scripts/lib/prompt_mirror*.sh"
+  - "scripts/{adr-new,ios-check}.sh"
+  - "scripts/lib/{adr_scan,ios_source_scan,context_budget,prompt_mirror}*.sh"
   - "scripts/lib/hooks_registered_test.sh"
   - "scripts/e2e*.sh"
   - "scripts/main-check.sh"
-  - "scripts/main-check-shadow/**"
   - "scripts/main-check-factory/**"
   - "scripts/lib/main-check-read-run.sh"
   - "scripts/lib/main_check*.sh"
   - "scripts/lib/prune_old_entries*.sh"
   - "scripts/lib/workspace*.sh"
   - "scripts/lib/launch_tree*.sh"
+  - "scripts/lib/{source_store*,store_frontend_test,protected_*}.sh"
+  - "scripts/{build-store-frontend,release-staged-build}.sh"
   - "scripts/lib/pg_secret*.sh"
   - "scripts/lib/ports*.sh"
   - "scripts/lib/storage_root*.sh"
@@ -151,7 +149,7 @@ Register scripts in either rule’s `paths:`.
 
 ## Dev / runtime scripts
 
-**Run these from the real checkout, never a worktree** (ADR 0021). A worktree pins gateway, engine and `dist/`, hiding later frontend changes.
+**Run these from the real checkout, never a worktree** (ADR 0021), which would pin the stack to it.
 
 - `assert_stack_not_worktree_pinned` prints the corrective command.
 - `LUCIDOS_ALLOW_WORKTREE_STACK=1` (set by `scripts/lib/e2e.sh`) covers only a session-scoped direct engine. The gateway ignores it: `-b` relaunches that machine-global daemon from the invoking checkout.
@@ -182,11 +180,11 @@ Use the Software Factory trigger to run main checks (ADR 0464).
 - **Discovery is `git ls-files '*.sh'`.** A missing ShellCheck or an empty discovery fails the gate. Flags live in the root `.shellcheckrc`.
 - **Suppress only a genuine false positive, with the reason on the same line.** Prefer `# shellcheck source=<path>`. Verify an SC2034 or SC2329 first, since some are dead code.
 - **macOS bash is 3.2.** No `mapfile`, and `${#arr[@]}` on an empty array trips `set -u`.
-- **There is no `rustfmt.toml`, and `lint-fmt` has no `--locked`.** `cargo fmt` rejects the flag. The fix is `make fmt`. Generated Rust lives in `OUT_DIR`, never the tree.
+- **There is no `rustfmt.toml`, and `lint-fmt` has no `--locked`.** Use `make fmt`. Generated Rust lives in `OUT_DIR`.
 
 ### Workspace gateway + dev topology (ADR 0014: dev is not packaged)
 
-**Two ports are live at once.** Read ADR 0014 § "Dev runtime topology" before touching ports or binds.
+Read ADR 0014 § "Dev runtime topology" before touching ports or binds.
 
 | | binds | serves |
 |---|---|---|
@@ -222,30 +220,31 @@ Packaged uses 5252.
 
 ### Published launch binaries (ADR 0022 + 0063): never launch from `target/<profile>/lucidos-engine`
 
-Cargo variants overwrite that path. `build_or_find_engine` publishes engine, gateway and CLI into `.launch/<profile>/<variant>/`, and every launcher points there.
+Cargo variants overwrite that path. `build_or_find_engine` publishes engine, gateway and CLI into `.launch/<profile>/<variant>/`.
 
 - **`-r` compiles `local-release`** into `.launch/release/` (ADR 0669).
 - **Atomic:** copy to a temp name, then `mv -f`.
-- **Compile once from a pinned launch tree** in primary checkouts; linked worktrees build live (ADR 0668).
-- **`.launch/` stays in the checkout, outside `target/`,** so `cargo clean` never reaches it.
+- **The owner's stack builds and runs in its source store** (`source_store.sh`), which agents cannot write. There `PROJECT_DIR` is its build tree, and `checkout_dir` names the checkout.
+- **A store's engine stays staged until a frontend that fits it exists** (`release-staged-build.sh`).
+- **Only the e2e harness, an agent worktree's `--engine-build` and the upgrade build run in place.** They compile a pinned launch tree, or live in a linked worktree (ADR 0668).
 - **`crates/lucidos-e2e` must never request `features = ["e2e-test-hooks"]`** on its engine dev-dependency. Cargo unifies it workspace-wide.
 - **Signing follows the published binary** (`sign_engine_binary`), so macOS TCC grants survive a rebuild (`scripts/dev-codesign-setup.sh`).
 
-**Apply builds in the background, then switches** (ADR 0412). The switch only respawns onto the built binary; a second Apply joins that build. A built engine must boot on a copy of the workspace database before it is published. An engine build never signals another cargo or deletes a `.cargo-lock` (ADR 0294). `--engine-build` allocates no ports.
+**Apply builds in the background, then switches** (ADR 0412). A second Apply joins that build. A built engine must boot on a copy of the workspace database before it is published. An engine build never signals another cargo or deletes a `.cargo-lock` (ADR 0294). `--engine-build` allocates no ports.
 
 ### Frontend: the engine serves the built `dist/` directly (ADR 0014)
 
 `start_frontend_built` runs `vite build` through `dev-build-watch.mjs`. Frontend previews use private Vite sockets behind `/~preview/<key>/<slug>/`, with HMR. Relaying requires trusted pairing (ADR 0828).
 
-- **The running engine serves ONLY a compatible client (INV-A).** At boot it pins a private `dist/` snapshot (`crates/lucidos-engine-boot/src/engine/frontend_snapshot.rs`); *Switch to new version* respawns it so client and engine advance together.
+- **The running engine serves ONLY a compatible client (INV-A).** At boot it pins a private `dist/` snapshot (`frontend_snapshot.rs`); *Switch to new version* respawns it so client and engine advance together.
 - **Exception: frontend-only Apply advances it in-process** (`crates/lucidos-engine-boot/src/engine/frontend_refresh.rs`), gated on `frontend_advance_is_safe`.
 - **Peers catch up on their own**, guarded by `engine_source_matches_head`, which reuses Apply's `files_require_restart`.
-- **`dist/` publishes atomically**, so a failed build keeps the last good one and cannot 404 the app.
-- **Shared build-watch: one per checkout**, under three locks in `crates/lucidos-app/.build-watch/` (ADR 0438). A running watch is reused, so stop it to pick up an edit to `dev-build-watch.mjs`.
+- **`dist/` publishes atomically**, so a failed build keeps the last good one.
+- **Shared build-watch: one per checkout**, under three locks in its app folder's `.build-watch/` (ADR 0438). A running watch is reused, so stop it to pick up an edit to `dev-build-watch.mjs`.
 - **Start and stop the build-watch only with `scripts/build-watch-start.sh` and `scripts/build-watch-stop.sh`**, never a raw signal: the watcher ignores SIGTERM.
 - **`ensure_npm_deps` never installs under a live build-watch.** In engine-only modes it warns and returns 0. Use `npm ci` only: [Lockfile determinism](build-release.md#lockfile-determinism).
-- **`.build-watch/status.json` records the last build, and `watch.lock` says whether anything still builds.**
-- **The service worker caches `/assets/*` first and the shell network-first** (`networkFirstShell`); cache-first once blacked out the PWA.
+- `.build-watch/status.json` records the last build.
+- **The service worker caches `/assets/*` first and the shell network-first** (`networkFirstShell`).
 - A missed update toast: `docs/dev-runtime.md` § Debugging a missed toast.
 
 ### Port allocation never signals an ancestor (ADR 0025)

@@ -69,8 +69,18 @@ describe('the voice client names no provider', () => {
 });
 
 describe('the voice client writes no audio down', () => {
-  it('records nothing', () => {
-    expect(offenders(/MediaRecorder|createMediaStreamDestination/)).toEqual([]);
+  function playbackOnly(sources: [string, string][]) {
+    const destinations = sources.flatMap(([path, text]) =>
+      Array.from(text.matchAll(/createMediaStreamDestination/g), () => path));
+    return !sources.some(([, text]) => text.includes('MediaRecorder')) &&
+      destinations.length === 1 && destinations[0] === 'voice/ports.ts';
+  }
+
+  it('allows only the playback destination and no recorder', () => {
+    const sources = voiceSources();
+    expect(playbackOnly(sources)).toBe(true);
+    expect(playbackOnly([...sources, ['voice/ports.ts', 'new MediaRecorder(stream)']])).toBe(false);
+    expect(playbackOnly([...sources, ['voice/ports.ts', 'context.createMediaStreamDestination()']])).toBe(false);
   });
 
   it('stores nothing', () => {

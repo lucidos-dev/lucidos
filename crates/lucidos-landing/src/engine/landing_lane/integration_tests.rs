@@ -78,7 +78,8 @@ impl Fixture {
     async fn lane(&self) -> (LaneWorktree, String) {
         let base = git(&self.repo, &["rev-parse", "main"]).await;
         let lane = LaneWorktree::of(&self.workspace, Uuid::new_v4());
-        ensure_lane_worktree(&self.repo, &self.workspace, &lane, &base)
+        let sandbox = crate::core::agent_sandbox::Sandbox::unsandboxed();
+        ensure_lane_worktree(&self.repo, &self.workspace, &lane, &base, Some(&sandbox))
             .await
             .expect("lane worktree");
         (lane, base)
@@ -384,17 +385,26 @@ async fn the_completion_check_refuses_a_half_done_branch() {
 
     git_conflicts(&lane.path, &["merge", "--no-ff", &s1, "-m", "Land: one"]).await;
     let open = verify_integration(&lane.path, &base, &members).await;
-    assert_eq!(open, Err("a merge is still in progress".into()));
+    assert_eq!(
+        open,
+        Err(VerifyIntegrationError::DirtyWorktree(
+            "a merge is still in progress".into()
+        ))
+    );
 
     std::fs::write(lane.path.join("a.txt"), "main+m1\n").unwrap();
     git(&lane.path, &["add", "a.txt"]).await;
     git(&lane.path, &["commit", "--no-edit"]).await;
     let missing = verify_integration(&lane.path, &base, &members).await;
-    assert!(
-        missing
-            .as_ref()
-            .is_err_and(|e| e.contains("no landing merge")),
-        "a member never merged: {missing:?}"
+    assert_eq!(
+        missing,
+        Err(VerifyIntegrationError::IncompleteMerges {
+            missing: vec![MissingMemberMerge {
+                change_id: members[1].change_id,
+                snapshot_sha: s2.clone(),
+            }],
+            duplicates: vec![],
+        })
     );
 
     std::fs::write(lane.path.join("c.txt"), "stray\n").unwrap();
@@ -402,12 +412,119 @@ async fn the_completion_check_refuses_a_half_done_branch() {
     let dirty = verify_integration(&lane.path, &base, &members).await;
     assert_eq!(
         dirty,
-        Err("the integration branch has uncommitted edits".into())
+        Err(VerifyIntegrationError::DirtyWorktree(
+            "the integration branch has uncommitted edits".into()
+        ))
     );
     git(&lane.path, &["checkout", "--", "c.txt"]).await;
     assert!(verify_integration(&lane.path, &base, &members)
         .await
         .is_ok());
+}
+
+#[tokio::test]
+async fn verify_integration_collects_all_missing_and_duplicate_members() {
+    let fx = fixture().await;
+    let s1 = fx.member("b1", "a.txt", "m1\n").await;
+    let s2 = fx.member("b2", "b.txt", "m2\n").await;
+    let s3 = fx.member("b3", "c.txt", "m3\n").await;
+    let (lane, base) = fx.lane().await;
+    let m1 = member(1, &s1);
+    let m2 = member(2, &s2);
+    let m3 = member(3, &s3);
+    let members = [m1.clone(), m2.clone(), m3.clone()];
+
+    let all_missing = verify_integration(&lane.path, &base, &members)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        all_missing,
+        VerifyIntegrationError::IncompleteMerges {
+            missing: vec![
+                MissingMemberMerge {
+                    change_id: m1.change_id,
+                    snapshot_sha: s1.clone(),
+                },
+                MissingMemberMerge {
+                    change_id: m2.change_id,
+                    snapshot_sha: s2.clone(),
+                },
+                MissingMemberMerge {
+                    change_id: m3.change_id,
+                    snapshot_sha: s3.clone(),
+                },
+            ],
+            duplicates: vec![],
+        }
+    );
+    assert_eq!(all_missing.retryable_missing().map(<[_]>::len), Some(3));
+    let display = all_missing.to_string();
+    assert!(display.contains(&m1.change_id.to_string()), "{display}");
+    assert!(display.contains(&m2.change_id.to_string()), "{display}");
+    assert!(display.contains(&m3.change_id.to_string()), "{display}");
+
+    // Merge m1 twice via commit-tree to create two landing merges on the first-parent line,
+    // while leaving m2 and m3 missing.
+    git(&lane.path, &["merge", "--no-ff", &s1, "-m", "Land: one"]).await;
+    let head = git(&lane.path, &["rev-parse", "HEAD"]).await;
+    let tree = git(&lane.path, &["rev-parse", "HEAD^{tree}"]).await;
+    let dup = git(
+        &lane.path,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &head,
+            "-p",
+            &s1,
+            "-m",
+            "Land: one again",
+        ],
+    )
+    .await;
+    git(&lane.path, &["reset", "--hard", &dup]).await;
+
+    let mixed = verify_integration(&lane.path, &base, &members)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mixed,
+        VerifyIntegrationError::IncompleteMerges {
+            missing: vec![
+                MissingMemberMerge {
+                    change_id: m2.change_id,
+                    snapshot_sha: s2.clone(),
+                },
+                MissingMemberMerge {
+                    change_id: m3.change_id,
+                    snapshot_sha: s3.clone(),
+                },
+            ],
+            duplicates: vec![DuplicateMemberMerge {
+                change_id: m1.change_id,
+                snapshot_sha: s1.clone(),
+                count: 2,
+            }],
+        }
+    );
+    assert_eq!(mixed.retryable_missing(), None);
+    let mixed_display = mixed.to_string();
+    assert!(
+        mixed_display.contains(&m1.change_id.to_string()),
+        "{mixed_display}"
+    );
+    assert!(
+        mixed_display.contains(&m2.change_id.to_string()),
+        "{mixed_display}"
+    );
+    assert!(
+        mixed_display.contains(&m3.change_id.to_string()),
+        "{mixed_display}"
+    );
+    assert!(
+        mixed_display.contains("2 landing merges"),
+        "{mixed_display}"
+    );
 }
 
 #[tokio::test]
@@ -417,7 +534,7 @@ async fn a_fast_forwarded_member_has_no_landing_merge() {
     let (lane, base) = fx.lane().await;
     git(&lane.path, &["merge", "--ff-only", &s1]).await;
     let ff = verify_integration(&lane.path, &base, &[member(1, &s1)]).await;
-    assert!(ff.is_err_and(|e| e.contains("no landing merge")));
+    assert!(ff.is_err_and(|e| e.to_string().contains("no landing merge")));
 }
 
 #[tokio::test]
@@ -440,13 +557,13 @@ async fn the_lane_worktree_opens_once_and_goes_with_its_branch() {
     create_lane_branch(&fx.repo, &lane.branch, &base)
         .await
         .unwrap();
-    ensure_lane_worktree(&fx.repo, &fx.workspace, &lane, &base)
+    ensure_lane_worktree(&fx.repo, &fx.workspace, &lane, &base, None)
         .await
         .unwrap();
     std::fs::write(lane.path.join("a.txt"), "work\n").unwrap();
     git(&lane.path, &["commit", "-am", "work"]).await;
     let head = git(&lane.path, &["rev-parse", "HEAD"]).await;
-    ensure_lane_worktree(&fx.repo, &fx.workspace, &lane, &base)
+    ensure_lane_worktree(&fx.repo, &fx.workspace, &lane, &base, None)
         .await
         .unwrap();
     assert_eq!(
@@ -461,6 +578,23 @@ async fn the_lane_worktree_opens_once_and_goes_with_its_branch() {
         ),
         fx.workspace.to_string_lossy(),
         "tagged for orphan recovery"
+    );
+
+    let marker = lane
+        .path
+        .join(crate::engine::worktree_artifacts::WORKTREE_WORKSPACE_MARKER);
+    let outside = fx.workspace.join("outside-file");
+    std::fs::write(&outside, "outside").unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    std::os::unix::fs::symlink(&outside, &marker).unwrap();
+    ensure_lane_worktree(&fx.repo, &fx.workspace, &lane, &base, None)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        fx.workspace.to_string_lossy(),
+        "a planted link is replaced by the marker"
     );
 
     let listed = lane_worktrees(&fx.repo, &fx.workspace).await.unwrap();
@@ -484,14 +618,14 @@ async fn a_live_lane_worktree_on_no_branch_is_kept_with_its_work() {
     let head = git(&lane.path, &["rev-parse", "HEAD"]).await;
     std::fs::write(lane.path.join("b.txt"), "in progress\n").unwrap();
 
-    ensure_lane_worktree(&fx.repo, &fx.workspace, &lane, &base)
+    ensure_lane_worktree(&fx.repo, &fx.workspace, &lane, &base, None)
         .await
         .expect("a live tree on no branch is kept");
     assert_eq!(git(&lane.path, &["rev-parse", "HEAD"]).await, head);
     assert_eq!(read(&lane.path, "b.txt"), "in progress\n");
 
     git(&lane.path, &["checkout", "-b", "elsewhere"]).await;
-    let refused = ensure_lane_worktree(&fx.repo, &fx.workspace, &lane, &base).await;
+    let refused = ensure_lane_worktree(&fx.repo, &fx.workspace, &lane, &base, None).await;
     assert!(
         refused.is_err_and(|e| e.contains("elsewhere")),
         "another branch is not the lane's"
@@ -690,6 +824,37 @@ async fn a_batch_catches_up_with_origin_and_pushes_before_main_moves() {
 }
 
 #[tokio::test]
+async fn a_batch_with_a_protected_path_is_refused_before_the_push() {
+    use crate::core::git::test_support::with_checkout_policy;
+    let fx = fixture().await;
+    let (origin, _other) = fx.with_origin().await;
+    let (lane, base) = fx.lane().await;
+    std::fs::create_dir(lane.path.join(".lucidos")).unwrap();
+    std::fs::write(lane.path.join(".lucidos/protected"), "x").unwrap();
+    git(&lane.path, &["add", "-f", ".lucidos/protected"]).await;
+    git(&lane.path, &["commit", "-m", "work"]).await;
+
+    let refused = with_checkout_policy(
+        &fx.repo,
+        land_integration(
+            &[],
+            MainLocks::private_for_test(),
+            &fx.repo,
+            &LandingOrder::OriginFirst,
+            &lane.path,
+            full_certificate_at(&lane.path).await,
+            None,
+        ),
+    )
+    .await;
+
+    let why = refused.expect_err("the batch must not land");
+    assert!(why.contains(".lucidos/protected"), "{why}");
+    assert_eq!(git(&origin, &["rev-parse", "main"]).await, base);
+    assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, base);
+}
+
+#[tokio::test]
 async fn an_outside_push_that_conflicts_goes_back_to_the_lane_thread() {
     let fx = fixture().await;
     let (origin, other) = fx.with_origin().await;
@@ -746,7 +911,7 @@ async fn an_unreachable_origin_keeps_the_batch_waiting() {
     .await
     .unwrap();
     assert!(
-        matches!(&landed, IntegrationLanding::WaitingForOrigin(why) if why.contains("could not fetch")),
+        matches!(&landed, IntegrationLanding::WaitingForOrigin { reason, attempted_tips } if reason.contains("could not fetch") && attempted_tips.is_empty()),
         "{landed:?}"
     );
     assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, base);
@@ -826,6 +991,76 @@ async fn disjoint_catch_up_carries_and_announces_full_certificate() {
 #[tokio::test]
 async fn overlapping_catch_up_requires_hardening() {
     assert_catch_up_certificate(true, true).await;
+}
+
+#[tokio::test]
+async fn review_coverage_follows_the_lanes_verified_origin_catch_up() {
+    use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
+    use crate::engine::git_ops::CoverageState;
+    use crate::engine::review_coverage::review_coverage;
+    use crate::test_support::{setup_test_db, teardown_test_db};
+
+    let fx = fixture().await;
+    fx.main_writes(&["a.txt"], "first\nmiddle\nlast\n").await;
+    let (_, other) = fx.with_origin().await;
+    let snapshot = fx.member("source", "a.txt", "source\nmiddle\nlast\n").await;
+    let (lane, base) = fx.lane().await;
+    let batch_id = lane_branch_batch(&lane.branch).unwrap();
+    let lane_thread_id = Uuid::new_v4();
+    let members = vec![member(1, &snapshot)];
+    git(
+        &lane.path,
+        &["merge", "--no-ff", &snapshot, "-m", "Land: source"],
+    )
+    .await;
+    let merges = verify_integration(&lane.path, &base, &members)
+        .await
+        .unwrap();
+    let (pool, db) = setup_test_db().await;
+    let (bus, _callbacks) = EventBus::new(pool.clone());
+    bus.emit(BusEvent::System(SystemEvent::LaneBatchStarted {
+        batch_id,
+        members,
+        base_sha: base.clone(),
+        lane_thread_id,
+    }))
+    .await
+    .unwrap();
+    let incoming = other_pushes(&other, "a.txt", "first\nmiddle\nupstream\n").await;
+    let snapshots = vec![snapshot];
+    let outcome = land_integration(
+        &[],
+        MainLocks::private_for_test(),
+        &fx.repo,
+        &LandingOrder::OriginFirst,
+        &lane.path,
+        full_certificate_at(&lane.path).await,
+        Some(LaneLandingContext {
+            landing_check: test_scope(),
+            bus: &bus,
+            batch_id,
+            lane_thread_id,
+            branch: &lane.branch,
+            member_snapshots: &snapshots,
+            merges: &merges,
+            covered: true,
+        }),
+    )
+    .await
+    .unwrap();
+    let IntegrationLanding::NeedsHardening {
+        caught_up: true,
+        head,
+    } = outcome
+    else {
+        panic!("overlap still requires suites: {outcome:?}");
+    };
+    assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, base);
+    assert_eq!(git(&lane.path, &["rev-parse", "HEAD^2"]).await, incoming);
+    git(&fx.repo, &["update-ref", "-d", "refs/remotes/origin/main"]).await;
+    let proof = review_coverage(&pool, &fx.repo, &lane.branch, &head, None, &snapshots, None).await;
+    assert_eq!(proof.state, CoverageState::Covered, "{proof:?}");
+    teardown_test_db(&db).await;
 }
 
 #[tokio::test]
@@ -1073,6 +1308,7 @@ mod lane_landing_hook_tests {
                 HookVerdict::Allowed {
                     events: Vec::new(),
                     knowhow: None,
+                    trace: None,
                 }
             }
         }
@@ -1174,6 +1410,7 @@ mod lane_landing_hook_tests {
                             .clone(),
                         }],
                         knowhow: None,
+                        trace: None,
                     };
                 }
                 HookVerdict::Allowed {
@@ -1189,6 +1426,7 @@ mod lane_landing_hook_tests {
                         .clone(),
                     }],
                     knowhow: None,
+                    trace: None,
                 }
             }
         }
@@ -1403,6 +1641,7 @@ mod lane_landing_hook_tests {
                 HookVerdict::Allowed {
                     events: Vec::new(),
                     knowhow: None,
+                    trace: None,
                 }
             }
         }
@@ -1568,11 +1807,13 @@ mod lane_landing_hook_tests {
                                 .clone(),
                         }],
                         knowhow: None,
+                        trace: None,
                     };
                 }
                 HookVerdict::Allowed {
                     events: Vec::new(),
                     knowhow: None,
+                    trace: None,
                 }
             }
         }
@@ -1727,7 +1968,7 @@ mod lane_landing_hook_tests {
         .unwrap();
 
         assert!(
-            matches!(outcome, IntegrationLanding::WaitingForOrigin(_)),
+            matches!(outcome, IntegrationLanding::WaitingForOrigin { .. }),
             "expected WaitingForOrigin on failed push, got {outcome:?}"
         );
         assert_eq!(

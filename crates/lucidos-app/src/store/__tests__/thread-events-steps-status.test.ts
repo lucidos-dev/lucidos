@@ -885,6 +885,9 @@ describe('tool description from event', () => {
     expect(fullCommandForEngineTool('emit_event', { event_type: 'TaskCompleted' })).toBe('TaskCompleted');
     expect(fullCommandForEngineTool('send_email', { subject: 'Re: invoice', to: 'a@b.c' })).toBe('Re: invoice');
     expect(fullCommandForEngineTool('list_repositories', {})).toBeUndefined();
+    expect(fullCommandForEngineTool('mcp__slack__post', { channel: 'general', text: 'hi' }))
+      .toBe('{\n  "channel": "general",\n  "text": "hi"\n}');
+    expect(fullCommandForEngineTool('mcp__slack__list', {})).toBeUndefined();
     expect(fullCommandForEngineTool('run_bash', null)).toBeUndefined();
     expect(fullCommandForEngineTool('run_bash', { command: 123 })).toBeUndefined();
   });

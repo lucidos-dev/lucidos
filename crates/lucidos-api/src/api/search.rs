@@ -1,7 +1,8 @@
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::core::{is_build_output_path, ArtifactManager};
+use crate::core::changes_projection::SearchableChange;
+use crate::core::list_user_data_files;
 use crate::engine::text_search::{TextSearchMode, TextSearchResponse};
 use crate::engine::thread_search::recency_boost;
 use crate::engine::title_match::{title_rank, TitleRank};
@@ -60,7 +61,7 @@ pub(super) async fn search(
         "all" => {
             let (threads, files, apps, triggers, changes) = tokio::join!(
                 search_threads_internal(&state, &q, limit),
-                search_files_internal(&state, &q, limit),
+                search_files(&state.workspace_path, &q, limit),
                 search_apps_internal(&state, &q, limit),
                 search_triggers_internal(&state, &q, limit),
                 search_changes_internal(&state, &q, limit),
@@ -93,7 +94,7 @@ pub(super) async fn search(
             results.insert("threads".into(), items);
         }
         "files" => {
-            let items = search_files_internal(&state, &q, limit)
+            let items = search_files(&state.workspace_path, &q, limit)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             results.insert("files".into(), items);
@@ -202,24 +203,29 @@ async fn search_threads_internal(
         .collect())
 }
 
-async fn search_files_internal(
-    state: &AppState,
+async fn search_files(
+    workspace_path: &std::path::Path,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchResultItem>, String> {
-    let artifact_manager = ArtifactManager::new(state.workspace_path.clone())
-        .map_err(|e| format!("Failed to open artifact manager: {}", e))?;
-    let artifacts = artifact_manager
-        .list_artifacts()
-        .map_err(|e| format!("File listing failed: {}", e))?;
-    Ok(file_hits(artifacts, query, limit))
+    let workspace_path = workspace_path.to_path_buf();
+    let query = query.to_string();
+    let walk = move || {
+        list_user_data_files(&workspace_path).map(|files| {
+            let paths = files.into_iter().map(|(relative, _)| relative).collect();
+            file_hits(paths, &query, limit)
+        })
+    };
+    tokio::task::spawn_blocking(walk)
+        .await
+        .map_err(|e| format!("File listing task failed: {e}"))?
+        .map_err(|e| format!("File listing failed: {e}"))
 }
 
 fn file_hits(paths: Vec<String>, query: &str, limit: usize) -> Vec<SearchResultItem> {
     let query_lower = query.to_lowercase();
     let matches = paths
         .into_iter()
-        .filter(|path| !is_build_output_path(path))
         .map(|path| {
             let filename = std::path::Path::new(&path)
                 .file_name()
@@ -310,14 +316,24 @@ async fn search_changes_internal(
     limit: usize,
 ) -> Result<Vec<SearchResultItem>, String> {
     let proj = state.engine.changes();
-    let (pending_r, applied_r) =
-        tokio::join!(proj.list_pending(), proj.list_recently_applied(15, None));
-    let pending = pending_r.map_err(|e| format!("DB error listing pending changes: {e}"))?;
-    let applied = applied_r.map_err(|e| format!("DB error listing applied changes: {e}"))?;
-    let all_changes = pending.into_iter().chain(applied.into_iter());
+    let changes = if query.is_empty() {
+        let (pending, applied) =
+            tokio::join!(proj.list_pending(), proj.list_recently_applied(15, None));
+        let pending = pending.map_err(|e| format!("DB error listing pending changes: {e}"))?;
+        let applied = applied.map_err(|e| format!("DB error listing applied changes: {e}"))?;
+        pending.into_iter().chain(applied).map(Into::into).collect()
+    } else {
+        proj.list_searchable()
+            .await
+            .map_err(|e| format!("DB error searching changes: {e}"))?
+    };
+    Ok(change_hits(changes, query, limit))
+}
 
+fn change_hits(changes: Vec<SearchableChange>, query: &str, limit: usize) -> Vec<SearchResultItem> {
     let query_lower = query.to_lowercase();
-    let matches = all_changes
+    let matches = changes
+        .into_iter()
         .filter(|c| {
             query_lower.is_empty()
                 || c.description.to_lowercase().contains(&query_lower)
@@ -325,14 +341,18 @@ async fn search_changes_internal(
         })
         .map(|c| SearchResultItem {
             id: c.id.to_string(),
-            title: c.description.clone(),
-            subtitle: format!("{} - {}", c.branch_name, c.status()),
+            subtitle: format!(
+                "{} - {}",
+                c.branch_name,
+                c.status.as_str().replace('_', " ")
+            ),
+            title: c.description,
             category: "changes".into(),
             score: 1.0,
             last_activity: Some(c.created_at.to_rfc3339()),
         })
         .collect();
-    Ok(rank_lexical(matches, query, limit))
+    rank_lexical(matches, query, limit)
 }
 
 #[derive(Debug, Deserialize)]
@@ -374,6 +394,7 @@ pub(super) fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::changes::ChangeStatus;
 
     #[test]
     fn search_apps_offloads_discovery_and_finds_no_widgets() {
@@ -455,19 +476,84 @@ mod tests {
     }
 
     #[test]
-    fn file_search_skips_vendored_trees_and_build_output() {
-        let paths = vec![
-            "apps/demo/node_modules/pkg/settings.js".to_string(),
-            "apps/demo/.venv/lib/settings.py".to_string(),
-            "apps/demo/scripts/__pycache__/settings.cpython.pyc".to_string(),
-            "apps/demo/scripts/settings.py".to_string(),
-        ];
-        assert_eq!(titles(&file_hits(paths, "settings", 5)), ["settings.py"]);
+    fn file_search_walks_on_the_blocking_pool_and_skips_build_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        for path in [
+            "apps/demo/node_modules/pkg/settings.js",
+            "apps/demo/.venv/lib/settings.py",
+            "apps/demo/scripts/settings.pyc",
+            "apps/demo/scripts/settings.py",
+        ] {
+            let file = tmp.path().join("data").join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, hold) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || hold.blocking_recv());
+            let mut walk = std::pin::pin!(search_files(tmp.path(), "settings", 5));
+            let early = futures::poll!(&mut walk);
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            assert!(early.is_pending(), "the walk must wait for the pool");
+            assert_eq!(titles(&walk.await.unwrap()), ["settings.py"]);
+        });
     }
 
     #[test]
     fn an_empty_query_keeps_the_listing_order() {
         let paths = vec!["artifacts/b.md".to_string(), "artifacts/a.md".to_string()];
         assert_eq!(titles(&file_hits(paths, "", 5)), ["b.md", "a.md"]);
+    }
+
+    fn change(title: &str, status: ChangeStatus, days_ago: i64) -> SearchableChange {
+        SearchableChange {
+            id: uuid::Uuid::new_v4(),
+            description: title.into(),
+            branch_name: "lucidos-branch".into(),
+            status,
+            created_at: chrono::Utc::now() - chrono::Duration::days(days_ago),
+        }
+    }
+
+    #[test]
+    fn change_search_finds_the_oldest_and_the_set_aside() {
+        let mut changes: Vec<_> = (0..40)
+            .map(|n| change("Add a button", ChangeStatus::Applied, n))
+            .collect();
+        changes.push(change("Fix the login page", ChangeStatus::Applied, 400));
+        changes.push(change("Try a login form", ChangeStatus::SetAside, 30));
+        let hits = change_hits(changes, "LOGIN", 5);
+        let mut found = titles(&hits);
+        found.sort_unstable();
+        assert_eq!(found, ["Fix the login page", "Try a login form"]);
+        assert!(hits.iter().any(|h| h.subtitle.ends_with("- set aside")));
+    }
+
+    #[test]
+    fn change_search_folds_case_outside_ascii_and_takes_symbols_literally() {
+        let changes = vec![
+            change("Økonomi page", ChangeStatus::Applied, 1),
+            change("Show 100% when done", ChangeStatus::Applied, 1),
+        ];
+        assert_eq!(
+            titles(&change_hits(changes.clone(), "økonomi", 5)),
+            ["Økonomi page"]
+        );
+        assert_eq!(
+            titles(&change_hits(changes, "%", 5)),
+            ["Show 100% when done"]
+        );
+    }
+
+    #[test]
+    fn change_search_matches_the_branch_name() {
+        let changes = vec![change("Add a button", ChangeStatus::Pending, 1)];
+        assert_eq!(change_hits(changes, "lucidos-bra", 5).len(), 1);
     }
 }

@@ -1,3 +1,4 @@
+import { computed, effect, untracked } from '@preact/signals';
 import { useRef, useEffect, useLayoutEffect } from 'preact/hooks';
 import { mobileView, MOBILE_VIEWS, PANE_INDEX, PANE_COUNT, appPseudoFullscreen, showToast, dismissToast, type MobileView } from '../../store/store';
 import { swipeToNeighbourPane } from '../../store/actions/pane';
@@ -12,6 +13,7 @@ import {
   viewportIsKeyboardShrunk,
   readableVisualViewport,
   computedTranslateX,
+  nativeKeyboard,
 } from '../../utils/dom';
 import { PaneDrag, attachPaneDragTouches, isFrameInside, type PaneTrack, type TouchPoint } from './paneDrag';
 import { subscribeFrameSwipes } from '../../store/actions/frame-swipe-bridge';
@@ -22,6 +24,10 @@ import {
   noteViewportResize,
   noteWakeViewport,
 } from './keyboardCloseRelayout';
+import { trackNativeKeyboard, type KeyboardBand } from './nativeKeyboardHeight';
+import { inIosShell } from '../../utils/iosShell';
+import { keyboardIsUp, takeOverKeyboard } from '../../utils/nativeKeyboard';
+import { isIOS } from '../../utils/platform';
 import { isPerfEnabled, onPerfOptInChange } from '../../utils/perfQueue';
 import { reportNavigation } from '../../utils/navigationMarks';
 import { useFocusedFieldVisible } from '../../hooks/useFocusedFieldVisible';
@@ -118,6 +124,15 @@ export function heldBandPx(args: {
   const room = scrollHeight - clientHeight - scrollTop;
   const needed = Math.min(heldPx, Math.round(paddingPx - room));
   return needed > bandPx ? needed : 0;
+}
+
+export function isHalfTurnedViewport(
+  layout: { width: number; height: number },
+  screen: { width: number; height: number },
+): boolean {
+  return layout.width === layout.height
+    && screen.width !== screen.height
+    && (layout.width === screen.width || layout.width === screen.height);
 }
 
 const ASSUMED_KEYBOARD_FRACTION = 0.45;
@@ -263,96 +278,18 @@ function appIsFullscreen(): boolean {
   return appPseudoFullscreen.value || nativeFullscreenElement() !== null;
 }
 
-export function trackAppHeight(): (() => void) | undefined {
-  const vv = window.visualViewport;
-  if (!vv) return;
-  let lastSetHeight = -1;
+const viewportTrusts = new WeakMap<VisualViewport, { blind: boolean; keyboardMeasured: boolean }>();
 
-  const root = document.documentElement;
-  const setHeight = (h: number) => {
-    root.toggleAttribute('data-keyboard-shrunk', h < window.innerHeight);
-    if (h === lastSetHeight) return;
-    lastSetHeight = h;
-    root.style.setProperty('--app-height', `${h}px`);
-  };
+function viewportTrustOf(vv: VisualViewport) {
+  const trust = viewportTrusts.get(vv) ?? { blind: false, keyboardMeasured: false };
+  viewportTrusts.set(vv, trust);
+  return trust;
+}
 
-  const bandMemory = keyboardBandMemory(window.localStorage);
-  const layoutViewport = () => ({ width: window.innerWidth, height: window.innerHeight });
+interface Hold { px: number; anchorContentPx: number; recheck: () => void; observer: MutationObserver }
 
-  // INVARIANT: temporary workaround for upstream iOS PWA WKWebView bug where
-  // `visualViewport.height` latches at 0 or `-33554432` until relaunch.
-  // Registered in `docs/temporary-measures.md` § 1, "Blind visual viewport".
-  // The visual viewport is *blind* from a zero or negative reading until it
-  // next measures a keyboard. iOS can launch the PWA that way, even after a
-  // few real readings, and keep the full height with the keys up until a
-  // relaunch. Focus then decides alone, and the band is the remembered
-  // keyboard. Once this page has measured a keyboard, a zero is a wake's
-  // transient one and leaves this alone.
-  const BLIND_VIEWPORT_TOAST_KEY = 'ios-blind-viewport';
-  const BLIND_VIEWPORT_NOTICE = 'iOS display glitch detected. Close and reopen Lucidos if typing flickers.';
-  let viewportBlind = false;
-  let keyboardMeasured = false;
-  let blindNoticeShown = false;
-  let blindNoticeTimer: ReturnType<typeof setTimeout> | null = null;
-  const clearBlindNoticeTimer = () => {
-    if (blindNoticeTimer === null) return;
-    clearTimeout(blindNoticeTimer);
-    blindNoticeTimer = null;
-  };
-  const notifyBlindViewport = () => {
-    clearBlindNoticeTimer();
-    if (blindNoticeShown) return;
-    blindNoticeShown = true;
-    showToast(BLIND_VIEWPORT_NOTICE, 'info', {
-      key: BLIND_VIEWPORT_TOAST_KEY,
-      showWhileUnavailable: true,
-    });
-  };
-  const scheduleBlindNotice = () => {
-    if (blindNoticeShown || blindNoticeTimer !== null) return;
-    blindNoticeTimer = setTimeout(() => {
-      blindNoticeTimer = null;
-      if (!viewportBlind || !opensSoftwareKeyboard(document.activeElement)) return;
-      if (readableVisualViewport() && viewportIsKeyboardShrunk(vv.height, window.innerHeight)) {
-        return;
-      }
-      notifyBlindViewport();
-    }, KEYBOARD_RISE_GRACE_MS);
-  };
-  const keyboardReading = (activeOverride?: boolean): KeyboardReading => {
-    const activeElementOpensKeyboard = activeOverride ?? opensSoftwareKeyboard(document.activeElement);
-    if (vv.height < 0) {
-      viewportBlind = true;
-      notifyBlindViewport();
-    } else if (!readableVisualViewport()) {
-      if (!keyboardMeasured) {
-        viewportBlind = true;
-        if (activeElementOpensKeyboard) {
-          scheduleBlindNotice();
-        }
-      }
-    } else if (viewportIsKeyboardShrunk(vv.height, window.innerHeight)) {
-      keyboardMeasured = true;
-      viewportBlind = false;
-      clearBlindNoticeTimer();
-      if (blindNoticeShown) dismissToast(BLIND_VIEWPORT_TOAST_KEY);
-      if (activeElementOpensKeyboard) bandMemory.note(window.innerHeight - vv.height, layoutViewport());
-    }
-    return {
-      vvHeight: vv.height,
-      innerHeight: window.innerHeight,
-      activeElementOpensKeyboard,
-      blindBandPx: viewportBlind ? bandMemory.reserve(layoutViewport()) : 0,
-    };
-  };
-  const layoutViewportKey = () => `${window.innerWidth}x${window.innerHeight}`;
-  let measuredLayoutViewport = '';
-  const currentAppHeight = (reading = keyboardReading()) => {
-    measuredLayoutViewport = layoutViewportKey();
-    return computeAppHeight(reading);
-  };
+function createKeyboardBand(): KeyboardBand {
   let lastSetBand = -1;
-  interface Hold { px: number; anchorContentPx: number; recheck: () => void; observer: MutationObserver }
   const holds = new Map<HTMLElement, Hold>();
   const releaseHold = (el: HTMLElement) => {
     const hold = holds.get(el);
@@ -400,6 +337,103 @@ export function trackAppHeight(): (() => void) | undefined {
     lastSetBand = px;
     document.documentElement.style.setProperty('--keyboard-band', `${px}px`);
   };
+  const clear = () => {
+    for (const el of Array.from(holds.keys())) releaseHold(el);
+    document.documentElement.style.removeProperty('--keyboard-band');
+  };
+  return { set: setBand, clear };
+}
+
+function trackViewportHeight(): (() => void) | undefined {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  let lastSetHeight = -1;
+
+  const root = document.documentElement;
+  const setHeight = (h: number) => {
+    root.toggleAttribute('data-keyboard-shrunk', h < window.innerHeight);
+    if (h === lastSetHeight) return;
+    lastSetHeight = h;
+    root.style.setProperty('--app-height', `${h}px`);
+  };
+
+  const bandMemory = keyboardBandMemory(window.localStorage);
+  const layoutViewport = () => ({ width: window.innerWidth, height: window.innerHeight });
+
+  // INVARIANT: temporary workaround for upstream iOS PWA WKWebView bug where
+  // `visualViewport.height` latches at 0 or `-33554432` until relaunch.
+  // Registered in `docs/temporary-measures.md` § 1, "Blind visual viewport".
+  // The visual viewport is *blind* from a zero or negative reading until it
+  // next measures a keyboard. iOS can launch the PWA that way, even after a
+  // few real readings, and keep the full height with the keys up until a
+  // relaunch. Focus then decides alone, and the band is the remembered
+  // keyboard. Once this page has measured a keyboard, a zero is a wake's
+  // transient one and leaves this alone. A half-turned reading always counts:
+  // iOS can stop reporting the keys after it, with no zero to announce it.
+  const BLIND_VIEWPORT_TOAST_KEY = 'ios-blind-viewport';
+  const BLIND_VIEWPORT_NOTICE = 'iOS display glitch detected. Turning the device can cause it. If typing flickers, close and reopen Lucidos.';
+  const trust = viewportTrustOf(vv);
+  let blindNoticeShown = false;
+  let blindNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearBlindNoticeTimer = () => {
+    if (blindNoticeTimer === null) return;
+    clearTimeout(blindNoticeTimer);
+    blindNoticeTimer = null;
+  };
+  const notifyBlindViewport = () => {
+    clearBlindNoticeTimer();
+    if (blindNoticeShown) return;
+    blindNoticeShown = true;
+    showToast(BLIND_VIEWPORT_NOTICE, 'info', {
+      key: BLIND_VIEWPORT_TOAST_KEY,
+      showWhileUnavailable: true,
+    });
+  };
+  const scheduleBlindNotice = () => {
+    if (blindNoticeShown || blindNoticeTimer !== null) return;
+    blindNoticeTimer = setTimeout(() => {
+      blindNoticeTimer = null;
+      if (!trust.blind || !opensSoftwareKeyboard(document.activeElement)) return;
+      if (readableVisualViewport() && viewportIsKeyboardShrunk(vv.height, window.innerHeight)) {
+        return;
+      }
+      notifyBlindViewport();
+    }, KEYBOARD_RISE_GRACE_MS);
+  };
+  const distrustHalfTurned = () => {
+    if (isIOS() && isHalfTurnedViewport(layoutViewport(), window.screen)) trust.blind = true;
+  };
+  const keyboardReading = (activeOverride?: boolean): KeyboardReading => {
+    const activeElementOpensKeyboard = activeOverride ?? opensSoftwareKeyboard(document.activeElement);
+    distrustHalfTurned();
+    if (vv.height < 0) {
+      trust.blind = true;
+      notifyBlindViewport();
+    } else if (!readableVisualViewport()) {
+      if (!trust.keyboardMeasured) trust.blind = true;
+    } else if (activeElementOpensKeyboard && viewportIsKeyboardShrunk(vv.height, window.innerHeight)) {
+      trust.keyboardMeasured = true;
+      trust.blind = false;
+      clearBlindNoticeTimer();
+      if (blindNoticeShown) dismissToast(BLIND_VIEWPORT_TOAST_KEY);
+      bandMemory.note(window.innerHeight - vv.height, layoutViewport());
+    }
+    if (trust.blind && activeElementOpensKeyboard) scheduleBlindNotice();
+    return {
+      vvHeight: vv.height,
+      innerHeight: window.innerHeight,
+      activeElementOpensKeyboard,
+      blindBandPx: trust.blind ? bandMemory.reserve(layoutViewport()) : 0,
+    };
+  };
+  const layoutViewportKey = () => `${window.innerWidth}x${window.innerHeight}`;
+  let measuredLayoutViewport = '';
+  const currentAppHeight = (reading = keyboardReading()) => {
+    measuredLayoutViewport = layoutViewportKey();
+    return computeAppHeight(reading);
+  };
+  const band = createKeyboardBand();
+  const setBand = band.set;
   const syncBand = () => setBand(keyboardBandPx(keyboardReading()));
   const syncShell = (activeOverride?: boolean) => {
     const reading = keyboardReading(activeOverride);
@@ -411,7 +445,6 @@ export function trackAppHeight(): (() => void) | undefined {
     const reading = keyboardReading(true);
     setHeight(currentAppHeight(reading));
     setBand(keyboardBandPx(reading) || bandMemory.reserve(layoutViewport()));
-    if (viewportBlind) scheduleBlindNotice();
   };
 
   let observedHeight = vv.height;
@@ -436,10 +469,11 @@ export function trackAppHeight(): (() => void) | undefined {
     syncShell(false);
   };
   const onWake = () => {
+    distrustHalfTurned();
     const vvLooksShrunk =
       !readableVisualViewport() || viewportIsKeyboardShrunk(vv.height, window.innerHeight);
     const active = document.activeElement;
-    if ((vvLooksShrunk || viewportBlind) && active instanceof HTMLElement && opensSoftwareKeyboard(active)) {
+    if ((vvLooksShrunk || trust.blind) && active instanceof HTMLElement && opensSoftwareKeyboard(active)) {
       active.blur();
     }
     lastSetHeight = -1;
@@ -493,10 +527,70 @@ export function trackAppHeight(): (() => void) | undefined {
     window.removeEventListener('pageshow', onWake);
     document.removeEventListener('focusin', armBand);
     document.removeEventListener('focusout', onFocusOut);
-    for (const el of Array.from(holds.keys())) releaseHold(el);
+    band.clear();
     root.style.removeProperty('--app-height');
-    root.style.removeProperty('--keyboard-band');
     root.removeAttribute('data-keyboard-shrunk');
+  };
+}
+
+export function trackAppHeight(): (() => void) | undefined {
+  if (!inIosShell()) return trackViewportHeight();
+  takeOverKeyboard();
+  const shellOwnsKeyboard = computed(() => nativeKeyboard.value !== null);
+  return effect(() => {
+    const track = shellOwnsKeyboard.value ? () => trackNativeKeyboard(createKeyboardBand()) : trackViewportHeight;
+    return untracked(track);
+  });
+}
+
+export function trackKeyboardFocus(): () => void {
+  const root = document.documentElement;
+  let fieldFocusedAt = 0;
+  let hardwareKeyPressed = false;
+  const onFocusIn = (e: FocusEvent) => {
+    if (opensSoftwareKeyboard(e.target)) {
+      fieldFocusedAt = performance.now();
+      hardwareKeyPressed = false;
+    }
+    if (isKeyboardActiveTarget(e.target)) root.setAttribute('data-keyboard-active', '');
+  };
+  const onKeyDown = () => {
+    if (window.visualViewport && !keyboardIsUp()) hardwareKeyPressed = true;
+  };
+  const releaseGhostFocus = (e: TouchEvent) => {
+    const active = document.activeElement;
+    if (!window.visualViewport || !(active instanceof HTMLElement) || active.contains(e.target as Node)) return;
+    const pressMovesWithTheShell = root.hasAttribute('data-keyboard-shrunk') && isInteractiveTarget(e.target);
+    if (pressMovesWithTheShell) return;
+    if (isGhostFocus({
+      fieldFocused: opensSoftwareKeyboard(active),
+      keyboardShrunk: keyboardIsUp(),
+      focusHeldMs: performance.now() - fieldFocusedAt,
+      hardwareKeyPressed,
+    })) active.blur();
+  };
+  const onFocusOut = (e: FocusEvent) => {
+    if (!isKeyboardActiveTarget(e.relatedTarget)) root.removeAttribute('data-keyboard-active');
+  };
+  const reconcile = () => reconcileKeyboardActive(root, document.activeElement);
+  const onTouchStart = (e: TouchEvent) => {
+    releaseGhostFocus(e);
+    reconcile();
+  };
+  document.addEventListener('focusin', onFocusIn, { passive: true });
+  document.addEventListener('focusout', onFocusOut, { passive: true });
+  document.addEventListener('keydown', onKeyDown, { passive: true, capture: true });
+  document.addEventListener('touchstart', onTouchStart, { passive: true, capture: true });
+  document.addEventListener('visibilitychange', reconcile, { passive: true });
+  window.addEventListener('pageshow', reconcile, { passive: true });
+  return () => {
+    document.removeEventListener('focusin', onFocusIn);
+    document.removeEventListener('focusout', onFocusOut);
+    document.removeEventListener('keydown', onKeyDown, { capture: true });
+    document.removeEventListener('touchstart', onTouchStart, { capture: true });
+    document.removeEventListener('visibilitychange', reconcile);
+    window.removeEventListener('pageshow', reconcile);
+    root.removeAttribute('data-keyboard-active');
   };
 }
 
@@ -576,58 +670,7 @@ export function MobileSwipeContainer() {
   }), []);
 
 
-  useEffect(() => {
-    const root = document.documentElement;
-    let fieldFocusedAt = 0;
-    let hardwareKeyPressed = false;
-    const keyboardShrunk = (vv: VisualViewport) =>
-      viewportIsKeyboardShrunk(vv.height, window.innerHeight);
-    const onFocusIn = (e: FocusEvent) => {
-      if (opensSoftwareKeyboard(e.target)) {
-        fieldFocusedAt = performance.now();
-        hardwareKeyPressed = false;
-      }
-      if (isKeyboardActiveTarget(e.target)) root.setAttribute('data-keyboard-active', '');
-    };
-    const onKeyDown = () => {
-      const vv = window.visualViewport;
-      if (vv && !keyboardShrunk(vv)) hardwareKeyPressed = true;
-    };
-    const releaseGhostFocus = (e: TouchEvent) => {
-      const active = document.activeElement;
-      const vv = window.visualViewport;
-      if (!vv || !(active instanceof HTMLElement) || active.contains(e.target as Node)) return;
-      if (isGhostFocus({
-        fieldFocused: opensSoftwareKeyboard(active),
-        keyboardShrunk: keyboardShrunk(vv),
-        focusHeldMs: performance.now() - fieldFocusedAt,
-        hardwareKeyPressed,
-      })) active.blur();
-    };
-    const onFocusOut = (e: FocusEvent) => {
-      if (!isKeyboardActiveTarget(e.relatedTarget)) root.removeAttribute('data-keyboard-active');
-    };
-    const reconcile = () => reconcileKeyboardActive(root, document.activeElement);
-    const onTouchStart = (e: TouchEvent) => {
-      releaseGhostFocus(e);
-      reconcile();
-    };
-    document.addEventListener('focusin', onFocusIn, { passive: true });
-    document.addEventListener('focusout', onFocusOut, { passive: true });
-    document.addEventListener('keydown', onKeyDown, { passive: true, capture: true });
-    document.addEventListener('touchstart', onTouchStart, { passive: true, capture: true });
-    document.addEventListener('visibilitychange', reconcile, { passive: true });
-    window.addEventListener('pageshow', reconcile, { passive: true });
-    return () => {
-      document.removeEventListener('focusin', onFocusIn);
-      document.removeEventListener('focusout', onFocusOut);
-      document.removeEventListener('keydown', onKeyDown, { capture: true });
-      document.removeEventListener('touchstart', onTouchStart, { capture: true });
-      document.removeEventListener('visibilitychange', reconcile);
-      window.removeEventListener('pageshow', reconcile);
-      root.removeAttribute('data-keyboard-active');
-    };
-  }, []);
+  useEffect(trackKeyboardFocus, []);
 
 
   useEffect(() => {

@@ -1,9 +1,11 @@
 use crate::cleanup_actions;
+use crate::worktree_records::exists;
 use lucidos_gateway_base::operation_lock::{OperationGuard, OperationKey};
 use lucidos_gateway_base::BoxError;
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Serialize, Deserialize)]
 pub struct EmptyBatch {
@@ -48,7 +50,14 @@ fn observe_with_shared_files(
         return Err("Trash entry is not a directory".into());
     }
     let journal = root.join("entry.json");
+    let parent = root.parent().ok_or("missing Trash parent")?;
+    let name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("invalid Trash identity")?;
+    let interrupted = crate::trash::interrupted_purge(parent, name)?;
     let workspace = match std::fs::symlink_metadata(&journal) {
+        _ if interrupted => None,
         Ok(metadata) => {
             if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
                 return Err("invalid Trash journal".into());
@@ -84,10 +93,7 @@ fn observe_with_shared_files(
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
                 && ((!id.starts_with("workspace-") && !id.starts_with("database-"))
-                    || crate::trash::legacy_folder(
-                        root.parent().ok_or("missing Trash parent")?,
-                        id,
-                    )?) =>
+                    || crate::trash::legacy_folder(parent, id)?) =>
         {
             None
         }
@@ -167,11 +173,117 @@ fn observe_with_shared_files(
     })
 }
 
+const BATCHES: &str = "cleanup-batches";
+
+/// The saved Empty Trash batches that name this entry, with their folders.
+/// Only a finished entry enters a batch. An unreadable batch proves nothing.
+fn batches_naming(app_data: &Path, id: &str) -> Vec<(PathBuf, EmptyBatch)> {
+    let Ok(batches) = std::fs::read_dir(app_data.join(BATCHES)) else {
+        return Vec::new();
+    };
+    batches
+        .flatten()
+        .filter(|batch| {
+            batch
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("empty-"))
+        })
+        .filter_map(|batch| {
+            let file = std::fs::File::open(batch.path().join("empty.json")).ok()?;
+            let saved: EmptyBatch = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+            saved
+                .members
+                .iter()
+                .any(|member| member.id == id)
+                .then(|| (batch.path(), saved))
+        })
+        .collect()
+}
+
+pub(crate) fn named_by_a_batch(app_data: &Path, id: &str) -> bool {
+    !batches_naming(app_data, id).is_empty()
+}
+
+/// Whether a folder in this finished entry changed after an Empty Trash batch
+/// named it. Older versions deleted in place, which leaves that trace. It
+/// proves a change, not who made it, so it may only warn.
+pub(crate) fn changed_since_a_batch(root: &Path) -> bool {
+    let (Some(app_data), Some(id)) = (
+        root.parent().and_then(Path::parent),
+        root.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return false;
+    };
+    let starts: Vec<_> = batches_naming(app_data, id)
+        .into_iter()
+        .filter(|(_, batch)| {
+            !batch
+                .results
+                .iter()
+                .any(|result| result.id == id && result.status == "purged")
+        })
+        .filter_map(|(folder, _)| {
+            Some(BatchStart {
+                created: std::fs::metadata(&folder).ok()?.created().ok(),
+                saved: modified(&folder.join("empty.json"))?,
+            })
+        })
+        .collect();
+    changed_since(root, &starts)
+}
+
+struct BatchStart {
+    /// Not every file system reports it.
+    created: Option<SystemTime>,
+    /// Rewritten after each result, so it can be later than a deletion.
+    saved: SystemTime,
+}
+
+fn changed_since(root: &Path, starts: &[BatchStart]) -> bool {
+    if starts.is_empty() {
+        return false;
+    }
+    let created: Option<Vec<_>> = starts
+        .iter()
+        .map(|start| Some(start.created?.min(start.saved)))
+        .collect();
+    let (since, own_folder_counts) = match created {
+        Some(times) => (times.into_iter().min(), true),
+        None => (modified(&root.join("entry.json")), false),
+    };
+    since.is_some_and(|since| {
+        // A refused restore takes engine locks there, which changes its time.
+        let engine_locks = root.join("workspace/.lucidos");
+        (own_folder_counts && modified(root).is_some_and(|time| time > since))
+            || subfolder_changed(root, since, &engine_locks)
+    })
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::symlink_metadata(path).ok()?.modified().ok()
+}
+
+/// A folder that cannot be read is no evidence.
+fn subfolder_changed(folder: &Path, since: SystemTime, except: &Path) -> bool {
+    let Ok(items) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    items
+        .flatten()
+        .filter(|item| item.file_type().is_ok_and(|kind| kind.is_dir()))
+        .any(|item| {
+            let path = item.path();
+            (path != except && modified(&path).is_some_and(|time| time > since))
+                || subfolder_changed(&path, since, except)
+        })
+}
+
 fn batch_root(app_data: &Path, id: &str) -> Result<PathBuf, BoxError> {
     if !id.starts_with("empty-") || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err("invalid Empty Trash batch".into());
     }
-    Ok(app_data.join("cleanup-batches").join(id))
+    Ok(app_data.join(BATCHES).join(id))
 }
 
 pub fn save(batch: &EmptyBatch, root: &Path) -> Result<(), BoxError> {
@@ -199,7 +311,7 @@ pub fn freeze(app_data: &Path) -> Result<EmptyBatch, BoxError> {
         .map(|member| entry_path(app_data, &member.id))
         .collect::<Result<Vec<_>, _>>()?;
     let bytes = crate::cleanup::allocated_bytes_many(paths.iter().map(PathBuf::as_path))?;
-    let parent = app_data.join("cleanup-batches");
+    let parent = app_data.join(BATCHES);
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -273,14 +385,78 @@ pub fn purge(
             .into())
         }
     }
+    let path = entry_path(app_data, &member.id)?;
+    let purging = purging_path(&path)?;
+    if !exists(&path)? && exists(&purging)? {
+        return Err("Emptying this entry stopped partway. Empty Trash again to remove it.".into());
+    }
+    begin_purge(app_data, member, &path, &purging)?;
+    remove_tree(&purging)?;
+    std::fs::File::open(path.parent().ok_or("missing Trash parent")?)?.sync_all()?;
+    Ok(())
+}
+
+/// Where an entry lives while it is deleted, so that a stop never leaves a
+/// half-emptied entry under its restorable name.
+fn purging_path(path: &Path) -> Result<PathBuf, BoxError> {
+    use crate::trash::PURGING_PREFIX;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("invalid Trash identity")?;
+    if name.starts_with(PURGING_PREFIX) {
+        return Ok(path.to_owned());
+    }
+    Ok(path.with_file_name(format!("{PURGING_PREFIX}{name}")))
+}
+
+fn begin_purge(
+    app_data: &Path,
+    member: &EmptyMember,
+    path: &Path,
+    purging: &Path,
+) -> Result<(), BoxError> {
     if observe_with_shared_files(app_data, &member.id, Some(&member.shared_files))?.fingerprint
         != member.fingerprint
     {
         return Err("Trash entry changed; skipped".into());
     }
-    let path = entry_path(app_data, &member.id)?;
-    std::fs::remove_dir_all(&path)?;
-    std::fs::File::open(path.parent().ok_or("missing Trash parent")?)?.sync_all()?;
+    crate::trash::require_single_mount(path)?;
+    if path != purging {
+        std::fs::rename(path, purging)?;
+        std::fs::File::open(path.parent().ok_or("missing Trash parent")?)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_tree(root: &Path) -> Result<(), BoxError> {
+    match std::fs::remove_dir_all(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            make_directories_writable(root)?;
+            Ok(std::fs::remove_dir_all(root)?)
+        }
+        other => Ok(other?),
+    }
+}
+
+fn make_directories_writable(directory: &Path) -> Result<(), BoxError> {
+    make_directory_writable(directory)?;
+    for item in std::fs::read_dir(directory)? {
+        let item = item?;
+        if item.file_type()?.is_dir() {
+            make_directories_writable(&item.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn make_directory_writable(directory: &Path) -> Result<(), BoxError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::symlink_metadata(directory)?.permissions();
+    if permissions.mode() & 0o700 != 0o700 {
+        permissions.set_mode(permissions.mode() | 0o700);
+        std::fs::set_permissions(directory, permissions)?;
+    }
     Ok(())
 }
 
@@ -635,5 +811,297 @@ mod tests {
         assert!(legacy.exists());
         purge(home, &member, &trash, None).unwrap();
         assert!(!legacy.exists());
+    }
+
+    fn completed_workspace(home: &Path, id: &str) -> PathBuf {
+        let source = home.join(id);
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("data"), "keep").unwrap();
+        std::fs::create_dir_all(source.join(".lucidos")).unwrap();
+        std::fs::create_dir_all(source.join("nested/deep")).unwrap();
+        std::fs::write(source.join("nested/deep/file"), "keep").unwrap();
+        let ws = Workspace::gateway_provisioned(id.into(), id.into(), 9100);
+        let (mut entry, root) =
+            crate::trash::Entry::prepare(&home.join("deleted"), &ws, source, |dump| {
+                Ok(std::fs::write(dump, "dump")?)
+            })
+            .unwrap();
+        entry.move_folder(&root).unwrap();
+        std::fs::create_dir(root.join("snapshots")).unwrap();
+        entry.phase = crate::trash::Phase::Completed;
+        entry.save(&root).unwrap();
+        root
+    }
+
+    fn completed_database(home: &Path) -> PathBuf {
+        let (mut entry, root) =
+            crate::trash::DatabaseEntry::prepare(&home.join("deleted"), "lucidos_finished")
+                .unwrap();
+        std::fs::write(root.join("database.dump"), b"recovery").unwrap();
+        entry.commit_dump(&root).unwrap();
+        entry.phase = crate::trash::Phase::Completed;
+        entry.save(&root).unwrap();
+        root
+    }
+
+    #[tokio::test]
+    async fn an_entry_half_emptied_by_an_older_version_blocks_nothing_and_empties_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let deleted = home.join("deleted");
+        let roots = [
+            completed_workspace(home, "scratch"),
+            completed_database(home),
+        ];
+        let first = freeze(home).unwrap();
+        for root in &roots {
+            std::fs::remove_file(root.join("entry.json")).unwrap();
+        }
+        assert!(!crate::trash::blocks(&deleted, "scratch").unwrap());
+        let ws = Workspace::gateway_provisioned("scratch".into(), "scratch".into(), 9100);
+        assert!(crate::trash::Entry::find_workspace(&deleted, &ws)
+            .unwrap()
+            .is_none());
+        crate::trash::require_no_unfinished_workspace_restore(home).unwrap();
+        for row in crate::trash::list(home).unwrap() {
+            assert_eq!(row.status, "needs-attention");
+            assert!(!row.restore_available && !row.finish_available);
+            assert!(row.warning.unwrap().contains("Empty Trash again"));
+        }
+        let stale = confirm(home, &first.id, &first.phrase).await.unwrap();
+        assert!(stale.results.iter().all(|r| r.status == "skipped"));
+        let batch = freeze(home).unwrap();
+        assert_eq!(batch.members.len(), 2);
+        let result = confirm(home, &batch.id, &batch.phrase).await.unwrap();
+        assert!(result.results.iter().all(|r| r.status == "purged"));
+        assert!(crate::trash::list(home).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_batch_is_no_proof_of_an_interrupted_purge() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let root = completed_workspace(home, "scratch");
+        let batch = freeze(home).unwrap();
+        std::fs::remove_file(root.join("entry.json")).unwrap();
+        let saved = home
+            .join("cleanup-batches")
+            .join(&batch.id)
+            .join("empty.json");
+        std::fs::write(saved, "broken").unwrap();
+        assert!(crate::trash::blocks(&home.join("deleted"), "scratch").is_err());
+        assert!(freeze(home).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_purge_stopped_after_its_rename_blocks_nothing_and_needs_a_new_confirmation() {
+        for journal_gone in [false, true] {
+            for retry_same_batch in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path();
+                let roots = [
+                    completed_workspace(home, "scratch"),
+                    completed_database(home),
+                ];
+                let mut batch = freeze(home).unwrap();
+                for member in &batch.members {
+                    let path = entry_path(home, &member.id).unwrap();
+                    let purging = purging_path(&path).unwrap();
+                    begin_purge(home, member, &path, &purging).unwrap();
+                    if journal_gone {
+                        std::fs::remove_file(purging.join("entry.json")).unwrap();
+                    }
+                }
+                assert!(roots.iter().all(|root| !root.exists()));
+                assert!(!crate::trash::blocks(&home.join("deleted"), "scratch").unwrap());
+                let rows = crate::trash::list(home).unwrap();
+                assert_eq!(rows.len(), 2);
+                for row in rows {
+                    assert_eq!(row.status, "needs-attention");
+                    assert!(!row.restore_available && !row.finish_available);
+                    assert!(!row.name.starts_with('.'));
+                }
+                if retry_same_batch {
+                    let stale = confirm(home, &batch.id, &batch.phrase).await.unwrap();
+                    assert!(stale.results.iter().all(|r| r.status == "skipped"));
+                    assert_eq!(crate::trash::list(home).unwrap().len(), 2);
+                }
+                batch = freeze(home).unwrap();
+                let result = confirm(home, &batch.id, &batch.phrase).await.unwrap();
+                assert!(result.results.iter().all(|r| r.status == "purged"));
+                assert!(crate::trash::list(home).unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_folders_are_emptied_without_touching_linked_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let outside = home.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let read_only = std::fs::Permissions::from_mode(0o500);
+        std::fs::set_permissions(&outside, read_only.clone()).unwrap();
+        let locked = home.join("deleted/legacy-folder/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("file"), "data").unwrap();
+        std::os::unix::fs::symlink(&outside, locked.join("link")).unwrap();
+        std::fs::set_permissions(&locked, read_only).unwrap();
+        let batch = freeze(home).unwrap();
+        let result = confirm(home, &batch.id, &batch.phrase).await.unwrap();
+        assert_eq!(result.results[0].status, "purged");
+        assert!(!home.join("deleted/legacy-folder").exists());
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o500);
+    }
+
+    /// Later than the coarse clock that stamps files.
+    fn pass_time() {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+
+    fn row(home: &Path, root: &Path) -> crate::trash::Listing {
+        let id = root.file_name().unwrap().to_str().unwrap();
+        let mut rows = crate::trash::list(home).unwrap();
+        rows.retain(|row| row.id == id);
+        rows.remove(0)
+    }
+
+    fn assert_suspected(home: &Path, root: &Path, expected: bool) {
+        let row = row(home, root);
+        assert_eq!(row.possibly_incomplete, expected);
+        let warned = row
+            .warning
+            .is_some_and(|warning| warning.contains("Some files may be missing"));
+        assert_eq!(warned, expected);
+    }
+
+    fn load(home: &Path, root: &Path) -> crate::trash::Entry {
+        let id = root.file_name().unwrap().to_str().unwrap();
+        crate::trash::Entry::load(&home.join("deleted"), id)
+            .unwrap()
+            .0
+    }
+
+    fn finish_restore(entry: &mut crate::trash::Entry, root: &Path) {
+        entry.recover_folder(root).unwrap();
+        entry.phase = crate::trash::Phase::Restored;
+        entry.save(root).unwrap();
+    }
+
+    #[test]
+    fn a_half_emptied_entry_warns_before_during_and_after_its_restore() {
+        for (lost, result) in [
+            ("workspace/nested/deep/file", None),
+            ("workspace/data", Some("skipped")),
+            ("snapshots", None),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path();
+            let root = completed_workspace(home, "scratch");
+            let mut batch = freeze(home).unwrap();
+            assert_suspected(home, &root, false);
+            pass_time();
+            if let Some(status) = result {
+                batch.results.push(cleanup_actions::MemberResult {
+                    id: batch.members[0].id.clone(),
+                    status: status.into(),
+                    detail: None,
+                });
+                save(&batch, &home.join(BATCHES).join(&batch.id)).unwrap();
+            }
+            let lost = root.join(lost);
+            if lost.is_dir() {
+                std::fs::remove_dir_all(lost).unwrap();
+            } else {
+                std::fs::remove_file(lost).unwrap();
+            }
+            assert_suspected(home, &root, true);
+            assert!(row(home, &root).restore_available);
+            assert!(!crate::trash::blocks(&home.join("deleted"), "scratch").unwrap());
+            let mut entry = load(home, &root);
+            entry.begin_recovery(&root).unwrap();
+            assert!(load(home, &root).possibly_incomplete);
+            assert_suspected(home, &root, true);
+            finish_restore(&mut entry, &root);
+            assert_suspected(home, &root, true);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_half_emptied_entry_is_emptied_only_after_a_new_confirmation() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let root = completed_workspace(home, "scratch");
+        let old = freeze(home).unwrap();
+        pass_time();
+        std::fs::remove_file(root.join("workspace/nested/deep/file")).unwrap();
+        let stale = confirm(home, &old.id, &old.phrase).await.unwrap();
+        assert_eq!(stale.results[0].status, "skipped");
+        assert_suspected(home, &root, true);
+        let new = freeze(home).unwrap();
+        let result = confirm(home, &new.id, &new.phrase).await.unwrap();
+        assert_eq!(result.results[0].status, "purged");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn an_unconfirmed_batch_alone_never_warns() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let root = completed_workspace(home, "scratch");
+        let database = completed_database(home);
+        freeze(home).unwrap();
+        pass_time();
+        std::fs::write(root.join("workspace/.lucidos/engine.lock"), "").unwrap();
+        freeze(home).unwrap();
+        pass_time();
+        assert_suspected(home, &root, false);
+        assert_suspected(home, &database, false);
+
+        let id = database.file_name().unwrap().to_str().unwrap();
+        let (mut entry, _) = crate::trash::DatabaseEntry::load(&home.join("deleted"), id).unwrap();
+        entry.begin_restore(&database).unwrap();
+        assert_suspected(home, &database, false);
+        entry.phase = crate::trash::Phase::Restored;
+        entry.save(&database).unwrap();
+        assert_suspected(home, &database, false);
+
+        let mut entry = load(home, &root);
+        entry.begin_recovery(&root).unwrap();
+        assert_suspected(home, &root, false);
+        std::fs::rename(root.join("workspace"), home.join("scratch")).unwrap();
+        assert_suspected(home, &root, false);
+        finish_restore(&mut entry, &root);
+        assert_suspected(home, &root, false);
+    }
+
+    #[test]
+    fn without_creation_times_only_nested_changes_are_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = completed_workspace(temp.path(), "scratch");
+        pass_time();
+        let starts = [BatchStart {
+            created: None,
+            saved: SystemTime::now(),
+        }];
+        assert!(!changed_since(&root, &starts));
+        std::fs::remove_dir(root.join("snapshots")).unwrap();
+        assert!(!changed_since(&root, &starts));
+        std::fs::remove_file(root.join("workspace/nested/deep/file")).unwrap();
+        assert!(changed_since(&root, &starts));
+    }
+
+    #[test]
+    fn a_folder_changed_without_an_emptied_batch_never_warns() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let root = completed_workspace(home, "scratch");
+        pass_time();
+        std::fs::remove_file(root.join("workspace/data")).unwrap();
+        assert_suspected(home, &root, false);
+        freeze(home).unwrap();
+        assert_suspected(home, &root, false);
     }
 }

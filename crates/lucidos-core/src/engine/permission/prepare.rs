@@ -3,8 +3,9 @@ use uuid::Uuid;
 
 use super::{PermissionRequest, RequestCard};
 use crate::engine::event_bus::{BusEvent, EventBus};
+use crate::engine::question_parsing::synth_question_id;
 use crate::engine::thread_events::permission::request::CARD_ID_PREFIX;
-use crate::engine::thread_events::{EventMeta, ThreadEvent};
+use crate::engine::thread_events::{AnswerKind, EventMeta, ThreadEvent};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -59,6 +60,12 @@ pub async fn prepare_question_card(
 }
 
 #[derive(Debug)]
+pub struct PreparedQuestion {
+    pub card_id: String,
+    pub replay: Option<AnswerKind>,
+}
+
+#[derive(Debug)]
 pub enum PreparedAsk {
     Ordinary,
     Request {
@@ -66,7 +73,7 @@ pub enum PreparedAsk {
         questions: Value,
     },
     Question {
-        card_id: String,
+        binding: PreparedQuestion,
         questions: Value,
     },
 }
@@ -104,15 +111,15 @@ impl PreparedAsk {
         match self {
             Self::Ordinary => QuestionCardKind::Ordinary,
             Self::Request { .. } => QuestionCardKind::PermissionRequest,
-            Self::Question { card_id, .. } => QuestionCardKind::Prepared(card_id),
+            Self::Question { binding, .. } => QuestionCardKind::Prepared(&binding.card_id),
         }
     }
 
-    pub fn into_binding(self) -> (Option<PermissionRequest>, Option<String>) {
+    pub fn into_binding(self) -> (Option<PermissionRequest>, Option<PreparedQuestion>) {
         match self {
             Self::Ordinary => (None, None),
             Self::Request { request, .. } => (Some(*request), None),
-            Self::Question { card_id, .. } => (None, Some(card_id)),
+            Self::Question { binding, .. } => (None, Some(binding)),
         }
     }
 }
@@ -121,6 +128,7 @@ impl PreparedAsk {
 pub async fn prepared_ask(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
+    tool_use_id: &str,
     questions: &serde_json::Value,
 ) -> Result<PreparedAsk, String> {
     let Some(entries) = questions.as_array() else {
@@ -158,7 +166,7 @@ pub async fn prepared_ask(
         }.into());
     }
     if is_question_card {
-        return resolve_question_card(pool, thread_id, request_id).await;
+        return resolve_question_card(pool, thread_id, tool_use_id, request_id).await;
     }
     resolve_permission_request(pool, thread_id, &request_id).await
 }
@@ -166,17 +174,29 @@ pub async fn prepared_ask(
 async fn resolve_question_card(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
+    tool_use_id: &str,
     card_id: String,
 ) -> Result<PreparedAsk, String> {
-    let questions = sqlx::query_scalar(concat!(
-        "SELECT payload->'questions' FROM events \
-         WHERE aggregate_id = $1 AND event_type = 'QuestionCardPrepared' \
-           AND payload->>'card_id' = $2 AND sequence > ",
+    // Only a different call needs card replay. The walker replays the original
+    // call by tool id, including its cancellation or an outstanding wait.
+    type Row = (Value, Option<String>, Option<sqlx::types::Json<AnswerKind>>);
+    let (questions, claim, answer): Row = sqlx::query_as(concat!(
+        "SELECT p.payload->'questions', c.payload->>'tool_use_id', a.payload->'answer'
+         FROM events p
+         LEFT JOIN events c ON c.thread_id = p.thread_id AND c.sequence > p.sequence
+           AND c.event_type IN ('UserQuestionAsked', 'UserQuestionQueued')
+           AND c.payload->>'prepared_card' = $2 AND c.payload->>'tool_use_id' <> $3
+         LEFT JOIN events a ON a.thread_id = c.thread_id AND a.sequence > c.sequence
+           AND a.event_type = 'UserQuestionAnswered'
+           AND a.payload->>'tool_use_id' = c.payload->>'tool_use_id'
+         WHERE p.thread_id = $1 AND p.event_type = 'QuestionCardPrepared'
+           AND p.payload->>'card_id' = $2 AND p.sequence > ",
         crate::restore_floor_sql!(),
-        " ORDER BY sequence DESC LIMIT 1"
+        " ORDER BY p.sequence DESC, c.sequence, a.sequence LIMIT 1"
     ))
-    .bind(thread_id.to_string())
+    .bind(thread_id)
     .bind(&card_id)
+    .bind(synth_question_id(tool_use_id, 0))
     .fetch_optional(pool)
     .await
     .map_err(|e| format!("Could not read the prepared question card: {e}"))?
@@ -186,7 +206,16 @@ async fn resolve_question_card(
          on this thread, then ask with the id it prints."
     )
     })?;
-    Ok(PreparedAsk::Question { card_id, questions })
+    let replay = match (claim, answer) {
+        (None, _) => None,
+        (Some(_), None) => return Err(ENGINE_CARD_REFUSAL.into()),
+        (Some(_), Some(sqlx::types::Json(answer))) if answer.is_question_answer() => Some(answer),
+        _ => return Err("That prepared question card was already asked. Run `lucidos prepare-question` for a new card.".into()),
+    };
+    Ok(PreparedAsk::Question {
+        binding: PreparedQuestion { card_id, replay },
+        questions,
+    })
 }
 
 async fn resolve_permission_request(

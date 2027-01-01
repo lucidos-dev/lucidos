@@ -30,7 +30,7 @@ export function GitHubCopilotSettings() {
       id="github-copilot"
       label="GitHub Copilot"
       anchor={providerAnchor('github-copilot')}
-      hasStoredConfig={!!account}
+      hasStoredConfig={!!account || !!status?.unusable_account}
       explainer={
         <>
           <p>
@@ -42,9 +42,6 @@ export function GitHubCopilotSettings() {
             Lucidos signs in with GitHub's device code flow and keeps the token
             encrypted inside the engine. No token ever enters the Pi subprocess
             or sandbox.
-          </p>
-          <p>
-            Also reachable as <code>lucidos github-copilot sign-in</code>.
           </p>
         </>
       }
@@ -97,7 +94,16 @@ function CopilotRows({ status }: { status: GitHubCopilotStatus | null }) {
   }
   const failedError = status?.sign_in.state === 'failed' ? status.sign_in.error : null;
   const failedDomain = status?.sign_in.state === 'failed' ? (status.sign_in.enterprise_domain ?? '') : '';
-  return <SignInRows loaded={status !== null} failedError={failedError} initialDomain={failedDomain} />;
+  return (
+    <>
+      {status?.unusable_account && (
+        <p class="settings-field-error" role="alert">
+          {status.unusable_account}
+        </p>
+      )}
+      <SignInRows loaded={status !== null} failedError={failedError} initialDomain={failedDomain} />
+    </>
+  );
 }
 
 function SignInRows({ loaded, failedError, initialDomain }: {

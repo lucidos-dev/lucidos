@@ -74,107 +74,80 @@ fn unquote_git_path(path: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Reads the path both halves of a `diff --git` line name. Empty for a rename,
+/// whose halves differ: git's `rename to` line carries that path.
 fn parse_diff_git_path(line: &str) -> String {
-    if let Some(idx) = line.rfind(" \"b/") {
-        let quoted = &line[idx + 1..];
-        if quoted.ends_with('"') {
-            let unquoted = unquote_git_path(quoted);
-            if let Some(rest) = unquoted.strip_prefix("b/") {
-                return rest.to_string();
-            }
-        }
+    let Some(rest) = line.strip_prefix("diff --git ") else {
+        return String::new();
+    };
+    let mid = rest.len() / 2;
+    let (Some(old), Some(new)) = (rest.get(..mid), rest.get(mid + 1..)) else {
+        return String::new();
+    };
+    let (old, new) = (unquote_git_path(old), unquote_git_path(new));
+    match (old.strip_prefix("a/"), new.strip_prefix("b/")) {
+        (Some(old), Some(new)) if old == new => new.to_string(),
+        _ => String::new(),
     }
-    if let Some(idx) = line.rfind(" b/") {
-        return line[idx + 3..].to_string();
-    }
-    String::new()
 }
 
 fn parse_diff_plus_path(line: &str) -> Option<String> {
-    if let Some(rest) = line.strip_prefix("+++ b/") {
-        return Some(rest.to_string());
-    }
-    if let Some(rest) = line.strip_prefix("+++ ") {
-        if rest.starts_with('"') && rest.ends_with('"') {
-            let unquoted = unquote_git_path(rest);
-            if let Some(stripped) = unquoted.strip_prefix("b/") {
-                return Some(stripped.to_string());
-            }
-        }
-    }
-    None
+    let rest = line.strip_prefix("+++ ")?;
+    // Git ends a name that holds a space with one tab.
+    let name = unquote_git_path(rest.strip_suffix('\t').unwrap_or(rest));
+    name.strip_prefix("b/").map(str::to_string)
 }
 
-pub(crate) fn parse_diff_output(output: &str) -> Vec<DiffFile> {
-    let mut files = Vec::new();
-    let mut current_file: Option<DiffFile> = None;
-    let mut current_hunk: Option<DiffHunk> = None;
+fn read_file_header(file: &mut DiffFile, line: &str) {
+    if line.starts_with("new file mode ") {
+        file.status = "added".into();
+    } else if line.starts_with("deleted file mode ") {
+        file.status = "deleted".into();
+    } else if let Some(path) = line.strip_prefix("rename to ") {
+        file.path = unquote_git_path(path);
+    } else if let Some(path) = parse_diff_plus_path(line) {
+        file.path = path;
+    }
+}
+
+pub fn parse_diff_output(output: &str) -> Vec<DiffFile> {
+    let mut files: Vec<DiffFile> = Vec::new();
+    let mut old_left = 0;
+    let mut new_left = 0;
 
     for line in output.lines() {
-        if line.starts_with("diff --git") {
-            if let Some(mut f) = current_file.take() {
-                if let Some(h) = current_hunk.take() {
-                    f.hunks.push(h);
-                }
-                files.push(f);
+        if old_left > 0 || new_left > 0 {
+            let (line_type, uses_old, uses_new) = match line.as_bytes().first() {
+                Some(b'+') => ("addition", 0, 1),
+                Some(b'-') => ("deletion", 1, 0),
+                Some(b' ') => ("context", 1, 1),
+                _ => continue,
+            };
+            old_left = u32::saturating_sub(old_left, uses_old);
+            new_left = u32::saturating_sub(new_left, uses_new);
+            if let Some(hunk) = files.last_mut().and_then(|f| f.hunks.last_mut()) {
+                hunk.lines.push(DiffLine {
+                    line_type: line_type.into(),
+                    content: line[1..].to_string(),
+                });
             }
-            current_file = Some(DiffFile {
+        } else if line.starts_with("diff --git ") {
+            files.push(DiffFile {
                 path: parse_diff_git_path(line),
                 status: "modified".into(),
                 hunks: Vec::new(),
             });
-        } else if let Some(path) = parse_diff_plus_path(line) {
-            if let Some(ref mut f) = current_file {
-                f.path = path;
-            }
-        } else if line.starts_with("--- /dev/null") {
-            if let Some(ref mut f) = current_file {
-                f.status = "added".into();
-            }
-        } else if line.starts_with("+++ /dev/null") {
-            if let Some(ref mut f) = current_file {
-                f.status = "deleted".into();
-            }
-        } else if let Some(rest) = line.strip_prefix("--- a/") {
-            if let Some(ref mut f) = current_file {
-                if f.path.is_empty() {
-                    f.path = rest.to_string();
+        } else if let Some(file) = files.last_mut() {
+            if line.starts_with("@@ ") {
+                if let Some(hunk) = parse_hunk_header(line) {
+                    old_left = hunk.old_count;
+                    new_left = hunk.new_count;
+                    file.hunks.push(hunk);
                 }
-            }
-        } else if line.starts_with("@@ ") {
-            if let Some(ref mut f) = current_file {
-                if let Some(h) = current_hunk.take() {
-                    f.hunks.push(h);
-                }
-            }
-            if let Some(hunk) = parse_hunk_header(line) {
-                current_hunk = Some(hunk);
-            }
-        } else if let Some(ref mut hunk) = current_hunk {
-            if let Some(rest) = line.strip_prefix('+') {
-                hunk.lines.push(DiffLine {
-                    line_type: "addition".into(),
-                    content: rest.to_string(),
-                });
-            } else if let Some(rest) = line.strip_prefix('-') {
-                hunk.lines.push(DiffLine {
-                    line_type: "deletion".into(),
-                    content: rest.to_string(),
-                });
-            } else if let Some(rest) = line.strip_prefix(' ') {
-                hunk.lines.push(DiffLine {
-                    line_type: "context".into(),
-                    content: rest.to_string(),
-                });
+            } else if file.hunks.is_empty() {
+                read_file_header(file, line);
             }
         }
-    }
-
-    if let Some(mut f) = current_file {
-        if let Some(h) = current_hunk {
-            f.hunks.push(h);
-        }
-        files.push(f);
     }
 
     files.retain(|f| !crate::engine::worktree_artifacts::is_engine_injected_path(&f.path));

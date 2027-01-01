@@ -49,9 +49,8 @@ mod tests {
         .await
         .unwrap();
 
-        let context = build_user_device_preferences_context(&pool, Some("device-ios"))
-            .await
-            .render();
+        let device_context = build_user_device_preferences_context(&pool, Some("device-ios")).await;
+        let context = device_context.render();
 
         assert!(context.contains("- id: device-ios"));
         assert!(context.contains("- label: Ios pwa"));
@@ -64,6 +63,23 @@ mod tests {
             context.contains("- Ios pwa (id device-ios): Safari/604.1 on iOS; seen just now"),
             "the known devices list names the device: {context}"
         );
+        let compact = SentDeviceContexts::default()
+            .block_for_format(
+                Uuid::new_v4(),
+                None,
+                &[],
+                &device_context,
+                DeviceContextFormat::Compact,
+            )
+            .unwrap();
+        assert!(
+            compact.text.contains("Device: Ios pwa (iOS)"),
+            "{}",
+            compact.text
+        );
+        assert!(compact.text.contains("theme-mode=light; ui-scale=125"));
+        assert!(!compact.text.contains("device-ios"));
+        assert!(!compact.text.contains("secret"));
 
         pool.close().await;
         teardown_test_db(&db_name).await;
@@ -383,6 +399,105 @@ mod tests {
             preference_lines: vec!["- theme-mode: dark".into()],
             has_device_id: true,
         }
+    }
+
+    #[test]
+    fn compact_context_sends_only_two_lines_of_relevant_facts() {
+        let laptop = macbook();
+        let context = DeviceContext {
+            device_lines: vec![
+                format!("- id: {}", laptop.id),
+                format!("- label: {}", laptop.label),
+                format!("- details: {}", laptop.details.unwrap()),
+            ],
+            preference_lines: vec![
+                "- timezone: Etc/UTC".into(),
+                "- language: English".into(),
+                "- theme-mode: dark".into(),
+                "- theme: mono".into(),
+                "- ui-scale: 125".into(),
+                "- push_notifications: true".into(),
+                "- chat_model: test-model".into(),
+                "- terminal_enabled: true".into(),
+            ],
+            ..dark_on_laptop()
+        };
+        let sent = SentDeviceContexts::default();
+        let thread = Uuid::new_v4();
+        let compact = sent
+            .block_for_format(thread, None, &[], &context, DeviceContextFormat::Compact)
+            .unwrap();
+        assert!(compact.text.len() <= 200, "{}", compact.text);
+        assert_eq!(
+            compact.text,
+            "[USER DEVICE & PREFERENCES] Device: My MacBook (macOS)\n\
+             Preferences: timezone=Etc/UTC; language=English; theme-mode=dark; ui-scale=125; terminal_enabled=true"
+        );
+        let full = sent.block_for(thread, None, &[], &context).unwrap();
+        assert_eq!(full.text, context.render());
+        assert!(full.text.contains("Known devices"));
+        assert!(full.text.contains("- chat_model: test-model"));
+    }
+
+    #[test]
+    fn compact_deduplication_ignores_hidden_changes_but_resends_visible_ones() {
+        let sent = SentDeviceContexts::default();
+        let thread = Uuid::new_v4();
+        let compact = |context: &DeviceContext| {
+            sent.block_for_format(
+                thread,
+                Some(FIRST),
+                &[],
+                context,
+                DeviceContextFormat::Compact,
+            )
+        };
+        let mut context = dark_on_laptop();
+        context
+            .device_lines
+            .push("- details: Chrome/149 on macOS".into());
+        sent.record(thread, FIRST, compact(&context).unwrap().fingerprint);
+
+        context.device_lines[0] = "- id: new-id".into();
+        context.device_lines[2] = "- details: Firefox/150 on macOS".into();
+        context.known_devices.clear();
+        context
+            .preference_lines
+            .push("- chat_model: test-model".into());
+        assert!(compact(&context).is_none());
+        assert!(sent.block_for(thread, Some(FIRST), &[], &context).is_some());
+
+        for (lines, index, value) in [
+            (true, 1, "- label: Other laptop"),
+            (true, 2, "- details: Firefox/150 on Linux"),
+            (false, 0, "- theme-mode: light"),
+        ] {
+            let mut changed = context.clone();
+            if lines {
+                changed.device_lines[index] = value.into();
+            } else {
+                changed.preference_lines[index] = value.into();
+            }
+            assert!(compact(&changed).is_some(), "{value}");
+        }
+    }
+
+    #[test]
+    fn compact_context_has_no_block_when_only_full_facts_are_known() {
+        let context = DeviceContext {
+            known_devices: vec![macbook()],
+            preference_lines: vec!["- chat_model: test-model".into()],
+            ..Default::default()
+        };
+        assert!(SentDeviceContexts::default()
+            .block_for_format(
+                Uuid::new_v4(),
+                None,
+                &[],
+                &context,
+                DeviceContextFormat::Compact
+            )
+            .is_none());
     }
 
     #[test]

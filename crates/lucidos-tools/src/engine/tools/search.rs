@@ -1,6 +1,8 @@
 use super::ClampBounds;
-use crate::engine::file_text::{cap_chars, looks_binary};
+use crate::core::pinned_path::PinnedPath;
+use crate::engine::file_text::{cap_chars, looks_binary, BINARY_SNIFF_BYTES};
 use serde::Serialize;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 pub(crate) const GLOB_LIMIT: ClampBounds<usize> = ClampBounds {
@@ -24,6 +26,7 @@ pub const GREP_MAX_LINE_CHARS: usize = 300;
 pub const GREP_MAX_TOTAL_BYTES: usize = 50 * 1024;
 const MAX_BRACE_ALTERNATIVES: usize = 256;
 const GREP_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const GREP_MAX_SKIPPED: usize = 20;
 
 pub(super) fn data_entries(workspace_path: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     crate::core::list_searchable_data_files(workspace_path)
@@ -51,6 +54,80 @@ pub struct GrepMatch {
 pub struct GrepResult {
     pub matches: Vec<GrepMatch>,
     pub truncated: bool,
+    #[serde(flatten)]
+    pub skipped: SkippedFiles,
+}
+
+/// A file in the search's scope that could not be searched.
+#[derive(Debug, Serialize)]
+pub struct SkippedFile {
+    pub path: String,
+    pub reason: &'static str,
+}
+
+/// The first [`GREP_MAX_SKIPPED`] skipped files, and how many there were.
+#[derive(Debug, Default, Serialize)]
+pub struct SkippedFiles {
+    #[serde(rename = "skipped", skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<SkippedFile>,
+    #[serde(rename = "skipped_total", skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+}
+
+impl SkippedFiles {
+    fn add(&mut self, path: String, reason: &'static str) {
+        *self.total.get_or_insert(0) += 1;
+        if self.named.len() < GREP_MAX_SKIPPED {
+            self.named.push(SkippedFile { path, reason });
+        }
+    }
+}
+
+/// What one file gave the search.
+enum Searchable {
+    Text(String),
+    /// Not a file, or a binary: never listed, as the tool documents.
+    NotText,
+    Skipped(&'static str),
+}
+
+/// INVARIANT: Checks the first bytes before the size, so a large binary is not
+/// reported as skipped text. A file over the cap is never read whole.
+fn read_searchable(path: &PinnedPath) -> Searchable {
+    const UNREADABLE: Searchable = Searchable::Skipped("could not be read");
+    let Ok(mut file) = path.open() else {
+        return UNREADABLE;
+    };
+    let Ok(meta) = file.metadata() else {
+        return UNREADABLE;
+    };
+    if !meta.is_file() {
+        return Searchable::NotText;
+    }
+    let mut bytes = Vec::new();
+    let head = file
+        .by_ref()
+        .take(BINARY_SNIFF_BYTES as u64)
+        .read_to_end(&mut bytes);
+    if head.is_err() {
+        return UNREADABLE;
+    }
+    if bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff") {
+        return Searchable::Skipped("UTF-16 text is not searched");
+    }
+    if looks_binary(&bytes) {
+        return Searchable::NotText;
+    }
+    if meta.len() > GREP_MAX_FILE_BYTES {
+        return Searchable::Skipped("over 10 MB");
+    }
+    if file.read_to_end(&mut bytes).is_err() {
+        return UNREADABLE;
+    }
+    Searchable::Text(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
 }
 
 fn validate_pattern(label: &str, pattern: &str) -> Result<(), String> {
@@ -218,8 +295,12 @@ fn grep_files(
     max_matches: Option<usize>,
     context_lines: Option<usize>,
 ) -> Result<GrepResult, String> {
+    let entries = data_entries(workspace_path)?
+        .into_iter()
+        .filter_map(|(rel, path)| Some((rel, PinnedPath::resolve(path).ok()?)))
+        .collect();
     grep_entries(
-        data_entries(workspace_path)?,
+        entries,
         pattern,
         path_glob,
         case_insensitive,
@@ -229,7 +310,7 @@ fn grep_files(
 }
 
 pub fn grep_entries(
-    entries: Vec<(String, PathBuf)>,
+    entries: Vec<(String, PinnedPath)>,
     pattern: &str,
     path_glob: Option<&str>,
     case_insensitive: bool,
@@ -257,6 +338,7 @@ pub fn grep_entries(
     let mut matches = Vec::new();
     let mut truncated = false;
     let mut total_bytes: usize = 0;
+    let mut skipped = SkippedFiles::default();
 
     'outer: for (rel, abs) in entries {
         if let Some(ref patterns) = path_filter {
@@ -265,25 +347,13 @@ pub fn grep_entries(
             }
         }
 
-        // INVARIANT: An unstattable file is skipped, not read. Under `if let Ok` an
-        // unknown size was the one case with no cap, so the read below pulled
-        // the whole file into memory.
-        let Ok(meta) = std::fs::metadata(&abs) else {
-            continue;
-        };
-        if meta.len() > GREP_MAX_FILE_BYTES {
-            continue;
-        }
-        let bytes = match std::fs::read(&abs) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        if looks_binary(&bytes) {
-            continue;
-        }
-        let content = match std::str::from_utf8(&bytes) {
-            Ok(s) => s,
-            Err(_) => continue,
+        let content = match read_searchable(&abs) {
+            Searchable::Text(content) => content,
+            Searchable::NotText => continue,
+            Searchable::Skipped(reason) => {
+                skipped.add(rel, reason);
+                continue;
+            }
         };
 
         let lines: Vec<&str> = content.lines().collect();
@@ -323,7 +393,11 @@ pub fn grep_entries(
         }
     }
 
-    Ok(GrepResult { matches, truncated })
+    Ok(GrepResult {
+        matches,
+        truncated,
+        skipped,
+    })
 }
 
 #[cfg(test)]
@@ -366,6 +440,73 @@ mod tests {
             ]
         );
         assert!(!r.truncated);
+    }
+
+    fn write_bytes(workspace: &Path, rel: &str, content: &[u8]) {
+        fs::write(workspace.join("data").join(rel), content).unwrap();
+    }
+
+    fn grep_json(workspace: &Path, pattern: &str) -> serde_json::Value {
+        let found = grep_files(workspace, pattern, None, false, None, None).unwrap();
+        serde_json::to_value(found).unwrap()
+    }
+
+    #[test]
+    fn a_star_matches_into_subfolders_and_the_tools_say_so() {
+        let ws = make_workspace();
+        write(ws.path(), "artifacts/notes.md", "x");
+        write(ws.path(), "artifacts/2026/july.md", "x");
+        let r = glob_files(ws.path(), "artifacts/*.md", None).unwrap();
+        assert_eq!(r.paths, ["artifacts/2026/july.md", "artifacts/notes.md"]);
+
+        let tools =
+            crate::llm::tools::get_default_tools(&crate::llm::tools::ToolCapabilities::all_open());
+        for (name, argument) in [("glob_files", "pattern"), ("grep_files", "path_glob")] {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            let text = tool.parameters["properties"][argument]["description"]
+                .as_str()
+                .unwrap();
+            assert!(text.contains("subfolders"), "{name}: {text}");
+        }
+    }
+
+    #[test]
+    fn grep_searches_a_text_file_that_is_not_utf8() {
+        let ws = make_workspace();
+        write_bytes(ws.path(), "artifacts/old.csv", b"caf\xe9;invoice 7\n");
+        let r = grep_json(ws.path(), "invoice");
+        assert_eq!(r["matches"][0]["path"], "artifacts/old.csv");
+        assert!(r.get("skipped").is_none(), "{r}");
+        assert!(r.get("skipped_total").is_none(), "{r}");
+    }
+
+    #[test]
+    fn grep_names_the_text_files_it_could_not_search_and_no_binary() {
+        let ws = make_workspace();
+        let past_the_cap = GREP_MAX_FILE_BYTES as usize + 1;
+        write_bytes(ws.path(), "artifacts/big.log", &vec![b'a'; past_the_cap]);
+        write_bytes(ws.path(), "artifacts/clip.mp4", &vec![0; past_the_cap]);
+        write_bytes(ws.path(), "artifacts/icon.png", b"\x89PNG\0\0invoice");
+        write_bytes(ws.path(), "artifacts/export.txt", b"\xff\xfei\0n\0v\0");
+        let r = grep_json(ws.path(), "invoice");
+        assert_eq!(r["matches"], serde_json::json!([]));
+        let skipped = r["skipped"].as_array().expect("a skipped list");
+        let paths: Vec<_> = skipped.iter().map(|s| s["path"].clone()).collect();
+        assert_eq!(paths, ["artifacts/big.log", "artifacts/export.txt"]);
+        assert!(skipped[0]["reason"].as_str().unwrap().contains("10 MB"));
+        assert!(skipped[1]["reason"].as_str().unwrap().contains("UTF-16"));
+        assert_eq!(r["skipped_total"], 2);
+    }
+
+    #[test]
+    fn grep_caps_the_skipped_list_and_counts_the_rest() {
+        let ws = make_workspace();
+        for n in 0..25 {
+            write_bytes(ws.path(), &format!("artifacts/{n}.txt"), b"\xfe\xff\0a");
+        }
+        let r = grep_json(ws.path(), "a");
+        assert_eq!(r["skipped"].as_array().expect("a skipped list").len(), 20);
+        assert_eq!(r["skipped_total"], 25);
     }
 
     #[test]

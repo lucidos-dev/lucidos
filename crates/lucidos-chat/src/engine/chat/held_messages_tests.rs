@@ -583,6 +583,7 @@ async fn an_agent_message_is_held_behind_a_pending_permission_card() {
             allowed: true,
             reason: None,
             persist_scope: None,
+            unsaved_scope: None,
             standing_deny: None,
             covered_by: None,
         },

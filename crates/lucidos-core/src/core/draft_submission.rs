@@ -172,7 +172,9 @@ impl SavedDraftSnapshot {
             .iter()
             .map(|hash| {
                 let mut blob = resolve_blob(workspace, hash).ok_or("draft_image_missing")?;
-                let bytes = std::fs::read(&blob.path)
+                let bytes = blob
+                    .path
+                    .read()
                     .map_err(|e| format!("draft_image_unreadable: {e}"))?;
                 let sniffed = sniff_image_mime(&bytes).ok_or("draft_image_invalid")?;
                 if compute_hash(&bytes) != *hash || !stored_mime_matches(&blob.mime, sniffed) {
@@ -481,7 +483,7 @@ mod tests {
         let mut raw = row();
         raw.3 = json!([first.hash]);
         let snapshot = SavedDraftSnapshot::try_from(SavedDraftRow::new(0, raw)).unwrap();
-        std::fs::write(first.path, png(2)).unwrap();
+        std::fs::write(first.path.real(), png(2)).unwrap();
         assert!(snapshot.resolve_images(workspace.path()).is_err());
     }
 
@@ -501,6 +503,6 @@ mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].hash, hash);
         assert_eq!(resolved[0].mime, "image/avif");
-        assert_eq!(resolved[0].path, legacy_path);
+        assert_eq!(resolved[0].path.named(), legacy_path);
     }
 }

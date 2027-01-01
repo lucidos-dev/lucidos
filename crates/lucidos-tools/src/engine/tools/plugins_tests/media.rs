@@ -18,6 +18,7 @@ async fn install(scratch: &Path, manifest: &str, files: &[(&str, &[u8])]) -> Ins
     let archive = build_archive(&archive_dir, "p.lucidos-plugin", manifest, files);
     let unpacked = extract_to(&archive_dir, &archive);
     install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         scratch,
         &MockEventBus::new(),
         &unpacked,
@@ -121,9 +122,17 @@ async fn update_replaces_media_and_uninstall_removes_it() {
         files_missing: Vec::new(),
         created_at: chrono::Utc::now(),
     };
-    uninstall_with_bus(&scratch, &MockEventBus::new(), &pending, &[], None, vec![])
-        .await
-        .expect("uninstall");
+    uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &scratch,
+        &MockEventBus::new(),
+        &pending,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("uninstall");
     assert!(!copy.exists());
 }
 

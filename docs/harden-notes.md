@@ -84,9 +84,14 @@ Unknown names fail before starting work or replacing existing evidence.
 Requests persist for the worktree's lifetime in `.lucidos/harden-included-suites`,
 outside the directory that each start resets. Each run copies them to
 `.lucidos/harden-suites/included-suites`. Ordinary starts, retries and required
-full rounds retain them; there is no removal flag. Existing retries still run
-their failed subset. Adding a new request instead forces a full round with all
-retained requests and the automatic selection.
+full rounds retain them; there is no removal flag.
+
+An added request keeps the retry if the record owes that suite and every
+recorded obligation for it survives retry planning. The retry keeps its named
+filters. If any added request fails this check, the full set runs with all
+retained requests. While a retry record exists, `start` reports how it
+classified each added request. The published run records those decisions in
+`timings` as `include_decision` ([ADR 0925](adr/0925-harden-owed-includes-keep-retry.md)).
 
 Included Cargo suites join the first serial lane. Browser suites wait for spec
 selection, and an explicit `driver` waits for the join, like the automatic driver.

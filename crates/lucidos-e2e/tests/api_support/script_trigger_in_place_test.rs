@@ -48,7 +48,7 @@ fn probe_files(slug: &str) -> [String; 3] {
 
 /// Write the script and its sibling state through the data API, so both land
 /// committed. Holds the shared-tree read guard: these files appearing must not
-/// land mid-snapshot for the command-checkpoint test (see
+/// land mid-snapshot for the safety-copy test (see
 /// `workspace_tree_lock`).
 async fn write_probe_trigger(client: &reqwest::Client, slug: &str) {
     let [script, marker, _] = probe_files(slug);

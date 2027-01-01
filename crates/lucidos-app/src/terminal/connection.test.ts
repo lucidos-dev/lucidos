@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
-import { TERMINAL_DISABLED_REASON } from '@lucidos/engine-constants';
+import {
+  TERMINAL_DISABLED_REASON, TERMINAL_INPUT_FRAME_BYTES, TERMINAL_INPUT_QUEUE_BYTES,
+} from '@lucidos/engine-constants';
 import { ApiError } from '../api/client/_core';
 import { BACKOFF_MS, TerminalConnection, backoffDelay, type ConnectionState, type SocketLike } from './connection';
 
@@ -40,6 +42,7 @@ function harness(opts: { firstTicket?: string | null; mint?: () => Promise<strin
   const timers: { run: () => void; ms: number }[] = [];
   const states: ConnectionState[] = [];
   const written: string[] = [];
+  const refusals: string[] = [];
   let resets = 0;
   const mintTicket = vi.fn(opts.mint ?? (async () => 'minted'));
   const connection = new TerminalConnection(
@@ -62,12 +65,13 @@ function harness(opts: { firstTicket?: string | null; mint?: () => Promise<strin
       reset: () => { resets++; },
       size: () => {},
       attachments: () => {},
+      inputRefused: (reason) => refusals.push(reason),
       state: (state) => states.push(state),
     },
     { cols: 80, rows: 24 },
     opts.firstTicket === undefined ? 'first' : opts.firstTicket,
   );
-  return { connection, sockets, timers, states, written, mintTicket, resets: () => resets };
+  return { connection, sockets, timers, states, written, refusals, mintTicket, resets: () => resets };
 }
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -169,6 +173,47 @@ describe('a terminal connection', () => {
     h.sockets[0].open();
     h.connection.input('ls');
     expect(new TextDecoder().decode(h.sockets[0].sent[1] as Uint8Array)).toBe('ls');
+  });
+
+  it('announces a paste over one frame, then sends all of it in order', () => {
+    const h = harness();
+    h.connection.start();
+    const socket = h.sockets[0];
+    socket.open();
+    const paste = Uint8Array.from({ length: TERMINAL_INPUT_FRAME_BYTES * 2 + 5 }, (_, i) => i % 251);
+    h.connection.input(paste);
+    const [announcement, ...slices] = socket.sent.slice(1);
+    expect(JSON.parse(announcement as string)).toEqual({ type: 'input-batch', bytes: paste.length });
+    expect(slices.map((slice) => slice.length)).toEqual([TERMINAL_INPUT_FRAME_BYTES, TERMINAL_INPUT_FRAME_BYTES, 5]);
+    expect(slices.flatMap((slice) => [...slice as Uint8Array])).toEqual([...paste]);
+  });
+
+  it('sends input that fits one frame with no announcement', () => {
+    const h = harness();
+    h.connection.start();
+    h.sockets[0].open();
+    h.connection.input(new Uint8Array(TERMINAL_INPUT_FRAME_BYTES));
+    expect(h.sockets[0].sent.slice(1).map((frame) => typeof frame)).toEqual(['object']);
+  });
+
+  it('refuses a paste over the queue limit without sending it, and stays attached', () => {
+    const h = harness();
+    h.connection.start();
+    h.sockets[0].open();
+    h.connection.input(new Uint8Array(TERMINAL_INPUT_QUEUE_BYTES + 1));
+    expect(h.refusals).toEqual(['too-large']);
+    expect(h.sockets[0].sent).toHaveLength(1);
+    expect(h.sockets[0].closed).toBe(false);
+  });
+
+  it('passes on a refusal from the engine and stays attached', () => {
+    const h = harness();
+    h.connection.start();
+    h.sockets[0].open();
+    h.sockets[0].text({ type: 'sync', terminal_id: 't', offset: 0, reset: false });
+    h.sockets[0].text({ type: 'input-refused', reason: 'busy' });
+    expect(h.refusals).toEqual(['busy']);
+    expect(lastState(h)).toEqual({ kind: 'attached' });
   });
 
   it('dials at once when the page resumes during a backoff', async () => {

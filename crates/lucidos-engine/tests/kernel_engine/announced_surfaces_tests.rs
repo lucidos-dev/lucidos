@@ -71,7 +71,8 @@ mod guard_tests {
     fn mutates_filesystem(body: &str) -> bool {
         static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(
-                r"fs::(write|remove_file|remove_dir_all|create_dir_all|copy|rename)\s*\(",
+                r"(?x) fs::(write|remove_file|remove_dir_all|create_dir_all|copy|rename)\s*\(
+                  | \.(write\([^)] | open_for_write\( | remove_file\( | remove_all\()",
             )
             .expect("fs mutation regex must compile")
         });
@@ -399,6 +400,21 @@ impl Store {
             tables_written("INSERT INTO credentials (service_name)"),
             ["credentials".to_string()].into_iter().collect()
         );
+    }
+
+    #[test]
+    fn a_pinned_path_write_or_delete_reads_as_a_mutation() {
+        for body in [
+            "std::fs::write(path, x)?;",
+            "target.write(content)?;",
+            "target.write(\n    content,\n)?;",
+            "pinned.open_for_write()?;",
+            "self.pin_app_removal(app_path)?.remove_file()?;",
+            "folder.remove_all()?;",
+        ] {
+            assert!(mutates_filesystem(body), "{body}");
+        }
+        assert!(!mutates_filesystem("index.write()?;"));
     }
 
     #[test]

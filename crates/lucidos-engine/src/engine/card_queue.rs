@@ -225,7 +225,9 @@ async fn watch(engine: &Arc<LucidosEngine>, rx: broadcast::Receiver<EmittedEvent
 #[doc(hidden)]
 pub async fn handle_event(engine: &Arc<LucidosEngine>, emitted: &EmittedEvent) {
     let BusEvent::Thread {
-        thread_id, event, ..
+        thread_id,
+        event,
+        meta,
     } = &emitted.typed
     else {
         return;
@@ -238,7 +240,15 @@ pub async fn handle_event(engine: &Arc<LucidosEngine>, emitted: &EmittedEvent) {
     }
     if may_close_a_card(event) {
         release_or_log(engine, *thread_id).await;
-        if let Err(e) = super::card_hold::release_held_wakes(engine, *thread_id, event, seq).await {
+        if let Err(e) = super::card_hold::release_held_wakes(
+            engine,
+            *thread_id,
+            event,
+            meta.actor.as_ref(),
+            seq,
+        )
+        .await
+        {
             log_legacy!(
                 "[CardQueue] Could not hand over the wakes a card held on {thread_id}: {e}"
             );

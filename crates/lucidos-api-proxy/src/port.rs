@@ -72,7 +72,16 @@ impl ProxyPort for ApiProxyPort {
     ) -> Result<Response, (StatusCode, String)> {
         let resolved = proxy::resolve_named_proxy(engine, workspace_path, name).await?;
         proxy::dispatch_resolved(
-            engine, name, resolved, method, path, query, headers, body, cost_owner,
+            engine,
+            name,
+            resolved,
+            method,
+            path,
+            query,
+            headers,
+            body,
+            cost_owner,
+            &proxy::Attempt::Retrying,
         )
         .await
     }

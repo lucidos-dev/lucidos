@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-10-25
 - **Amends**: ADR 0573 (the composer row's picker and action button keep one width per layout)
+- **Amended by**: ADR 0924 (the action button has its own, later cutoff)
 
 ## Context
 

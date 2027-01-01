@@ -54,10 +54,7 @@ pub async fn add_repository(
         ));
     }
 
-    let git_check = tokio::process::Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .current_dir(path)
-        .output()
+    let git_check = crate::core::git::git_cmd(&["rev-parse", "--git-dir"], path)
         .await
         .map_err(|e| {
             (
@@ -118,24 +115,18 @@ pub async fn remove_repository(
     }
 }
 
-fn require_public_repo(
+pub(super) fn require_public_repo(
     workspace: &std::path::Path,
     root: &std::path::Path,
 ) -> Result<(), ApiError> {
-    use lucidos_home::private;
-    let effective =
-        private::effective_paths(workspace).map_err(|e| ApiError::internal(e.to_string()))?;
-    if effective
-        .configured
-        .iter()
-        .any(|path| private::overlaps(path, root))
-    {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "This repository overlaps a private path.",
-        ));
+    use lucidos_home::private::repository;
+    match repository::is_private(workspace, root) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(ApiError::new(StatusCode::FORBIDDEN, repository::REFUSAL)),
+        Err(e) => Err(ApiError::internal(format!(
+            "Could not check this repository for private folders: {e}"
+        ))),
     }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -277,24 +268,7 @@ pub async fn get_repo_diff(
 
     let base = crate::engine::git_ops::default_diff_base(std::path::Path::new(&repo.path)).await;
     let range = format!("{}...{}", base, query.branch);
-    let output = crate::engine::git_ops::git_cmd(
-        &["diff", &range, "--no-color"],
-        std::path::Path::new(&repo.path),
-    )
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("git diff failed: {stderr}"),
-        ));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let files = parse_diff_output(&stdout);
-
+    let files = run_git_diff(std::path::Path::new(&repo.path), &range, None).await?;
     Ok(Json(RepoDiff { files }))
 }
 
@@ -650,12 +624,36 @@ async fn resolve_recorded_branch(
     }
 }
 
+// INVARIANT: every patch `parse_diff_output` reads is built from these, so no
+// git setting of the owner's changes the Diff view.
+const PATCH_ARGS: [&str; 18] = [
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-relative",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "-O/dev/null",
+    "-U3",
+    "--inter-hunk-context=0",
+    "-M",
+    "--diff-algorithm=default",
+    "--submodule=short",
+    "--indent-heuristic",
+    "--ignore-submodules=none",
+    "-l1000",
+];
+
 async fn run_git_diff(
     cwd: &std::path::Path,
     range: &str,
     pathspec: Option<&str>,
 ) -> Result<Vec<DiffFile>, (StatusCode, String)> {
-    let mut args: Vec<&str> = vec!["diff", range, "--no-color"];
+    let mut args = PATCH_ARGS.to_vec();
+    args.push(range);
     if let Some(p) = pathspec {
         args.push("--");
         args.push(p);
@@ -748,6 +746,7 @@ fn is_dangerous_browse_path(path: &str) -> bool {
 }
 
 pub async fn browse_directories(
+    State(state): State<AppState>,
     Query(query): Query<BrowseQuery>,
 ) -> Result<Json<BrowseResult>, (StatusCode, String)> {
     let raw_path = query.path.unwrap_or_else(|| "~".to_string());
@@ -758,6 +757,8 @@ pub async fn browse_directories(
     }
 
     let dir = std::path::Path::new(&expanded);
+    let check = crate::core::agent_sandbox::private_file_check(&state.workspace_path);
+    check(dir).map_err(|e| (StatusCode::FORBIDDEN, e))?;
     if !dir.is_dir() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -779,7 +780,7 @@ pub async fn browse_directories(
                 if let Ok(ft) = entry.file_type() {
                     if ft.is_dir() {
                         if let Some(name) = entry.file_name().to_str() {
-                            if !name.starts_with('.') {
+                            if !name.starts_with('.') && check(&entry.path()).is_ok() {
                                 directories.push(name.to_string());
                             }
                         }

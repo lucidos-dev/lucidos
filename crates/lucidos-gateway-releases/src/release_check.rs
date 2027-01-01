@@ -1,4 +1,7 @@
 use futures::StreamExt;
+use lucidos_installs::{
+    installer_units, is_instance_name, prefix_of_runtime_binary, same_dir, InstallerUnit,
+};
 use lucidos_update_channel::{is_upgrade, Channel, UpdateAddress};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -72,18 +75,34 @@ pub fn install_shape(exe: &Path) -> Option<InstallShape> {
     (runtime_dir.file_name()? == "runtime").then_some(InstallShape::InstallerRerun)
 }
 
-pub fn installer_command(app_data: &Path, default_prefix: Option<&Path>) -> Option<String> {
-    let slug = app_data.file_name()?.to_str()?;
-    let prefix = app_data.parent()?;
+pub fn installer_command(
+    exe: &Path,
+    app_data: &Path,
+    default_prefix: Option<&Path>,
+    units: &[InstallerUnit],
+) -> Option<String> {
+    let prefix = prefix_of_runtime_binary(exe)?;
+    let prefix_flag = format!(" --prefix {}", shell_quote(&prefix.to_string_lossy()));
+    let own_unit = units.iter().find(|unit| unit.serves(app_data));
+    let slug = own_unit.map(|unit| unit.slug.as_str()).or_else(|| {
+        app_data
+            .file_name()?
+            .to_str()
+            .filter(|slug| is_instance_name(slug) && same_dir(app_data, &prefix.join(slug)))
+            .filter(|slug| !units.iter().any(|unit| unit.slug == *slug))
+    });
+    let Some(slug) = slug else {
+        return Some(format!(
+            "curl -fsSL https://lucidos.dev/install.sh | LUCIDOS_GATEWAY_DATA={} sh -s -- --no-service{prefix_flag}",
+            shell_quote(&app_data.to_string_lossy())
+        ));
+    };
     let mut cmd = format!(
         "curl -fsSL https://lucidos.dev/install.sh | sh -s -- --name {}",
         shell_quote(slug)
     );
-    if default_prefix != Some(prefix) {
-        cmd.push_str(&format!(
-            " --prefix {}",
-            shell_quote(&prefix.to_string_lossy())
-        ));
+    if !default_prefix.is_some_and(|default| same_dir(default, prefix)) {
+        cmd.push_str(&prefix_flag);
     }
     Some(cmd)
 }
@@ -173,6 +192,7 @@ pub struct Deployment {
     pub exe: Option<PathBuf>,
     pub app_data: PathBuf,
     pub default_prefix: Option<PathBuf>,
+    pub units: Vec<InstallerUnit>,
     pub config_path: Option<PathBuf>,
 }
 
@@ -183,6 +203,9 @@ impl Deployment {
             exe,
             app_data,
             default_prefix: lucidos_home::path(),
+            units: lucidos_installs::ScanRoots::for_machine()
+                .map(|roots| installer_units(&roots))
+                .unwrap_or_default(),
             config_path: updates_toml_path(),
         }
     }
@@ -230,10 +253,13 @@ impl ReleaseCheck {
         let installed = deployment_is_installed(dep.packaged, dep.exe.as_deref());
         let target = platform_key(std::env::consts::OS).zip(arch_key(std::env::consts::ARCH));
         let shape = dep.exe.as_deref().and_then(install_shape);
-        let command = match shape {
-            Some(InstallShape::InstallerRerun) => {
-                installer_command(&dep.app_data, dep.default_prefix.as_deref())
-            }
+        let command = match (shape, dep.exe.as_deref()) {
+            (Some(InstallShape::InstallerRerun), Some(exe)) => installer_command(
+                exe,
+                &dep.app_data,
+                dep.default_prefix.as_deref(),
+                &dep.units,
+            ),
             _ => None,
         };
         let current_version = lucidos_gateway_base::LUCIDOS_RELEASE;

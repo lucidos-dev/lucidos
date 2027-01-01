@@ -14,9 +14,34 @@ const INTENTIONALLY_HIDDEN: &[(&str, &str)] = &[
         "FASTEMBED_CACHE_DIR",
         "engine model cache, not a script handle",
     ),
+    (
+        "LUCIDOS_ENGINE_BIN",
+        "the owner's running engine, in the source store agents cannot read",
+    ),
+    (
+        "LUCIDOS_STATIC_DIR",
+        "the owner's served frontend, in the source store agents cannot read",
+    ),
+    (
+        "LAUNCH_SOURCE_DIR",
+        "the source store's build tree, set for the launch scripts",
+    ),
+    (
+        "LAUNCH_UPLIFT_DIR",
+        "the source store's build output, set for the launch scripts",
+    ),
 ];
 
 fn unreachable(policy: &Policy, env: &BTreeMap<String, String>) -> Vec<String> {
+    // INVARIANT: A source install's engine keeps its own build in the private
+    // store, which agents never read. The sandbox hides the store, so match by name.
+    let in_source_builds = |path: &Path| {
+        let names: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
+        names.windows(2).any(|pair| {
+            pair[0] == lucidos_home::private::DIR_NAME
+                && pair[1] == lucidos_home::source_builds::STORES_DIR
+        })
+    };
     let mut failures = Vec::new();
     for (key, value) in env {
         if INTENTIONALLY_HIDDEN.iter().any(|(name, why)| {
@@ -40,7 +65,7 @@ fn unreachable(policy: &Policy, env: &BTreeMap<String, String>) -> Vec<String> {
             };
             if paths
                 .iter()
-                .any(|path| path.is_absolute() && policy.hides(path))
+                .any(|path| path.is_absolute() && policy.hides(path) && !in_source_builds(path))
             {
                 failures.push(key.clone());
             }

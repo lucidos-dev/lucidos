@@ -20,6 +20,7 @@ mod expected_wake;
 mod follow_up;
 mod list;
 mod liveness;
+mod reactions;
 mod read_request;
 mod search;
 pub(crate) mod submit_draft;
@@ -118,6 +119,14 @@ pub(super) fn router() -> Router<super::AppState> {
             post(actions::cancel_thread_event_wait),
         )
         .route(
+            "/threads/:thread_id/reactions",
+            get(reactions::list).post(reactions::add),
+        )
+        .route(
+            "/threads/:thread_id/reactions/remove",
+            post(reactions::remove),
+        )
+        .route(
             "/threads/:thread_id/read-request",
             post(read_request::request_thread_read),
         )
@@ -186,11 +195,6 @@ pub(super) fn router() -> Router<super::AppState> {
         )
         .route(
             "/threads/:thread_id/hold",
-            post(thread_hold::hold).delete(thread_hold::resume),
-        )
-        // A one-release alias (docs/temporary-measures.md).
-        .route(
-            "/threads/:thread_id/automation-pause", // INVARIANT: retired alias.
             post(thread_hold::hold).delete(thread_hold::resume),
         )
         .route(

@@ -312,7 +312,7 @@ impl StorageState {
         resources.require_unowned_destination(&source)?;
         // Docker's managed cluster is shared across installs; the packaged
         // backend has a different socket and cluster per app data directory.
-        if matches!(self.pg_backend, PgBackend::Docker) {
+        if matches!(self.pg_backend, PgBackend::Docker { .. }) {
             resources.require_unowned_database(&postgres::database_name(&ws.id)?)?;
         }
         let pending = load_intent(app_data, &ws.id)?;
@@ -369,6 +369,7 @@ impl StorageState {
             if present == intent.target && intent.native_reset.is_some() {
                 return Ok(None);
             }
+            postgres::require_recorded_database(&self.pg_backend, app_data, &ws.id, present)?;
             let rows = self.native_resume_bindings(app_data, ws)?;
             let affected = workspace_native_resume::preserve_or_reset(&rows, &paths);
             native_reset(&paths, &affected).map(Some)

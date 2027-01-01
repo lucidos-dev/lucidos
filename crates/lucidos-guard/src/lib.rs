@@ -1,8 +1,5 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
-#[macro_use]
-extern crate lucidos_core;
-
 pub use async_trait::async_trait;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
@@ -117,7 +114,6 @@ pub mod triggers {
 }
 
 pub mod engine;
-pub mod mcp;
 pub mod service;
 #[cfg(test)]
 pub(crate) mod test_host;

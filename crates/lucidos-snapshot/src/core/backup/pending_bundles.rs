@@ -4,7 +4,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::BoxError;
-use lucidos_store::core::git::{git_cmd, git_cmd_env_timeout};
+use lucidos_store::core::git::{git_cmd, git_cmd_call, git_cmd_env_timeout, GitCall, Opening};
+use lucidos_store::core::pinned_path::PinnedPath;
 
 pub const ARCHIVE_DIR: &str = "lucidos_pending_changes";
 const MANIFEST: &str = "manifest.json";
@@ -68,9 +69,7 @@ pub(crate) async fn write_bundles(
 
         std::fs::create_dir_all(out_dir)?;
         let bundle = format!("{}.bundle", manifest.repos.len());
-        let bundle_path = out_dir.join(&bundle);
-        let bundle_arg = bundle_path.to_string_lossy();
-        let mut args = vec!["bundle", "create", bundle_arg.as_ref()];
+        let mut args = vec!["bundle", "create", "-"];
         let refs: Vec<String> = bundled
             .iter()
             .map(|b| format!("refs/heads/{}", b.name))
@@ -80,7 +79,13 @@ pub(crate) async fn write_bundles(
         if has_main {
             args.push(&not_main);
         }
-        run(repo, &args).await?;
+        // INVARIANT: The engine opens the file, because the git sandbox hides
+        // the scratch it lies in (ADR 0850).
+        let call = GitCall {
+            stdout: Some(std::fs::File::create(out_dir.join(&bundle))?),
+            ..GitCall::default()
+        };
+        run_call(repo, &args, call).await?;
         manifest.repos.push(RepoBundle {
             repo_root: repo_root.to_string(),
             bundle,
@@ -98,25 +103,30 @@ pub(crate) async fn write_bundles(
 }
 
 /// INVARIANT: Bring back every branch the bundles in `dir` hold, each into the repository
-/// it came from. Returns one line per branch that could not come back. A
+/// it came from. Returns one line per branch that could not come back, with git's
+/// own reason. A
 /// missing repository or a refused branch never stops the others.
 ///
 /// An existing branch is only fast-forwarded, never overwritten, so a restore
 /// cannot discard newer work in the target repository.
 pub(crate) async fn restore_bundles(dir: &Path) -> Result<Vec<String>, BoxError> {
-    let manifest: Manifest = serde_json::from_slice(&std::fs::read(dir.join(MANIFEST))?)?;
+    let archive = archive_folder(dir)?;
+    let manifest = archive.child(MANIFEST.as_ref()).ok_or("no manifest")?;
+    let manifest: Manifest = serde_json::from_slice(&manifest.read()?)?;
     let mut problems = Vec::new();
     for repo in &manifest.repos {
         let root = Path::new(&repo.repo_root);
-        if rev_parse(root, "HEAD").await.is_err() {
-            problems.push(format!(
-                "{}: no git repository there, so its {} pending branch(es) were not restored",
-                repo.repo_root,
-                repo.branches.len()
-            ));
-            continue;
-        }
-        let bundle = dir.join(&repo.bundle);
+        let bundle = match usable_bundle(root, &archive, &repo.bundle).await {
+            Ok(bundle) => bundle,
+            Err(why) => {
+                problems.extend(
+                    repo.branches
+                        .iter()
+                        .map(|branch| format!("{} {}: {why}", repo.repo_root, branch.name)),
+                );
+                continue;
+            }
+        };
         let mut fetched_origin = false;
         for branch in &repo.branches {
             let result = match fetch_branch(root, &bundle, &branch.name).await {
@@ -147,6 +157,33 @@ pub(crate) async fn restore_bundles(dir: &Path) -> Result<Vec<String>, BoxError>
         }
     }
     Ok(problems)
+}
+
+/// INVARIANT: `dir` itself comes from the archive. Its first use refuses a link.
+fn archive_folder(dir: &Path) -> Result<PinnedPath, BoxError> {
+    let (Some(scratch), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err("the archive folder has no name".into());
+    };
+    let archive = PinnedPath::resolve(scratch)?.child(name);
+    Ok(archive.ok_or("the archive folder has no plain name")?)
+}
+
+/// The bundle `name` in `archive`, when `root` can take it in.
+///
+/// INVARIANT: The name comes from the archive, and the folder it lies in opens to
+/// the git sandbox. So it is one plain file directly in `archive`, and no link.
+async fn usable_bundle(root: &Path, archive: &PinnedPath, name: &str) -> Result<PathBuf, String> {
+    if !root.is_dir() {
+        return Err("there is no such folder".to_string());
+    }
+    rev_parse(root, "HEAD").await.map_err(|e| e.to_string())?;
+    let bundle = archive
+        .child(name.as_ref())
+        .ok_or("the archive names a bundle outside its own folder")?;
+    bundle
+        .open()
+        .map_err(|e| format!("cannot open its bundle: {e}"))?;
+    Ok(bundle.real().to_path_buf())
 }
 
 fn group_by_repo(branches: &[(String, String)]) -> Vec<(&str, Vec<&str>)> {
@@ -190,7 +227,11 @@ async fn has_commits_beyond_main(repo: &Path, branch: &str) -> Result<bool, BoxE
 }
 
 async fn run(repo: &Path, args: &[&str]) -> Result<String, BoxError> {
-    let out = git_cmd(args, repo).await?;
+    run_call(repo, args, GitCall::default()).await
+}
+
+async fn run_call(repo: &Path, args: &[&str], call: GitCall<'_>) -> Result<String, BoxError> {
+    let out = git_cmd_call(args, repo, call).await?;
     if !out.status.success() {
         return Err(format!(
             "git {} in {} failed: {}",
@@ -207,8 +248,13 @@ async fn run(repo: &Path, args: &[&str]) -> Result<String, BoxError> {
 /// anything but creating it or fast-forwarding it.
 async fn fetch_branch(repo: &Path, bundle: &Path, branch: &str) -> Result<(), String> {
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let call = GitCall {
+        opening: bundle.parent().map_or(Opening::Nothing, Opening::ReadOnly),
+        ..GitCall::default()
+    };
     let bundle = bundle.to_string_lossy();
-    let out = git_cmd(&["fetch", "--no-tags", bundle.as_ref(), &refspec], repo).await?;
+    let args = ["fetch", "--no-tags", bundle.as_ref(), &refspec];
+    let out = git_cmd_call(&args, repo, call).await?;
     if out.status.success() {
         Ok(())
     } else {

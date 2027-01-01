@@ -186,12 +186,27 @@ gateway too.
 
 ## Engine build delivery and Switch
 
-Source and dev installs build into the running engine's published
-`.launch/<profile>/<variant>/` directory. The engine passes that directory as
+Source and dev installs build in the checkout's *source store*, a folder under
+`~/.lucidos/private/source-builds/` that agents cannot write. Its build tree
+holds one trusted commit. A build advances that tree under its lock, compiles
+it, and publishes into the running engine's `.launch/<profile>/<variant>/`
+directory there. An engine that runs from a checkout without a store refuses
+background builds and names the relaunch. The engine passes that directory as
 `--publish-to`. The script derives the Cargo profile and feature variant from
 it, preserving release and feature builds. An
 engine launched outside the published layout reports an actionable failure.
 Packaged installs do not run this build flow.
+
+An AppArmor profile for `<checkout>/.launch` does not follow the source engine
+into its store. When AppArmor blocks the mount namespace, **Settings →
+Permissions → Agent sandbox** names the actual running executable. A new
+profile uses `<stores>/*/tree/.launch/*/*/lucidos-engine` for protected source
+builds, `<prefix>/runtime/lucidos-*/lucidos-engine` for protected headless
+installs, and an exact executable path otherwise. The owner saves it under
+`/etc/apparmor.d/`, loads it with `sudo apparmor_parser -r` and restarts the
+workspace. See [the agent sandbox instructions](../system-knowhow/agent-sandbox/apparmor-mount-namespace.md#when-apparmor-blocks-the-mount-namespace).
+
+Below, HEAD means the commit the build tree should reach, not the checkout's.
 
 A script exit 0 begins **Verifying**. Only an uncached probe of the published
 executable that differs from the running build and covers the current HEAD
@@ -207,9 +222,9 @@ An unavailable executable, HEAD or source-coverage probe reports a verification
 failure with Retry; an unknown observation never authorizes a clean build.
 
 Engine and gateway publish failures fail the build; a CLI publish failure
-remains non-fatal. A primary checkout compiles a snapshot of its working tree
-in its *launch tree* (ADR 0668). The snapshot is taken just before cargo, so
-an Apply that lands later is not in it.
+remains non-fatal. The build tree advances just before cargo, so an Apply that
+lands later is not in it. A build in place, such as the e2e harness's, compiles
+a snapshot of the working tree in a *launch tree* instead (ADR 0668).
 
 The script still exits 0 and prints a note naming both commits. The engine
 then reads the published binary's commit. The snapshot of the start HEAD, or
@@ -217,8 +232,8 @@ a later one, earns one incremental follow-up build if it does not cover HEAD.
 A snapshot that covers HEAD is Ready immediately. Anything older uses the
 fresh retry budget. Nothing signals Cargo or deletes locks.
 
-The first launch-tree build is cold for workspace crates and adds a target
-dir per primary checkout. Existing `target/<profile>` outputs stay on disk
+The first build in a store is cold for every crate and adds a target dir per
+checkout. Existing `target/<profile>` outputs stay on disk
 for hand-run cargo; the launcher does not reclaim them. Linked worktrees
 keep building live in their own target dir.
 
@@ -233,6 +248,34 @@ A manual source launch builds and generates outputs before stopping the serving
 engine. Compile, publish or HEAD-churn failure therefore leaves the current
 workspace running. Progress updates from a superseded build cannot replace
 its manual retry's state.
+
+### What waits for the owner
+
+`main` can hold a commit that the store cannot prove, see *trusted main* in
+[`docs/glossary.md`](glossary.md). Nothing is built from it, and the running
+version keeps serving. Version status then carries one of these messages in
+`build_failure`, picked by `owner_message.rs`:
+
+| `kind` | When | Buttons |
+|---|---|---|
+| `relaunch-needed` | The engine runs from a checkout, not from a store | **Copy command** |
+| `awaits-review` | `main` has commits the store could not prove | **Trust and build**, **Show build log** |
+| `awaits-review` with a `remedy` | `main` went back to a version older than the running engine | **Copy command**, **Show build log** |
+| `source-mismatch` | An imported git object does not match its id | **Retry build**, **Show build log** |
+
+The message wins over an ordinary build failure and leaves the build state alone.
+The engine compares `main` with the record every 10 seconds, and judges a waiting
+commit again each minute. **Show build log** opens `<store>/review.log`, which
+lists each commit with its reason and files.
+
+**Trust and build** posts `/api/v1/engine/rebuild?trust=<commit>`. It needs a
+paired device of the owner, and confirms the listed commit only. The button acts
+only on the commit in view. After `main` moved since the owner's last look, the
+owner opens **Show build log** first. The route refuses a move back that carries
+a `remedy`, because only a relaunch builds an older version.
+
+The e2e harness builds in place and has no store, so it never shows the relaunch
+message, and that route answers 409 there.
 
 ## The client-update surface
 

@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn captured_backup_round_trips_through_restore_archive_into() {
+async fn sealed_workspace_archive_round_trips_through_restore_archive_into() {
     use lucidos_store::test_support::{setup_test_db, teardown_test_db, test_db_url};
     lucidos_store::core::secret_store::key_store::install_test_key_store();
     let (source_pool, source) = setup_test_db().await;
@@ -13,30 +13,21 @@ async fn captured_backup_round_trips_through_restore_archive_into() {
     std::fs::create_dir_all(workspace.path().join("data/artifacts")).unwrap();
     std::fs::write(workspace.path().join("data/artifacts/note"), b"saved bytes").unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let workspace_path = workspace.path().to_path_buf();
-    let scratch_path = scratch.path().to_path_buf();
-    let source_url = test_db_url(&source);
-    let archive = tokio::task::spawn_blocking(move || {
-        capture_workspace_archive(
-            &workspace_path,
-            &source_url,
-            &scratch_path,
-            None,
-            0,
-            &|_, _, _| {},
-        )
-    })
-    .await
-    .unwrap()
-    .unwrap();
     let (identity, recipient) = crypto::generate_key_pair();
-    let encrypted = scratch.path().join("backup.enc");
-    crypto::seal(
-        &crypto::SealingKey::Recipient(recipient),
-        std::fs::File::open(archive).unwrap(),
-        &mut std::fs::File::create(&encrypted).unwrap(),
+    let encrypted = scratch.path().join("backup.age");
+    seal_workspace_archive(
+        workspace.path(),
+        &test_db_url(&source),
+        crypto::SealingKey::Recipient(recipient),
+        &encrypted,
     )
+    .await
     .unwrap();
+    let left: Vec<_> = std::fs::read_dir(scratch.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["backup.age"], "the private scratch is removed");
     target_pool.close().await;
     let destination = tempfile::tempdir().unwrap();
     let warnings = super::super::restore_archive_into(
@@ -66,6 +57,26 @@ async fn captured_backup_round_trips_through_restore_archive_into() {
     restored.close().await;
     teardown_test_db(&source).await;
     teardown_test_db(&target).await;
+}
+
+#[tokio::test]
+async fn sealed_workspace_archive_refuses_an_output_inside_the_workspace() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("data")).unwrap();
+    let (_, recipient) = crypto::generate_key_pair();
+    let error = seal_workspace_archive(
+        workspace.path(),
+        "postgres:///unused",
+        crypto::SealingKey::Recipient(recipient),
+        &workspace.path().join("data/backup.age"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the archive must be written outside the workspace"
+    );
+    assert!(!workspace.path().join("data/backup.age").exists());
 }
 
 #[test]

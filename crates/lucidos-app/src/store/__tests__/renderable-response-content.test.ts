@@ -24,7 +24,6 @@ describe('hasRenderableResponseContent', () => {
     const kinds: ResponseEvent[] = [
       { type: 'step', description: 'Bash', outcome: 'success', created: TS },
       { type: 'image', base64: 'x', mime_type: 'image/png' },
-      { type: 'checkpoint', checkpoint_id: 'c1', command: 'rm -rf x', summary: 'x', reverted: false, restores: 1, removes: 0 },
       {
         type: 'event_wait',
         wait_id: 'w1',

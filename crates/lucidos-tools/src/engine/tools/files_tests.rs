@@ -1,8 +1,32 @@
 use super::*;
 
+#[path = "git_dir_tests.rs"]
+mod git_dir;
+#[path = "link_swap_tests.rs"]
+mod link_swap;
+
+#[path = "keep_old_version_tests.rs"]
+mod keep_old_version;
+
+#[path = "keep_before_command_tests.rs"]
+mod keep_before_command;
+
 fn no_apps() -> crate::core::AppManager {
     let ws = tempfile::tempdir().unwrap();
     crate::core::AppManager::new(ws.path()).unwrap()
+}
+
+fn pin(path: &Path) -> PinnedPath {
+    PinnedPath::resolve(path).unwrap()
+}
+
+fn read_pinned(
+    name: &str,
+    path: &Path,
+    args: &serde_json::Value,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let access = FileAccessCheck::for_workspace(path.parent().unwrap());
+    read_resolved_file(name, &pin(path), &access, args)
 }
 
 #[test]
@@ -71,23 +95,17 @@ fn data_path_app_id_extracts_id_under_apps() {
 }
 
 #[test]
-fn data_path_app_manifest_id_only_matches_the_manifest() {
+fn manifest_app_id_only_matches_the_manifest() {
     assert_eq!(
-        data_path_app_manifest_id("apps/demo-director/manifest.json"),
+        manifest_app_id("apps/demo-director/manifest.json"),
         Some("demo-director")
     );
-    assert_eq!(
-        data_path_app_manifest_id("apps/demo-director/index.html"),
-        None
-    );
-    assert_eq!(data_path_app_manifest_id("apps/foo/scripts/x.py"), None);
-    assert_eq!(
-        data_path_app_manifest_id("apps/foo/sub/manifest.json"),
-        None
-    );
-    assert_eq!(data_path_app_manifest_id("artifacts/manifest.json"), None);
-    assert_eq!(data_path_app_manifest_id("apps/manifest.json"), None);
-    assert_eq!(data_path_app_manifest_id("apps/foo"), None);
+    assert_eq!(manifest_app_id("apps/demo-director/index.html"), None);
+    assert_eq!(manifest_app_id("apps/foo/scripts/x.py"), None);
+    assert_eq!(manifest_app_id("apps/foo/sub/manifest.json"), None);
+    assert_eq!(manifest_app_id("artifacts/manifest.json"), None);
+    assert_eq!(manifest_app_id("apps/manifest.json"), None);
+    assert_eq!(manifest_app_id("apps/foo"), None);
 }
 
 #[test]
@@ -204,7 +222,7 @@ fn test_read_image_file_returns_base64_marker() {
     let img_path = dir.path().join("test.png");
     let png_bytes = real_image_bytes(image::ImageFormat::Png);
     std::fs::write(&img_path, &png_bytes).unwrap();
-    let result = read_resolved_file("test.png", &img_path, &serde_json::json!({})).unwrap();
+    let result = read_pinned("test.png", &img_path, &serde_json::json!({})).unwrap();
 
     assert!(result.starts_with("[IMAGE_CONTENT:image/png]\n"));
     let rest = result.strip_prefix("[IMAGE_CONTENT:image/png]\n").unwrap();
@@ -393,7 +411,7 @@ fn read_file_fits_a_real_tiff_and_refuses_a_corrupt_replacement() {
         .save(&path)
         .unwrap();
     let args = serde_json::json!({});
-    let result = read_resolved_file("photo.tiff", &path, &args).unwrap();
+    let result = read_pinned("photo.tiff", &path, &args).unwrap();
     let (mime, data) = parse_image_content_marker(&result).unwrap();
     assert_eq!(mime, "image/jpeg");
     assert!(image::load_from_memory(
@@ -403,7 +421,7 @@ fn read_file_fits_a_real_tiff_and_refuses_a_corrupt_replacement() {
     )
     .is_ok());
     std::fs::write(&path, b"II*\0").unwrap();
-    assert!(read_resolved_file("photo.tiff", &path, &args)
+    assert!(read_pinned("photo.tiff", &path, &args)
         .unwrap_err()
         .to_string()
         .contains("Image could not be read"));
@@ -675,7 +693,7 @@ fn read_text_from_zip_returns_entry_content() {
     zw.finish().unwrap();
 
     let got = read_text_from_zip(
-        &zip_path,
+        &pin(&zip_path),
         "inner/hello.txt",
         READ_FILE_FROM_ARCHIVE_MAX_BYTES,
     )
@@ -696,7 +714,7 @@ fn read_text_from_zip_rejects_oversized_entry() {
     zw.write_all(&[b'x'; 200]).unwrap();
     zw.finish().unwrap();
 
-    let err = read_text_from_zip(&zip_path, "big.txt", 100).unwrap_err();
+    let err = read_text_from_zip(&pin(&zip_path), "big.txt", 100).unwrap_err();
     assert!(
         err.contains("too large") || err.contains("exceeds"),
         "oversized entry must be rejected with a size hint, got: {}",
@@ -734,7 +752,7 @@ fn read_text_from_zip_refuses_an_entry_whose_header_understates_its_size() {
     patch(b"PK\x01\x02", 24);
     std::fs::write(&zip_path, &raw).unwrap();
 
-    let err = read_text_from_zip(&zip_path, "bomb.txt", 100).unwrap_err();
+    let err = read_text_from_zip(&pin(&zip_path), "bomb.txt", 100).unwrap_err();
     assert!(
         err.contains("larger than its declared uncompressed size"),
         "an entry exceeding its declared size must be refused, got: {err}"
@@ -831,7 +849,8 @@ fn read_text_from_zip_rejects_empty_inner_path() {
     zw.write_all(b"a").unwrap();
     zw.finish().unwrap();
 
-    let err = read_text_from_zip(&zip_path, "", READ_FILE_FROM_ARCHIVE_MAX_BYTES).unwrap_err();
+    let err =
+        read_text_from_zip(&pin(&zip_path), "", READ_FILE_FROM_ARCHIVE_MAX_BYTES).unwrap_err();
     assert!(
         err.contains("rejected") && err.contains("unsafe"),
         "empty inner must surface the validation error, got: {}",
@@ -858,7 +877,8 @@ fn read_text_from_zip_rejects_zip_slip_inner_path() {
         "foo/../../etc/passwd",
         "\\windows",
     ] {
-        let err = read_text_from_zip(&zip_path, bad, READ_FILE_FROM_ARCHIVE_MAX_BYTES).unwrap_err();
+        let err =
+            read_text_from_zip(&pin(&zip_path), bad, READ_FILE_FROM_ARCHIVE_MAX_BYTES).unwrap_err();
         assert!(
             err.contains("unsafe"),
             "rejected `{}` must surface the validation error (not a generic \
@@ -882,8 +902,12 @@ fn read_text_from_zip_missing_entry_errors() {
     zw.write_all(b"a").unwrap();
     zw.finish().unwrap();
 
-    let err =
-        read_text_from_zip(&zip_path, "missing.txt", READ_FILE_FROM_ARCHIVE_MAX_BYTES).unwrap_err();
+    let err = read_text_from_zip(
+        &pin(&zip_path),
+        "missing.txt",
+        READ_FILE_FROM_ARCHIVE_MAX_BYTES,
+    )
+    .unwrap_err();
     assert!(
         err.contains("missing.txt"),
         "error should name the missing entry, got: {}",
@@ -905,7 +929,9 @@ fn a_partial_text_edit_reports_both_counts_and_names_replace_all() {
         outcome,
         target: EditTarget::Workspace {
             commit: "abc1234".to_string(),
+            not_kept: Default::default(),
         },
+        warning: None,
     }
     .tool_message();
     assert!(msg.contains("1 of 4 occurrences replaced"), "got: {msg}");
@@ -923,7 +949,9 @@ fn replace_all_reports_every_occurrence_and_never_mentions_the_flag() {
         outcome,
         target: EditTarget::Workspace {
             commit: "abc1234".to_string(),
+            not_kept: Default::default(),
         },
+        warning: None,
     }
     .tool_message();
     assert!(msg.contains("4 of 4 occurrences replaced"), "got: {msg}");
@@ -941,7 +969,9 @@ fn a_single_occurrence_reports_one_of_one() {
         outcome,
         target: EditTarget::Workspace {
             commit: "abc1234".to_string(),
+            not_kept: Default::default(),
         },
+        warning: None,
     }
     .tool_message();
     assert!(msg.contains("1 of 1 occurrences replaced"), "got: {msg}");
@@ -976,7 +1006,9 @@ fn json_mode_reports_no_occurrence_count() {
         outcome: EditOutcome::JsonValueSet,
         target: EditTarget::Workspace {
             commit: "abc1234".to_string(),
+            not_kept: Default::default(),
         },
+        warning: None,
     }
     .tool_message();
     assert_eq!(
@@ -1000,6 +1032,7 @@ fn a_repo_edit_result_says_uncommitted_and_carries_no_sha() {
             occurrences: 2,
         },
         target: EditTarget::RepoWorkingTree,
+        warning: None,
     }
     .tool_message();
 
@@ -1088,33 +1121,18 @@ fn a_workspace_file_is_owned_by_its_app_or_the_workspace() {
 }
 
 #[test]
-fn deleting_a_shared_file_removes_it_from_the_shared_repo() {
-    let tmp = tempfile::tempdir().unwrap();
-    let user_dir = tmp.path().join(".lucidos");
-    std::fs::create_dir_all(user_dir.join("knowhow")).unwrap();
-    crate::core::user_dir::ensure_git_init(&user_dir);
-    let shared = user_dir.join("knowhow/cooking.md");
-    std::fs::write(&shared, "Content.").unwrap();
-    crate::core::user_dir::auto_commit(&user_dir, "knowhow/cooking.md", "add");
-
-    let ChangeOwner::SharedUserDir { root, relative } =
-        change_owner(Some(&user_dir), "knowhow/cooking.md", &shared)
-    else {
-        panic!("a shared file must be owned by the shared user dir");
-    };
-    crate::core::user_dir::remove_and_commit(root, &relative, "delete").unwrap();
-
-    assert!(!shared.exists(), "the shared file must be gone");
-    let status = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(&user_dir)
-        .output()
-        .unwrap();
-    assert!(
-        status.stdout.is_empty(),
-        "the removal must be committed: {}",
-        String::from_utf8_lossy(&status.stdout)
-    );
+fn a_workspace_inside_the_user_dir_owns_its_own_files() {
+    let user_dir = Path::new("/home/user/.lucidos");
+    let data = user_dir.join("workspaces/myws/data");
+    for (path, owner) in [
+        ("knowhow/cooking.md", ChangeOwner::Workspace),
+        (
+            "apps/habit-tracker/index.html",
+            ChangeOwner::App("habit-tracker/index.html"),
+        ),
+    ] {
+        assert_eq!(change_owner(Some(user_dir), path, &data.join(path)), owner);
+    }
 }
 
 #[test]
@@ -1440,6 +1458,152 @@ async fn repo_edit_file_blocks_writes_to_protected_workspace_lucidos_files() {
     teardown_test_db(&db).await;
 }
 
+const SIGN_IN_SCRIPT: &str = "data/scripts/auth/x.py";
+
+async fn approve_and_tie(workspace: &Path, bytes: &str) {
+    use crate::core::handshake_approvals as approvals;
+    approvals::record(workspace, SIGN_IN_SCRIPT, bytes.as_bytes()).unwrap();
+    approvals::bind_scope_if_absent(workspace, SIGN_IN_SCRIPT, "https://real.test").unwrap();
+    approvals::bind_injects_if_absent(workspace, SIGN_IN_SCRIPT, &["c:k".to_string()].into())
+        .unwrap();
+}
+
+fn assert_revoked_with_ties(workspace: &Path, old: &str, step: &str) {
+    use crate::core::handshake_approvals as approvals;
+    assert!(
+        !approvals::is_approved(workspace, SIGN_IN_SCRIPT, old.as_bytes()),
+        "{step}: the old bytes must need a new approval"
+    );
+    assert_eq!(
+        approvals::scope_for(workspace, SIGN_IN_SCRIPT).as_deref(),
+        Some("https://real.test"),
+        "{step}: the server must survive"
+    );
+    assert_eq!(
+        approvals::injects_for(workspace, SIGN_IN_SCRIPT),
+        Some(["c:k".to_string()].into()),
+        "{step}: the secrets must survive"
+    );
+}
+
+#[tokio::test]
+async fn no_file_tool_drops_the_server_or_secrets_of_a_sign_in_script() {
+    use crate::test_support::{setup_test_db, teardown_test_db};
+    let (pool, db) = setup_test_db().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let ws = workspace.path();
+    let engine = engine_on(&db, ws).await;
+    let thread = uuid::Uuid::new_v4();
+    let run = |tool: &'static str, args: serde_json::Value| {
+        let engine = &engine;
+        async move {
+            let out = engine
+                .execute_file_tool(tool, &args, thread, None)
+                .await
+                .unwrap();
+            assert!(out.starts_with("[ACTION COMPLETED]"), "{tool}: {out}");
+        }
+    };
+    let path = "scripts/auth/x.py";
+    run(
+        "write_file",
+        serde_json::json!({ "path": path, "content": "one" }),
+    )
+    .await;
+    approve_and_tie(ws, "one").await;
+
+    run(
+        "write_file",
+        serde_json::json!({ "path": path, "content": "two" }),
+    )
+    .await;
+    assert_revoked_with_ties(ws, "one", "write");
+
+    approve_and_tie(ws, "two").await;
+    run(
+        "edit_file",
+        serde_json::json!({ "path": path, "old_string": "two", "new_string": "three" }),
+    )
+    .await;
+    assert_revoked_with_ties(ws, "two", "edit");
+
+    approve_and_tie(ws, "three").await;
+    run(
+        "write_file",
+        serde_json::json!({ "path": "scripts/auth/y.py", "content": "four" }),
+    )
+    .await;
+    run(
+        "copy_file",
+        serde_json::json!({ "source": "scripts/auth/y.py", "destination": path }),
+    )
+    .await;
+    assert_revoked_with_ties(ws, "three", "copy");
+
+    approve_and_tie(ws, "four").await;
+    run("delete_file", serde_json::json!({ "path": path })).await;
+    run(
+        "write_file",
+        serde_json::json!({ "path": path, "content": "four" }),
+    )
+    .await;
+    assert_revoked_with_ties(ws, "four", "delete then recreate");
+
+    engine.pool.close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_revoke_the_record_refuses_is_named_in_the_tool_result() {
+    use crate::core::handshake_approvals as approvals;
+    use crate::test_support::{setup_test_db, teardown_test_db};
+    let (pool, db) = setup_test_db().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let ws = workspace.path();
+    let engine = engine_on(&db, ws).await;
+    let thread = uuid::Uuid::new_v4();
+    let script = ws.join(SIGN_IN_SCRIPT);
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "one").unwrap();
+    approvals::record(ws, SIGN_IN_SCRIPT, b"one").unwrap();
+    let record = approvals::approvals_path(ws);
+    let mut broken = std::fs::read_to_string(&record).unwrap();
+    broken.push_str("not a record line\n");
+    std::fs::write(&record, &broken).unwrap();
+    let line = format!("line {}", broken.lines().count());
+
+    for (tool, args) in [
+        (
+            "write_file",
+            serde_json::json!({ "path": "scripts/auth/x.py", "content": "two" }),
+        ),
+        (
+            "edit_file",
+            serde_json::json!({
+                "path": "scripts/auth/x.py", "old_string": "two", "new_string": "three"
+            }),
+        ),
+        (
+            "delete_file",
+            serde_json::json!({ "path": "scripts/auth/x.py" }),
+        ),
+    ] {
+        let out = engine
+            .execute_file_tool(tool, &args, thread, None)
+            .await
+            .unwrap();
+        assert!(out.starts_with("[ACTION COMPLETED]"), "{tool}: {out}");
+        assert!(out.contains("could not check or cancel"), "{tool}: {out}");
+        assert!(out.contains(&line), "{tool}: {out}");
+    }
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), broken);
+
+    engine.pool.close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
 mod guard_tests {
     #[test]
     fn no_http_handler_claims_in_process_authorship() {
@@ -1465,4 +1629,45 @@ mod guard_tests {
             .collect();
         assert_eq!(writers, ["api/handshake_scripts.rs"]);
     }
+}
+
+#[tokio::test]
+async fn the_file_tools_announce_a_new_app_whose_commit_fails() {
+    use crate::test_support::{setup_test_db, teardown_test_db};
+    let (pool, db) = setup_test_db().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let engine = engine_on(&db, workspace.path()).await;
+    let mut log = BroadcastLog {
+        rx: engine.event_bus.subscribe(),
+        seen: Vec::new(),
+    };
+    std::fs::create_dir_all(workspace.path().join("data/knowhow")).unwrap();
+    let manifest = r#"{"name":"Demo","description":"d"}"#;
+    std::fs::write(workspace.path().join("data/knowhow/seed.json"), manifest).unwrap();
+    std::fs::write(workspace.path().join(".git/index.lock"), "").unwrap();
+
+    let calls = [
+        (
+            "write_file",
+            serde_json::json!({ "path": "apps/demo/manifest.json", "content": manifest }),
+        ),
+        (
+            "copy_file",
+            serde_json::json!({
+                "source": "knowhow/seed.json",
+                "destination": "apps/copied/manifest.json",
+            }),
+        ),
+    ];
+    for (nth, (tool, args)) in calls.into_iter().enumerate() {
+        let result = engine
+            .execute_file_tool(tool, &args, uuid::Uuid::new_v4(), None)
+            .await;
+        assert!(result.is_err(), "{tool}: {result:?}");
+        assert_eq!(log.count("AppCreated"), nth + 1, "{tool}");
+    }
+
+    engine.pool.close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
 }

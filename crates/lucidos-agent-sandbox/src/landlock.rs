@@ -1,3 +1,5 @@
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -51,18 +53,77 @@ enum Class {
     Hidden,
 }
 
-pub fn grants(policy: &Policy) -> io::Result<Vec<(PathBuf, Grant)>> {
-    grants_from(Path::new("/"), policy)
+impl Class {
+    /// What an entry of this class gets when no policy path lies below it.
+    fn grant(self) -> Option<Grant> {
+        match self {
+            Class::Open => Some(Grant::Full),
+            Class::ReadOnly => Some(Grant::Read),
+            Class::Hidden => None,
+        }
+    }
 }
 
-pub fn grants_from(top: &Path, policy: &Policy) -> io::Result<Vec<(PathBuf, Grant)>> {
-    let walk = Walk::new(policy);
+/// A folder above a policy path, with what it and its entries get.
+pub struct FolderGrants {
+    pub path: PathBuf,
+    pub own: Option<Grant>,
+    pub entries: Vec<EntryGrant>,
+}
+
+/// One entry with no policy path below it.
+pub struct EntryGrant {
+    pub name: OsString,
+    /// As the listing of the folder said, which may be out of date.
+    pub is_dir: bool,
+    pub grant: Grant,
+}
+
+pub fn grants_below(top: &Path, policy: &Policy) -> io::Result<Vec<FolderGrants>> {
     let mut out = Vec::new();
-    if let Some(grant) = walk.ancestor_grant(top) {
-        out.push((top.to_path_buf(), grant));
-    }
-    walk.descend(top, &mut out)?;
+    Walk::new(policy).descend(top, &mut out)?;
     Ok(out)
+}
+
+/// The same grants as one list of paths.
+#[cfg(test)]
+pub(crate) fn grants_from(top: &Path, policy: &Policy) -> io::Result<Vec<(PathBuf, Grant)>> {
+    let folders = grants_below(top, policy)?;
+    Ok(folders
+        .into_iter()
+        .flat_map(|FolderGrants { path, own, entries }| {
+            let below: Vec<_> = entries
+                .into_iter()
+                .map(|entry| (path.join(entry.name), entry.grant))
+                .collect();
+            own.map(|grant| (path, grant)).into_iter().chain(below)
+        })
+        .collect())
+}
+
+/// The *guarded folders* at or below `tree`: open to an agent, but above a
+/// protected path. A grant covers a whole folder, so these get none to write
+/// with, and no confined process adds or removes an entry there.
+pub fn guarded_folders(policy: &Policy, tree: &Path) -> Vec<PathBuf> {
+    let walk = Walk::new(policy);
+    let above: BTreeSet<&Path> = walk
+        .rooted
+        .iter()
+        .flat_map(|(root, _)| root.ancestors().skip(1))
+        .filter(|dir| beneath(dir, tree))
+        .collect();
+    above
+        .into_iter()
+        .filter(|dir| walk.class(dir) == Class::Open)
+        .filter(|dir| walk.ancestor_grant(dir) != Some(Grant::Full))
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Whether `path` would be open to an agent in full, with no protected path at
+/// or below it. It need not exist.
+pub fn opens_in_full(policy: &Policy, path: &Path) -> bool {
+    Walk::new(policy).ancestor_grant(path) == Some(Grant::Full)
 }
 
 struct Walk<'a> {
@@ -77,6 +138,7 @@ impl<'a> Walk<'a> {
             (&policy.hidden, Class::Hidden),
             (&policy.open_within_hidden, Class::Open),
             (&policy.read_only, Class::ReadOnly),
+            (&policy.kept_links, Class::ReadOnly),
         ] {
             rooted.extend(paths.iter().map(|p| (p.as_path(), class)));
         }
@@ -97,6 +159,8 @@ impl<'a> Walk<'a> {
     }
 
     fn class(&self, path: &Path) -> Class {
+        #[cfg(test)]
+        tests::count_a_judgement();
         if self.policy.path_is_hidden(path) {
             return Class::Hidden;
         }
@@ -145,32 +209,60 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn descend(&self, dir: &Path, out: &mut Vec<(PathBuf, Grant)>) -> io::Result<()> {
-        let entries = std::fs::read_dir(dir).map_err(|e| {
+    /// The entries of `dir` that are, or lead to, a path the policy names.
+    fn named_in(&self, dir: &Path) -> HashSet<&'a OsStr> {
+        let scope = self.policy.write_scope.iter().flatten();
+        self.rooted
+            .iter()
+            .map(|(root, _)| *root)
+            .chain(scope.map(PathBuf::as_path))
+            .filter_map(|root| root.strip_prefix(dir).ok()?.iter().next())
+            .collect()
+    }
+
+    fn descend(&self, dir: &Path, out: &mut Vec<FolderGrants>) -> io::Result<()> {
+        let listing = std::fs::read_dir(dir).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!("cannot list {} for the sandbox: {e}", dir.display()),
             )
         })?;
-        for entry in entries {
+        // INVARIANT: only a named entry can differ from its folder's own class.
+        // A new list of paths in the policy must reach `named_in`.
+        let named = self.named_in(dir);
+        let unnamed = self.class(dir).grant();
+        let mut entries = Vec::new();
+        let mut above_a_root = Vec::new();
+        for entry in listing {
             let entry = entry?;
-            if entry.file_type()?.is_symlink() {
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
                 continue;
             }
-            let child = entry.path();
-            if self.has_root_beneath(&child) {
-                if let Some(grant) = self.ancestor_grant(&child) {
-                    out.push((child.clone(), grant));
+            let name = entry.file_name();
+            let grant = if named.contains(name.as_os_str()) {
+                let child = dir.join(&name);
+                if self.has_root_beneath(&child) {
+                    above_a_root.push(child);
+                    continue;
                 }
-                self.descend(&child, out)?;
-                continue;
-            }
-            let grant = match self.class(&child) {
-                Class::Open => Grant::Full,
-                Class::ReadOnly => Grant::Read,
-                Class::Hidden => continue,
+                self.class(&child).grant()
+            } else {
+                unnamed
             };
-            out.push((child, grant));
+            entries.extend(grant.map(|grant| EntryGrant {
+                name,
+                is_dir: kind.is_dir(),
+                grant,
+            }));
+        }
+        out.push(FolderGrants {
+            path: dir.to_path_buf(),
+            own: self.ancestor_grant(dir),
+            entries,
+        });
+        for child in above_a_root {
+            self.descend(&child, out)?;
         }
         Ok(())
     }
@@ -181,12 +273,13 @@ pub use sys::{guards_truncation, probe, Ruleset};
 
 #[cfg(target_os = "linux")]
 mod sys {
-    use std::ffi::CString;
+    use std::ffi::{CString, OsStr};
     use std::io;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
 
-    use super::{grants, handled_rights, FILE_RIGHTS};
+    use super::{grants_below, handled_rights, FolderGrants, FILE_RIGHTS};
     use crate::{Availability, Policy};
 
     const CREATE_RULESET_VERSION: u32 = 1 << 0;
@@ -244,6 +337,33 @@ mod sys {
         fd: OwnedFd,
     }
 
+    /// The entry itself, never what a link points at. `None` when it is gone.
+    fn open_entry(dir: RawFd, name: &OsStr, flags: libc::c_int) -> io::Result<Option<OwnedFd>> {
+        let c_name = CString::new(name.as_bytes())?;
+        let flags = flags | libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: a NUL-terminated name; the result is checked.
+        let raw = unsafe { libc::openat(dir, c_name.as_ptr(), flags) };
+        if raw < 0 {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENOENT) => Ok(None),
+                _ => Err(err),
+            };
+        }
+        // SAFETY: `openat` just returned this descriptor to us.
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }))
+    }
+
+    fn is_folder(target: &OwnedFd) -> io::Result<bool> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `stat` is written by fstat before it is read.
+        if unsafe { libc::fstat(target.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fstat succeeded, so `stat` is initialized.
+        Ok(unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR)
+    }
+
     impl Ruleset {
         pub fn for_policy(policy: &Policy) -> io::Result<Self> {
             let handled = handled_rights(abi()?);
@@ -266,43 +386,70 @@ mod sys {
             let ruleset = Ruleset {
                 fd: unsafe { OwnedFd::from_raw_fd(raw as i32) },
             };
-            for (path, grant) in grants(policy)? {
-                ruleset.add(&path, grant.rights(handled))?;
+            for folder in grants_below(Path::new("/"), policy)? {
+                ruleset.add_folder(&folder, handled)?;
             }
             Ok(ruleset)
         }
 
-        fn add(&self, path: &std::path::Path, rights: u64) -> io::Result<()> {
-            let c_path = CString::new(path.as_os_str().as_bytes())?;
-            // SAFETY: a NUL-terminated path; the result is checked.
-            let raw = unsafe {
-                libc::open(
-                    c_path.as_ptr(),
-                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
+        /// Opens the folder at `path` in full, wherever it is moved later.
+        pub fn open(&self, path: &Path) -> io::Result<()> {
+            match open_entry(libc::AT_FDCWD, path.as_os_str(), 0)? {
+                Some(target) => self.add(&target, true, handled_rights(abi()?), || path.into()),
+                None => Ok(()),
+            }
+        }
+
+        fn add_folder(&self, folder: &FolderGrants, handled: u64) -> io::Result<()> {
+            let path = folder.path.as_os_str();
+            let Some(dir) = open_entry(libc::AT_FDCWD, path, libc::O_DIRECTORY)? else {
+                return Ok(());
             };
-            if raw < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ENOENT) {
-                    return Ok(());
+            if let Some(grant) = folder.own {
+                self.add(&dir, true, grant.rights(handled), || folder.path.clone())?;
+            }
+            for entry in &folder.entries {
+                if let Some(target) = open_entry(dir.as_raw_fd(), &entry.name, 0)? {
+                    let rights = entry.grant.rights(handled);
+                    self.add(&target, entry.is_dir, rights, || {
+                        folder.path.join(&entry.name)
+                    })?;
                 }
-                return Err(err);
             }
-            // SAFETY: `open` just returned this descriptor to us.
-            let target = unsafe { OwnedFd::from_raw_fd(raw) };
-            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: `stat` is written by fstat before it is read.
-            if unsafe { libc::fstat(target.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
+            Ok(())
+        }
+
+        /// `is_dir` may be out of date. The kernel refuses folder rights on
+        /// anything else, and only then is the real kind read.
+        fn add(
+            &self,
+            target: &OwnedFd,
+            is_dir: bool,
+            rights: u64,
+            path: impl Fn() -> PathBuf,
+        ) -> io::Result<()> {
+            let as_file = rights & FILE_RIGHTS;
+            let mut added = self.add_rule(target, if is_dir { rights } else { as_file });
+            if is_dir
+                && matches!(&added, Err(e) if e.raw_os_error() == Some(libc::EINVAL))
+                && !is_folder(target)?
+            {
+                added = self.add_rule(target, as_file);
             }
-            // SAFETY: fstat succeeded, so `stat` is initialized.
-            let is_dir = unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR;
-            let allowed = if is_dir { rights } else { rights & FILE_RIGHTS };
-            if allowed == 0 {
+            added.map_err(|e| {
+                io::Error::other(format!(
+                    "Landlock refused a rule for {}: {e}",
+                    path().display()
+                ))
+            })
+        }
+
+        fn add_rule(&self, target: &OwnedFd, rights: u64) -> io::Result<()> {
+            if rights == 0 {
                 return Ok(());
             }
             let attr = PathBeneathAttr {
-                allowed_access: allowed,
+                allowed_access: rights,
                 parent_fd: target.as_raw_fd(),
             };
             // SAFETY: `attr` outlives the call; both descriptors are open.
@@ -316,11 +463,7 @@ mod sys {
                 )
             };
             if rc < 0 {
-                return Err(io::Error::other(format!(
-                    "Landlock refused a rule for {}: {}",
-                    path.display(),
-                    io::Error::last_os_error()
-                )));
+                return Err(io::Error::last_os_error());
             }
             Ok(())
         }

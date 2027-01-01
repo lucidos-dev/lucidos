@@ -9,6 +9,8 @@ pub enum Action {
     DismissSideQuestion,
     Apply,
     RestoreSnapshot,
+    #[serde(rename = "repair-oauth-history")]
+    RepairOAuthHistory,
     CreateWorkspace,
     StopWorkspace,
     StartWorkspace,
@@ -81,6 +83,7 @@ impl Action {
             Self::DismissSideQuestion => "dismiss a side question on",
             Self::Apply => "apply a change from",
             Self::RestoreSnapshot => "restore a snapshot of",
+            Self::RepairOAuthHistory => "redact OAuth credentials from the selected history of",
             Self::CreateWorkspace => "create",
             Self::StopWorkspace => "stop",
             Self::StartWorkspace => "start",
@@ -136,6 +139,7 @@ impl Action {
             Self::DismissSideQuestion => "dismissing a side question",
             Self::Apply => "applying a change",
             Self::RestoreSnapshot => "restoring a workspace snapshot",
+            Self::RepairOAuthHistory => "redacting OAuth credentials from event history",
             Self::CreateWorkspace => "creating a workspace",
             Self::StopWorkspace => "stopping a workspace",
             Self::StartWorkspace => "starting a workspace",
@@ -193,6 +197,7 @@ impl Action {
                 | Self::UseMcpTool
                 | Self::RunConfinementTests
                 | Self::TransferHostLogs
+                | Self::RepairOAuthHistory
                 | Self::SendDiagnosticBundle
                 | Self::ControlGateway
                 | Self::ArmEventHook
@@ -213,6 +218,7 @@ impl Action {
         matches!(
             self,
             Self::TransferHostLogs
+                | Self::RepairOAuthHistory
                 | Self::SendDiagnosticBundle
                 | Self::ControlGateway
                 | Self::ArmEventHook

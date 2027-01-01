@@ -4,11 +4,11 @@ vi.mock('./threads', () => ({ focusThread: vi.fn(), focusThreadOrBootstrap: vi.f
 
 import { coldStartFocus, offerWithheldThread, openHomeOnColdStart, windowHadStoredFocus } from './coldStartHome';
 import { focusThread, focusThreadOrBootstrap } from './threads';
-import { FOCUSED_THREAD_KEY, focusedThreadId, setFocusedThread, threadMap, threadsLoaded, toasts } from '../store';
+import { appUpdateCommitted, appUpdateProgress, FOCUSED_THREAD_KEY, focusedThreadId, setFocusedThread, threadMap, threadsLoaded, toasts } from '../store';
 import { makeThreadState } from './threads-test-helpers';
 import { toastTap } from '../../components/shared/toastTap';
 import { _resetWindowStorageForTests, hasOwnWindowItem, readWindowItem } from '../../utils/windowStorage';
-import { armRestoreGuard, readGuardedFocus, takeWithheldThread } from '../restoreGuard';
+import { armRestoreGuard, installRestoreGuard, readGuardedFocus, takeWithheldThread } from '../restoreGuard';
 
 describe('coldStartFocus', () => {
   it('opens Home when this device stored no focus', () => {
@@ -143,6 +143,27 @@ describe('openHomeOnColdStart', () => {
     threadsLoaded.value = true;
     expect(focusThread).toHaveBeenCalledTimes(1);
     expect(focusThread).toHaveBeenCalledWith('home', { revealPane: false });
+  });
+
+  it('restores the open thread without starting on Home after an update & restart', () => {
+    localStorage.clear();
+    sessionStorage.clear();
+    _resetWindowStorageForTests();
+    appUpdateProgress.value = null;
+    const stopGuard = installRestoreGuard(() => focusedThreadId.peek(), appUpdateCommitted);
+    try {
+      setFocusedThread('t1');
+      appUpdateProgress.value = { version: '1.2.3', phase: 'installing' };
+      appUpdateProgress.value = { version: '1.2.3', phase: 'restarting-services' };
+      appUpdateProgress.value = { version: '1.2.3', phase: 'relaunching' };
+    } finally {
+      stopGuard();
+      appUpdateProgress.value = null;
+    }
+
+    _resetWindowStorageForTests();
+    expect(readGuardedFocus(FOCUSED_THREAD_KEY)).toBe('t1');
+    expect(takeWithheldThread()).toBeNull();
   });
 });
 

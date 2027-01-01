@@ -24,6 +24,7 @@ pub mod thread_events;
 pub mod thread_family;
 pub mod thread_lifecycle;
 pub mod worktree_artifacts;
+pub mod worktree_files;
 pub mod worktree_provision;
 pub mod worktree_removal;
 

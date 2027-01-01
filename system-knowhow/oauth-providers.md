@@ -149,6 +149,13 @@ both. When something is missing, Connect refuses at once with one sentence:
 | "`<provider>` can return only to Lucidos over https" | Open Lucidos at the gateway's https address, or on a computer running it. |
 | "Register `<uri>` on a Web client" | Register that exact URI, then add it under Web redirect URIs. |
 | "A web redirect URI needs a Web client with a client secret" | Add the secret to the credential. |
+| "Lucidos has not seen this device's address since it started" | Ask the user to send any message from that device, then connect again. |
+| "This device's address did not reach the workspace" | Update Lucidos on both computers: the one the device opens, and the one that runs the workspace. |
+| "This workspace cannot verify this device's address" | Restart the workspace from its gateway. |
+
+Only the "has not seen" refusal can pass on a retry. For the last two, do not
+call `connect_oauth_account` again until the user has made the fix. Connecting
+from a browser on a computer running Lucidos works meanwhile.
 
 ### Confidential vs public client
 

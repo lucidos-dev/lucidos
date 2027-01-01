@@ -17,6 +17,13 @@ describe('clampToastText', () => {
     expect(clampToastText('Failed\n• first\n• second', 'error')).toBe('Failed • first • second');
   });
 
+  it('keeps the lines a caller lists, each one bounded by itself', () => {
+    expect(clampToastText(['Run this:', 'one  two\nthree'], 'error')).toBe('Run this:\none two three');
+    const [first, second] = clampToastText(['x'.repeat(500), 'last'], 'error').split('\n');
+    expect(first!.length).toBeLessThanOrEqual(ERROR_MAX_CHARS);
+    expect(second).toBe('last');
+  });
+
   it('clamps a long error and marks the cut with an ellipsis', () => {
     const out = clampToastText(`Sync failed: ${'detail '.repeat(200)}`, 'error');
     expect(out.length).toBeLessThanOrEqual(ERROR_MAX_CHARS);

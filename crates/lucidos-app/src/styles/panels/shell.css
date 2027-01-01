@@ -212,6 +212,10 @@
         row-gap: var(--space-sm);
     }
 
+    :is(.backup-reminder, .slowness-banner) :where(button) + .surface-close::before {
+        left: calc(-0.5 * var(--space-md));
+    }
+
     .ingress-banner-text,
     .refusal-banner-text,
     .sandbox-banner-text {

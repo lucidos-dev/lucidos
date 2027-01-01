@@ -830,8 +830,7 @@ fn current_folder_grants(
 /// The command a command card shows, redacted and fenced.
 fn fenced_command(command: &str) -> String {
     let redacted = lucidos_diagnostic_log::redaction::redact_postgres_secrets(command.trim());
-    let fence = crate::engine::thread_events::permission::request::code_fence(&redacted);
-    format!("{fence}\n{redacted}\n{fence}")
+    crate::engine::thread_events::permission::request::code_block("", &redacted)
 }
 
 /// What a blocked run's card may offer beyond a once grant and a refusal.
@@ -1199,6 +1198,28 @@ fn folder_grant_would_downgrade(
     .is_some_and(|live| folder.matches_live(&live) && live.would_downgrade(&config.folder_grants))
 }
 
+/// What the failed fire was asked to run. A thread delete removes that record
+/// together with the event that started the fire.
+async fn failed_fire_request(
+    pool: &PgPool,
+    queue_entry_id: uuid::Uuid,
+) -> Result<ThreadQueueRequest, String> {
+    let payload: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload->'data'->'request' FROM events WHERE event_type = 'ThreadQueued' \
+         AND payload->'data'->>'entry_id' = $1 ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(queue_entry_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("The failed trigger run could not be read: {e}"))?;
+    let payload = payload.ok_or(
+        "The grant was saved. The run cannot start again, because the thread that started it \
+         was deleted",
+    )?;
+    serde_json::from_value(payload)
+        .map_err(|e| format!("The failed trigger run could not be restored: {e}"))
+}
+
 async fn rerun_script_fire(
     host: &SharedHost,
     trigger_id: &str,
@@ -1206,16 +1227,7 @@ async fn rerun_script_fire(
     failed_thread_id: uuid::Uuid,
     actor: Option<MessageOrigin>,
 ) -> Result<(), String> {
-    let payload: serde_json::Value = sqlx::query_scalar(
-        "SELECT payload->'data'->'request' FROM events WHERE event_type = 'ThreadQueued' \
-         AND payload->'data'->>'entry_id' = $1 ORDER BY sequence DESC LIMIT 1",
-    )
-    .bind(queue_entry_id.to_string())
-    .fetch_one(host.pool())
-    .await
-    .map_err(|e| format!("The failed trigger run could not be read: {e}"))?;
-    let mut request: ThreadQueueRequest = serde_json::from_value(payload)
-        .map_err(|e| format!("The failed trigger run could not be restored: {e}"))?;
+    let mut request = failed_fire_request(host.pool(), queue_entry_id).await?;
     if request.trigger_id() != Some(trigger_id) {
         return Err("The failed run belongs to a different trigger".into());
     }
@@ -2368,6 +2380,21 @@ mod tests {
             .await;
         assert_eq!(seen, 2);
         assert_eq!(current_event_trigger_depth(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_starting_thread_was_deleted_says_why_it_cannot_run_again() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let error = failed_fire_request(&pool, uuid::Uuid::new_v4())
+            .await
+            .expect_err("no queue record is left");
+        assert!(
+            error.contains("the thread that started it was deleted"),
+            "{error}"
+        );
+        assert!(error.contains("The grant was saved"), "{error}");
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
     }
 
     #[tokio::test]

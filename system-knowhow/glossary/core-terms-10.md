@@ -47,6 +47,9 @@ See also: *user-only message*, *agent mention*.
 A message a user writes to the other users in a thread, not to its agent. It starts no turn. The agent reads it, under the writer's name, the next time something wakes it. It pushes the users it mentions plus the *driver* and *watchers*, minus the writer, and one banner per thread replaces the last. It draws as an ordinary message bubble, with no mark of its own.
 See also: *agent pause*, *user mention*, *watcher*.
 
+### Reaction
+One emoji a person or agent adds to a message or reply. A reaction can be the agent's entire reply. Tap a reaction to add yours or take it back. Press and hold it, or right-click, to see who reacted. Your reaction doesn't wake the agent: it gives the agent context on its next turn.
+
 ### Notification audience
 The devices a notification is for: the users a notice names, or else the root thread's. A notification that opens a thread is for its *root thread*'s *driver* and *watchers*. It widens to the whole team when the root thread has no driver, has an escalated *gate*, or names nobody who holds a device. Every other notification, and every notification on a gateway with one *user*, is for everyone. Push skips devices outside it, where it reads as read.
 See also: *driver*, *watcher*, *gate*, *read state*.
@@ -86,7 +89,15 @@ A *trigger* run says no when it found nothing new, including when it writes a ro
 
 A *sub-thread* that another agent started reports to that agent. When its report wakes the parent, the parent acts on it and you read the parent's reply. A routine result from such a turn, such as a review verdict, is a no. The parent asks you for any approval. A yes is for a failure, a gap you must know about, or something only you can do or decide. The background call is told when the report wakes the parent, unless you opened the turn or answered a question in it (ADR 0446).
 
-The sub-thread's own agent is told the same, so it decides the same way. A child spawned with `wake` or `wake-when-all-done` always learns that its parent acts on its report. One that decides its own wake learns it for the reports that wake the parent. A `no-wake` child and a top-level thread are not told, since you read their reports in the thread itself. A turn you open in the sub-thread is answered as usual (ADR 0607).
+The sub-thread's own agent is told the same, so it decides the same way. A child spawned with `wake` or `wake-when-all-done` always learns that its parent acts on its report. One that decides its own wake learns it for the reports that wake the parent. A turn you open in the sub-thread is answered as usual (ADR 0607). A top-level thread gets no such rule.
+
+A `no-wake` child goes by the reader its brief names, since its report wakes nobody (ADR 0942). The parent's latest message on the reader wins over the brief.
+
+- **The parent reads it**, or a batch the parent reports on: a routine result is a no. "Nothing found" is a routine result.
+- **You wait for the answer, you read the thread, or no reader is named**: decided as usual, so an answer is a yes.
+- **Whoever reads it**: a failure, a gap you must know about, or something only you can do or decide is a yes. A check that could not run is a failure.
+
+This is guidance to the child's agent, not a rule the engine enforces. The background call gets the same rule, the brief and the parent's latest message.
 
 For an *integrated sub-thread*, the parent carries the read for agent-opened turns in every wake mode. A yes on such a turn records the decision without adding a read request to Review. A yes on a turn you open still adds a read request.
 
@@ -103,9 +114,11 @@ If the check fails, the thread ends on the reply as written.
 ### Wake mode
 What a *child thread*'s report does to its *parent thread*, declared by the spawn: `wake_mode` on `run_thread` and `run_coding_agent`, `--wake-mode` on `lucidos spawn-thread --relation child`.
 
-- `no-wake`: the user reads the result in the child, and the parent may still want it. Reports file unless an integrated child needs its parent to act on a hardening hold. The parent reads each *filed report* on its next turn. A failure or an `interrupted` turn is filed too, since the child shows it in Blocked.
+- `no-wake`: nothing wakes the parent. Reports file unless an integrated child needs its parent to act on a hardening hold. The parent reads each *filed report* on its next turn. A failure or an `interrupted` turn is filed too, since the child shows it in Blocked.
 - `wake`: the parent needs the result to continue, so every report wakes it.
 - `wake-when-all-done`: the parent combines several results. A clean report wakes it only when no other child of that batch is still working. The earlier ones are filed.
+
+The mode says when the parent hears, never who reads the result. The child's brief names the reader, and the child's *read decision* follows it (ADR 0942).
 
 A parent that will not act on the result spawns a *top-thread* instead, which sends no report.
 

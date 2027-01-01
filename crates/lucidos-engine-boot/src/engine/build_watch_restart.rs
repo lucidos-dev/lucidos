@@ -100,7 +100,6 @@ pub(crate) mod reason {
 pub(crate) enum LeaderState {
     Alive,
     Orphaned,
-    Legacy,
     HeldOutside,
     Gone,
     #[default]
@@ -112,7 +111,6 @@ impl LeaderState {
         match text.trim() {
             "alive" => Self::Alive,
             "orphaned" => Self::Orphaned,
-            "legacy" => Self::Legacy,
             "held_outside" => Self::HeldOutside,
             "gone" => Self::Gone,
             _ => Self::Unknown,
@@ -123,7 +121,6 @@ impl LeaderState {
         match self {
             Self::Alive => "alive",
             Self::Orphaned => "orphaned",
-            Self::Legacy => "legacy",
             Self::HeldOutside => "held_outside",
             Self::Gone => "gone",
             Self::Unknown => "unknown",
@@ -133,7 +130,7 @@ impl LeaderState {
     /// A watcher that publishes builds runs. An unreadable state is never
     /// read as a stop.
     pub(crate) fn runs(self) -> bool {
-        matches!(self, Self::Alive | Self::Legacy | Self::Unknown)
+        matches!(self, Self::Alive | Self::Unknown)
     }
 }
 
@@ -288,8 +285,7 @@ fn progress(record: &RestartRecord, obs: &Observation, now_ms: i64) -> Step {
         return Step::Wait;
     }
     if let Some(pid) = record.reused_pid {
-        let leads = obs.leader_pid == Some(pid)
-            && matches!(obs.leader, LeaderState::Alive | LeaderState::Legacy);
+        let leads = obs.leader_pid == Some(pid) && obs.leader == LeaderState::Alive;
         if !leads {
             return Step::Settle(failed(reason::WATCHER_EXITED, obs, now_ms));
         }
@@ -310,7 +306,7 @@ fn progress(record: &RestartRecord, obs: &Observation, now_ms: i64) -> Step {
         LeaderState::Gone | LeaderState::Orphaned => {
             Step::Settle(failed(reason::WATCHER_EXITED, obs, now_ms))
         }
-        LeaderState::Alive | LeaderState::Legacy | LeaderState::Unknown => Step::Wait,
+        LeaderState::Alive | LeaderState::Unknown => Step::Wait,
     }
 }
 

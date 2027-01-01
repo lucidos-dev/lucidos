@@ -93,14 +93,83 @@ impl Drop for Bench {
         if !std::thread::panicking() {
             return;
         }
-        let Ok(slots) = self.registry.slots.try_lock() else {
-            return;
-        };
-        for slot in slots.values() {
-            if let Slot::Live(terminal) = slot {
-                pty::signal_group(terminal.pid, libc::SIGKILL);
-            }
+        for session in recorded_sessions(self.workspace.path()) {
+            pty::signal_group(session, libc::SIGKILL);
         }
+    }
+}
+
+/// An open held at its last step, after the shell started and before the
+/// terminal is published.
+struct HeldOpen {
+    request: tokio::task::JoinHandle<Result<Arc<Terminal>, OpenError>>,
+    release: Arc<tokio::sync::Semaphore>,
+    session: u32,
+}
+
+impl HeldOpen {
+    async fn start(bench: &Bench, thread_id: Uuid) -> HeldOpen {
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let reached = Arc::new(tokio::sync::Semaphore::new(0));
+        let switch_on = {
+            let (release, reached) = (release.clone(), reached.clone());
+            move || {
+                let (release, reached) = (release.clone(), reached.clone());
+                async move {
+                    reached.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                    true
+                }
+            }
+        };
+        let (registry, bus) = (bench.registry.clone(), bench.bus.clone());
+        let workspace = bench.workspace.path().to_owned();
+        let spec = bench.spec(thread_id);
+        let request =
+            tokio::spawn(async move { registry.open(&bus, &workspace, spec, switch_on).await });
+        tokio::time::timeout(Duration::from_secs(10), reached.acquire())
+            .await
+            .expect("the open never reached its last step")
+            .unwrap()
+            .forget();
+        HeldOpen {
+            request,
+            release,
+            session: recorded_session(bench.workspace.path()),
+        }
+    }
+
+    fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+/// The process id in each sidecar of the workspace.
+fn recorded_sessions(workspace: &Path) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir(workspace.join(".lucidos/terminals")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| std::fs::read(entry.ok()?.path()).ok())
+        .filter_map(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+        .filter_map(|sidecar| u32::try_from(sidecar["pid"].as_u64()?).ok())
+        .collect()
+}
+
+fn recorded_session(workspace: &Path) -> u32 {
+    let sessions = recorded_sessions(workspace);
+    assert_eq!(sessions.len(), 1, "expected one running shell");
+    sessions[0]
+}
+
+async fn assert_session_ends(session: u32, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while !pty::session_members(session).is_empty() {
+        if Instant::now() >= deadline {
+            pty::kill_session(session);
+            panic!("the shell outlived its end");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -293,7 +362,7 @@ async fn an_archive_during_the_spawn_ends_the_new_shell() {
             &bench.bus,
             bench.workspace.path(),
             bench.spec(thread_id),
-            || {
+            move || {
                 let registry = registry.clone();
                 async move {
                     assert!(registry.end(thread_id, TerminalExitCause::Archived).await);
@@ -308,6 +377,122 @@ async fn an_archive_during_the_spawn_ends_the_new_shell() {
         bench.exit_cause(thread_id).await.as_deref(),
         Some("archived")
     );
+    bench.finish().await;
+}
+
+#[tokio::test]
+async fn a_canceled_open_still_finishes_and_the_shell_stays_under_control() {
+    let bench = Bench::new().await;
+    let thread_id = seed_chat_thread(&bench.bus, "terminal").await;
+    let held = HeldOpen::start(&bench, thread_id).await;
+    held.request.abort();
+    held.release();
+    let again = tokio::time::timeout(Duration::from_secs(10), bench.open(thread_id)).await;
+    let Ok(terminal) = again else {
+        pty::kill_session(held.session);
+        panic!("the canceled open still blocks the thread's terminal");
+    };
+    assert_eq!(
+        terminal.pid(),
+        held.session,
+        "the next open finds the shell"
+    );
+    assert!(
+        bench
+            .registry
+            .end(thread_id, TerminalExitCause::Archived)
+            .await
+    );
+    assert_session_ends(held.session, END_GRACE + Duration::from_secs(5)).await;
+    bench.finish().await;
+}
+
+#[tokio::test]
+async fn an_open_canceled_before_its_shell_starts_leaves_no_stuck_slot() {
+    let bench = Bench::new().await;
+    let thread_id = seed_chat_thread(&bench.bus, "terminal").await;
+    {
+        let open = bench.open(thread_id);
+        tokio::pin!(open);
+        assert!(futures::poll!(open.as_mut()).is_pending());
+    }
+    tokio::time::timeout(Duration::from_secs(10), bench.open(thread_id))
+        .await
+        .expect("the canceled open still blocks the thread's terminal");
+    bench.finish().await;
+}
+
+#[tokio::test]
+async fn the_off_switch_reaches_a_shell_that_is_still_opening() {
+    let bench = Bench::new().await;
+    let thread_id = seed_chat_thread(&bench.bus, "terminal").await;
+    let held = HeldOpen::start(&bench, thread_id).await;
+    held.request.abort();
+    bench.registry.end_all(TerminalExitCause::Disabled).await;
+    held.release();
+    assert_session_ends(held.session, END_GRACE + Duration::from_secs(5)).await;
+    assert_eq!(
+        bench.exit_cause(thread_id).await.as_deref(),
+        Some("disabled")
+    );
+    bench.finish().await;
+}
+
+#[tokio::test]
+async fn an_engine_stop_kills_a_shell_that_is_still_opening() {
+    let bench = Bench::new().await;
+    let thread_id = seed_chat_thread(&bench.bus, "terminal").await;
+    let held = HeldOpen::start(&bench, thread_id).await;
+    bench.registry.teardown(Duration::from_secs(1)).await;
+    assert_session_ends(held.session, Duration::from_secs(1)).await;
+    held.release();
+    assert!(held.request.await.unwrap().is_err());
+    assert!(!bench.registry.has_live(thread_id).await);
+    bench.finish().await;
+}
+
+#[tokio::test]
+async fn an_open_after_an_engine_stop_began_starts_no_shell() {
+    let bench = Bench::new().await;
+    let thread_id = seed_chat_thread(&bench.bus, "terminal").await;
+    bench.registry.teardown(Duration::from_secs(1)).await;
+    let refused = bench
+        .registry
+        .open(
+            &bench.bus,
+            bench.workspace.path(),
+            bench.spec(thread_id),
+            || async { true },
+        )
+        .await;
+    assert!(matches!(refused, Err(OpenError::EngineStopping)));
+    assert_eq!(bench.count(thread_id, "TerminalOpened").await, 0);
+    bench.finish().await;
+}
+
+#[tokio::test]
+async fn an_open_that_panics_ends_its_shell_and_frees_the_slot() {
+    let bench = Bench::new().await;
+    let thread_id = seed_chat_thread(&bench.bus, "terminal").await;
+    let (registry, bus) = (bench.registry.clone(), bench.bus.clone());
+    let workspace = bench.workspace.path().to_owned();
+    let spec = bench.spec(thread_id);
+    let (started, session) = std::sync::mpsc::channel();
+    let broken = tokio::spawn(async move {
+        let folder = workspace.clone();
+        registry
+            .open(&bus, &workspace, spec, move || {
+                started.send(recorded_session(&folder)).unwrap();
+                async { panic!("a broken read") }
+            })
+            .await
+    });
+    assert!(!matches!(broken.await, Ok(Ok(_))));
+    let session = session.recv().unwrap();
+    assert_session_ends(session, END_GRACE + Duration::from_secs(5)).await;
+    tokio::time::timeout(Duration::from_secs(10), bench.open(thread_id))
+        .await
+        .expect("the broken open still blocks the thread's terminal");
     bench.finish().await;
 }
 
@@ -335,6 +520,145 @@ async fn a_suggestion_is_typed_at_the_prompt_and_never_run() {
         terminal.type_suggestion("ls\nrm -rf /"),
         Err(TypeError::Refused(suggestion::Refusal::Unprintable))
     ));
+    bench.finish().await;
+}
+
+/// Start a program that reads nothing, and wait until it holds the terminal.
+async fn start_deaf_program(terminal: &Terminal) {
+    terminal.write(b"sleep 60\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while terminal.shell_in_foreground() {
+        assert!(Instant::now() < deadline, "sleep never took the foreground");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Shell lines that each leave a file in `folder`, `bytes` long or a little more.
+fn marking_paste(folder: &Path, bytes: usize) -> Vec<u8> {
+    let mut paste = String::new();
+    while paste.len() < bytes {
+        paste.push_str(&format!("touch {}/mark{}\n", folder.display(), paste.len()));
+    }
+    paste.into_bytes()
+}
+
+/// The bytes a client sends for `paste`: bracketed, and run with Enter, once
+/// the shell asks for bracketed paste.
+///
+/// INVARIANT: A macOS terminal can drop raw multi-line typeahead while the
+/// shell switches modes between its lines. A bracketed paste reaches the line
+/// editor whole, so only it can be asserted whole on every host.
+async fn as_a_client_pastes(terminal: &Terminal, paste: &[u8]) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !terminal.bracketed_paste.load(Ordering::SeqCst) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if terminal.bracketed_paste.load(Ordering::SeqCst) {
+        [b"\x1b[200~", paste, b"\x1b[201~\r"].concat()
+    } else {
+        paste.to_vec()
+    }
+}
+
+async fn await_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{} never came", path.display());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn input_for_a_busy_shell_never_holds_the_caller() {
+    let bench = Bench::new().await;
+    let thread_id = seed_chat_thread(&bench.bus, "terminal").await;
+    let terminal = bench.open(thread_id).await;
+    start_deaf_program(&terminal).await;
+    let (done, returned) = std::sync::mpsc::channel();
+    let writer = terminal.clone();
+    std::thread::spawn(move || {
+        let _ = writer.write(&b"a\n".repeat(150 * 1024));
+        let _ = done.send(());
+    });
+    let returned =
+        tokio::task::spawn_blocking(move || returned.recv_timeout(Duration::from_secs(3)))
+            .await
+            .unwrap();
+    assert!(returned.is_ok(), "the caller waited for the shell");
+    assert_eq!(terminal.type_suggestion("ls"), Err(TypeError::Busy));
+    bench.finish().await;
+}
+
+#[tokio::test]
+async fn a_large_paste_reaches_the_shell_whole() {
+    let bench = Bench::new().await;
+    let thread_id = seed_chat_thread(&bench.bus, "terminal").await;
+    let terminal = bench.open(thread_id).await;
+    let folder = bench.workspace.path().join("marks");
+    std::fs::create_dir(&folder).unwrap();
+    let mut paste = marking_paste(&folder, 20 * 1024);
+    let lines = paste.iter().filter(|&&byte| byte == b'\n').count();
+    let finished = bench.workspace.path().join("finished");
+    paste.extend(format!("touch {}\n", finished.display()).as_bytes());
+    terminal
+        .write(&as_a_client_pastes(&terminal, &paste).await)
+        .unwrap();
+    await_file(&finished).await;
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), lines);
+    bench.finish().await;
+}
+
+/// Type `line` once the terminal takes input again.
+async fn write_when_ready(terminal: &Terminal, line: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while terminal.write(line.as_bytes()).is_err() {
+        assert!(Instant::now() < deadline, "the terminal never took input");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn ctrl_c_drops_a_waiting_paste_and_leaves_a_working_shell() {
+    for size in [2 * 1024, 8 * 1024, 105 * 1024] {
+        let bench = Bench::new().await;
+        let thread_id = seed_chat_thread(&bench.bus, "terminal").await;
+        let terminal = bench.open(thread_id).await;
+        let folder = bench.workspace.path().join("marks");
+        std::fs::create_dir(&folder).unwrap();
+        start_deaf_program(&terminal).await;
+        terminal.write(&marking_paste(&folder, size)).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        terminal.write(b"\x03").unwrap();
+        let alive = bench.workspace.path().join("alive");
+        write_when_ready(&terminal, &format!("touch {}\n", alive.display())).await;
+        await_file(&alive).await;
+        assert_eq!(
+            std::fs::read_dir(&folder).unwrap().count(),
+            0,
+            "a line of the {size} byte paste ran"
+        );
+        bench.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_program_that_reads_ctrl_c_as_a_key_gets_it_in_order() {
+    let bench = Bench::new().await;
+    let thread_id = seed_chat_thread(&bench.bus, "terminal").await;
+    let terminal = bench.open(thread_id).await;
+    let mut view = terminal.attach(None);
+    let got = bench.workspace.path().join("got");
+    let command = format!(
+        "stty raw -echo; echo re''ady; head -c 3 > {0}.part; stty sane; mv {0}.part {0}\n",
+        got.display()
+    );
+    terminal.write(command.as_bytes()).unwrap();
+    read_until(&mut view, "ready").await;
+    for key in [b"a", b"\x03", b"b"] {
+        terminal.write(key).unwrap();
+    }
+    await_file(&got).await;
+    assert_eq!(std::fs::read(&got).unwrap(), b"a\x03b");
     bench.finish().await;
 }
 
@@ -368,7 +692,7 @@ async fn teardown_ends_every_terminal_within_the_wait() {
     bench.open(one).await;
     bench.open(two).await;
     assert_eq!(bench.registry.teardown(Duration::from_secs(3)).await, 2);
-    assert!(bench.registry.live().await.is_empty());
+    assert!(bench.registry.is_empty().await);
     assert_eq!(
         bench.exit_cause(one).await.as_deref(),
         Some("engine-stopped")

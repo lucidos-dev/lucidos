@@ -71,6 +71,8 @@ describe('a departing row copy', () => {
     afterEach(() => {
         render(null, host);
         host.remove();
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+        vi.useRealTimers();
         vi.restoreAllMocks();
         vi.unstubAllGlobals();
     });
@@ -146,5 +148,49 @@ describe('a departing row copy', () => {
 
         expect(exit.cancelled, 'the copy stops leaving').toBe(true);
         expect(layer.isConnected, 'and goes, so b shows once').toBe(false);
+    });
+
+    it('skips mounting departure layers and animations while the document is hidden', () => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+        render(<Drawer ids={['a', 'b', 'c']} />, host);
+        render(<Drawer ids={['a', 'c']} />, host);
+        render(<Drawer ids={['c']} />, host);
+
+        expect(host.querySelector('.flip-departure-layer')).toBeNull();
+        expect(animations).toHaveLength(0);
+    });
+
+    it('clears in-flight departure layers and animations when the document becomes hidden', () => {
+        render(<Drawer ids={['a', 'b', 'c']} />, host);
+        render(<Drawer ids={['a', 'c']} />, host);
+
+        const layer = host.querySelector('.flip-departure-layer')!;
+        const exit = animations.find(a => layer.contains(a.target))!;
+        const slide = animations.find(a => (a.target as HTMLElement).dataset?.flipId === 'c')!;
+        expect(layer.isConnected).toBe(true);
+
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+        document.dispatchEvent(new Event('visibilitychange'));
+
+        expect(exit.cancelled, 'the departure copy cancels on hide').toBe(true);
+        expect(slide.cancelled, 'the sibling slide cancels on hide').toBe(true);
+        expect(host.querySelector('.flip-departure-layer'), 'the departure layer is removed').toBeNull();
+    });
+
+    it('clears stacked departure layers when requestAnimationFrame is suspended while visible', async () => {
+        vi.useFakeTimers();
+        vi.stubGlobal('requestAnimationFrame', () => 1);
+        vi.stubGlobal('cancelAnimationFrame', () => {});
+
+        render(<Drawer ids={['a', 'b', 'c']} />, host);
+        render(<Drawer ids={['a', 'c']} />, host);
+        render(<Drawer ids={['c']} />, host);
+
+        expect(host.querySelectorAll('.flip-departure-layer')).toHaveLength(2);
+
+        await vi.advanceTimersByTimeAsync(300);
+
+        expect(host.querySelectorAll('.flip-departure-layer')).toHaveLength(0);
+        expect(animations.every(a => a.cancelled)).toBe(true);
     });
 });

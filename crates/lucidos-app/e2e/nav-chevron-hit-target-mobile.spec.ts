@@ -1,6 +1,7 @@
 import { test, expect, Page } from './fixtures';
 import { assertHealthy, navigateToApp, ensureMobileView, watchPreferenceReads } from './helpers';
 import { ensureHomeThread } from './db-helpers';
+import { TOUCH_TARGET_PX } from './touch-area-probe';
 
 test.use({ viewport: { width: 393, height: 852 } });
 
@@ -176,7 +177,7 @@ test.describe('The mobile nav chevrons take a near miss', () => {
         await ensureMobileView(page, pane.view);
         await setScale(page, scale, rootPx);
         const target = await hitTargetPx(page);
-        expect(target, 'the hit target is 44px at the 16px root').toBeGreaterThanOrEqual((44 * rootPx) / 16 - 0.01);
+        expect(target, 'the hit target is 44px at every scale').toBeGreaterThanOrEqual(TOUCH_TARGET_PX);
 
         for (const [name, sel, outer] of [['back', pane.back, 'left'], ['forward', pane.forward, 'right']] as const) {
           await expect

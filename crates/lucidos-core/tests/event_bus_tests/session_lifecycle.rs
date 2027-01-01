@@ -12,6 +12,7 @@ async fn test_session_started_updates_source_in_projection() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "fix something".into(),
@@ -108,6 +109,7 @@ async fn test_last_user_and_agent_action_attributed_separately() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do the thing".into(),
@@ -198,6 +200,7 @@ async fn a_prompt_injected_is_a_user_action_only_from_a_human() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do the thing".into(),
@@ -270,6 +273,7 @@ async fn test_session_started_does_not_update_last_activity() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "fix it".into(),
@@ -353,6 +357,7 @@ async fn test_session_ended_transitions_to_terminal_status() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "fix it".into(),
@@ -421,6 +426,7 @@ async fn test_session_ended_stale_resume_keeps_status_running() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "include the ios suite too".into(),
@@ -521,6 +527,7 @@ async fn test_permission_request_transitions_status_to_waiting_for_user_answer()
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "edit my skill".into(),
@@ -614,6 +621,7 @@ async fn test_permission_request_transitions_status_to_waiting_for_user_answer()
             allowed: true,
             reason: None,
             persist_scope: None,
+            unsaved_scope: None,
             standing_deny: None,
             covered_by: None,
         },
@@ -652,6 +660,7 @@ async fn test_session_started_stores_repo_id() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "analyze this repo".into(),
@@ -762,6 +771,7 @@ async fn test_non_cc_child_callbacks_on_response_generated() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "parent task".into(),
@@ -787,6 +797,7 @@ async fn test_non_cc_child_callbacks_on_response_generated() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "child task".into(),
@@ -943,6 +954,7 @@ async fn chat_continuation_started_does_not_flip_thread_to_coding_agent() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "what's the weather".into(),
@@ -1140,6 +1152,7 @@ async fn chat_continuation_started_preserves_the_stored_draft() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "what's the weather".into(),

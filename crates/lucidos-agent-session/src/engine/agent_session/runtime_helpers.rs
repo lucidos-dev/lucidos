@@ -95,17 +95,18 @@ pub(crate) impl LucidosEngine {
                     cause,
                 }
             }
-            TerminalKind::Failed { error } => {
-                crate::engine::thread_events::ThreadEvent::ResponseFailed {
-                    spend_cap: crate::llm::spend_cap::SpendCapNotice::from_text(
-                        crate::llm::spend_cap::SpendCapFallback::CodingAgent,
-                        &error,
-                    ),
-                    error,
-                    agent_exit: None,
-                    provider_error: None,
-                }
-            }
+            TerminalKind::Failed {
+                error,
+                provider_error,
+            } => crate::engine::thread_events::ThreadEvent::ResponseFailed {
+                spend_cap: crate::llm::spend_cap::SpendCapNotice::from_text(
+                    crate::llm::spend_cap::SpendCapFallback::CodingAgent,
+                    &error,
+                ),
+                error,
+                agent_exit: None,
+                provider_error,
+            },
         }
     }
 
@@ -118,6 +119,7 @@ pub(crate) impl LucidosEngine {
         is_shutdown: bool,
         suppress_user_terminal: bool,
         redirect_cause: Option<crate::engine::thread_events::CancelCause>,
+        cancel_actor: Option<crate::engine::thread_events::MessageOrigin>,
         agent_cancel: &tokio_util::sync::CancellationToken,
         claude_text_buf: &mut CodingAgentTextBuffer,
         meta: &crate::engine::thread_events::EventMeta,
@@ -159,6 +161,7 @@ pub(crate) impl LucidosEngine {
             *cause = redirect;
         }
         let is_aborted = matches!(kind, TerminalKind::Aborted(_));
+        let is_canceled = matches!(kind, TerminalKind::Canceled(_));
         if external_terminal_already_emitted(
             &self.pool,
             external_terminal_emitted,
@@ -181,6 +184,11 @@ pub(crate) impl LucidosEngine {
             reasoning_effort,
         );
         let mut emit_meta = meta.clone();
+        if is_canceled {
+            if let Some(actor) = cancel_actor {
+                emit_meta.actor = Some(actor);
+            }
+        }
         Self::stamp_host_actor_if_aborted(
             &mut emit_meta,
             is_aborted,
@@ -282,6 +290,13 @@ pub(crate) impl LucidosEngine {
                 ),
                 None => (None, None, None),
             };
+            let starter = Uuid::new_v4();
+            let start = crate::engine::event_bus::late_failure::RunStart::note(
+                engine.pool(),
+                thread_id,
+                starter,
+            )
+            .await;
             let result = engine
                 .agent_host()
                 .process_message_with_steps(
@@ -295,7 +310,7 @@ pub(crate) impl LucidosEngine {
                     None,
                     None,
                     Some(true),
-                    None,
+                    Some(&starter.to_string()),
                     Some(thread_id),
                     None,
                     None,
@@ -330,7 +345,8 @@ pub(crate) impl LucidosEngine {
                     crate::engine::ports::agent_loop::emit_background_task_failure(
                         &engine,
                         thread_id,
-                        &e,
+                        e.as_ref(),
+                        start,
                         "[AgentSession] engine turn failure",
                     )
                     .await;
@@ -468,6 +484,7 @@ mod tests {
                 thread_id,
                 event: ThreadEvent::MessageReceived {
                     provider: None,
+                    reaction_event_id: None,
                     voice_session_id: None,
                     wake_mode: None,
                     text: "so go?".into(),
@@ -787,6 +804,7 @@ mod tests {
                     is_shutdown,
                     false,
                     None,
+                    None,
                     &cancel,
                     &mut buffer,
                     &EventMeta::NONE,
@@ -867,6 +885,127 @@ mod tests {
                 )
                 .await,
                 0
+            );
+            engine.pool().close().await;
+            teardown_test_db(&db).await;
+        }
+
+        #[tokio::test]
+        async fn a_cancel_actor_stamps_only_response_canceled_not_flushed_text() {
+            if !crate::test_support::in_engine_child(
+                "engine::agent_session::runtime_helpers::tests::stop_terminal::a_cancel_actor_stamps_only_response_canceled_not_flushed_text",
+            )
+            .await
+            {
+                return;
+            }
+            let (_pool, db) = setup_test_db().await;
+            let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+            let thread_id = crate::test_support::seed_coding_thread(&engine.event_bus, None).await;
+            let parent_id = Uuid::new_v4();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut buffer = CodingAgentTextBuffer::default();
+            buffer.push("partial reply");
+            let agent_actor = MessageOrigin::Api {
+                mode: crate::engine::thread_events::ActorMode::Agent,
+                source_thread_id: Some(parent_id),
+                emitting_trigger_id: None,
+                user_agent: None,
+            };
+            engine
+                .emit_stop_terminal(
+                    "chat_cancel",
+                    thread_id,
+                    false,
+                    false,
+                    false,
+                    None,
+                    Some(agent_actor),
+                    &cancel,
+                    &mut buffer,
+                    &EventMeta::NONE,
+                    &AtomicBool::new(false),
+                    crate::runtime::CodingAgent::ClaudeCode,
+                )
+                .await;
+
+            assert_eq!(
+                count(
+                    &engine,
+                    thread_id,
+                    "event_type = 'CodingAgentTextStreamed' AND payload->'actor' IS NULL"
+                )
+                .await,
+                1,
+                "flushed agent text must keep turn metadata, not the canceling caller"
+            );
+            assert_eq!(
+                count(
+                    &engine,
+                    thread_id,
+                    "event_type = 'ResponseCanceled' AND payload->'actor'->>'kind' = 'api' AND payload->'actor'->>'mode' = 'agent'"
+                )
+                .await,
+                1,
+                "ResponseCanceled must carry the canceling caller as its actor"
+            );
+            engine.pool().close().await;
+            teardown_test_db(&db).await;
+        }
+
+        #[tokio::test]
+        async fn a_shutdown_abort_ignores_a_concurrent_cancel_actor() {
+            if !crate::test_support::in_engine_child(
+                "engine::agent_session::runtime_helpers::tests::stop_terminal::a_shutdown_abort_ignores_a_concurrent_cancel_actor",
+            )
+            .await
+            {
+                return;
+            }
+            let (_pool, db) = setup_test_db().await;
+            let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+            let thread_id = Uuid::new_v4();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut buffer = CodingAgentTextBuffer::default();
+            let device = MessageOrigin::Device {
+                device_id: "d-stop".into(),
+            };
+            engine
+                .emit_stop_terminal(
+                    "stop",
+                    thread_id,
+                    false,
+                    true,
+                    false,
+                    None,
+                    Some(device),
+                    &cancel,
+                    &mut buffer,
+                    &EventMeta::NONE,
+                    &AtomicBool::new(false),
+                    crate::runtime::CodingAgent::ClaudeCode,
+                )
+                .await;
+
+            assert_eq!(
+                count(
+                    &engine,
+                    thread_id,
+                    crate::engine::switch_recovery_sql::SWITCH_TEARDOWN_ABORT_SQL
+                )
+                .await,
+                0,
+                "a concurrent device stop must not turn a system shutdown into a switch abort"
+            );
+            assert_eq!(
+                count(
+                    &engine,
+                    thread_id,
+                    "event_type = 'ResponseAborted' AND payload->'actor'->>'kind' = 'system'"
+                )
+                .await,
+                1,
+                "shutdown abort must keep the system teardown actor"
             );
             engine.pool().close().await;
             teardown_test_db(&db).await;

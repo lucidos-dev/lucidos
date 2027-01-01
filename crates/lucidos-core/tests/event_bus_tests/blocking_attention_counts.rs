@@ -84,6 +84,7 @@ async fn message_received_on_child_bumps_parent_blocking_count() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "follow up".into(),
@@ -126,6 +127,7 @@ async fn response_generated_decrements_parent_blocking_count() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "ping".into(),
@@ -502,6 +504,7 @@ async fn cc_permission_lifecycle_propagates_attention_count() {
             allowed: true,
             reason: None,
             persist_scope: None,
+            unsaved_scope: None,
             standing_deny: None,
             covered_by: None,
         },
@@ -564,6 +567,7 @@ async fn mixed_siblings_attention_counts_only_wfua_not_running() {
         thread_id: wfua_child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "second child".into(),
@@ -637,6 +641,7 @@ async fn three_level_tree_propagates_to_grandparent() {
         thread_id: grandparent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "root task".into(),
@@ -662,6 +667,7 @@ async fn three_level_tree_propagates_to_grandparent() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "mid task".into(),
@@ -702,6 +708,7 @@ async fn three_level_tree_propagates_to_grandparent() {
         thread_id: grandchild_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "cc task".into(),
@@ -739,6 +746,7 @@ async fn three_level_tree_propagates_to_grandparent() {
         thread_id: grandchild_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "wake".into(),
@@ -788,6 +796,7 @@ async fn rebuild_recomputes_blocking_descendant_count() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "parent".into(),
@@ -813,6 +822,7 @@ async fn rebuild_recomputes_blocking_descendant_count() {
         thread_id: running_child,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "running".into(),
@@ -839,6 +849,7 @@ async fn rebuild_recomputes_blocking_descendant_count() {
         thread_id: running_child,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "wake".into(),
@@ -864,6 +875,7 @@ async fn rebuild_recomputes_blocking_descendant_count() {
         thread_id: idle_child,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "idle".into(),

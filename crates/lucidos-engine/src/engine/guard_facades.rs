@@ -5,11 +5,11 @@
 
 pub mod command_guard {
     pub use lucidos_core::ports::guard::{
-        Catastrophe, CommandSite, GuardDecision, JudgeInput, JudgedClassification,
-        PendingCheckpoint, RiskLane, ScriptSource, SideEffectCategory, StaticVerdict, TrustedHeads,
-        BENIGN_PREFIX_WORDS, CODE_RUNNING_BUILTINS, EXEC_WRAPPER_HEADS,
-        EXEC_WRAPPER_HEADS_WITH_OPERAND, GRANTS_NOTHING_HEADS, GUARD_SHELLS, MAX_SHELL_LAYERS,
-        SECRET_READ_STEER, UNIVERSAL_PROTECTED_PATH_MARKERS,
+        Catastrophe, CommandSite, GuardDecision, JudgeInput, JudgedClassification, RiskLane,
+        ScriptSource, SideEffectCategory, StaticVerdict, TrustedHeads, BENIGN_PREFIX_WORDS,
+        CODE_RUNNING_BUILTINS, EXEC_WRAPPER_HEADS, EXEC_WRAPPER_HEADS_WITH_OPERAND,
+        GRANTS_NOTHING_HEADS, GUARD_SHELLS, MAX_SHELL_LAYERS, SECRET_READ_STEER,
+        UNIVERSAL_PROTECTED_PATH_MARKERS,
     };
     pub use lucidos_core::ports::scheduler::TriggerCommandBlocked;
 
@@ -84,8 +84,7 @@ pub mod command_guard {
 
 pub mod command_permission {
     pub use lucidos_core::ports::guard::{
-        command_checkpoint_origin, emit_command_permission_resolved,
-        resolve_pending_command_permissions_as_superseded, CommandCheckpointOrigin,
+        emit_command_permission_resolved, resolve_pending_command_permissions_as_superseded,
         CommandGuardCtx, CANCELED_REASON, DENIAL_REASON, MCP_SETUP_SUMMARY, MCP_START_SUMMARY,
         SUPERSEDED_REASON,
     };

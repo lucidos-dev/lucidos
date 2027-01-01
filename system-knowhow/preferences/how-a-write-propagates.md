@@ -161,10 +161,10 @@ Background tasks also shows the compactor's model, `model_summary_compaction`.
   Classic, and the first client to open it shows the *memory choice*. That
   modal shows what Tree costs a month and writes the answer. Closing it writes
   `classic`. A headless workspace with no client open stays on Classic.
-- **Do not choose for the user.** Tree costs money, and writing `tree` with
-  `preferences(action="set")` skips the cost the memory choice and Settings show. Even
-  when the user asks for Tree, point them at Settings → System → Memory, which
-  shows the cost before it starts.
+- **Only the user chooses.** Tree costs money, so Lucidos refuses a write of
+  `memory_module` from an agent, `classic` included. When the user asks for a
+  change, point them at Settings → System → Memory, which shows the cost before
+  it starts.
 - `tree` gives each turn two *memory views*. The workspace
   memory view holds summary lines over every thread turn and artifact write.
   The thread memory view holds this thread, recent entries verbatim. A loaded
@@ -208,11 +208,8 @@ Background tasks also shows the compactor's model, `model_summary_compaction`.
   which the dialog states. While it waits, threads it already summarized keep
   up with new messages, and the rest wait with it. The user gets a notification, and the page reads "Paused at the
   $X spending cap" with two buttons: Continue to a higher cap, or Switch to
-  Classic. Continue is `POST /api/v1/memory/tree-backfill/cap`. Leave that
-  choice to the user. A model with no price in the estimate gets no cap.
-- **Writing `tree` yourself skips that dialog and starts spending at once.**
-  When a user asks for Tree, send them to Settings → System → Memory. There
-  they read the estimate and press Start, rather than you setting it.
+  Classic. Only the user can press either: Lucidos refuses both from an agent.
+  A model with no price in the estimate gets no cap.
 - **While Tree is chosen, the page shows a progress bar** in place of the
   Classic memory list. It reads "Building memory, 42%" while the backfill
   runs. A line under it counts the trees and the summaries of the trees under

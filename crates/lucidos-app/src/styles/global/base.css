@@ -109,6 +109,7 @@ html {
     --icon-size-md: 1rem;
     --icon-size-lg: 1.25rem;
     --icon-tap-target: 2.25rem;
+    --touch-control-height: 2.25rem;
 
     --font-size-3xs: 0.5625rem;
     --font-size-2xs: 0.625rem;
@@ -146,6 +147,20 @@ html {
         --scroll-chevron-reach: 0.75rem;
         --scroll-chevron-pair-far-reach: calc(
             1.5 * var(--scroll-chevron-reach) - var(--scroll-chevron-stack-gap) / 2);
+    }
+}
+
+@media (--phone-layout) {
+    :root {
+        /* INVARIANT: px, not rem. A finger does not grow with the UI scale. */
+        --icon-tap-target: max(2.25rem, 44px);
+        --touch-row-height: max(2rem, 32px);
+        --compact-control-height: 1.25rem;
+        --compact-control-reach: calc((var(--icon-tap-target) - var(--compact-control-height)) / 2);
+        --turn-control-reach-block: 0.5625rem;
+        --scroll-chevron-size: 2.25rem;
+        --scroll-chevron-glyph: 1.375rem;
+        --scroll-chevron-reach: max(0.75rem, var(--icon-tap-target) - var(--scroll-chevron-size) - var(--scroll-chevron-inset) + 2px);
     }
 }
 

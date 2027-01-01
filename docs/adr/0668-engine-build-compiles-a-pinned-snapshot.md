@@ -3,6 +3,8 @@
 - **Status**: Accepted. [ADR 0884](0884-bound-build-and-release-retention.md) now prunes stale outputs from the sibling build dir.
 - **Date**: 2026-11-12
 - **Amends**: [0412](0412-apply-joins-the-running-engine-build.md)
+- **Amended by**: [0969: Source installs build and run from a store that agents cannot write](0969-source-builds-run-from-a-protected-store.md)
+  (only a build in place still uses a launch tree)
 
 ## Context
 

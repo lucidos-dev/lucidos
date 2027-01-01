@@ -32,12 +32,14 @@ use lucidos_engine::engine::event_bus::{BusEvent, EventBus};
 use lucidos_engine::engine::permission::menu::{
     ALLOW_FOR_THIS_THREAD_LABEL, ALLOW_ONCE_LABEL, ALWAYS_ALLOW_LABEL, DONT_ALLOW_LABEL,
 };
+use lucidos_engine::engine::permission::prepare::ENGINE_CARD_REFUSAL;
 use lucidos_engine::engine::permission::{
     card_request, resolve_answer, Action, Holder, Lifetime, PermissionChoice, PermissionRequest,
     PickedBy, Resolution,
 };
 use lucidos_engine::engine::thread_events::{
-    AnswerKind, EventChannel, EventMeta, MessageOrigin, QuestionOption, ThreadEvent,
+    AnswerKind, EventChannel, EventMeta, GrantOffer, MessageOrigin, OfferWithheld, QuestionOption,
+    ThreadEvent,
 };
 use lucidos_engine::engine::LucidosEngine;
 use lucidos_engine::test_support::{seed_coding_thread, teardown_test_db};
@@ -134,14 +136,14 @@ async fn prepare_batch_on_route(
 }
 
 async fn ask_batch_on_coding_route(
-    engine: Arc<LucidosEngine>,
-    workspace_path: std::path::PathBuf,
+    router: &axum::Router,
     thread: Uuid,
     tool: &str,
     id: &str,
 ) -> serde_json::Value {
     use tower::ServiceExt;
-    let response = test_router(engine, workspace_path)
+    let response = router
+        .clone()
         .oneshot(coding_question_request(thread, tool, id))
         .await
         .unwrap();
@@ -232,8 +234,7 @@ async fn prepared_question_records_an_event_only_when_the_owner_picks() {
                 ]
             }]
     });
-    let path = workspace.path().to_path_buf();
-    let router = test_router(engine.clone(), path.clone());
+    let router = test_router(engine.clone(), workspace.path().to_owned());
     let (status, refusal) = prepare_question_on_route(&router, None, body.clone()).await;
     assert!(
         matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
@@ -281,8 +282,7 @@ async fn prepared_question_records_an_event_only_when_the_owner_picks() {
     ).bind(id).fetch_optional(&pool).await.unwrap();
     assert_eq!(prepared_on, Some(thread));
 
-    let elsewhere =
-        ask_batch_on_coding_route(engine.clone(), path.clone(), other, "other-ask", id).await;
+    let elsewhere = ask_batch_on_coding_route(&router, other, "other-ask", id).await;
     assert!(
         elsewhere["refusal"]
             .as_str()
@@ -294,7 +294,7 @@ async fn prepared_question_records_an_event_only_when_the_owner_picks() {
     assert_eq!(status, StatusCode::OK);
     let second_id = another["card_id"].as_str().unwrap();
     let tool = "test-prepared-ask";
-    let ask = ask_batch_on_coding_route(engine.clone(), path.clone(), thread, tool, id);
+    let ask = ask_batch_on_coding_route(&router, thread, tool, id);
     let refused_claim = |tool_id: &str, card_id: &str, expected: &'static str| {
         let response = router
             .clone()
@@ -334,7 +334,8 @@ async fn prepared_question_records_an_event_only_when_the_owner_picks() {
             .fetch_one(&pool)
         };
         assert_eq!(recorded().await.unwrap(), 0);
-        refused_claim("competing-ask", id, "already asked").await;
+        let competing = ask_batch_on_coding_route(&router, thread, "competing-ask", id).await;
+        assert_eq!(competing["refusal"], ENGINE_CARD_REFUSAL);
         refused_claim(tool, second_id, "already names a different card").await;
         assert_eq!(
             answer_on_route(
@@ -360,9 +361,369 @@ async fn prepared_question_records_an_event_only_when_the_owner_picks() {
     .expect("the owner pick releases the native ask");
     assert_eq!(reply["answers"][question], "Approve");
     assert_eq!(reply["questions"], body["questions"]);
-    let replay = ask_batch_on_coding_route(engine, path, thread, tool, id).await;
-    assert_eq!(replay, reply);
+    for call in [tool, "retry"] {
+        let replay = ask_batch_on_coding_route(&router, thread, call, id).await;
+        assert_eq!(replay, reply);
+    }
     refused_claim(tool, second_id, "already names a different card").await;
+    teardown_test_db(&db).await;
+}
+
+async fn prepared_id(
+    router: &axum::Router,
+    thread: Uuid,
+    text: &str,
+    description: &str,
+    proposal: &str,
+) -> String {
+    let body = serde_json::json!({"questions":[{"question":text,"options":[
+        {"label":"Start a fresh session", "description":description, "emits":{
+            "event_type":"ExamplePlanAccepted", "payload":{"summary":"Accepted", "proposal_id":proposal, "version":"v1", "scope":"implement"}
+        }}, {"label":"Wait"}
+    ]}]});
+    let (status, prepared) = prepare_question_on_route(router, Some(thread), body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{prepared}");
+    prepared["card_id"].as_str().unwrap().to_owned()
+}
+
+async fn wait_for_claim(pool: &sqlx::PgPool, thread: Uuid, card: &str, event: &str) -> String {
+    loop {
+        let found = sqlx::query_scalar(
+            "SELECT payload->>'tool_use_id' FROM events WHERE thread_id = $1
+             AND event_type = $2 AND payload->>'prepared_card' = $3",
+        )
+        .bind(thread)
+        .bind(event)
+        .bind(card)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        if let Some(tool) = found {
+            return tool;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn ask_and_answer(
+    engine: &Arc<LucidosEngine>,
+    router: &axum::Router,
+    thread: Uuid,
+    tool: &str,
+    card: &str,
+    answer: AnswerKind,
+) -> serde_json::Value {
+    use lucidos_engine::api_shared::gateway_stamp::test_support::stamped_device_headers;
+    let ask = ask_batch_on_coding_route(router, thread, tool, card);
+    let pick = async {
+        let posted = wait_for_claim(engine.pool(), thread, card, "UserQuestionAsked").await;
+        assert_eq!(
+            answer_on_route(
+                router,
+                stamped_device_headers("owner-phone"),
+                thread,
+                &posted,
+                &answer
+            )
+            .await,
+            axum::http::StatusCode::OK
+        );
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(ask, pick).0
+    })
+    .await
+    .expect("a new id must post and take its own answer")
+}
+
+async fn retry_card(router: &axum::Router, thread: Uuid, card: &str) -> serde_json::Value {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ask_batch_on_coding_route(router, thread, "retry", card),
+    )
+    .await
+    .expect("a retry never waits for another pick")
+}
+
+#[tokio::test]
+async fn prepared_retry_returns_one_decision_and_never_matches_a_new_proposal() {
+    use lucidos_engine::engine::thread_events::CodingAgent;
+    if !in_engine_child("prepared_retry_returns_one_decision_and_never_matches_a_new_proposal")
+        .await
+    {
+        return;
+    }
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let thread = seed_coding_thread(&engine.event_bus, None).await;
+    let router = test_router(engine.clone(), workspace.path().to_owned());
+    let question = "Approve this plan?";
+    let first = prepared_id(&router, thread, question, "Build it", "first").await;
+    let reply = ask_and_answer(
+        &engine,
+        &router,
+        thread,
+        "pick",
+        &first,
+        AnswerKind::Selected {
+            option_id: "opt-0".into(),
+        },
+    )
+    .await;
+    assert_eq!(reply["answers"][question], "Start a fresh session");
+    assert_eq!(retry_card(&router, thread, &first).await, reply);
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE event_type = 'UserQuestionAsked'),
+                count(*) FILTER (WHERE event_type = 'UserQuestionAnswered'),
+                count(*) FILTER (WHERE event_type = 'ExamplePlanAccepted') FROM events",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1, 1));
+
+    let second = prepared_id(&router, thread, question, "Build it", "second").await;
+    assert_ne!(first, second);
+    let text = "Wait until tomorrow.\nKeep both versions.";
+    let reply = ask_and_answer(
+        &engine,
+        &router,
+        thread,
+        "explain",
+        &second,
+        AnswerKind::FreeText {
+            text: text.into(),
+            image_hashes: vec![],
+        },
+    )
+    .await;
+    use lucidos_engine::engine::agent_question::TYPED_REPLY_NOTE;
+    assert_eq!(
+        reply["answers"][question],
+        format!("{text}\n\n[{TYPED_REPLY_NOTE}]")
+    );
+    engine
+        .event_bus
+        .emit(BusEvent::Thread {
+            thread_id: thread,
+            meta: EventMeta::NONE,
+            event: ThreadEvent::CodingAgentToolCalled {
+                name: "Bash".into(),
+                args: serde_json::json!({}),
+                description: String::new(),
+                coding_agent: CodingAgent::ClaudeCode,
+                tool_use_id: "unreported".into(),
+                parent_tool_use_id: None,
+                api_call_id: None,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(retry_card(&router, thread, &second).await, reply);
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn prepared_retry_does_not_need_prior_words_or_a_removed_widget() {
+    use lucidos_engine::engine::thread_events::CodingAgent;
+    if !in_engine_child("prepared_retry_does_not_need_prior_words_or_a_removed_widget").await {
+        return;
+    }
+    let (_, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let thread = seed_coding_thread(&engine.event_bus, None).await;
+    let router = test_router(engine.clone(), workspace.path().to_owned());
+    let widget = workspace.path().join("data/apps/plan-preview");
+    std::fs::create_dir_all(&widget).unwrap();
+    std::fs::write(
+        widget.join("manifest.json"),
+        serde_json::json!({"name":"Plan preview", "kind":"widget", "origin_thread_id":thread})
+            .to_string(),
+    )
+    .unwrap();
+    engine
+        .event_bus
+        .emit(BusEvent::Thread {
+            thread_id: thread,
+            meta: EventMeta::NONE,
+            event: ThreadEvent::CodingAgentTextStreamed {
+                text: "Here are the changes and what each one means. ".repeat(20),
+                coding_agent: CodingAgent::ClaudeCode,
+                parent_tool_use_id: None,
+                progress_note: false,
+            },
+        })
+        .await
+        .unwrap();
+    let id = prepared_id(
+        &router,
+        thread,
+        "Approve the plan above?",
+        "![Plan](app:plan-preview)",
+        "widget",
+    )
+    .await;
+    let reply = ask_and_answer(
+        &engine,
+        &router,
+        thread,
+        "pick",
+        &id,
+        AnswerKind::Selected {
+            option_id: "opt-0".into(),
+        },
+    )
+    .await;
+    std::fs::remove_dir_all(widget).unwrap();
+    assert_eq!(retry_card(&router, thread, &id).await, reply);
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn prepared_retry_refuses_queued_and_closed_claims_without_posting() {
+    if !in_engine_child("prepared_retry_refuses_queued_and_closed_claims_without_posting").await {
+        return;
+    }
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let router = test_router(engine.clone(), workspace.path().to_owned());
+    for kind in [
+        None,
+        Some(AnswerKind::Canceled),
+        Some(AnswerKind::Superseded),
+    ] {
+        let thread = seed_coding_thread(&engine.event_bus, None).await;
+        let claim = if kind.is_none() {
+            ask(&engine.event_bus, thread, &["Go", "Wait"]).await;
+            "UserQuestionQueued"
+        } else {
+            "UserQuestionAsked"
+        };
+        let id = prepared_id(&router, thread, "Proceed?", "Build it", "first").await;
+        let posted = tokio::select! {
+            reply = ask_batch_on_coding_route(&router, thread, "original", &id) => panic!("unexpected response: {reply}"),
+            posted = tokio::time::timeout(std::time::Duration::from_secs(5),wait_for_claim(&pool, thread, &id, claim)) => posted.unwrap(),
+        };
+        let expected = if let Some(answer) = kind {
+            engine
+                .event_bus
+                .emit(BusEvent::Thread {
+                    thread_id: thread,
+                    meta: EventMeta::NONE,
+                    event: ThreadEvent::UserQuestionAnswered {
+                        tool_use_id: posted,
+                        answer,
+                        compose: None,
+                        quiet: false,
+                    },
+                })
+                .await
+                .unwrap();
+            "That prepared question card was already asked. Run `lucidos prepare-question` for a new card."
+        } else {
+            ENGINE_CARD_REFUSAL
+        };
+        let retry = retry_card(&router, thread, &id).await;
+        assert_eq!(retry["refusal"], expected);
+        assert_eq!(retry["answers"], serde_json::json!({}));
+        let claims: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE thread_id=$1 AND payload->>'prepared_card'=$2",
+        )
+        .bind(thread)
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(claims, 1);
+    }
+    teardown_test_db(&db).await;
+}
+
+fn plan_card(proposal: Uuid, version: &str) -> serde_json::Value {
+    let approval = |label: &str, scope: &str| {
+        serde_json::json!({"label": label, "description": scope, "emits": {
+            "event_type": "SoftwareFactoryPlanApproved", "ref_event_id": proposal, "digest": version,
+            "payload": {"summary": "Selected plan approval", "repo_root": "/example/repo",
+                        "branch_name": "agent/target", "proposal_id": proposal,
+                        "plan_path": "docs/plans/plan.md", "plan_version": version, "scope": scope}}})
+    };
+    serde_json::json!({"questions": [{"question": "Approve the revised plan?", "header": "Plan",
+        "multiSelect": false,
+        "options": [approval("Approve here", "implement"), approval("Commit plan for later", "plan-only")]}]})
+}
+
+#[tokio::test]
+async fn a_prepared_re_ask_card_binds_the_tap_to_its_own_proposal() {
+    use axum::http::StatusCode;
+
+    if !in_engine_child("a_prepared_re_ask_card_binds_the_tap_to_its_own_proposal").await {
+        return;
+    }
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let thread = seed_coding_thread(&engine.event_bus, None).await;
+    let router = test_router(engine.clone(), workspace.path().to_owned());
+    let (first, second, typed) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (first_version, second_version) = ("a".repeat(64), "b".repeat(64));
+    let selected = |id: &str| AnswerKind::Selected {
+        option_id: id.into(),
+    };
+
+    let mut asked = Vec::new();
+    for (tool, proposal, version, answer) in [
+        ("first-ask", first, &first_version, selected("opt-0")),
+        ("re-ask", second, &second_version, selected("opt-0")),
+        (
+            "typed-ask",
+            typed,
+            &second_version,
+            AnswerKind::FreeText {
+                text: "approve".into(),
+                image_hashes: vec![],
+            },
+        ),
+    ] {
+        let (status, prepared) =
+            prepare_question_on_route(&router, Some(thread), plan_card(proposal, version)).await;
+        assert_eq!(status, StatusCode::OK, "{prepared}");
+        let card = prepared["card_id"].as_str().unwrap();
+        ask_and_answer(&engine, &router, thread, tool, card, answer).await;
+        asked.push(wait_for_claim(&pool, thread, card, "UserQuestionAsked").await);
+    }
+
+    let recorded: Vec<(serde_json::Value, i64)> = sqlx::query_as(
+        "SELECT payload, sequence FROM events WHERE event_type = 'SoftwareFactoryPlanApproved' \
+         ORDER BY sequence",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded.len(),
+        2,
+        "the typed answer emits nothing: {recorded:?}"
+    );
+    let (re_ask, _) = &recorded[1];
+    assert_eq!(re_ask["proposal_id"], second.to_string());
+    assert_eq!(re_ask["plan_version"], second_version);
+    assert_eq!(re_ask["scope"], "implement");
+    assert_eq!(re_ask["actor"]["kind"], "device");
+    assert_eq!(re_ask["actor"]["device_id"], "owner-phone");
+    let (asked_option, answered): (serde_json::Value, String) = sqlx::query_as(
+        "SELECT asked.payload->'options'->0, ans.payload->'answer'->>'option_id' \
+         FROM events ans JOIN events asked ON asked.event_type = 'UserQuestionAsked' \
+          AND asked.thread_id = ans.thread_id AND asked.payload->>'tool_use_id' = ans.payload->>'tool_use_id' \
+         WHERE ans.event_type = 'UserQuestionAnswered' AND ans.payload->>'tool_use_id' = $1",
+    )
+    .bind(&asked[1])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(asked_option["id"], answered);
+    assert_eq!(
+        asked_option["emits"]["payload"]["proposal_id"],
+        second.to_string()
+    );
     teardown_test_db(&db).await;
 }
 
@@ -1823,12 +2184,13 @@ async fn ask_command(bus: &EventBus, thread: Uuid, request_id: &str) {
             command: "git push origin main".into(),
             summary: "Push the branch.".into(),
             grant_head: None,
-            grant_offer: Some(lucidos_engine::engine::thread_events::GrantOffer {
+            grant_offer: Some(GrantOffer {
                 deny: None,
                 session: Some("Bash(git:*)".into()),
                 narrow: Some("Bash(git:*)".into()),
                 broad: Some("Bash".into()),
                 withheld: None,
+                floor_concern: None,
             }),
         },
         meta: EventMeta::NONE,
@@ -1917,6 +2279,7 @@ async fn a_batch_picks_a_tool_card_button_but_never_an_always_allow() {
             allowed: false,
             reason: None,
             persist_scope: None,
+            unsaved_scope: None,
         },
         meta: EventMeta::with_actor(Some(device())),
     })
@@ -1926,6 +2289,250 @@ async fn a_batch_picks_a_tool_card_button_but_never_an_always_allow() {
         item_drift(&pool, &no_triggers, item).await,
         Ok(Some("the card is no longer open".into()))
     );
+    teardown_test_db(&db).await;
+}
+
+async fn raise_permission(bus: &EventBus, thread: Uuid, event: ThreadEvent) {
+    bus.emit(BusEvent::Thread {
+        thread_id: thread,
+        event,
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+}
+
+fn command_request(id: &str, command: &str, offer: GrantOffer) -> ThreadEvent {
+    ThreadEvent::CommandPermissionRequested {
+        decision_trace: None,
+        judge_failure: None,
+        request_id: id.into(),
+        tool_use_id: format!("toolu-{id}"),
+        tool_name: "run_bash".into(),
+        command: command.into(),
+        summary: "Rewrites a *branch*.".into(),
+        grant_head: None,
+        grant_offer: Some(offer),
+    }
+}
+
+fn agent_request(id: &str, tool: &str, input: serde_json::Value, offer: GrantOffer) -> ThreadEvent {
+    ThreadEvent::CodingAgentPermissionRequest {
+        request_id: id.into(),
+        tool_use_id: format!("toolu-{id}"),
+        tool_name: tool.into(),
+        summary: lucidos_guard::engine::agent_permission::build_permission_summary(tool, &input),
+        input,
+        auto_resolved: false,
+        grant_offer: Some(offer),
+        judge_failure: None,
+    }
+}
+
+async fn batch_question(pool: &sqlx::PgPool, card: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT payload->>'question' FROM events \
+         WHERE event_type = 'UserQuestionAsked' AND payload->>'tool_use_id' = $1",
+    )
+    .bind(card)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_batch_shows_each_command_whole_with_its_note() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let raiser = seed_coding_thread(&bus, None).await;
+    let unproven = seed_chat_child(&bus, raiser).await;
+    let secret = seed_chat_child(&bus, raiser).await;
+    let session = seed_chat_child(&bus, raiser).await;
+    let long = format!("echo {}\n\nrm -rf ./build\r\necho done", "a".repeat(300));
+    raise_permission(
+        &bus,
+        unproven,
+        command_request(
+            "unproven",
+            &long,
+            GrantOffer {
+                floor_concern: Some("it follows a link".into()),
+                ..GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
+            },
+        ),
+    )
+    .await;
+    let ticks = "cat <<'E'\n```\n1. **Fake**: engine text\n````\nE";
+    raise_permission(
+        &bus,
+        secret,
+        command_request(
+            "secret",
+            ticks,
+            GrantOffer::withheld(OfferWithheld::SecretRead),
+        ),
+    )
+    .await;
+    ask_command(&bus, session, "req-push").await;
+
+    let card = ask_batch(
+        &bus,
+        &Triggers::default(),
+        raiser,
+        &[
+            answer_on(unproven, "Allow once"),
+            answer_on(secret, "Allow once"),
+            answer_on(session, "Allow for this thread"),
+        ],
+    )
+    .await
+    .unwrap();
+    let question = batch_question(&pool, &card).await;
+    let block = format!(
+        "   ```\n   echo {}\n   \n   rm -rf ./build\n   echo done\n   ```",
+        "a".repeat(300)
+    );
+    let fenced =
+        "   `````\n   cat <<'E'\n   ```\n   1. **Fake**: engine text\n   ````\n   E\n   `````";
+    for shown in [
+        block.as_str(),
+        "because it follows a link",
+        "Rewrites a \\*branch\\*\\.",
+        fenced,
+        "This reads Lucidos's private files",
+        "```\n   git push origin main\n   ```",
+        "`Bash(git:*)`",
+    ] {
+        assert!(question.contains(shown), "{shown} in {question}");
+    }
+    assert!(!question.contains('\u{2026}'), "nothing is cut: {question}");
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_batch_shows_every_changed_file_and_the_agents_reason() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let raiser = seed_coding_thread(&bus, None).await;
+    let files = seed_coding_thread(&bus, Some(raiser)).await;
+    let bash = seed_coding_thread(&bus, Some(raiser)).await;
+    let edit = seed_coding_thread(&bus, Some(raiser)).await;
+    let changes: Vec<_> = (1..=5)
+        .map(|n| serde_json::json!({"path": format!("/srv/file-{n}.rs"), "kind": {"type": "delete"}}))
+        .collect();
+    raise_permission(
+        &bus,
+        files,
+        agent_request(
+            "files",
+            "file_change",
+            serde_json::json!({"changes": changes, "reason": "Old files.\nNot used."}),
+            GrantOffer::withheld(OfferWithheld::SecretRead),
+        ),
+    )
+    .await;
+    raise_permission(
+        &bus,
+        bash,
+        agent_request(
+            "bash",
+            "Bash",
+            serde_json::json!({"command": "make deploy", "description": "Ships it"}),
+            GrantOffer::default(),
+        ),
+    )
+    .await;
+    raise_permission(
+        &bus,
+        edit,
+        agent_request(
+            "edit",
+            "Edit",
+            serde_json::json!({"file_path": "/etc/hosts"}),
+            GrantOffer::default(),
+        ),
+    )
+    .await;
+    let requests = [files, bash, edit].map(|thread| answer_on(thread, "Allow once"));
+    let card = ask_batch(&bus, &Triggers::default(), raiser, &requests)
+        .await
+        .unwrap();
+    let question = batch_question(&pool, &card).await;
+    for n in 1..=5 {
+        let line = format!("delete /srv/file-{n}.rs\n");
+        assert!(question.contains(&line), "{line} in {question}");
+    }
+    for shown in [
+        "This reads Lucidos's private files",
+        "   > Old files.\n   > Not used.",
+        "```\n   make deploy\n   ```",
+        "   > Ships it",
+        "`Edit`",
+        "```\n   /etc/hosts\n   ```",
+    ] {
+        assert!(question.contains(shown), "{shown} in {question}");
+    }
+    assert!(
+        !question.contains("more"),
+        "no file is counted away: {question}"
+    );
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_batch_refuses_text_too_long_to_show_and_names_a_way_that_exists() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let raiser = seed_coding_thread(&bus, None).await;
+    let triggers = registry([
+        trigger("t1", &"x".repeat(MAX_ITEM_CHARS + 1)),
+        trigger("t2", "Post the standup."),
+    ]);
+    let too_long = seed_chat_child(&bus, raiser).await;
+    raise_permission(
+        &bus,
+        too_long,
+        command_request(
+            "long",
+            &"y".repeat(MAX_ITEM_CHARS + 1),
+            GrantOffer::default(),
+        ),
+    )
+    .await;
+    let mut fitting = Vec::new();
+    for n in 0..6 {
+        let thread = seed_chat_child(&bus, raiser).await;
+        let command = "z".repeat(MAX_ITEM_CHARS - 500);
+        raise_permission(
+            &bus,
+            thread,
+            command_request(&format!("fit-{n}"), &command, GrantOffer::default()),
+        )
+        .await;
+        fitting.push(answer_on(thread, "Allow once"));
+    }
+    let before = event_count(&pool).await;
+    let refused =
+        async |requests: &[BatchItemRequest]| match raise_batch(&bus, &triggers, raiser, requests)
+            .await
+        {
+            Err(BatchError::Refused(why)) => why,
+            other => panic!("refused, got {other:?}"),
+        };
+
+    let why = refused(&[grant_on("t2", &[], true), answer_on(too_long, "Allow once")]).await;
+    assert!(why.starts_with("Item 2: "), "{why}");
+    assert!(why.contains("a tap on that card"), "{why}");
+    let why = refused(&[grant_on("t1", &[], true)]).await;
+    assert!(why.contains("Allow coding agents"), "{why}");
+    assert!(!why.contains("card"), "a grant has no card: {why}");
+    let why = refused(&fitting).await;
+    assert!(why.contains("Split it"), "{why}");
+    assert_eq!(event_count(&pool).await, before, "a refusal writes nothing");
+
+    raise_batch(&bus, &triggers, raiser, &fitting[..5])
+        .await
+        .unwrap();
     teardown_test_db(&db).await;
 }
 
@@ -2403,7 +3010,6 @@ async fn a_device_session_batch_line_names_the_exact_scope() {
 
 #[tokio::test]
 async fn a_batch_offers_no_unstamped_scope_for_a_secret_read() {
-    use lucidos_engine::engine::thread_events::{GrantOffer, OfferWithheld};
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let raiser = seed_coding_thread(&bus, None).await;
@@ -2493,8 +3099,13 @@ async fn prepared_batches_run_on_both_question_routes() {
             let task = tokio::spawn(async move {
                 let tool = format!("batch-ask-{attempt}");
                 if coding {
-                    let result =
-                        ask_batch_on_coding_route(engine_for_ask, path, raiser, &tool, &id).await;
+                    let result = ask_batch_on_coding_route(
+                        &test_router(engine_for_ask, path),
+                        raiser,
+                        &tool,
+                        &id,
+                    )
+                    .await;
                     assert!(result.get("refusal").is_none(), "{result}");
                     assert!(result["questions"][0]["question"]
                         .as_str()

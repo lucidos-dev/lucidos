@@ -23,6 +23,9 @@ pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
 pub const PARSE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum AST nodes visited during parsing/reading before failing closed.
 pub const MAX_AST_NODES: usize = 50_000;
+/// Maximum AST depth. INVARIANT: The readers walk the tree recursively, so a
+/// deeper tree would overflow the stack of the thread that checks it.
+pub const MAX_AST_DEPTH: usize = 128;
 /// Maximum recursion depth for `sh|bash|zsh -c|-lc` and substitution unwrapping.
 pub const MAX_UNWRAP_DEPTH: usize = 4;
 
@@ -53,6 +56,7 @@ pub enum BudgetReason {
     ScriptTooLarge,
     ParseTimeout,
     TooManyNodes,
+    TooDeep,
 }
 
 /// Reason the strict reader declined to prove a command safe.
@@ -572,13 +576,13 @@ pub fn parse_shell_with_limits(
 
     let tree = tree.expect("checked above");
     let root = tree.root_node();
-    if count_nodes_bounded(root, max_nodes).is_none() {
+    if let Err(reason) = check_tree_budget(root, max_nodes) {
         let precheck = control_check.and_then(|()| check_zsh_syntax(script));
         return ParsedShell {
             source: script,
             tree: None,
             precheck,
-            budget: Err(BudgetReason::TooManyNodes),
+            budget: Err(reason),
             has_syntax_error: false,
         };
     }
@@ -599,20 +603,24 @@ pub fn parse_shell_with_limits(
     }
 }
 
-fn count_nodes_bounded(root: Node<'_>, limit: usize) -> Option<usize> {
+/// Walks the tree without recursion, against `max_nodes` and [`MAX_AST_DEPTH`].
+fn check_tree_budget(root: Node<'_>, max_nodes: usize) -> Result<(), BudgetReason> {
     let mut cursor = root.walk();
     let mut count = 0usize;
     loop {
         count += 1;
-        if count > limit {
-            return None;
+        if count > max_nodes {
+            return Err(BudgetReason::TooManyNodes);
+        }
+        if cursor.depth() as usize > MAX_AST_DEPTH {
+            return Err(BudgetReason::TooDeep);
         }
         if cursor.goto_first_child() {
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return Some(count);
+                return Ok(());
             }
         }
     }
@@ -2683,6 +2691,12 @@ mod tests {
             read_strict(&parsed),
             Err(StrictReject::BudgetExceeded(BudgetReason::TooManyNodes))
         );
+
+        let levels = MAX_AST_DEPTH + 1;
+        let deep = format!("{}ls{}", "(".repeat(levels), ")".repeat(levels));
+        let parsed = parse_shell(&deep);
+        assert_eq!(parsed.budget(), Err(BudgetReason::TooDeep));
+        assert!(read_literal(&parsed).budget_exceeded);
     }
 
     #[test]

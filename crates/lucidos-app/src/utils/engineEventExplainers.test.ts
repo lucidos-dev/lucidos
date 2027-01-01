@@ -146,7 +146,7 @@ describe('every explainer is plain', () => {
   it('names no engine internal and carries no markdown', () => {
     const texts = [
       ...ABORT_CAUSES.map(describeAbortCause),
-      ...CANCEL_CAUSES.map(describeCancelCause),
+      ...CANCEL_CAUSES.map(cause => describeCancelCause(cause)),
       ...(['continuation_started', 'session_recovered', 'orphan_recovery', 'harden_retrigger',
         'stale_session', 'archived_branch_work', 'unmerged_integrated_work', 'successor_residue', 'merge_conflict', 'main_check_red', 'main_check_flaky',
         'missing_hardening', 'missing_plan', 'approved_plan_unstarted', 'model_substituted', 'context_ceiling'] as const)
@@ -283,5 +283,26 @@ describe('describeCancelCause', () => {
 
   it('names no actor for a hold, which an agent may have placed', () => {
     expect(describeCancelCause('hold')).toMatch(/^This thread was put on hold/);
+  });
+
+  it('attributes user_stop to the caller kind, reserving Lucidos for engine/host origins', () => {
+    expect(
+      describeCancelCause('user_stop', { kind: 'api', mode: 'agent', source_thread_id: 'parent-1' }),
+    ).toBe('An agent stopped the reply while it was running.');
+    expect(
+      describeCancelCause('user_stop', { kind: 'api', mode: 'engine' }),
+    ).toBe('An API caller stopped the reply while it was running.');
+    expect(
+      describeCancelCause('user_stop', { kind: 'unattested_caller', mode: 'engine', claimed_local_token: true }),
+    ).toBe('A program on this computer stopped the reply while it was running.');
+    expect(
+      describeCancelCause('user_stop', { kind: 'unattested_caller', mode: 'agent', claimed_workspace: 'work2' }),
+    ).toBe('A caller claiming to be workspace "work2" stopped the reply while it was running.');
+    expect(
+      describeCancelCause('user_stop', { kind: 'engine', reason: { kind: 'stale_session' } }),
+    ).toBe('Lucidos stopped the reply while it was running.');
+    expect(
+      describeCancelCause('user_stop', { kind: 'device', device_id: 'my-mac' }),
+    ).toBe('You stopped the reply while it was running.');
   });
 });

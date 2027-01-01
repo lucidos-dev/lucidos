@@ -5,6 +5,7 @@ import {
   applyAllCanceling,
   applyAllInProgress,
   applyEstimates,
+  applyingChangeThreadIds,
   applyingNowThreadIds,
   applyPhases,
   changes,
@@ -93,7 +94,7 @@ export function liveActivityRows(nowMs: number = Date.now()): ActivityRow[] {
     pending: loaded.status === 'loaded' ? loaded.data : null,
     lane: landingLane.value,
     phases: applyPhases.value,
-    applyingNow: applyingNowThreadIds.value,
+    applyingNow: new Set([...applyingNowThreadIds.value, ...applyingChangeThreadIds.value]),
     estimates: applyEstimates.value,
     nowMs,
   });

@@ -32,6 +32,7 @@ mod loopback_trust;
 mod mobile;
 mod notifications;
 mod outbox_handoff;
+mod page_probe;
 mod pairing;
 mod panel_preview;
 mod preview_undo;
@@ -1030,7 +1031,7 @@ pub fn run() {
         .plugin(boot_splash_guard::plugin())
         .manage(panel_preview::PanelPreviewSlots::default())
         .manage(panel_preview::PanelContentChannel::default())
-        .manage(crash_watchdog::Heartbeats::default())
+        .manage(crash_watchdog::WindowWatchdogs::default())
         .manage(window_persist::WindowSaver::default())
         .manage(device_id_store::DeviceIdStore::default())
         .manage(updater::AppUpdateRun::default())
@@ -1129,6 +1130,8 @@ pub fn run() {
                 tauri::WindowEvent::Destroyed if app_window::is_app_window(window.label()) => {
                     traffic_lights::unwatch(window.label());
                     window_screen::forget(window.label());
+                    app.state::<crash_watchdog::WindowWatchdogs>()
+                        .forget(window.label());
                     app_window::forget_window_fullscreen(window.label());
                     app_window::forget_window_focus(window.label());
                     view_menu::forget(app, window.label());
@@ -1158,6 +1161,7 @@ pub fn run() {
                 {
                     app_window::emit_window_active(app, window.label(), *focused);
                     if *focused {
+                        crash_watchdog::probe_focused_window(app, window.label());
                         app_window::record_window_focus(window.label());
                         view_menu::apply_for(app, window.label());
                     }
@@ -1237,6 +1241,9 @@ pub fn run() {
             if app_window::is_app_window(webview.label())
                 && matches!(payload.event(), PageLoadEvent::Started)
             {
+                webview
+                    .state::<crash_watchdog::WindowWatchdogs>()
+                    .page_started(webview.label(), payload.url());
                 let version = env!("LUCIDOS_APP_VERSION");
                 // One early eval, so the reclaimed-band CSS vars are set before
                 // the first paint.

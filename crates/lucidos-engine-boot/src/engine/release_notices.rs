@@ -147,7 +147,8 @@ fn has_a_trigger(trigger_configs: &RwLock<HashMap<String, TriggerConfig>>) -> bo
 }
 
 fn workspace_has_intents(workspace_path: &Path) -> bool {
-    !IntentStore::load_all(&workspace_path.join(crate::core::DATA_DIR)).is_empty()
+    let access = crate::core::agent_sandbox::FileAccessCheck::for_workspace(workspace_path);
+    !IntentStore::load_all(&access, &workspace_path.join(crate::core::DATA_DIR)).is_empty()
 }
 
 fn ungranted_trigger_ids(trigger_configs: &RwLock<HashMap<String, TriggerConfig>>) -> Vec<String> {

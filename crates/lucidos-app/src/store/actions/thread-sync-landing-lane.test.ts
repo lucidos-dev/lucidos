@@ -66,10 +66,10 @@ describe('handleGlobalEvent: landing lane frames', () => {
 
   it('a failure nobody asked for says why, and a Cancel says nothing', () => {
     handleGlobalEvent('LaneBatchStarted', STARTED);
-    handleGlobalEvent('LaneBatchFailed', { batch_id: 'b-1', reason: 'The lane thread was stopped.' });
+    handleGlobalEvent('LaneBatchFailed', { batch_id: 'b-1', reason: 'The lane could not create its worktree.' });
     expect(landingLane.value.open_batch).toBeNull();
     expect(showToast).toHaveBeenCalledWith(
-      'The lane thread was stopped. Its changes are still pending.',
+      'The lane could not create its worktree. Its changes are pending again where they were applied.',
       'error',
       expect.objectContaining({ title: 'Lane batch failed' }),
     );
@@ -127,5 +127,18 @@ describe('a failed push of main', () => {
       landing_lane: { open_batch: null, waiting: ['c-1'], gathering: false, waiting_for_origin: 'could not fetch' },
     });
     expect(landingLane.value.waiting_for_origin).toBe('could not fetch');
+  });
+
+  it('carries the lane snapshot\'s model wait into the signal, and drops it once the wait ends', () => {
+    const update = (lane: object) => handleGlobalEvent('ChangesUpdated', {
+      pending: [],
+      applied: [],
+      set_aside: [],
+      landing_lane: { open_batch: null, waiting: [], gathering: false, ...lane },
+    });
+    update({ waiting_for_model: 'API Error: Connection error.' });
+    expect(landingLane.value.waiting_for_model).toBe('API Error: Connection error.');
+    update({});
+    expect(landingLane.value.waiting_for_model).toBeUndefined();
   });
 });

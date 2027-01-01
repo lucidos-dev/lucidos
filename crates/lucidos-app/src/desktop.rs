@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1304,13 +1304,22 @@ pub fn run_disposable_service(args: Vec<std::ffi::OsString>) -> i32 {
 }
 
 fn disposable_service(args: Vec<std::ffi::OsString>) -> io::Result<i32> {
-    if args.len() != 3
-        || (args[0] != "--disposable-service" && args[0] != "--disposable-supervisor")
-    {
+    use lucidos_home::disposable::{Claim, Scope};
+    let role = Claim::ALL.into_iter().find_map(|claim| {
+        let flag = args.first()?;
+        if flag == claim.service_flag() {
+            Some((claim, false))
+        } else if flag == claim.supervisor_flag() {
+            Some((claim, true))
+        } else {
+            None
+        }
+    });
+    let Some((claim, supervising)) = role.filter(|_| args.len() == 3) else {
         return Err(io::Error::other(
-            "expected --disposable-service <new-root> <port>",
+            "expected --disposable-service <new-root> <port> or --disposable-resume <released-root> <port>",
         ));
-    }
+    };
     let port = args[2]
         .to_str()
         .and_then(|s| s.parse::<u16>().ok())
@@ -1321,11 +1330,14 @@ fn disposable_service(args: Vec<std::ffi::OsString>) -> io::Result<i32> {
         return Err(io::Error::other("disposable controller is absent"));
     }
     install_stop_handlers();
-    if args[0] == "--disposable-service" {
-        let scope = lucidos_home::disposable::Scope::create(Path::new(&args[1]))?;
+    if !supervising {
+        let scope = match claim {
+            Claim::Fresh => Scope::create(Path::new(&args[1]))?,
+            Claim::Resume => Scope::open(Path::new(&args[1]))?,
+        };
         let mut supervisor = scope
             .command(&std::env::current_exe()?)
-            .arg("--disposable-supervisor")
+            .arg(claim.supervisor_flag())
             .arg(scope.root())
             .arg(port.to_string())
             .stdin(std::process::Stdio::piped())
@@ -1335,42 +1347,58 @@ fn disposable_service(args: Vec<std::ffi::OsString>) -> io::Result<i32> {
             if let Some(status) = supervisor.try_wait()? {
                 return Ok(status.code().unwrap_or(1));
             }
-            if SERVICE_STOP.load(Ordering::SeqCst)
-                || unsafe { libc::getppid() } != parent
-                || started.elapsed() >= lucidos_home::disposable::LIFETIME
-            {
-                drop(supervisor.stdin.take());
+            let said = if SERVICE_STOP.load(Ordering::SeqCst) {
+                Some(DISPOSABLE_STOP_BYTE)
+            } else if started.elapsed() >= lucidos_home::disposable::LIFETIME {
+                Some(DISPOSABLE_EXPIRED_BYTE)
+            } else {
+                None
+            };
+            if said.is_some() || unsafe { libc::getppid() } != parent {
+                let mut pipe = supervisor.stdin.take();
+                if let (Some(byte), Some(pipe)) = (said, pipe.as_mut()) {
+                    if let Err(e) = pipe.write_all(&[byte]) {
+                        eprintln!("[service] cannot tell the disposable supervisor to stop: {e}");
+                    }
+                }
+                drop(pipe);
                 return Ok(supervisor.wait()?.code().unwrap_or(1));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    let scope = lucidos_home::disposable::Scope::open(Path::new(&args[1]))?;
-    scope.claim_supervisor()?;
+    let scope = Scope::open(Path::new(&args[1]))?;
+    match claim {
+        Claim::Fresh => scope.claim_supervisor()?,
+        Claim::Resume => scope.resume_supervisor()?,
+    }
     let resources = resource_dir_from_exe()?;
     if unsafe { libc::setsid() } == -1 {
         return Err(io::Error::last_os_error());
     }
-    let controller_closed = watch_disposable_controller();
-    let mut svc = spawn_gateway_in_scope(&resources, &scope.app_data(), port, Some(&scope))?;
-    let recorded = match std::fs::write(
-        scope.root().join("gateway.pid"),
-        svc.gateway.id().to_string(),
-    ) {
+    let controller = watch_disposable_controller(std::io::stdin());
+    let mut svc =
+        spawn_gateway_in_scope(&resources, &scope.app_data(), port, Some((&scope, claim)))?;
+    let group = svc.gateway.id() as i32;
+    let recorded = match std::fs::write(scope.root().join("gateway.pid"), group.to_string()) {
         Ok(()) => true,
         Err(e) => {
             eprintln!("[service] cannot record disposable gateway: {e}");
             false
         }
     };
-    let result = supervise_disposable_group(
+    let stop = supervise_disposable_group(
         &mut svc.gateway,
         parent,
         lucidos_home::disposable::LIFETIME,
         || {
-            !recorded
-                || SERVICE_STOP.load(Ordering::SeqCst)
-                || controller_closed.load(Ordering::SeqCst)
+            if !recorded {
+                Some(GroupStop::Unrecorded)
+            } else if SERVICE_STOP.load(Ordering::SeqCst) {
+                Some(GroupStop::Requested)
+            } else {
+                controller.get().copied()
+            }
         },
     );
     let bundle = bundled_resources(&resources);
@@ -1388,35 +1416,121 @@ fn disposable_service(args: Vec<std::ffi::OsString>) -> io::Result<i32> {
             }
         }
     }
-    Ok(result)
+    Ok(finish_disposable_stop(
+        &scope,
+        stop,
+        group,
+        &data,
+        DISPOSABLE_RELEASE_WAIT,
+    ))
 }
 
-fn watch_disposable_controller() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-    let controller_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let closed = controller_closed.clone();
+const DISPOSABLE_RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// Release the scope for a later resume only after a requested stop whose
+/// process group and Postgres are verifiably gone. Anything else keeps it.
+fn finish_disposable_stop(
+    scope: &lucidos_home::disposable::Scope,
+    stop: GroupStop,
+    group: i32,
+    pgdata: &Path,
+    within: Duration,
+) -> i32 {
+    if stop != GroupStop::Requested {
+        return stop.code();
+    }
+    if !group_released(group, within) || pgdata.join("postmaster.pid").exists() {
+        eprintln!("[service] disposable scope kept unreleased: an owned process outlived the stop");
+        return 1;
+    }
+    if let Err(e) = scope.release() {
+        eprintln!("[service] cannot release disposable scope: {e}");
+        return 1;
+    }
+    0
+}
+
+fn group_released(group: i32, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if unsafe { libc::kill(-group, 0) } == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The controller writes one of these bytes to the supervisor's stdin. A bare
+/// EOF means the controller died or lost its own parent.
+const DISPOSABLE_STOP_BYTE: u8 = b's';
+const DISPOSABLE_EXPIRED_BYTE: u8 = b'e';
+
+fn watch_disposable_controller(
+    input: impl Read + Send + 'static,
+) -> std::sync::Arc<std::sync::OnceLock<GroupStop>> {
+    let said = std::sync::Arc::new(std::sync::OnceLock::new());
+    let heard = said.clone();
     std::thread::spawn(move || {
-        let mut byte = [0u8; 1];
-        let _ = std::io::stdin().read(&mut byte);
-        closed.store(true, Ordering::SeqCst);
+        heard.get_or_init(|| controller_stop(input));
     });
-    controller_closed
+    said
+}
+
+fn controller_stop(mut input: impl Read) -> GroupStop {
+    let mut byte = [0u8; 1];
+    loop {
+        match input.read(&mut byte) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Ok(1) if byte[0] == DISPOSABLE_STOP_BYTE => return GroupStop::Requested,
+            Ok(1) if byte[0] == DISPOSABLE_EXPIRED_BYTE => return GroupStop::Expired,
+            _ => return GroupStop::ControllerLost,
+        }
+    }
+}
+
+/// How a supervised disposable gateway group ended. Only a requested stop
+/// can release the scope for a later resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupStop {
+    Requested,
+    ControllerLost,
+    Unrecorded,
+    Expired,
+    Exited(i32),
+    WaitFailed,
+}
+
+impl GroupStop {
+    fn code(self) -> i32 {
+        match self {
+            Self::Requested | Self::ControllerLost => 0,
+            Self::Unrecorded | Self::Expired | Self::WaitFailed => 1,
+            Self::Exited(code) => code,
+        }
+    }
 }
 
 fn supervise_disposable_group(
     gateway: &mut Child,
     parent: i32,
     lifetime: Duration,
-    canceled: impl Fn() -> bool,
-) -> i32 {
+    stop_reason: impl Fn() -> Option<GroupStop>,
+) -> GroupStop {
     let started = Instant::now();
-    let mut stop_code = 0;
-    let exited = loop {
-        if canceled() || unsafe { libc::getppid() } != parent {
-            break false;
+    let ended = loop {
+        if let Some(stop) = stop_reason() {
+            break Some(stop);
+        }
+        if unsafe { libc::getppid() } != parent {
+            break Some(GroupStop::ControllerLost);
         }
         if started.elapsed() > lifetime {
-            stop_code = 1;
-            break false;
+            break Some(GroupStop::Expired);
         }
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let waited = unsafe {
@@ -1432,10 +1546,10 @@ fn supervise_disposable_group(
                 "[service] disposable gateway wait failed: {}",
                 io::Error::last_os_error()
             );
-            return 1;
+            return GroupStop::WaitFailed;
         }
         if info.si_signo != 0 {
-            break true;
+            break None;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
@@ -1449,11 +1563,10 @@ fn supervise_disposable_group(
         libc::kill(group, libc::SIGKILL);
     }
     match gateway.wait() {
-        Ok(status) if exited => status.code().unwrap_or(1),
-        Ok(_) => stop_code,
+        Ok(status) => ended.unwrap_or(GroupStop::Exited(status.code().unwrap_or(1))),
         Err(e) => {
             eprintln!("[service] disposable gateway reap failed: {e}");
-            1
+            GroupStop::WaitFailed
         }
     }
 }
@@ -2349,7 +2462,10 @@ fn spawn_gateway_in_scope(
     resources: &Path,
     app_data: &Path,
     port: u16,
-    scope: Option<&lucidos_home::disposable::Scope>,
+    scope: Option<(
+        &lucidos_home::disposable::Scope,
+        lucidos_home::disposable::Claim,
+    )>,
 ) -> io::Result<GatewayService> {
     let bundle = bundled_resources(resources);
     lucidos_home::ensure_storage_root(app_data)?;
@@ -2360,10 +2476,10 @@ fn spawn_gateway_in_scope(
         std::fs::create_dir_all(app_data.join("config"))?;
     }
     let mut command = match scope {
-        Some(scope) => {
+        Some((scope, claim)) => {
             use std::os::unix::process::CommandExt;
             let mut cmd = scope.command(&bundle.gateway_bin);
-            cmd.arg("--disposable")
+            cmd.arg(claim.gateway_flag())
                 .arg(scope.root())
                 .process_group(0)
                 .env("LUCIDOS_GATEWAY_BIND_ADDR", "127.0.0.1")
@@ -2504,41 +2620,53 @@ mod tests {
         if role == "controller" {
             // `Child::wait` closes stdin first, and the supervisor reads that
             // EOF as a lost controller. Hold the pipe until this role ends.
-            let stdin = child.stdin.take();
-            if std::env::var_os("DISPOSABLE_FIXTURE_CLOSE").is_some() {
-                while !root.join("ready").exists() {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut stdin = child.stdin.take();
+            match std::env::var("DISPOSABLE_FIXTURE_END").as_deref() {
+                Ok(end @ ("close" | "request")) => {
+                    while !root.join("ready").exists() {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    if end == "request" {
+                        use std::io::Write;
+                        let pipe = stdin.as_mut().unwrap();
+                        pipe.write_all(&[super::DISPOSABLE_STOP_BYTE]).unwrap();
+                    }
+                    drop(stdin);
+                    let _ = child.wait();
                 }
-                drop(stdin);
-                let _ = child.wait();
-            } else {
-                let _ = child.wait();
-                drop(stdin);
+                _ => {
+                    let _ = child.wait();
+                    drop(stdin);
+                }
             }
         } else {
-            let closed = super::watch_disposable_controller();
-            super::supervise_disposable_group(
+            let controller = super::watch_disposable_controller(std::io::stdin());
+            let stop = super::supervise_disposable_group(
                 &mut child,
                 unsafe { libc::getppid() },
                 std::time::Duration::from_secs(10),
-                || closed.load(std::sync::atomic::Ordering::SeqCst),
+                || controller.get().copied(),
             );
+            std::fs::write(root.join("stop"), format!("{stop:?}")).unwrap();
         }
     }
 
     #[test]
-    fn disposable_supervisor_cleans_up_after_controller_death_and_pipe_close() {
-        for kill_controller in [true, false] {
+    fn disposable_supervisor_cleans_up_and_tells_a_requested_stop_from_controller_loss() {
+        for (end, expected) in [
+            ("kill", "ControllerLost"),
+            ("close", "ControllerLost"),
+            ("request", "Requested"),
+        ] {
+            let kill_controller = end == "kill";
             let root = tempfile::tempdir().unwrap();
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
                 .args(["--ignored", "--exact", DISPOSABLE_FIXTURE])
                 .env("DISPOSABLE_FIXTURE_ROOT", root.path())
                 .env("DISPOSABLE_FIXTURE_ROLE", "controller")
+                .env("DISPOSABLE_FIXTURE_END", end)
                 .stdout(std::process::Stdio::null());
-            if !kill_controller {
-                command.env("DISPOSABLE_FIXTURE_CLOSE", "1");
-            }
             let mut controller = command.spawn().unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             while !root.path().join("ready").exists() && std::time::Instant::now() < deadline {
@@ -2562,9 +2690,32 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             let closed = std::net::TcpStream::connect(address).is_err();
+            while !root.path().join("stop").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let stop = std::fs::read_to_string(root.path().join("stop")).unwrap_or_default();
             let _ = controller.kill();
             let _ = controller.wait();
-            assert!(closed, "disposable gateway outlived its controller");
+            assert!(closed, "{end}: disposable gateway outlived its controller");
+            assert_eq!(stop, expected, "{end}");
+        }
+    }
+
+    #[test]
+    fn the_controller_byte_names_the_stop_and_eof_is_controller_loss() {
+        for (input, expected) in [
+            (
+                &[super::DISPOSABLE_STOP_BYTE][..],
+                super::GroupStop::Requested,
+            ),
+            (
+                &[super::DISPOSABLE_EXPIRED_BYTE][..],
+                super::GroupStop::Expired,
+            ),
+            (&b""[..], super::GroupStop::ControllerLost),
+            (&b"x"[..], super::GroupStop::ControllerLost),
+        ] {
+            assert_eq!(super::controller_stop(input), expected, "{input:?}");
         }
     }
 
@@ -2581,11 +2732,101 @@ mod tests {
                 &mut child,
                 unsafe { libc::getppid() },
                 std::time::Duration::from_millis(if mode == "exit" { 5000 } else { 100 }),
-                || mode == "cancel",
+                || (mode == "cancel").then_some(super::GroupStop::Requested),
             );
-            assert_eq!(result, if mode == "timeout" { 1 } else { 0 });
+            assert_eq!(
+                result,
+                match mode {
+                    "cancel" => super::GroupStop::Requested,
+                    "timeout" => super::GroupStop::Expired,
+                    _ => super::GroupStop::Exited(0),
+                }
+            );
             assert!(child.try_wait().unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn only_a_verified_requested_stop_releases_the_scope() {
+        use std::os::unix::process::CommandExt;
+        let spawn_group = |script: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let mut ended = spawn_group("true");
+        ended.wait().unwrap();
+        let ended = ended.id() as i32;
+        let mut live = spawn_group("sleep 30");
+        let live_group = live.id() as i32;
+        let wait = std::time::Duration::from_millis(200);
+        for (case, stop, group, postgres_running, released) in [
+            ("expired", super::GroupStop::Expired, ended, false, false),
+            (
+                "controller lost",
+                super::GroupStop::ControllerLost,
+                ended,
+                false,
+                false,
+            ),
+            (
+                "unrecorded",
+                super::GroupStop::Unrecorded,
+                ended,
+                false,
+                false,
+            ),
+            (
+                "gateway exited",
+                super::GroupStop::Exited(0),
+                ended,
+                false,
+                false,
+            ),
+            (
+                "wait failed",
+                super::GroupStop::WaitFailed,
+                ended,
+                false,
+                false,
+            ),
+            (
+                "group alive",
+                super::GroupStop::Requested,
+                live_group,
+                false,
+                false,
+            ),
+            (
+                "postgres alive",
+                super::GroupStop::Requested,
+                ended,
+                true,
+                false,
+            ),
+            ("verified", super::GroupStop::Requested, ended, false, true),
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let scope =
+                lucidos_home::disposable::Scope::create(&parent.path().join("run")).unwrap();
+            scope.claim_supervisor().unwrap();
+            let pgdata = scope.app_data().join("pgdata");
+            if postgres_running {
+                std::fs::create_dir(&pgdata).unwrap();
+                std::fs::write(pgdata.join("postmaster.pid"), "1").unwrap();
+            }
+            let code = super::finish_disposable_stop(&scope, stop, group, &pgdata, wait);
+            let expected = match stop {
+                super::GroupStop::Requested if !released => 1,
+                stop => stop.code(),
+            };
+            assert_eq!(code, expected, "{case}");
+            assert_eq!(scope.root().join("released").exists(), released, "{case}");
+        }
+        live.kill().unwrap();
+        live.wait().unwrap();
     }
 
     #[test]
@@ -2594,6 +2835,8 @@ mod tests {
             vec!["--disposable-service"],
             vec!["--disposable-service", "/tmp/run", "0"],
             vec!["--disposable-service", "--service", "/tmp/run", "5300"],
+            vec!["--disposable-resume", "/tmp/run"],
+            vec!["--disposable-resume-supervisor", "/tmp/run", "0"],
         ] {
             assert!(super::disposable_service(args.into_iter().map(Into::into).collect()).is_err());
         }

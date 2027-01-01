@@ -93,5 +93,14 @@ fn read_from_disk(workspace_path: &Path) -> String {
     let path = workspace_path
         .join(crate::core::ARTIFACTS_DIR)
         .join(USER_PROFILE_ARTIFACT);
-    std::fs::read_to_string(&path).unwrap_or_default()
+    let access = crate::core::agent_sandbox::FileAccessCheck::for_workspace(workspace_path);
+    match crate::core::data_access::read_note(&access, &path) {
+        Ok(text) => text,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log_legacy!("[Memory] The user profile was not loaded: {e}");
+            }
+            String::new()
+        }
+    }
 }

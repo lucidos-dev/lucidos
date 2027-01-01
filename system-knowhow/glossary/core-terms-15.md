@@ -24,9 +24,9 @@ The user-clicked action that merges a *coding-agent thread*'s worktree branch in
 There is no "Apply & Restart" label: even for an **Apply\***, the restart is the separate *Switch to new version*, never Apply itself. A merged *change* touching engine-affecting source also starts a background engine rebuild (dev only). That surfaces later as *New version available / Switch to new version*. If the session didn't run *hardening* first, Apply runs it synchronously and the user waits. Source: `crates/lucidos-core/src/engine/git_ops/restart_detection.rs` (`files_require_restart`).
 
 ### Start failure
-A *coding-agent thread* whose agent process exited on its own before its session began, usually from an expired login or no network. The red card names the agent, for example "Copilot could not start". It quotes the CLI's own words and says why Lucidos did not retry.
+A *coding-agent thread* whose agent process exited on its own before its session began, usually from an expired login or no network. The red card names the agent, for example "Copilot could not start". It quotes the CLI's own words.
 
-The card offers **Try again**, which is *Continue* and resends the message the agent never read. Lucidos never retries a start failure by itself, because one repeats until its cause is fixed. An exit after the session began gets the same card, headed "stopped unexpectedly". A hang or a stray signal kill still resumes once by itself.
+The card offers **Try again**, which is *Continue* and resends the message the agent never read. Lucidos does not retry a start failure by itself, because one usually repeats until its cause is fixed. The one exception is a *landing lane* thread that could not reach the AI model: it keeps trying. An exit after the session began gets the same card, headed "stopped unexpectedly". A hang or a stray signal kill still resumes once by itself.
 
 ### New version available / Switch to new version
 The affordance for moving the *engine* onto a newer version. Lucidos shows **"New version available"** (a dismissible toast plus a persistent control-panel badge). It offers **"Switch to new version"**, a user-triggered restart that blocks the window only when it also takes the window's server down. Two sources feed it. In a **dev** build, *Apply*-ing a *change* to Lucidos's own source rebuilds the engine in the background, and the old engine serves until you switch. In a **packaged** build, the gateway finds a newer published release.
@@ -54,6 +54,8 @@ The button for *Switch to new version* reads **Switch**, on the toast and in the
 **A version not built yet is its own, quieter signal** (dev only). With new engine code in source and nothing built, there is nothing to switch onto. So the brand mark carries a small dot instead of the switch badge, and the toast offers **Build new version**.
 
 Repeated taps join the build in flight. Once ready, the usual **Switch** offer appears; building never switches automatically. It defers on dismiss like the one above, keyed on the checkout's commit, since no on-disk build exists yet. Tapping the dot brings it back. If a rebuild for that commit already produced nothing to switch onto, the button is withheld and the toast names the real fix.
+
+**A source install builds only commits of `main` that it can prove you approved** (ADR 0969). An Apply, or a followed `main`, usually proves itself. For any other commit, such as one made by hand, the toast lists what waits and offers **Trust and build**. **Show build log** explains the finding. Only the owner can answer, never an agent. A stack launched before this protection shows **Relaunch Lucidos to finish a security update**, with a command to run once in a terminal.
 
 One packaged failure is reported differently: if the swap leaves no runnable app on disk, Lucidos does **not** restart anything. It says so and tells you to reinstall from the `.dmg`, since a retry has nothing left to install over. The background service keeps running the loaded version, so your workspaces stay up until you reboot.
 
@@ -134,6 +136,7 @@ The lane has one line in the Lucidos menu while a batch is open or a change wait
 
 - the batch's step on its *lane thread*: "Resolving merge conflicts", or "Landing" for the seconds it takes to move `main`. It links the lane thread.
 - "2 waiting for the next batch", or "Waiting for Apply All to queue the rest" while the lane gathers a press.
+- "Waiting for the AI model" and the agent's error, while the batch cannot reach it. Lucidos retries by itself, after 1 minute at first and every 10 minutes at most. Continue on the lane thread retries now.
 - each member, "Landing in a batch", and each waiting change, "Waiting to land", by thread title. Each links its thread.
 - **Remove** on each waiting change. It leaves the lane, stays pending and *apply-ready*, and Apply queues it again. A member of the open batch has no Remove: it leaves only with its batch.
 - **Cancel**, which fails the open batch whole.
@@ -168,6 +171,9 @@ runs. Any other reads "Another workspace on this host lands for this
 repository". The Lucidos menu warns if another lander takes a queue entry or
 moves `main` while a batch is open.
 
+The warning ignores this lander's own ambiguous pushes and clears after a clean
+landing, 15 quiet minutes, or a setting change (ADR 0985).
+
 ### Origin-first landing
 How the *landing lane* lands a handed-off change or lands while this gateway holds a *gateway pairing* in either direction (ADR 0589). A change has landed only once `origin/main` holds it. The lane fetches, builds on the newer of `main` and `origin/main`, and pushes before `main` moves. Sometimes `origin` cannot take the push, or the gateway cannot say whether it is paired. The lane's line then reads "Waiting for origin", and its changes stay queued.
 
@@ -175,7 +181,7 @@ Without a pairing, the lane lands local changes locally and pushes afterwards. A
 See also: *landing lane*, *follow main*, *gateway pairing*.
 
 ### Follow main
-How a source checkout with an `origin` remote keeps its `main` current while a *gateway pairing* exists or its *landing setting* is **Another host**. Every `follow_main_interval_minutes` it fetches `origin/main` and fast-forwards local `main` to a newer one. `follow_main_build=auto` builds it in the background; `on-switch` waits for **Build new version** and suppresses automatic repair builds. This preference is workspace-wide.
+How a source checkout with an `origin` remote keeps its `main` current while a *gateway pairing* exists or its *landing setting* is **Another host**. Every `follow_main_interval_minutes` it fetches `origin/main` and fast-forwards local `main` to a newer one. `follow_main_build=auto` builds it in the background; `on-switch` waits for **Build new version** and suppresses automatic repair builds. This preference is workspace-wide. Origin-isolated e2e engines skip follow main, origin reads and writes, and the lander lock (ADR 0984).
 
 Local Apply still requests a build. *Build deferral* can hold automatic builds, including Apply, until this workspace’s active coding threads finish. Explicit rebuilds start immediately. **Switch to new version** still waits for a tap. A *landing nudge* makes it check at once. While a change here waits for another host to land it, it checks every 30 seconds.
 See also: *origin-first landing*, *landing nudge*, *build deferral*.

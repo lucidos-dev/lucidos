@@ -1,10 +1,13 @@
-use crate::engine::agent_session::external_edits::try_adopt_renegade_branch;
-use crate::engine::agent_session::resume::IdleAnchor;
-use crate::engine::git_ops::{
-    allocate_coding_agent_branch, branch_name_is_taken, git_answer, worktree_add, BranchScope,
-    GitAnswer,
+use crate::engine::agent_session::external_edits::{
+    deleted_checked_out_branch, try_adopt_renegade_branch, verify_branch, BranchMismatch,
 };
-use crate::engine::start_failure::AgentStartFailure;
+use crate::engine::agent_session::resume::IdleAnchor;
+use crate::engine::agent_session::start_failure::exact_write_scope_refusal;
+use crate::engine::git_ops::{
+    allocate_coding_agent_branch, branch_name_is_taken, git_answer, git_cmd, worktree_add,
+    BranchScope, GitAnswer,
+};
+use crate::engine::start_failure::{AgentStartFailure, ResumeFailed};
 use crate::engine::LucidosEngine;
 use crate::runtime::{AgentRuntime, CodingAgent, RunningAgent, SpawnArgs};
 use std::path::Path;
@@ -23,6 +26,7 @@ pub(super) async fn spawn_or_resume(
     mut args: SpawnArgs<'_>,
     cancel: CancellationToken,
 ) -> Result<(RunningAgent, ResumeAttempt), Box<dyn std::error::Error + Send + Sync>> {
+    crate::runtime::lucidos_cli::require_cli_for_agents().map_err(AgentStartFailure::startup)?;
     let runtime = engine.coding_agent_runtime(agent)?;
     engine.session_spawn_gate.wait().await;
     args.restore_generation = Some(
@@ -33,32 +37,51 @@ pub(super) async fn spawn_or_resume(
     resume_or_start_fresh(runtime.as_ref(), args, cancel).await
 }
 
-/// INVARIANT: Only a failed resume falls back to a fresh session. An
-/// `AgentStartFailure` says the agent never started, so it tried no resume. The
-/// error goes back as it came, and the next try still resumes the session.
+/// INVARIANT: Only `ResumeFailed` drops the session. An `AgentStartFailure`, a
+/// cancel or an exact-write refusal of a read-only review goes back as it came.
+/// Any other error is tried once more with the same session, then goes back too,
+/// so the next message still resumes it.
 async fn resume_or_start_fresh(
     runtime: &dyn AgentRuntime,
-    args: SpawnArgs<'_>,
+    mut args: SpawnArgs<'_>,
     cancel: CancellationToken,
 ) -> Result<(RunningAgent, ResumeAttempt), Box<dyn std::error::Error + Send + Sync>> {
-    if args.resume_session_id.is_some() {
-        let mut fresh = args.clone();
-        match runtime.spawn(args, cancel.clone()).await {
+    if args.resume_session_id.is_none() {
+        let rt = runtime.spawn(args, cancel).await?;
+        return Ok((rt, ResumeAttempt::NotAttempted));
+    }
+    let mut tried_again = false;
+    loop {
+        match runtime.spawn(args.clone(), cancel.clone()).await {
             Ok(rt) => return Ok((rt, ResumeAttempt::Resumed)),
-            Err(e) if e.is::<AgentStartFailure>() || cancel.is_cancelled() => return Err(e),
-            Err(e) => {
+            Err(e)
+                if e.is::<AgentStartFailure>()
+                    || cancel.is_cancelled()
+                    || (args.read_only_review
+                        && exact_write_scope_refusal(e.as_ref()).is_some()) =>
+            {
+                return Err(e);
+            }
+            Err(e) if e.is::<ResumeFailed>() => {
                 log_legacy!(
                     "[AgentSession] Resume failed ({}), falling back to fresh spawn",
                     e
                 );
+                break;
+            }
+            Err(e) if tried_again => return Err(e),
+            Err(e) => {
+                log_legacy!(
+                    "[AgentSession] Agent start failed ({}), trying once more with the same session",
+                    e
+                );
+                tried_again = true;
             }
         }
-        fresh.resume_session_id = None;
-        let rt = runtime.spawn(fresh, cancel).await?;
-        return Ok((rt, ResumeAttempt::FellBack));
     }
+    args.resume_session_id = None;
     let rt = runtime.spawn(args, cancel).await?;
-    Ok((rt, ResumeAttempt::NotAttempted))
+    Ok((rt, ResumeAttempt::FellBack))
 }
 
 const MAX_BRANCH_CREATE_ATTEMPTS: usize = 10;
@@ -98,17 +121,82 @@ impl FreshBranch<'_> {
         base_ref: Option<&str>,
         allocated: String,
     ) -> Result<String, String> {
+        self.create_branch(allocated, |name| async move {
+            let mut args = vec!["-b", &name];
+            args.extend(base_ref);
+            worktree_add(self.repo_root, wt_path, &args).await
+        })
+        .await
+    }
+
+    /// INVARIANT: The returned branch exists, and the worktree is on it. A
+    /// detached worktree gets a new branch at its own commit, which leaves its
+    /// files alone.
+    pub(super) async fn branch_of_worktree(
+        &self,
+        worktree: &Path,
+        allocated: String,
+    ) -> Result<String, String> {
+        match verify_branch(worktree, &allocated).await {
+            Ok(()) => Ok(allocated),
+            Err(BranchMismatch::OnOtherBranch { expected, found }) => {
+                log_legacy!(
+                    "[AgentSession] Worktree {} is on branch {} (expected {}), overriding",
+                    worktree.display(),
+                    found,
+                    expected
+                );
+                Ok(found)
+            }
+            Err(BranchMismatch::Detached { .. }) => {
+                let created = self
+                    .create_branch(allocated, |name| async move {
+                        git_cmd(&["switch", "-c", &name], worktree).await
+                    })
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "The worktree {} is on no branch, and git could not create one: {e}",
+                            worktree.display()
+                        )
+                    })?;
+                log_legacy!(
+                    "[AgentSession] Worktree {} was on no branch, created {} at its commit",
+                    worktree.display(),
+                    created
+                );
+                Ok(created)
+            }
+            Err(BranchMismatch::Unanswered { .. }) => {
+                Err(match deleted_checked_out_branch(worktree).await {
+                    Some(deleted) => deleted.to_string(),
+                    None => format!(
+                        "Git could not say which branch the worktree {} is on. \
+                         Send the message again to retry.",
+                        worktree.display()
+                    ),
+                })
+            }
+        }
+    }
+
+    /// Runs `create` with `allocated`, and with a new name each time a
+    /// concurrent spawn took the last one.
+    async fn create_branch<F>(
+        &self,
+        allocated: String,
+        create: impl Fn(String) -> F,
+    ) -> Result<String, String>
+    where
+        F: std::future::Future<Output = Result<std::process::Output, String>>,
+    {
         let mut branch_name = allocated;
         for attempt in 1..=MAX_BRANCH_CREATE_ATTEMPTS {
-            let mut args = vec!["-b", &branch_name];
-            if let Some(base) = base_ref {
-                args.push(base);
+            let out = create(branch_name.clone()).await?;
+            if out.status.success() {
+                return Ok(branch_name);
             }
-            let stderr = match worktree_add(self.repo_root, wt_path, &args).await {
-                Ok(o) if o.status.success() => return Ok(branch_name),
-                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                Err(e) => return Err(e),
-            };
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             if !branch_name_is_taken(&stderr) {
                 return Err(stderr);
             }
@@ -240,8 +328,7 @@ pub(super) fn decide_branch_resolution(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::git_ops::{git_cmd, LUCIDOS_BRANCH_PREFIX};
-    use crate::engine::thread_events::{CodingAgentExit, CodingAgentExitStage};
+    use crate::engine::git_ops::LUCIDOS_BRANCH_PREFIX;
     use crate::runtime::agent_run_marker::AgentRun;
     use crate::runtime::agent_sandbox::Sandbox;
 
@@ -302,14 +389,16 @@ mod tests {
 
     type SpawnError = Box<dyn std::error::Error + Send + Sync>;
 
-    /// Fails every spawn with `failure`, and records the session each spawn was to resume.
-    struct FailingRuntime {
-        failure: fn() -> SpawnError,
+    /// Answers each spawn with the next of `failures`, then with a running
+    /// agent. Records the session each spawn was to resume.
+    struct ScriptedRuntime {
+        failures: std::sync::Mutex<std::collections::VecDeque<SpawnError>>,
         asked_to_resume: std::sync::Mutex<Vec<Option<String>>>,
+        cancels: bool,
     }
 
     #[async_trait::async_trait]
-    impl AgentRuntime for FailingRuntime {
+    impl AgentRuntime for ScriptedRuntime {
         fn kind(&self) -> CodingAgent {
             CodingAgent::Pi
         }
@@ -317,23 +406,48 @@ mod tests {
         async fn spawn(
             &self,
             args: SpawnArgs<'_>,
-            _cancel: CancellationToken,
+            cancel: CancellationToken,
         ) -> Result<RunningAgent, SpawnError> {
             self.asked_to_resume
                 .lock()
                 .unwrap()
                 .push(args.resume_session_id.map(str::to_string));
-            Err((self.failure)())
+            if self.cancels {
+                cancel.cancel();
+            }
+            match self.failures.lock().unwrap().pop_front() {
+                Some(failure) => Err(failure),
+                None => Ok(running_agent()),
+            }
+        }
+    }
+
+    fn running_agent() -> RunningAgent {
+        use tokio::sync::mpsc::unbounded_channel;
+        RunningAgent {
+            kind: CodingAgent::Pi,
+            events_rx: unbounded_channel().1,
+            input_tx: unbounded_channel().0,
+            control_tx: unbounded_channel().0,
+            permission_rx: None,
+            question_rx: None,
+            withdraw_tx: unbounded_channel().0,
         }
     }
 
     const SESSION: &str = "session-to-resume";
 
-    /// The error of a resume of [`SESSION`], and the session each spawn was to resume.
-    async fn resume_failing_with(failure: fn() -> SpawnError) -> (String, Vec<Option<String>>) {
-        let runtime = FailingRuntime {
-            failure,
+    struct Resumed {
+        outcome: Result<ResumeAttempt, String>,
+        asked_to_resume: Vec<Option<String>>,
+    }
+
+    /// Resumes [`SESSION`] on a runtime whose first spawns fail with `failures`.
+    async fn resume_after(failures: Vec<SpawnError>, cancels: bool) -> Resumed {
+        let runtime = ScriptedRuntime {
+            failures: std::sync::Mutex::new(failures.into()),
             asked_to_resume: Default::default(),
+            cancels,
         };
         let workspace = tempfile::tempdir().unwrap();
         let args = spawn_args(
@@ -343,40 +457,117 @@ mod tests {
             AgentRun::unrecorded(),
             Sandbox::unsandboxed(),
         );
-        let error = resume_or_start_fresh(&runtime, args, CancellationToken::new())
+        let outcome = resume_or_start_fresh(&runtime, args, CancellationToken::new())
             .await
-            .err()
-            .expect("every spawn fails");
-        (
-            error.to_string(),
-            runtime.asked_to_resume.into_inner().unwrap(),
-        )
+            .map(|(_, attempt)| attempt)
+            .map_err(|e| e.to_string());
+        Resumed {
+            outcome,
+            asked_to_resume: runtime.asked_to_resume.into_inner().unwrap(),
+        }
+    }
+
+    fn the_session() -> Option<String> {
+        Some(SESSION.to_string())
+    }
+
+    fn busy() -> SpawnError {
+        Box::new(std::io::Error::other("text file busy"))
+    }
+
+    fn no_such_session() -> SpawnError {
+        Box::new(ResumeFailed("no such session".into()))
     }
 
     #[tokio::test]
     async fn an_agent_that_could_not_start_keeps_its_session_for_the_next_try() {
-        let (error, asked_to_resume) = resume_failing_with(|| {
-            Box::new(AgentStartFailure {
-                message: "Pi download failed".into(),
-                exit: CodingAgentExit {
-                    stage: CodingAgentExitStage::Startup,
-                    code: None,
-                },
-            })
-        })
-        .await;
-        assert_eq!(error, "Pi download failed");
+        let failure = AgentStartFailure::startup("Pi download failed");
+        let resumed = resume_after(vec![failure], false).await;
+        assert_eq!(resumed.outcome, Err("Pi download failed".to_string()));
         assert_eq!(
-            asked_to_resume,
-            [Some(SESSION.to_string())],
+            resumed.asked_to_resume,
+            [the_session()],
             "no fresh session took the place of the one to resume"
         );
     }
 
     #[tokio::test]
     async fn a_failed_resume_falls_back_to_a_fresh_session() {
-        let (_, asked_to_resume) = resume_failing_with(|| "no such session".into()).await;
-        assert_eq!(asked_to_resume, [Some(SESSION.to_string()), None]);
+        let resumed = resume_after(vec![no_such_session()], false).await;
+        assert_eq!(resumed.outcome, Ok(ResumeAttempt::FellBack));
+        assert_eq!(resumed.asked_to_resume, [the_session(), None]);
+    }
+
+    #[tokio::test]
+    async fn a_brief_start_error_is_tried_again_with_the_same_session() {
+        let resumed = resume_after(vec![busy()], false).await;
+        assert_eq!(resumed.outcome, Ok(ResumeAttempt::Resumed));
+        assert_eq!(resumed.asked_to_resume, [the_session(), the_session()]);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_start_error_is_returned_and_drops_no_session() {
+        let resumed = resume_after(vec![busy(), busy()], false).await;
+        assert_eq!(resumed.outcome, Err("text file busy".to_string()));
+        assert_eq!(resumed.asked_to_resume, [the_session(), the_session()]);
+    }
+
+    #[tokio::test]
+    async fn a_resume_that_fails_on_the_second_try_starts_fresh() {
+        let resumed = resume_after(vec![busy(), no_such_session()], false).await;
+        assert_eq!(resumed.outcome, Ok(ResumeAttempt::FellBack));
+        assert_eq!(
+            resumed.asked_to_resume,
+            [the_session(), the_session(), None]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_canceled_resume_is_not_tried_again() {
+        for failure in [busy(), no_such_session()] {
+            let resumed = resume_after(vec![failure], true).await;
+            assert!(resumed.outcome.is_err());
+            assert_eq!(resumed.asked_to_resume, [the_session()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_apparmor_review_refusal_is_reported_without_a_fresh_spawn() {
+        use crate::engine::agent_session::start_failure::unavailable_review;
+        use crate::engine::review_verdict::VerdictOutcome;
+        use crate::runtime::agent_sandbox::{ExactWriteScopeUnavailable, MountNamespaceCause};
+
+        let refusal: SpawnError = Box::new(std::io::Error::other(
+            ExactWriteScopeUnavailable::MountNamespaceUnavailable(
+                MountNamespaceCause::AppArmorMissingProfile,
+            ),
+        ));
+        let runtime = ScriptedRuntime {
+            failures: std::sync::Mutex::new(vec![refusal].into()),
+            asked_to_resume: Default::default(),
+            cancels: false,
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let mut args = spawn_args(
+            workspace.path(),
+            uuid::Uuid::new_v4(),
+            Some(SESSION),
+            AgentRun::unrecorded(),
+            Sandbox::unsandboxed(),
+        );
+        args.read_only_review = true;
+        let error = resume_or_start_fresh(&runtime, args, CancellationToken::new())
+            .await
+            .err()
+            .expect("the sandbox refuses the review");
+        assert!(matches!(
+            unavailable_review(error.as_ref()),
+            Some(VerdictOutcome::Unavailable(_))
+        ));
+        assert_eq!(
+            runtime.asked_to_resume.into_inner().unwrap(),
+            [the_session()]
+        );
     }
 
     #[tokio::test]
@@ -628,6 +819,33 @@ mod tests {
             None,
             "absence is not evidence of a rename"
         );
+    }
+
+    #[tokio::test]
+    async fn a_worktree_git_cannot_read_is_refused_and_can_be_retried() {
+        let (_tmp, repo) = make_test_repo().await;
+        let unreadable = tempfile::tempdir().unwrap();
+        let fresh = fresh_branch(&repo);
+        let allocated = fresh.allocate().await;
+        let reason = fresh
+            .branch_of_worktree(unreadable.path(), allocated.clone())
+            .await
+            .expect_err("no answer names no branch");
+        assert!(reason.contains("Send the message again"), "{reason}");
+        assert!(git_answer(&["rev-parse", "--verify", &allocated], &repo).await == GitAnswer::No);
+    }
+
+    #[tokio::test]
+    async fn a_detached_worktree_takes_another_name_when_its_first_is_taken() {
+        let (tmp, repo) = make_test_repo().await;
+        let wt = make_thread_worktree(&tmp, &repo, "recorded").await;
+        let _ = git_cmd(&["checkout", "--detach"], &wt).await;
+        let fresh = fresh_branch(&repo);
+        let taken = fresh.allocate().await;
+        let _ = git_cmd(&["branch", &taken], &repo).await;
+        let created = fresh.branch_of_worktree(&wt, taken.clone()).await.unwrap();
+        assert_eq!(created, format!("{taken}-2"));
+        assert_eq!(verify_branch(&wt, &created).await, Ok(()));
     }
 
     #[tokio::test]

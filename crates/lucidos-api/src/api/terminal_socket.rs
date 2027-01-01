@@ -21,13 +21,13 @@ use uuid::Uuid;
 use super::error::ApiError;
 use super::socket_ticket::{self, SocketTarget};
 use super::AppState;
-use crate::engine::terminal::{lifecycle, Attachment, CatchUp, Exit, Output, Terminal};
+use crate::engine::terminal::{
+    input::{InputBatch, InputRefusal, INPUT_FRAME_BYTES},
+    lifecycle, Attachment, CatchUp, Exit, Output, Terminal,
+};
 use crate::engine::thread_events::TerminalExitCause;
 use crate::runtime::pty::Size;
 
-/// INVARIANT: The largest input frame a client may send. Enforced on the
-/// socket, so an oversized frame is refused as it arrives.
-const MAX_INPUT_FRAME: usize = 64 * 1024;
 /// Output bytes gathered into one frame, at most.
 const MAX_OUTPUT_FRAME: usize = 32 * 1024;
 const HELLO_LIMIT: Duration = Duration::from_secs(10);
@@ -52,6 +52,10 @@ pub(super) enum ClientFrame {
     },
     /// The client became the active view, so its size wins.
     Focus,
+    /// The next binary frames, `bytes` in all, are one input.
+    InputBatch {
+        bytes: usize,
+    },
     Ping,
 }
 
@@ -72,6 +76,10 @@ pub(super) enum ServerFrame {
         count: usize,
     },
     Pong,
+    /// Input that was not queued, all of it. The view stays attached.
+    InputRefused {
+        reason: InputRefusal,
+    },
     Exit {
         cause: TerminalExitCause,
         status: Option<i32>,
@@ -102,9 +110,15 @@ async fn socket(
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let terminal = admit(&state, &headers, &uri, thread_id, terminal_id).await?;
-    Ok(upgrade
-        .max_message_size(MAX_INPUT_FRAME)
-        .on_upgrade(move |socket| serve(socket, terminal)))
+    Ok(attach(upgrade, terminal))
+}
+
+fn attach(upgrade: WebSocketUpgrade, terminal: Arc<Terminal>) -> Response {
+    upgrade
+        // INVARIANT: Enforced on the socket, so an oversized frame is refused
+        // as it arrives.
+        .max_message_size(INPUT_FRAME_BYTES)
+        .on_upgrade(move |socket| serve(socket, terminal))
 }
 
 /// Every check the handshake makes, in order, before any upgrade.
@@ -288,6 +302,7 @@ async fn relay(
         pending: None,
         expected,
     };
+    let mut batch = InputBatch::default();
     let mut keepalive = tokio::time::interval_at(
         tokio::time::Instant::now() + KEEPALIVE_INTERVAL,
         KEEPALIVE_INTERVAL,
@@ -298,9 +313,16 @@ async fn relay(
             _ = keepalive.tick() => socket.send(Message::Ping(Vec::new())).await?,
             incoming = socket.recv() => {
                 match incoming {
-                    Some(Ok(Message::Binary(input))) => write_input(&terminal, input).await,
+                    Some(Ok(Message::Binary(input))) => {
+                        if let Some(whole) = batch.receive(input) {
+                            report(socket, terminal.write_input(whole)).await?;
+                        }
+                    }
                     Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                         Ok(ClientFrame::Ping) => send_frame(socket, &ServerFrame::Pong).await?,
+                        Ok(ClientFrame::InputBatch { bytes }) => {
+                            report(socket, batch.announce(bytes, terminal.interrupts())).await?
+                        }
                         Ok(frame) => {
                             if let Some(size) = client_size(frame, own_size) {
                                 own_size = size;
@@ -315,7 +337,8 @@ async fn relay(
                         Err(_) => {}
                     },
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
+                    Some(Ok(Message::Close(_))) | None => return Ok(()),
+                    Some(Err(e)) => return Err(e.into()),
                 }
             }
             step = stream.next_step() => match step {
@@ -335,23 +358,20 @@ async fn relay(
     }
 }
 
+/// Tell the client about input that was not queued.
+async fn report(socket: &mut WebSocket, queued: Result<(), InputRefusal>) -> Result<(), BoxError> {
+    match queued {
+        Ok(()) => Ok(()),
+        Err(reason) => send_frame(socket, &ServerFrame::InputRefused { reason }).await,
+    }
+}
+
 /// The size a frame asks for: a resize, or this view's own size on focus.
 fn client_size(frame: ClientFrame, own_size: Size) -> Option<Size> {
     match frame {
         ClientFrame::Resize { cols, rows } => Some(Size::clamped(cols, rows)),
         ClientFrame::Focus => Some(own_size),
-        ClientFrame::Hello { .. } | ClientFrame::Ping => None,
-    }
-}
-
-async fn write_input(terminal: &Arc<Terminal>, input: Vec<u8>) {
-    let terminal = terminal.clone();
-    let written = tokio::task::spawn_blocking(move || terminal.write(&input)).await;
-    if let Ok(Err(e)) = written {
-        crate::log!(
-            "[Terminal] Could not write to a terminal: {}",
-            lucidos_diagnostic_log::private(e.to_string())
-        );
+        ClientFrame::Hello { .. } | ClientFrame::InputBatch { .. } | ClientFrame::Ping => None,
     }
 }
 
@@ -399,6 +419,10 @@ mod tests {
             serde_json::from_str::<ClientFrame>(r#"{"type":"focus"}"#).unwrap(),
             ClientFrame::Focus
         );
+        assert_eq!(
+            serde_json::from_str::<ClientFrame>(r#"{"type":"input-batch","bytes":70000}"#).unwrap(),
+            ClientFrame::InputBatch { bytes: 70000 }
+        );
     }
 
     #[test]
@@ -415,6 +439,15 @@ mod tests {
             serde_json::to_value(ServerFrame::Attachments { count: 2 }).unwrap(),
             serde_json::json!({"type": "attachments", "count": 2})
         );
+        for (reason, wire) in [
+            (InputRefusal::Busy, "busy"),
+            (InputRefusal::TooLarge, "too-large"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(ServerFrame::InputRefused { reason }).unwrap(),
+                serde_json::json!({"type": "input-refused", "reason": wire})
+            );
+        }
     }
 
     #[test]
@@ -432,5 +465,178 @@ mod tests {
             Some(Size::clamped(0, 9999))
         );
         assert_eq!(client_size(ClientFrame::Ping, own), None);
+    }
+
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WireMessage;
+
+    use crate::engine::terminal::{OpenSpec, TerminalRegistry};
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    type Wire = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// A shell with one client on a real socket.
+    struct Attached {
+        registry: TerminalRegistry,
+        terminal: Arc<Terminal>,
+        wire: Wire,
+        output: String,
+        folder: tempfile::TempDir,
+    }
+
+    impl Attached {
+        async fn new() -> Attached {
+            let folder = tempfile::tempdir().unwrap();
+            let registry = TerminalRegistry::new();
+            let spec = OpenSpec {
+                thread_id: Uuid::new_v4(),
+                cwd: folder.path().to_owned(),
+                env: vec![
+                    ("HOME".into(), folder.path().into()),
+                    ("ZDOTDIR".into(), folder.path().into()),
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("TERM".into(), "dumb".into()),
+                ],
+                size: Size::DEFAULT,
+                actor: None,
+            };
+            let terminal = registry
+                .open(
+                    &crate::test_support::MockEventEmitter::new(),
+                    folder.path(),
+                    spec,
+                    || async { true },
+                )
+                .await
+                .unwrap();
+            let served = terminal.clone();
+            let app = Router::new().route(
+                "/",
+                get(move |upgrade: WebSocketUpgrade| async move { attach(upgrade, served) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (wire, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let mut attached = Attached {
+                registry,
+                terminal,
+                wire,
+                output: String::new(),
+                folder,
+            };
+            attached
+                .text(r#"{"type":"hello","cols":80,"rows":24}"#)
+                .await;
+            attached
+        }
+
+        async fn text(&mut self, frame: &str) {
+            self.wire
+                .send(WireMessage::Text(frame.into()))
+                .await
+                .unwrap();
+        }
+
+        async fn input(&mut self, bytes: &[u8]) {
+            self.wire
+                .send(WireMessage::Binary(bytes.to_vec()))
+                .await
+                .unwrap();
+        }
+
+        /// Read until `done`, which sees each JSON frame and all output so far.
+        async fn read_until(&mut self, done: impl Fn(&serde_json::Value, &str) -> bool) {
+            tokio::time::timeout(LIMIT, async {
+                loop {
+                    let frame = match self.wire.next().await.expect("an open socket").unwrap() {
+                        WireMessage::Text(text) => serde_json::from_str(&text).unwrap(),
+                        WireMessage::Binary(bytes) => {
+                            self.output.push_str(&String::from_utf8_lossy(&bytes));
+                            serde_json::Value::Null
+                        }
+                        WireMessage::Close(_) => panic!("the socket closed"),
+                        _ => continue,
+                    };
+                    if done(&frame, &self.output) {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("the socket never said what the test waits for");
+        }
+
+        async fn start_deaf_program(&mut self) {
+            self.input(b"echo go''ing; sleep 60\n").await;
+            self.read_until(|_, output| output.contains("going")).await;
+        }
+
+        async fn finish(self) {
+            self.registry.teardown(Duration::from_secs(5)).await;
+        }
+    }
+
+    /// INVARIANT: A failed test must still end its shell.
+    impl Drop for Attached {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                crate::runtime::pty::signal_group(self.terminal.pid(), libc::SIGKILL);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_terminal_never_holds_the_socket() {
+        let mut client = Attached::new().await;
+        client.start_deaf_program().await;
+        for _ in 0..4 {
+            client.input(&b"a\n".repeat(16 * 1024)).await;
+        }
+        client.text(r#"{"type":"ping"}"#).await;
+        client.read_until(|frame, _| frame["type"] == "pong").await;
+        client.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_announced_paste_over_one_frame_arrives_whole() {
+        let mut client = Attached::new().await;
+        let target = client.folder.path().join("pasted");
+        let line = format!("{}\n", "x".repeat(99));
+        let body = line.repeat(1000);
+        let paste = format!("cat > {} <<'END'\n{body}END\n", target.display());
+        client
+            .text(&format!(
+                r#"{{"type":"input-batch","bytes":{}}}"#,
+                paste.len()
+            ))
+            .await;
+        for slice in paste.as_bytes().chunks(INPUT_FRAME_BYTES) {
+            client.input(slice).await;
+        }
+        client.input(b"echo do''ne\n").await;
+        client.read_until(|_, output| output.contains("done")).await;
+        assert!(std::fs::read_to_string(&target).unwrap() == body);
+        client.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_input_is_reported_and_the_view_stays_attached() {
+        let mut client = Attached::new().await;
+        client.start_deaf_program().await;
+        for _ in 0..40 {
+            client.input(&b"a\n".repeat(16 * 1024)).await;
+        }
+        client
+            .read_until(|frame, _| {
+                frame == &serde_json::json!({"type": "input-refused", "reason": "busy"})
+            })
+            .await;
+        client.text(r#"{"type":"ping"}"#).await;
+        client.read_until(|frame, _| frame["type"] == "pong").await;
+        client.finish().await;
     }
 }

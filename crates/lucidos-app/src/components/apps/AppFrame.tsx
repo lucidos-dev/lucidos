@@ -10,6 +10,7 @@ import { IframeTabExit } from '../shared/IframeTabExit';
 import { pushScaleWheelArmedToFrame } from '../shared/scaleWheelListener';
 import { APP_FRAME_READY_EVENT } from '../../store/actions/app-ready-bridge';
 import type { AppReveal } from '../../store/types';
+import { generateUuid } from '../../utils/uuid';
 import { appFrameLoading, appFrameReadyToPaint, appFrameRevealed, revealFuseMs } from './appFrameReveal';
 import { frameLoaded, frameUnmounted, trackFrameLoad } from './appFrameSharedLoads';
 import { announceFrameGone } from '../../store/actions/frame-swipe-bridge';
@@ -66,6 +67,7 @@ export function AppFrame({ src, reveal, label, onRevealed, onPaintReady, onLoad,
   }, []);
 
   const attachedAt = useMemo(() => performance.now(), [generation]);
+  const nameNoHistoryEntryMatches = useMemo(() => `app-frame-${generateUuid()}`, [generation]);
 
   useLayoutEffect(() => {
     const probe = startFrameLoadProbe(label, () => iframeRef.current, attachedAt);
@@ -120,6 +122,7 @@ export function AppFrame({ src, reveal, label, onRevealed, onPaintReady, onLoad,
       <iframe
         key={generation}
         ref={iframeRef}
+        name={nameNoHistoryEntryMatches}
         data-role="app-ui-frame"
         class="app-ui-iframe"
         src={frameSrc}

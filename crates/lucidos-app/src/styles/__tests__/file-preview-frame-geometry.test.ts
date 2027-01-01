@@ -12,8 +12,8 @@ const here: string = dirname(fileURLToPath(import.meta.url));
 const PREVIEWS: string = readFileSync(resolve(here, '../panels/previews.css'), 'utf8');
 
 function soleRule(className: string) {
-  const rules = rulesTargeting(PREVIEWS, className);
-  expect(rules, `${className} must be declared exactly once`).toHaveLength(1);
+  const rules = rulesTargeting(PREVIEWS, className).filter(r => r.atRules === '');
+  expect(rules, `${className} must be declared exactly once outside a media query`).toHaveLength(1);
   return rules[0];
 }
 

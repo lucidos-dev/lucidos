@@ -37,6 +37,13 @@ describe('settings search: Thread Queue', () => {
   });
 });
 
+describe('settings search: the per-parent worker limit', () => {
+  it.each(['concurrent workers', 'workers per parent', 'children limit'])('finds the Thread Queue by "%s"', (query) => {
+    const results = getSettingsSearchResults(query, 50);
+    expect(results.some((result) => result.id === 'thread-queue')).toBe(true);
+  });
+});
+
 describe('settings search: the lander rows', () => {
   afterEach(() => {
     landingLane.value = EMPTY_LANDING_LANE;

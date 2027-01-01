@@ -200,6 +200,9 @@ pub enum GitHubCopilotSignInState {
 #[derive(Debug, Serialize)]
 pub struct GitHubCopilotStatus {
     pub account: Option<GitHubCopilotAccountInfo>,
+    /// Why a saved account is not used. Set only while `account` is `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unusable_account: Option<String>,
     pub sign_in: GitHubCopilotSignInState,
 }
 

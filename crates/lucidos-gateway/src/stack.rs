@@ -230,7 +230,7 @@ pub struct EngineLaunch<'a> {
     pub restart_span: Option<&'a str>,
 }
 
-fn managed_database_handoff(cmd: &mut Command, managed: bool) {
+pub(crate) fn managed_database_handoff(cmd: &mut Command, managed: bool) {
     cmd.env_remove("LUCIDOS_MANAGED_DATABASE");
     if managed {
         cmd.env("LUCIDOS_MANAGED_DATABASE", "1");

@@ -53,10 +53,21 @@ run_check() {
     RC=$?
 }
 
+verdict_json() {
+    printf '%s\n' "$OUT" | tail -1 | sed "s/^$MAIN_CHECK_VERDICT_PREFIX//"
+}
+
 # verdict_field <name>: one field of the verdict line's JSON.
 verdict_field() {
-    printf '%s\n' "$OUT" | tail -1 | sed "s/^$MAIN_CHECK_VERDICT_PREFIX//" \
-        | python3 -c 'import json, sys; v = json.load(sys.stdin).get(sys.argv[1]); print("" if v is None else v)' "$1"
+    verdict_json | python3 -c 'import json, sys; v = json.load(sys.stdin).get(sys.argv[1]); print("" if v is None else v)' "$1"
+}
+
+check_verdict() {
+    if verdict_json | python3 -c 'import json, sys; v = json.load(sys.stdin); sys.exit(0 if eval(sys.argv[1]) else 1)' "$1"; then
+        pass "$2"
+    else
+        fail "$2: $(verdict_json)"
+    fi
 }
 
 GREEN_REPORT="[e2e-github] run x: remote engine api
@@ -127,6 +138,55 @@ test_a_cargo_failure_names_its_test_and_panic() {
         "the detail holds the panic and stops at the next section"
 }
 
+cargo_binary_result() {
+    local binary="$1" name="$2" result="$3"
+    echo "     Running tests/$binary.rs (target/debug/deps/$binary-abc)"
+    echo "running 1 test"
+    if [ "$result" = ok ]; then
+        echo "test $name ... ok"
+        echo "test result: ok. 1 passed; 0 failed"
+    else
+        echo "test $name ... FAILED"
+        printf '\nfailures:\n\n---- %s stdout ----\n%s\n\nfailures:\n    %s\n\n' "$name" "$result" "$name"
+        echo "test result: FAILED. 0 passed; 1 failed"
+    fi
+}
+
+test_cargo_retries_across_binaries() {
+    local log="$SANDBOX/binaries.log" retry
+    for retry in persistent ok; do
+        {
+            echo "══ engine-macos (GitHub) ══"
+            cargo_binary_result git_ops merge::lock first
+            cargo_binary_result landing change::withdraw first
+            # The shard appends the exact retry without the console banner.
+            cargo_binary_result git_ops merge::lock "$retry"
+            cargo_binary_result landing change::withdraw retry
+            echo "── engine-macos exit code: 101 ──"
+        } >"$log"
+        OUT="$(main_check_verdict_line fail 101 "$log")"
+        check_verdict 'v["verdict"] == "fail" and v["failed_phases"] == ["engine-macos"]' \
+            "the phase stays red with lock retry result $retry"
+        if [ "$retry" = ok ]; then
+            check_failures "$log" '[t["name"] for t in f] == ["change::withdraw"]' \
+                "a passing retry clears only the recovered test"
+        else
+            check_failures "$log" '[(t["name"], t["detail"]) for t in f] == [("merge::lock", "persistent"), ("change::withdraw", "retry")]' \
+                "both binaries retain their latest failure once"
+        fi
+    done
+    {
+        echo "══ crates (GitHub) ══"
+        cargo_binary_result first shared::case failed
+        cargo_binary_result second shared::case ok
+        cargo_binary_result third another::case "Running diagnostics"
+        cargo_binary_result third another::case ok
+        echo "── crates exit code: 101 ──"
+    } >"$log"
+    check_failures "$log" '[t["name"] for t in f] == ["shared::case"]' \
+        "a later pass clears a failure only in its own binary"
+}
+
 test_a_playwright_failure_names_its_spec_and_last_attempt() {
     echo "test: a failed Playwright test is named, with its last attempt's error"
     local log
@@ -165,7 +225,7 @@ test_a_flaky_playwright_test_is_not_a_failure() {
 
 test_many_failures_keep_every_name_inside_the_budget() {
     echo "test: 300 failures keep every name, and their details share one budget"
-    local log="$SANDBOX/many.log" i
+    local log="$SANDBOX/many.log" i out nv="$E2E_GITHUB_NO_VERDICT_EXIT"
     {
         echo "══ engine (GitHub) ══"
         echo "failures:"
@@ -180,12 +240,19 @@ test_many_failures_keep_every_name_inside_the_budget() {
         for i in $(seq 1 300); do echo "    engine::t::case_$i"; done
         echo ""
         echo "test result: FAILED. 0 passed; 300 failed"
+        for i in $(seq 1 20); do printf 'late output %s\n' "$(printf 'x%.0s' $(seq 1 400))"; done
         echo "── engine exit code: 101 ──"
+        printf '\n%s\n' '── Shard verdicts ──' '  engine engine - fail 101 -' \
+            "  engine-macos engine - no-verdict $nv missing-artifact" \
+            "  chromium-2-3 browser chromium no-verdict $nv no-exit-code"
     } >"$log"
     check_failures "$log" 'len(f) == 300 and all(t["name"] == "engine::t::case_%d" % (i + 1) for i, t in enumerate(f))' \
         "all 300 names, in order"
     check_failures "$log" 'sum(len(t["detail"]) for t in f) <= 8000 and all(t["detail"] for t in f)' \
         "the details together stay within the budget"
+    out="$(main_check_verdict_line fail 101 "$log")"
+    OUT="$out" check_verdict 'len(v["tail"]) <= '"$MAIN_CHECK_TAIL_MAX_CHARS"' and v["tail"].splitlines()[-2:] == ["No verdict: engine-macos (missing artifact)", "No verdict: chromium-2-3 (no exit code)"]' \
+        "the failed output is trimmed before the shard notes"
 }
 
 # flaky_of <verdict> <log>: the verdict's flaky list, as JSON.
@@ -235,7 +302,7 @@ test_an_engine_test_that_passed_its_rerun_is_flaky_with_its_first_error() {
         "one flaky test, in the engine suite"
     check_flaky pass "$log" '"a 1ns ceiling cannot be met" in f[0]["detail"]' \
         "its detail is the first run's panic"
-    check_failures "$log" 'f == []' "a pass names no failure"
+    OUT="$(main_check_verdict_line pass 0 "$log")" check_verdict 'v["failures"] == []' "a pass names no failure"
 }
 
 test_an_engine_test_that_failed_its_rerun_is_a_failure() {
@@ -284,16 +351,13 @@ test_flaky_tests_never_hide_a_real_failure() {
 }
 
 test_nothing_parsed_leaves_the_tail_to_speak() {
-    echo "test: output with no recognised failure lists none, and keeps its tail"
+    echo "test: output with no named failure lists the phase and keeps its tail"
     run_check "$(fake_driver crash2 1 "$E2E_GITHUB_LINKED_MARK$RUN_URL $RUN_BRANCH
 ══ wasm (GitHub) ══
 Error: something odd
 ── wasm exit code: 1 ──")"
-    if [ "$(verdict_field failures)" = "[]" ] && [[ "$(verdict_field tail)" == *"something odd"* ]]; then
-        pass "failures empty, tail holds the output"
-    else
-        fail "verdict line: $(printf '%s\n' "$OUT" | tail -1)"
-    fi
+    check_verdict 'len(v["failures"]) == 1 and v["failures"][0]["name"] == "wasm exited 1 without naming a failed test" and "something odd" in v["failures"][0]["detail"] and "something odd" in v["tail"]' \
+        "the wasm entry and tail hold the output"
     run_check "$(fake_driver green2 0 "$GREEN_REPORT")"
     if [ "$(verdict_field failures)" = "[]" ]; then pass "a pass lists no failures"; else fail "pass: $(verdict_field failures)"; fi
 }
@@ -386,6 +450,42 @@ ERROR: the chromium-5-7 shard's apt setup failed (exit 77), so it tested nothing
     else
         fail "summary: $(verdict_field summary)"
     fi
+    check_verdict 'v["no_verdict"] == [dict(phase="browser chromium", shard=None, reason="not recorded")] and not v["failed_phases"]' \
+        'an old report records the phase without guessing the shard or its reason'
+}
+
+test_a_mixed_report_keeps_failed_phases_and_missing_shards_separate() {
+    echo 'test: a mixed run reports real failures separately from missing verdicts'
+    run_check "$(fake_driver mixed 1 "$(cat "$FIXTURES/mixed-verdicts.txt")")"
+    check_verdict 'v["verdict"] == "fail" and v["failed_phases"] == ["scripts", "browser chromium"] and v["summary"] == "Failed: scripts, browser chromium. No verdict: engine-macos (missing artifact), chromium-2-3 (missing artifact), chromium-3-3 (setup failed: apt)."' \
+        'only the red phases appear under Failed'
+    check_verdict 'v["no_verdict"] == [dict(phase="engine-macos", shard="engine-macos", reason="missing artifact"), dict(phase="browser chromium", shard="chromium-2-3", reason="missing artifact"), dict(phase="browser chromium", shard="chromium-3-3", reason="setup failed: apt")]' \
+        'a failed project still names each of its missing shards'
+    check_verdict '[(f["suite"], f["name"]) for f in v["failures"]] == [("scripts", "scripts exited 1 without naming a failed test"), ("browser chromium", "e2e/chat.spec.ts:12:3 › sends a message")] and "message never arrived" in v["failures"][1]["detail"]' \
+        'the verdict names the failed test and the unnamed scripts failure'
+    check_verdict '"message never arrived" in v["tail"] and all(mark not in v["tail"] for mark in ("Per-project exit codes", "Shard verdicts", "  chromium-1-3 browser", "══ engine-macos"))' \
+        'neither metadata block nor the no-verdict phase enters the failed tail'
+}
+
+test_missing_shards_have_a_summary_without_log_errors() {
+    echo 'test: a passing shard and a missing shard are no verdict, even without an error line'
+    local nv="$E2E_GITHUB_NO_VERDICT_EXIT" report
+    report="══ browser: mobile-webkit (GitHub) ══
+  1 passed
+── Per-project exit codes ──
+  mobile-webkit: $nv
+
+── Shard verdicts ──
+  mobile-webkit-1-2 browser mobile-webkit pass 0 -
+  mobile-webkit-2-2 browser mobile-webkit no-verdict $nv missing-artifact"
+    run_check "$(fake_driver missing-artifact "$nv" "$report")"
+    [ "$RC" = "$nv" ] || fail "expected exit $nv, got $RC"
+    check_verdict 'v["verdict"] == "no-verdict" and not v["failed_phases"] and not v["failures"] and v["summary"] == "No verdict: mobile-webkit-2-2 (missing artifact)."' \
+        'the shard block explains why the run has no verdict'
+    run_check "$(fake_driver settlement-timeout "$nv" "$report
+ERROR: the rerun of run 4242 did not show within 120s.")"
+    check_verdict 'v["summary"] == "the rerun of run 4242 did not show within 120s. No verdict: mobile-webkit-2-2 (missing artifact)." and len(v["no_verdict"]) == 1' \
+        'a later run-level error leads the summary without discarding the shard evidence'
 }
 
 test_a_crash_with_no_report_still_fails_with_a_tail() {
@@ -398,6 +498,8 @@ something broke here")"
     else
         fail "verdict line: $(printf '%s\n' "$OUT" | tail -1)"
     fi
+    check_verdict 'v["failed_phases"] == [] and v["failures"] == [dict(suite="run", name="run exited 2 without a report", detail="something broke here")]' \
+        'a crash without a phase has a run-level entry'
 }
 
 test_the_verdict_maps_every_exit() {
@@ -527,8 +629,15 @@ test_attach_hands_the_run_to_the_driver
 test_a_red_run_names_what_failed
 test_no_verdict_is_its_own_answer
 test_a_shard_whose_setup_failed_is_no_verdict_and_names_the_task
+test_a_mixed_report_keeps_failed_phases_and_missing_shards_separate
+test_missing_shards_have_a_summary_without_log_errors
 test_a_crash_with_no_report_still_fails_with_a_tail
 test_the_verdict_maps_every_exit
+if ! grep -Eq '(^|[^[:alnum:]_])76([^[:alnum:]_]|$)' "$SCRIPT_DIR/main_check.sh"; then
+    pass 'the formatter takes the no-verdict exit from the GitHub driver'
+else
+    fail 'the formatter hardcodes the no-verdict exit'
+fi
 
 test_the_follow_relays_the_run_and_the_start_of_the_tests() {
     echo "test: the follow prints the run line and the tests-started line, and logs everything"
@@ -544,6 +653,7 @@ $MAIN_CHECK_TESTS_STARTED_LINE" ] && [ "$(wc -l <"$log" | tr -d ' ')" = 4 ]; the
 }
 
 test_a_cargo_failure_names_its_test_and_panic
+test_cargo_retries_across_binaries
 test_a_playwright_failure_names_its_spec_and_last_attempt
 test_a_flaky_playwright_test_is_not_a_failure
 test_many_failures_keep_every_name_inside_the_budget

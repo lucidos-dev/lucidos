@@ -1,7 +1,7 @@
 ---
 name: Workspace audit: MCP servers
 description: The MCP servers audit section. Registered servers whose launch line the user never approved, or whose start command the command guard's static check does not call safe.
-sources: ["system-knowhow/running-python.md", "system-knowhow/running-python/*.md", "crates/lucidos-tools/src/engine/tools/mcp.rs", "crates/lucidos-content/src/core/mcp_servers.rs", "crates/lucidos-guard/src/engine/command_permission.rs"]
+sources: ["system-knowhow/running-python.md", "system-knowhow/running-python/*.md", "crates/lucidos-tools/src/engine/tools/mcp.rs", "crates/lucidos-content/src/core/mcp_servers.rs", "crates/lucidos-guard/src/engine/command_permission.rs", "crates/lucidos-mcp/src/mcp/mod.rs"]
 ---
 
 # Workspace audit section: mcp-servers
@@ -23,6 +23,7 @@ Use the static result and approval status from `mcp(action="list")` for this aud
 For a trigger, check the launch command against its effective program grants. Category records confer no authority. Folder grants cover sandboxed trigger writes. MCP tool access and launch approval have separate checks.
 A launch permission card waits while its thread shows another card, so a missing card is not a missing check.
 The guard does not infer Bash tool launch evidence from a rendered MCP launch line.
+Do not treat a masked transcript as evidence that an MCP launch line contains no credentials.
 
 ## Scan
 
@@ -35,8 +36,20 @@ Each server carries one `Launch` line:
   Launch (<approved|not approved>, static check: <verdict>): <masked command line>
 ```
 
-The line masks every env value. Quote it as printed, and never try to recover
-a value. A server whose line reads `Launch: unknown` could not be checked.
+The line masks every env value. An argument that looks like a secret reads
+`[REDACTED]`, such as the value after `--api-key`. The static check still read
+the whole command. Quote the line as printed, and never try to recover a value.
+
+Masking goes by name and shape, so it misses some keys:
+
+- a bare key with no telling flag or token shape,
+- a key inside a longer shell string,
+- a value shorter than 8 characters.
+
+If a visible argument looks like a key, do not quote it. Suggest moving it to a
+stored credential in the server's env.
+
+A server whose line reads `Launch: unknown` could not be checked.
 
 ## Checks
 

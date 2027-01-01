@@ -791,6 +791,7 @@ async fn two_top_threads(bus: &EventBus) -> (Uuid, Uuid) {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "work".into(),

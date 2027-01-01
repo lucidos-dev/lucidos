@@ -253,7 +253,6 @@ pub mod user_tasks {
             Ok(Some(AnsweredPark { turn, .. })) => {
                 crate::engine::failure_terminator::ensure_failure_terminator_emitted(
                     bus,
-                    bus.pool(),
                     run_thread_id,
                     turn,
                     Some(EventChannel::Trigger),

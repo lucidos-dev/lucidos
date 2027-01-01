@@ -13,6 +13,7 @@ export const LANE_STEP_LABEL: Record<LaneStep, string> = {
 
 export const LANE_GATHERING_LABEL = 'Waiting for Apply All to queue the rest';
 export const LANE_WAITING_FOR_ORIGIN_LABEL = 'Waiting for origin';
+export const LANE_WAITING_FOR_MODEL_LABEL = 'Waiting for the AI model';
 
 export interface LaneEntry {
   changeId: string;
@@ -34,6 +35,7 @@ export interface LaneView {
   gathering: boolean;
   canceling: boolean;
   waitingForOrigin?: string;
+  waitingForModel?: string;
   waitingForLander?: boolean;
   multipleLanders?: boolean;
 }
@@ -73,6 +75,7 @@ export function landingLaneView({ lane, laneCanceling, pending }: LaneViewInput)
     canceling: !!open && laneCanceling === open.batch_id,
     ...(lane.setting === 'another-host' ? { waitingForLander: true } : {}),
     ...(lane.waiting_for_origin ? { waitingForOrigin: lane.waiting_for_origin } : {}),
+    ...(lane.waiting_for_model ? { waitingForModel: lane.waiting_for_model } : {}),
     ...(lane.multiple_landers ? { multipleLanders: true } : {}),
   };
 }

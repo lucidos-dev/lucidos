@@ -37,8 +37,8 @@ rounds use **Delta review mode** at **medium** precision (ADR 0846).
 When reviewing a fix delta on Round 2 or later (`delta` scope or `medium`
 verify-only pass):
 
-- Scope the diff strictly to the fix commits (`<prev-round-head>...HEAD`), not
-  the full branch.
+- Use the frozen delta (`<covered-head>...<head>`), not an assumed previous round head.
+  Widen to discovery if coverage is unavailable.
 - Use **medium** precision bias: report ONLY regressions, broken contracts, or
   incomplete fixes introduced by the changed lines in the fix delta.
 - Do NOT flag pre-existing issues outside the fix delta, style nitpicks, or
@@ -291,8 +291,8 @@ buried findings as `compliance`. The caller decides what to fix by it.
 
 Route the findings by what your runtime offers:
 
-- **You run as the other-model reviewer for `/harden`:** your prompt says so,
-  and names a diff file to review in place of Phase 0's git commands. Run the
+- **You run as the independent reviewer for `/harden`:** use the frozen range
+  and proof-of-read command in your prompt instead of Phase 0's git commands. Run the
   correctness angles and Phase 2 inline, since you have no subagents. Read any
   file you need, and change nothing. Return the surviving findings as the
   structured output your caller's schema asks for, with an empty list when none
@@ -307,11 +307,11 @@ Route the findings by what your runtime offers:
   nothing survives verification**. It renders the findings structurally instead
   of as text, so the empty case never becomes a stray `[]`. Do NOT also print the
   findings. This is the whole handoff: the tool result stays in your context, so
-  you still fix the real findings in `/harden` Phase 1.
+  bring confirmed findings to `/harden` Phase 4.
 - **You have no such tool (Codex / any other agent):** the findings array is your
-  own structured working record — `/harden` Phase 1 runs this review inline, so
-  *you* are the caller: build the array, then act on it directly (fix the real
-  findings in Phase 1). Keep it internal — **report to the reader in prose only,
+  own structured working record. Bring confirmed findings from manual checks to
+  Phase 4. They never replace the independent verdict.
+  Keep it internal. **Report to the reader in prose only,
   never paste the array**. When nothing survives, write `No findings.` and proceed;
   never a bare `[]`.
 

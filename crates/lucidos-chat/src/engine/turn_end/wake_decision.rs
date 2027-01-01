@@ -87,19 +87,25 @@ impl OwedReport {
             )
     }
 
-    pub(crate) fn wakes_parent(&self, finish: TurnFinish, decision: Option<WakeDecision>) -> bool {
-        match finish {
-            _ if self.holds_live_wait => false,
-            TurnFinish::CutShort => self.wake_mode != Some(WakeMode::NoWake),
-            TurnFinish::Finished(status) => {
-                Delivery::for_report(
-                    status,
-                    self.wake_mode,
-                    decision.map(WakeDecision::wake),
-                    self.batch_still_working,
-                ) == Delivery::Wake
-            }
+    /// `None` while a live event wait holds the card back.
+    pub(crate) fn delivery(
+        &self,
+        finish: TurnFinish,
+        decision: Option<WakeDecision>,
+    ) -> Option<Delivery> {
+        if self.holds_live_wait {
+            return None;
         }
+        Some(match finish {
+            TurnFinish::CutShort if self.wake_mode == Some(WakeMode::NoWake) => Delivery::File,
+            TurnFinish::CutShort => Delivery::Wake,
+            TurnFinish::Finished(status) => Delivery::for_report(
+                status,
+                self.wake_mode,
+                decision.map(WakeDecision::wake),
+                self.batch_still_working,
+            ),
+        })
     }
 }
 

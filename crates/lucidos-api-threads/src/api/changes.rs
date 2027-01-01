@@ -107,6 +107,7 @@ pub(super) async fn read_changes(
         "has_more_applied": has_more_applied,
         "apply_all_in_progress": apply_all_in_progress,
         "apply_all_batch": state.engine.apply_all_batch_snapshot().await,
+        "applying_change_ids": state.engine.apply_claims().applying_change_ids(),
         "landing_lane": state.engine.landing_lane_snapshot(),
         "standing_apply_thread_ids": state.engine.armed_standing_apply_threads(),
         "apply_estimates": apply_estimates,

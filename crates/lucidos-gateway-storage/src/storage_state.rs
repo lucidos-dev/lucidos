@@ -76,7 +76,7 @@ impl StorageFixture {
     pub fn new(root: &Path) -> Self {
         let app_data = root.join("state");
         let storage = StorageState::new(
-            PgBackend::Docker,
+            PgBackend::unreachable_for_tests(),
             app_data.join("workspaces.json"),
             lucidos_home::workspaces_dir_in(root),
             app_data.join("snapshot-home"),

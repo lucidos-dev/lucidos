@@ -38,7 +38,8 @@
 # covers a requested suite. Names are validated before evidence is replaced.
 # Requests persist in .lucidos/harden-included-suites for this worktree and are
 # copied to each run's included-suites. Ordinary starts and retries retain them.
-# Existing retries keep their subset; a new request forces a full round.
+# An added request keeps a retry only if every obligation for that suite
+# survives retry planning. Any unowed request forces a full round (ADR 0925).
 # Commands remain defined by hs_suite_command, with Cargo in its serial lane.
 #
 # A FAIL verdict records what failed in .lucidos/harden-retry: engine tests and
@@ -46,8 +47,8 @@
 # `start` retries the obligations still selected by the current change.
 # Browser retries select specs before launching any suites. Passing retries
 # complete the harden when only standalone tests changed since the last full
-# round started. Otherwise they say RERUN for the full set (ADR 0536 and its
-# amendment).
+# round started, including when there are no commits. Non-test changes or
+# unverifiable evidence require RERUN and the full set (ADR 0689).
 #
 # A passing touched-spec suite records each spec it ran in .lucidos/harden-carried,
 # with the commit it ran at. The next round leaves out a spec whose record is
@@ -161,7 +162,7 @@ resolve_tier() {
 }
 
 recorded_tier() {
-    hs_normalize_tier "$(cat "$STATE/tier" 2>/dev/null)"
+    cat "$STATE/tier" 2>/dev/null
 }
 
 # Record coverage once per round. An unavailable probe keeps the full selection.
@@ -446,7 +447,7 @@ cmd_precheck() {
 }
 
 cmd_start() {
-    local mode=normal suites early added="" s disabled tier label includes="" new_includes=""
+    local mode=normal suites early added="" s disabled tier label includes="" includes_changed=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --early) mode=early ;;
@@ -462,7 +463,7 @@ cmd_start() {
     done
     includes="$( { cat "$INCLUDE_FILE" 2>/dev/null; printf '%s' "$includes"; } | sed '/^$/d' | sort -u)"
     for s in $includes; do hs_is_suite "$s" || return 1; done
-    [ "$includes" = "$(cat "$INCLUDE_FILE" 2>/dev/null)" ] || new_includes=1
+    [ "$includes" = "$(cat "$INCLUDE_FILE" 2>/dev/null)" ] || includes_changed=1
     mkdir -p "$ROOT/.lucidos"
     if ! flock_try 8 "$START_RECORD.lock" ex; then
         echo "A suite run is still going. Stop it first: ./scripts/harden-suites.sh stop" >&2
@@ -491,6 +492,7 @@ cmd_start() {
     # before replacing any evidence, retries or durable include obligations.
     # Fixtures replace the checks while exercising real suite selection.
     local gated_sha planned retry_plan="" startup_failed=0 independent_failed=0
+    local owed_includes="" new_includes="" retry_label=""
     gated_sha="$(git -C "$ROOT" rev-parse HEAD)"
     if ! (cd "$ROOT" && "${HS_GATES_CMD:-$SCRIPT_DIR/harden-gates.sh}"); then
         startup_failed=1
@@ -520,7 +522,7 @@ cmd_start() {
     hs_crate_graph "$ROOT" > "$startup_state/crate-graph"
     hs_compile_owners "$ROOT" "$startup_state/crate-graph" > "$startup_state/compile-owners"
 
-    if [ -s "$RETRY_FILE" ] && [ -z "$new_includes" ]; then
+    if [ -s "$RETRY_FILE" ]; then
         while read -r s _; do
             hs_is_e2e_suite "$s" || continue
             if ! select_touched_specs "$startup_state/paths" "$startup_state/touched-specs.tmp" "$startup_state/e2e-touched.note"; then
@@ -535,6 +537,21 @@ cmd_start() {
             echo "Could not plan the retry; the failure record is unchanged." >&2
             echo refused > "$START_RECORD.status"
             return 1
+        fi
+        if [ -n "$includes_changed" ]; then
+            hs_include_requirements "$INCLUDE_FILE" "$RETRY_FILE" "$retry_plan" "$startup_state" \
+                < "$startup_state/included-suites" > "$startup_state/include-decision"
+            owed_includes="$(awk '$1 == "owed" { print $2 }' "$startup_state/include-decision" | paste -sd ' ' -)"
+            new_includes="$(awk '$1 == "new" { print $2 }' "$startup_state/include-decision" | paste -sd ' ' -)"
+            if [ -n "$new_includes" ]; then
+                retry_label="$(printf '%s\n' "$retry_plan" | paste -sd ' ' -)"
+                if ! hs_discard_retry_plan "$startup_state"; then
+                    echo "Could not discard the staged retry filters." >&2
+                    echo refused > "$START_RECORD.status"
+                    return 1
+                fi
+                retry_plan=""
+            fi
         fi
     fi
     planned="$retry_plan"
@@ -620,12 +637,22 @@ cmd_start() {
     # Supersede the old retry before persisting new requirements, so failed
     # startup cannot leave them attached to an older retry subset.
     if [ -n "$new_includes" ]; then rm -f "$RETRY_FILE" "$RETRY_BASE"; fi
+    # Keep failed suites owed, but a retry cannot complete a different tier's selection.
+    if [ -f "$RETRY_BASE" ] && [ "$(recorded_tier)" != "$tier" ]; then
+        rm -f "$RETRY_BASE" || return 1
+    fi
     rm -rf "$STATE"
     mv "$startup_state" "$STATE" || return 1
     trap - EXIT
     printf '%s\n' "$gated_sha" > "$STATE/gated-sha"
     printf '%s\n' "$includes" | sed '/^$/d' > "$INCLUDE_FILE.tmp"
     mv "$INCLUDE_FILE.tmp" "$INCLUDE_FILE"
+    if [ -n "$owed_includes" ]; then
+        echo "Already owed by the retry: $owed_includes. Kept for later full rounds."
+    fi
+    if [ -n "$new_includes" ]; then
+        echo "New requirement: $new_includes. The retry${retry_label:+ ($retry_label)} cannot cover it, so this start runs the full set."
+    fi
     echo "$owner" > "$STATE/pid"
     started_at "$owner" > "$STATE/pid-started"
     echo running > "$START_RECORD.status"
@@ -668,8 +695,6 @@ cmd_start() {
         echo "Nothing the last round failed is left to rerun, so this is a full run."
     fi
 
-    cp "$STATE/start-sha" "$STATE/full-start-sha"
-
     # Independent suite selection does not depend on generated drift or browser
     # specs. Record the provisional obligations even if the barrier refuses.
     early="$(select_with_includes "$STATE/compile-inputs" "$STATE/cli-inputs" "$STATE/vitest-inputs" "$STATE/generated-drift" "$tier" /dev/null "$STATE/test-inputs" "$STATE/crate-graph" "$STATE/compile-owners" < "$STATE/paths")"
@@ -711,6 +736,8 @@ cmd_start() {
             *) added="$added $s" ;;
         esac
     done
+    # Only the final selection can provide a retry baseline.
+    cp "$STATE/start-sha" "$STATE/full-start-sha"
     # The suites file goes last: until it exists, the run is still setting up.
     printf '%s\n' "$suites" | sed '/^$/d' > "$STATE/suites.tmp"
     mv "$STATE/suites.tmp" "$STATE/suites"
@@ -963,7 +990,7 @@ cmd_verdict() {
         echo "FAIL: startup checks refused; previous suite evidence is unchanged"
         return 1
     fi
-    local s state now fail=0 rerun=0 selection_valid=1 running=""
+    local s state now mode fail=0 rerun=0 selection_valid=1 running=""
     if [ ! -f "$STATE/suites" ]; then
         if runner_alive; then
             echo "RUNNING: the run is still setting up"
@@ -987,9 +1014,9 @@ cmd_verdict() {
         fi
         printf '%s\n' "$checked_head" > "$STATE/gated-sha"
     fi
-    # A fix can widen the selection, and no recorded suite would notice. A
-    # retry round runs a subset by design, and the full run after it selects.
-    # A recorded failure skips it: drift discovery may compile.
+    # A fix can widen the selection without any recorded suite noticing.
+    # Retry rounds judge the baseline separately below (ADR 0689).
+    # A recorded failure skips reselection because drift discovery may compile.
     if ! retry_round && ! any_failed; then
         use_recorded_main_check_coverage "$STATE"
         local codegen=${HS_CODEGEN:-$SCRIPT_DIR/codegen.sh} fingerprint
@@ -1011,6 +1038,7 @@ cmd_verdict() {
         fi
     fi
     local non_deferred_rerun=0
+    mode="$(cat "$STATE/mode" 2>/dev/null)"
     : > "$STATE/failed"
     for s in $(selected_suites); do
         state="$(suite_state "$s")"
@@ -1019,7 +1047,7 @@ cmd_verdict() {
             PASS)
                 if hs_is_e2e_suite "$s"; then
                     record_carry "$s"
-                elif ! hs_is_cargo_suite "$s" && [ "$(cat "$STATE/mode" 2>/dev/null)" = early ]; then
+                elif ! hs_is_cargo_suite "$s" && [ "$mode" = early ]; then
                     hs_record_suite_carry "$CARRY_FILE" "$s" "$(cat "$STATE/start-sha")" "$STATE/untracked-at-start"
                 fi
                 ;;
@@ -1030,11 +1058,11 @@ cmd_verdict() {
             *) rerun=1; non_deferred_rerun=1; echo "$s" >> "$STATE/failed" ;;
         esac
     done
-    # Every nonterminal or invalid suite stays owed whole. Only selection
-    # drift can leave requirements outside this record and invalidate the base.
-    # An early run never creates, updates, or clears retry state because it
-    # defers Cargo suites and generated-drift discovery to the normal run.
-    if [ "$(cat "$STATE/mode" 2>/dev/null)" != early ]; then
+    # Every nonterminal or invalid suite stays owed whole. Incomplete or
+    # drifting selection cannot provide a valid baseline for a later pass.
+    # An early verdict leaves retry obligations alone because the normal run
+    # still owes Cargo suites and generated-drift discovery.
+    if [ "$mode" != early ]; then
         if [ "$fail" = 1 ] || [ "$non_deferred_rerun" = 1 ] || [ "$selection_valid" = 0 ]; then
             mv "$STATE/failed" "$RETRY_FILE"
             rm -f "$RETRY_BASE"
@@ -1046,7 +1074,17 @@ cmd_verdict() {
         fi
     fi
     if [ "$fail" = 1 ]; then
-        echo "verdict: FAIL. Fix, commit, and return to Phase 1. The next start reruns what failed first."
+        echo "verdict: FAIL. Fix as needed, then return to Phase 1."
+        if [ "$mode" = early ]; then
+            echo "This early run did not record retry obligations."
+        else
+            local owed_suites
+            owed_suites="$(awk 'NF && !seen[$1]++ { print $1 }' "$RETRY_FILE" | paste -sd ' ' -)"
+            echo "The next start retries only: $owed_suites."
+            echo "These suites are already owed; --include-suite adds nothing for them."
+            echo "A passing retry finishes hardening if only standalone tests change in each commit since the last full round started. No new commits also qualify."
+            echo "Non-test changes or an unverifiable baseline require the full set."
+        fi
         if [ -n "$running" ]; then
             echo "Still running:$running. Stop them before the next start: ./scripts/harden-suites.sh stop"
         fi
@@ -1057,8 +1095,12 @@ cmd_verdict() {
         echo "verdict: RERUN. Start a normal run: ./scripts/harden-suites.sh start"
         return 2
     fi
-    if [ "$(cat "$STATE/mode" 2>/dev/null)" = early ] && retry_round; then
+    if [ "$mode" = early ] && retry_round; then
         echo "verdict: RERUN. Start a normal run: ./scripts/harden-suites.sh start"
+        return 2
+    fi
+    if [ "$(recorded_tier)" != "$(resolve_tier)" ]; then
+        echo "verdict: RERUN. The recorded tier is missing or changed. Start a normal run: ./scripts/harden-suites.sh start"
         return 2
     fi
     if [ "$checked_head" != "$(git -C "$ROOT" rev-parse HEAD)" ] ||
@@ -1097,14 +1139,13 @@ exact_carry() { # <suite> <sha>
 # The legacy marker tolerates safe-path reuse, retries and a busy e2e slot.
 # Domain evidence only covers the complete selection at the reviewed commit.
 cmd_certify() {
-    local sha branch reviewed tier suite result dirty
+    local sha branch tier suite result dirty
     local -a passed=()
     sha=$(git -C "$ROOT" rev-parse --verify HEAD) || return 1
     branch=$(git -C "$ROOT" symbolic-ref --quiet --short HEAD) || return 1
     dirty=$(git -C "$ROOT" status --porcelain) || return 1
-    reviewed=$(cat "$ROOT/.lucidos/harden-review-head" 2>/dev/null) || return 1
-    tier=$(cat "$STATE/tier" 2>/dev/null) || return 1
-    if [ "$reviewed" != "$sha" ] || [ "$sha" != "$(cat "$STATE/start-sha" 2>/dev/null)" ] ||
+    tier=$(recorded_tier) || return 1
+    if [ "$sha" != "$(cat "$STATE/start-sha" 2>/dev/null)" ] ||
         [ "$branch" != "$(cat "$STATE/start-branch" 2>/dev/null)" ] ||
         [ "$tier" != "$(resolve_tier)" ] || retry_round || [ -n "$dirty" ] ||
         [ -s "$STATE/untracked-at-start" ]; then
@@ -1126,7 +1167,7 @@ cmd_certify() {
     [ -z "$dirty" ] || return 1
     local -a evidence=(python3 "$SCRIPT_DIR/lib/factory_evidence.py")
     [ -z "${HS_FACTORY_EVIDENCE_CMD:-}" ] || evidence=("$HS_FACTORY_EVIDENCE_CMD")
-    (cd "$ROOT" && "${evidence[@]}" hardening-pass "$branch" "$sha" "$tier" "$reviewed" "${passed[@]}")
+    (cd "$ROOT" && "${evidence[@]}" hardening-pass "$branch" "$sha" "$tier" "${passed[@]}")
 }
 
 # The specs a touched-spec suite ran.
@@ -1176,6 +1217,11 @@ cmd_timings() {
     if [ -s "$STATE/main-check-reason" ] && [ -s "$STATE/main-check-setting" ]; then
         printf ', "main_check_coverage": {"mode": "%s", "reason": "%s"}' \
             "$(cat "$STATE/main-check-setting")" "$(cat "$STATE/main-check-reason")"
+    fi
+    if [ -f "$STATE/include-decision" ]; then
+        awk '{ items[$1] = items[$1] (items[$1] == "" ? "" : ",") "\"" $2 "\"" }
+            END { printf ", \"include_decision\": {\"owed\":[%s],\"new\":[%s]}", items["owed"], items["new"] }' \
+            "$STATE/include-decision"
     fi
     printf ', "suites": {'
     for s in $(running_suites); do

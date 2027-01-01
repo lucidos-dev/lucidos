@@ -87,7 +87,7 @@ export function activityAction(action: ActivityAction | undefined) {
             openExternalUrl(url);
             return;
           }
-          openExternal(url).catch((e) => {
+          return openExternal(url).catch((e) => {
             showToast(`Couldn't open ${url}: ${String(e)}`, 'error');
           });
         },
@@ -97,7 +97,7 @@ export function activityAction(action: ActivityAction | undefined) {
       return {
         label: action.label,
         onClick: () => {
-          void cancelTailscaleServe().catch((e) => {
+          return cancelTailscaleServe().catch((e) => {
             showToast(`Couldn't cancel: ${String(e)}`, 'error');
           });
         },

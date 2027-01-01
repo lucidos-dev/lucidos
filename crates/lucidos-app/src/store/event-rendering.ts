@@ -17,7 +17,6 @@ export function drawsResponseRow(event: ResponseEvent, showSteps: boolean): bool
   switch (event.type) {
     case 'text': return isMeaningfulText(event);
     case 'image':
-    case 'checkpoint':
     case 'widget':
     case 'event_wait':
     case 'held_message':
@@ -124,7 +123,6 @@ export function responseBody(
       case 'permission':
         break;
       case 'image':
-      case 'checkpoint':
       case 'widget':
       case 'event_wait':
       case 'held_message':

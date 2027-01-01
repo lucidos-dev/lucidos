@@ -148,11 +148,12 @@ def reduce_events(state, rows, source, source_commits, contains):
                         state.queued["from_sha"] = base
                 else:
                     state.queued = {"from_sha": base, "to_sha": target}
-            if factory and active.get("branch"):
+            if factory and active.get("branch") and not data.get("dispatch_refusal"):
                 state.branches[check_id] = active["branch"]
             if name == "Failed" and not result.get("superseded_by_fix"):
                 previous = state.red
                 if previous and previous["fix_thread_id"] == result["fix_thread_id"]:
+                    # Phase and shard outcomes describe this check, not the repair's history.
                     result["failures"] = findings_union(previous.get("failures", []),
                                                         result.get("failures", []))
                 state.red = result
@@ -183,17 +184,24 @@ def reduce_events(state, rows, source, source_commits, contains):
 
 
 def reconcile_head(state, source_commits, source_head, contains):
-    if state.queued and source_head:
-        # Lane members can report intermediate commits after main has advanced.
-        if source_head in state.checked_targets:
-            state.queued = None
-        else:
-            state.queued["to_sha"] = source_head
-            latest = state.running or state.last
-            if latest:
-                checked = latest["to_sha"]
-                base = state.queued["from_sha"]
-                if (checked in state.checked_targets and checked in source_commits
-                        and base in source_commits and checked != base):
-                    if contains(checked, base):
-                        state.queued["from_sha"] = checked
+    if not source_head:
+        return
+    latest = state.running or state.last
+    if not state.queued:
+        if source_head not in state.checked_targets and latest:
+            checked = latest["to_sha"]
+            if checked in state.checked_targets and checked in source_commits and checked != source_head:
+                state.queued = {"from_sha": checked, "to_sha": source_head}
+        return
+    # Lane members can report intermediate commits after main has advanced.
+    if source_head in state.checked_targets:
+        state.queued = None
+    else:
+        state.queued["to_sha"] = source_head
+        if latest:
+            checked = latest["to_sha"]
+            base = state.queued["from_sha"]
+            if (checked in state.checked_targets and checked in source_commits
+                    and base in source_commits and checked != base):
+                if contains(checked, base):
+                    state.queued["from_sha"] = checked

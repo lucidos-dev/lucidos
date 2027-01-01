@@ -1,10 +1,26 @@
 import { isElementVisible } from '../../utils/elementVisibility';
+import { isInteractiveTarget } from '../../utils/dom';
 import type { RevealBarsDetail } from '../../hooks/useHideOnScroll';
 import { rungFoldOpenRequest } from './controlMenuRequests';
 
 export function activePromptInput(): HTMLElement | null {
   const el = document.activeElement as HTMLElement | null;
   return el?.dataset?.role === 'prompt-input' ? el : null;
+}
+
+const MEDIA_SELECTOR = 'img, video, canvas';
+
+function holdsOwnContent(el: Element): boolean {
+  return el.matches(MEDIA_SELECTOR)
+    || Array.from(el.childNodes).some(node => node.nodeType === Node.TEXT_NODE && node.textContent?.trim());
+}
+
+export function keepFocusOnBarePress(e: MouseEvent): void {
+  const { target, currentTarget } = e;
+  const prompt = activePromptInput();
+  if (!prompt || !(currentTarget instanceof Element) || !currentTarget.contains(prompt)) return;
+  if (!(target instanceof Element) || isInteractiveTarget(target) || holdsOwnContent(target)) return;
+  e.preventDefault();
 }
 
 export function isComposeFocusedHere(threadId: string): boolean {

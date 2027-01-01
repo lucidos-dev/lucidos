@@ -9,7 +9,7 @@ use super::propagation::{
     mark_parent_callback_pending, mark_stopped_child, mark_woken_parent_callback_pending,
     parent_of, propagate_blocking_change, reconcile_awaited_from, reconcile_descendant_counts_from,
     reconcile_parent_active_children_count, reconcile_proposal_lifecycle_end,
-    reincrement_parent_active_count_if_revived, settle_parent_callback,
+    reincrement_parent_active_count_if_revived, settle_parent_callback, settle_withdrawn_callback,
 };
 use crate::core::store::integrated::queued_spawn_is_integrated;
 use crate::core::store::review::queued_spawn_review;
@@ -17,7 +17,7 @@ use crate::core::store::{
     ComposeReport, ComposeReportRow, EventWaitSummary, LegacyInitiator, COMPOSE_REPORT_COLS,
 };
 use crate::engine::thread_events::{
-    ActorMode, CancelCause, EventChannel, EventMeta, MessageOrigin, ThreadEvent,
+    ActorMode, CancelCause, EventChannel, EventMeta, MessageOrigin, ThreadEvent, UnproposedReason,
 };
 use crate::engine::thread_lifecycle::{
     resolve_transition, ArchiveState, ChangeStateKind, ThreadStatus, WAITING_FOR_USER_ANSWER_EVENTS,
@@ -934,7 +934,8 @@ impl EventBus {
 
             ThreadEvent::ThreadReadRequested { parent_report } => {
                 sqlx::query(
-                    "UPDATE thread_summaries SET read_requested = TRUE, reply_seen_devices = '{}' \
+                    "UPDATE thread_summaries SET read_requested = TRUE, reply_seen_devices = '{}', \
+                     read_request_generation = read_request_generation + 1 \
                      WHERE thread_id = $1 AND NOT ($2 AND coding_agent_integrated) AND NOT coding_agent_review",
                 )
                 .bind(thread_id)
@@ -1184,7 +1185,18 @@ impl EventBus {
                     .actor
                     .as_ref()
                     .is_some_and(|actor| actor.mode() != ActorMode::Human);
-                if matches!(cause, CancelCause::UserStop) && !by_agent {
+                // INVARIANT: A system settle over the owner's standing Stop is also a
+                // stopped child. Its automatic `ContinuationRequested` cleared the
+                // flag, so without this the parent hears "completed" and wakes.
+                if matches!(cause, CancelCause::UserStop)
+                    && (!by_agent
+                        || crate::core::store::thread_stop::stopped_before(
+                            tx,
+                            thread_id,
+                            i64::MAX,
+                        )
+                        .await?)
+                {
                     mark_stopped_child(tx, thread_id).await?;
                 }
                 if let Some(pid) =
@@ -1221,6 +1233,7 @@ impl EventBus {
                 .bind(crate::engine::thread_lifecycle::LEGACY_CODING_AGENT_SOURCE)
                 .execute(&mut **tx)
                 .await?;
+                settle_withdrawn_callback(tx, thread_id).await?;
                 if let Some(pid) =
                     reconcile_parent_active_children_count(tx, thread_id).await?
                 {
@@ -1897,6 +1910,17 @@ impl EventBus {
                 .await?;
                 Vec::new()
             }
+            ThreadEvent::CodingAgentAutoCommitFailed { .. } => {
+                sqlx::query(
+                    "UPDATE thread_summaries SET coding_agent_unproposed_reason = NULL \
+                     WHERE thread_id = $1 AND coding_agent_unproposed_reason = $2",
+                )
+                .bind(thread_id)
+                .bind(UnproposedReason::HardeningMissing.as_str())
+                .execute(&mut **tx)
+                .await?;
+                Vec::new()
+            }
             ThreadEvent::ChangeQueued { .. }
             | ThreadEvent::ChangeHandoffStarted { .. }
             | ThreadEvent::ChangeUnqueued { .. } => Vec::new(),
@@ -1970,7 +1994,7 @@ impl EventBus {
             | ThreadEvent::ChildReportFiled {
                 child_thread_id, ..
             } => {
-                if settle_parent_callback(tx, *child_thread_id).await? {
+                if settle_parent_callback(tx, *child_thread_id, meta.covers_through_sequence).await? {
                     extra_ancestors.push(*child_thread_id);
                     descendant_recount_anchors.extend(parent_of(tx, *child_thread_id).await?);
                 }
@@ -2173,6 +2197,7 @@ impl EventBus {
             | ThreadEvent::SideQuestionFailed { .. }
             | ThreadEvent::SideQuestionDismissed { .. }
             | ThreadEvent::MessageHeld { .. }
+            | ThreadEvent::SupersededRunFailed { .. }
             | ThreadEvent::HeldMessageReleased { .. }
             | ThreadEvent::CodingAgentInputDiscarded { .. }
             | ThreadEvent::ChildReportTakeOffered { .. }
@@ -2200,8 +2225,6 @@ impl EventBus {
             | ThreadEvent::ConversationSummarized { .. }
             | ThreadEvent::TodoListWritten { .. }
             | ThreadEvent::WorkingUnderstandingWritten { .. }
-            | ThreadEvent::CommandCheckpointed { .. }
-            | ThreadEvent::CommandCheckpointReverted { .. }
             | ThreadEvent::WidgetShown { .. }
             | ThreadEvent::WidgetPinned { .. }
             | ThreadEvent::WidgetUnpinned { .. }
@@ -2216,6 +2239,11 @@ impl EventBus {
             | ThreadEvent::HookStartParked { .. }
             | ThreadEvent::IntegrationCheckStarted { .. }
             | ThreadEvent::IntegrationReadyRecorded { .. }
+            | ThreadEvent::ReactionAdded { .. }
+            | ThreadEvent::ReactionJoined { .. }
+            | ThreadEvent::ReactionRemoved { .. }
+            | ThreadEvent::ReactionWakeFolded { .. }
+            | ThreadEvent::ReactionContextAttached { .. }
             | ThreadEvent::CodingAgentBillingObserved { .. } => Vec::new(),
         };
 

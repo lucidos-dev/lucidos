@@ -12,7 +12,12 @@ const EASING_MOBILE = 'cubic-bezier(0.25, 0.1, 0.25, 1)';
 const PX_PER_SEC = 600;
 const MIN_MS = 250;
 const MAX_MS = 450;
+const FRAME_FALLBACK_MS = 250;
 const LINGER: Keyframe = { opacity: '1', offset: 0.5 };
+
+function isDocumentHidden(): boolean {
+    return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
 
 export const FLIP_GAP_END_ATTR = 'data-flip-gap-end';
 
@@ -159,7 +164,11 @@ function sameOrder(a: readonly string[], b: readonly string[]): boolean {
 export function startTogetherOnNextFrame(anims: Animation[], live: () => boolean) {
     if (anims.length === 0) return;
     for (const a of anims) a.pause();
-    requestAnimationFrame(() => {
+    let settled = false;
+    const rafId = requestAnimationFrame(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(fallback);
         if (!live()) return;
         const now = document.timeline?.currentTime ?? null;
         for (const a of anims) {
@@ -167,11 +176,23 @@ export function startTogetherOnNextFrame(anims: Animation[], live: () => boolean
             else a.startTime = now;
         }
     });
+    const fallback = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cancelAnimationFrame(rafId);
+        if (!live()) return;
+        for (const a of anims) {
+            try { a.cancel(); } catch { }
+        }
+    }, FRAME_FALLBACK_MS);
 }
 
-function playOutDeparture(layer: HTMLElement, exits: Animation[]) {
+function playOutDeparture(layer: HTMLElement, exits: Animation[], onDone?: () => void) {
     startTogetherOnNextFrame(exits, () => layer.isConnected);
-    Promise.allSettled(exits.map(a => a.finished)).then(() => layer.remove());
+    Promise.allSettled(exits.map(a => a.finished)).then(() => {
+        layer.remove();
+        onDone?.();
+    });
 }
 
 function flightDurationMs(distance: number): number {
@@ -210,8 +231,56 @@ export function useFlipTransitions(
     const overlays = useRef<HTMLElement[]>([]);
     const standIns = useRef(new Map<string, HTMLElement>());
     const departing = useRef(new Map<string, { ghost: HTMLElement; exit: Animation; from: string }>());
+    const departureLayers = useRef(new Set<{ layer: HTMLElement; exits: Animation[] }>());
     const lateRows = useRef<MutationObserver | null>(null);
-    useLayoutEffect(() => () => lateRows.current?.disconnect(), []);
+
+    const cancelActive = () => {
+        lateRows.current?.disconnect();
+        lateRows.current = null;
+        for (const a of runningAnims.current) {
+            try { a.cancel(); } catch { }
+        }
+        for (const r of animatedEls.current) {
+            r.classList.remove('flip-animating');
+        }
+        for (const h of hiddenEls.current) {
+            h.style.opacity = '';
+        }
+        for (const c of overlays.current) {
+            c.remove();
+        }
+        runningAnims.current = [];
+        animatedEls.current = [];
+        hiddenEls.current = [];
+        overlays.current = [];
+        standIns.current.clear();
+    };
+
+    const cancelDepartures = () => {
+        for (const { layer, exits } of departureLayers.current) {
+            for (const exit of exits) {
+                try { exit.cancel(); } catch { }
+            }
+            layer.remove();
+        }
+        departureLayers.current.clear();
+        departing.current.clear();
+    };
+
+    useLayoutEffect(() => {
+        const onVisibilityChange = () => {
+            if (isDocumentHidden()) {
+                cancelActive();
+                cancelDepartures();
+            }
+        };
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        return () => {
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+            cancelActive();
+            cancelDepartures();
+        };
+    }, []);
 
     const currentOrder: string[] = [];
     const currentSections = new Map<string, string>();
@@ -269,7 +338,7 @@ export function useFlipTransitions(
     const lifts = new Map<string, number>();
     let oldGaps: ReadonlyMap<string, Rect> = new Map();
     const container = containerRef.current;
-    if (container && hasChanges) {
+    if (container && hasChanges && !isDocumentHidden() && !isReducedMotion()) {
         oldGaps = gapBoxes(container);
         for (const [id, copy] of disclosing ? standIns.current : []) {
             seen.set(id, { rect: box(copy), opacity: Number(getComputedStyle(copy).opacity) });
@@ -316,10 +385,16 @@ export function useFlipTransitions(
             lateRows.current = null;
         }
 
+        if (isDocumentHidden() || isReducedMotion()) {
+            if (hasChanges || resetted) {
+                cancelActive();
+                cancelDepartures();
+            }
+            return;
+        }
+
         const el = containerRef.current;
         if (!el || !hasChanges || oldRects.size === 0) return;
-
-        if (isReducedMotion()) return;
 
         for (const [id, copy] of departing.current) {
             if (currentSections.get(id) !== copy.from) continue;
@@ -327,23 +402,7 @@ export function useFlipTransitions(
             copy.ghost.remove();
         }
 
-        for (const a of runningAnims.current) {
-            try { a.cancel(); } catch {  }
-        }
-        for (const r of animatedEls.current) {
-            r.classList.remove('flip-animating');
-        }
-        for (const h of hiddenEls.current) {
-            h.style.opacity = '';
-        }
-        for (const c of overlays.current) {
-            c.remove();
-        }
-        runningAnims.current = [];
-        animatedEls.current = [];
-        hiddenEls.current = [];
-        overlays.current = [];
-        standIns.current.clear();
+        cancelActive();
 
         const mobile = isMobile();
         const scale = durationScale.value;
@@ -535,7 +594,9 @@ export function useFlipTransitions(
                 };
                 exit.finished.then(forget, forget);
             }
-            playOutDeparture(layer, exits);
+            const entry = { layer, exits };
+            departureLayers.current.add(entry);
+            playOutDeparture(layer, exits, () => departureLayers.current.delete(entry));
         }
 
         const play = (row: HTMLElement, motion: Motion): Animation => {

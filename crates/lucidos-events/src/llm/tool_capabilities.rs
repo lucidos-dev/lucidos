@@ -38,6 +38,7 @@ pub struct ToolCapabilities {
     pub judgment_provider: bool,
     pub context_mode: bool,
     pub memory_tree: bool,
+    pub reactions: bool,
     pub coding_agents: Vec<String>,
 }
 
@@ -49,6 +50,7 @@ impl ToolCapabilities {
             judgment_provider: true,
             context_mode: false,
             memory_tree: true,
+            reactions: true,
             coding_agents: Vec::new(),
         }
     }
@@ -62,5 +64,6 @@ pub fn gate_is_open(gate: Gate, caps: &ToolCapabilities) -> bool {
         Gate::JudgmentProvider => caps.judgment_provider,
         Gate::MemoryTree => caps.memory_tree,
         Gate::MemoryClassic => !caps.memory_tree,
+        Gate::Reactions => caps.reactions,
     }
 }

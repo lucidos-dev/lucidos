@@ -246,7 +246,7 @@ fn unchanged_media_is_not_rewritten() {
     std::fs::remove_file(copy.join("files/media/a.png")).unwrap();
     write_copy(&resolve(tree.path(), &declared), &copy).unwrap();
     assert!(
-        listed_file(&copy, "media/a.png").unwrap().is_file(),
+        listed_file(&copy, "media/a.png").unwrap().real().is_file(),
         "a copy that lost a listed file is rewritten"
     );
 }
@@ -360,4 +360,27 @@ mod guard_tests {
             assert!(doc.contains(&expected), "plugins.md lost {expected:?}");
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_installed_copy_is_not_listed() {
+    let tree = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write(tree.path(), "media/a.png", b"png");
+    write(outside.path(), "a.png", b"hidden");
+    let declared = declaration("screenshots = [\"media/a.png\"]");
+    let copy = cache_dir(workspace.path(), "m", "p", "1.0.0");
+    write_copy(&resolve(tree.path(), &declared), &copy).unwrap();
+    let folder = copy.join("files/media");
+
+    let kept = listed_file(&copy, "media/a.png").unwrap();
+    std::fs::rename(&folder, copy.join("files/aside")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
+    assert!(kept.read().is_err(), "a folder swapped after the check");
+    assert!(
+        listed_file(&copy, "media/a.png").is_none(),
+        "a planted link"
+    );
 }

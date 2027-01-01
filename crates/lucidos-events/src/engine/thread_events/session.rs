@@ -234,8 +234,8 @@ pub enum HandoffConsent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WakeMode {
-    /// The user reads the result, and the parent may still want it. A clean
-    /// report is filed, and the parent reads it on its next turn.
+    /// Nothing wakes the parent. Every report is filed, and the parent reads
+    /// it on its next turn. The child's brief says who reads the result.
     NoWake,
     /// The parent needs the result to continue, so every report wakes it.
     Wake,
@@ -272,7 +272,7 @@ impl WakeMode {
     }
 
     /// The mode a child spawn runs under: the one it declared, else the
-    /// default for its parent. The home thread's work is for the user, so its
+    /// default for its parent. The home thread stays free for the user, so its
     /// children default to `NoWake`. Every other parent defaults to `Wake`.
     pub fn for_spawn(declared: Option<Self>, parent_is_home: bool) -> Self {
         declared.unwrap_or(if parent_is_home {

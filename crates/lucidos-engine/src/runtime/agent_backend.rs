@@ -28,7 +28,7 @@ pub struct CodingAgentContext {
 pub trait PythonBackend: Send + Sync {
     fn python_bin(&self) -> &Path;
 
-    async fn ensure_venv(&self) -> Result<(), String>;
+    async fn ensure_venv(&self, sandbox: &Sandbox) -> Result<(), String>;
 
     async fn ensure_packages(&self, sandbox: &Sandbox, packages: &[&str]) -> Result<(), String>;
 
@@ -137,7 +137,7 @@ impl PythonBackend for StubPythonBackend {
         &self.python_bin
     }
 
-    async fn ensure_venv(&self) -> Result<(), String> {
+    async fn ensure_venv(&self, _sandbox: &Sandbox) -> Result<(), String> {
         Err("StubPythonBackend::ensure_venv called without a runtime driver".into())
     }
 

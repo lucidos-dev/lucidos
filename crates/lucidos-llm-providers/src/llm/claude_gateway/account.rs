@@ -7,7 +7,7 @@
 //! reads this table, so a gateway token reaches only the gateway.
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use super::gateway_managed_settings::{Fetched, GatewayManagedSettings};
 use super::revocation::{revoke, EndedSignIn};
@@ -18,6 +18,7 @@ use crate::core::secret_store::{
 };
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use crate::engine::thread_events::MessageOrigin;
+use crate::llm::renewal::{begin_bounded, CommitProbe, RowState, WriteOutcome};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -284,7 +285,7 @@ impl ClaudeGatewayAccountStore {
         reason: ClaudeGatewaySignOutReason,
         actor: Option<MessageOrigin>,
     ) -> Result<bool, sqlx::Error> {
-        let removed = Self::delete_row(pool, None).await?;
+        let removed = Self::delete_row(pool.begin().await?, None, &CommitProbe::default()).await?;
         let issuer = removed.as_ref().map(|removed| removed.issuer.as_str());
         Self::announce_sign_out(event_bus, issuer, reason, actor).await;
         let signed_out = removed.is_some();
@@ -299,15 +300,35 @@ impl ClaudeGatewayAccountStore {
         event_bus: &EventBus,
         rejected: RejectedToken<'_>,
     ) -> Result<bool, sqlx::Error> {
-        let removed = Self::delete_row(pool, Some(rejected)).await?;
+        let removed =
+            Self::delete_row(pool.begin().await?, Some(rejected), &CommitProbe::default()).await?;
+        let issuer = removed.map(|removed| removed.issuer);
+        if let Some(issuer) = &issuer {
+            Self::announce_rejected(event_bus, issuer).await;
+        }
+        Ok(issuer.is_some())
+    }
+
+    /// INVARIANT: The transaction half of [`Self::forget_rejected`], for a renewal that
+    /// announces after it frees the refresh lock. Its row locks give up after
+    /// 2 s. Returns the removed sign-in's issuer.
+    pub(super) async fn remove_rejected(
+        pool: &PgPool,
+        rejected: RejectedToken<'_>,
+        probe: &CommitProbe,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let removed = Self::delete_row(begin_bounded(pool).await?, Some(rejected), probe).await?;
+        Ok(removed.map(|removed| removed.issuer))
+    }
+
+    pub(super) async fn announce_rejected(event_bus: &EventBus, issuer: &str) {
         Self::announce_sign_out(
             event_bus,
-            removed.as_ref().map(|removed| removed.issuer.as_str()),
+            Some(issuer),
             ClaudeGatewaySignOutReason::Rejected,
             None,
         )
         .await;
-        Ok(removed.is_some())
     }
 
     pub async fn rejected_last(pool: &PgPool) -> Result<bool, sqlx::Error> {
@@ -350,10 +371,10 @@ impl ClaudeGatewayAccountStore {
     /// A sealed token carries a random nonce, so SQL cannot compare it. The
     /// row is locked, opened and compared here, then deleted.
     async fn delete_row(
-        pool: &PgPool,
+        mut tx: Transaction<'static, Postgres>,
         rejected: Option<RejectedToken<'_>>,
+        probe: &CommitProbe,
     ) -> Result<Option<RemovedSignIn>, sqlx::Error> {
-        let mut tx = pool.begin().await?;
         let Some((issuer, access_token, refresh_token)) =
             sqlx::query_as::<_, (String, String, Option<String>)>(
                 "SELECT issuer, access_token, refresh_token FROM claude_gateway_accounts
@@ -379,11 +400,11 @@ impl ClaudeGatewayAccountStore {
         sqlx::query("DELETE FROM claude_gateway_accounts")
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
+        probe.commit(tx).await?;
         let revocable = match tokens {
             Ok((access_token, refresh_token)) => Some(EndedSignIn {
                 issuer: issuer.clone(),
-                access_token,
+                access_token: Some(access_token),
                 refresh_token,
             }),
             Err(e) => {
@@ -397,30 +418,21 @@ impl ClaudeGatewayAccountStore {
     }
 
     /// INVARIANT: Store refreshed tokens for the sign-in that held `spent_refresh_token`.
-    /// Returns `false` when that sign-in is gone, so a refresh racing a
-    /// sign-out or a newer sign-in cannot overwrite it. A `None` refresh token
-    /// keeps the stored one.
+    /// A sign-in that is gone, or replaced by a newer one, is `Superseded`, so a
+    /// refresh racing a sign-out cannot overwrite it. A row that already holds
+    /// the grant is `AlreadyStored`, so a retry after a lost commit
+    /// acknowledgement succeeds. A `None` refresh token keeps the stored one.
     pub(super) async fn update_tokens(
         pool: &PgPool,
         issuer: &str,
         spent_refresh_token: &str,
         tokens: &GrantedTokens,
-    ) -> Result<bool, sqlx::Error> {
-        let mut tx = pool.begin().await?;
-        let stored: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT issuer, refresh_token FROM claude_gateway_accounts FOR UPDATE")
-                .fetch_optional(&mut *tx)
-                .await?;
-        let holds_spent = stored.is_some_and(|(stored_issuer, refresh_token)| {
-            stored_issuer == issuer
-                && refresh_token
-                    .and_then(|sealed| {
-                        secret_store::open(&ClaudeGatewayRefreshToken::SPEC, &sealed).ok()
-                    })
-                    .is_some_and(|refresh_token| refresh_token == spent_refresh_token)
-        });
-        if !holds_spent {
-            return Ok(false);
+    ) -> Result<WriteOutcome, sqlx::Error> {
+        let mut tx = begin_bounded(pool).await?;
+        match Self::locked_row_state(&mut tx, issuer, spent_refresh_token, tokens).await? {
+            RowState::AlreadyStored => return Ok(WriteOutcome::AlreadyStored),
+            RowState::Superseded => return Ok(WriteOutcome::Superseded),
+            RowState::Spent => {}
         }
         sqlx::query(
             "UPDATE claude_gateway_accounts
@@ -437,8 +449,98 @@ impl ClaudeGatewayAccountStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(WriteOutcome::Stored)
     }
+
+    /// INVARIANT: The stored row, judged against a grant, under a locking read so a
+    /// commit still in flight is waited for. Settles a write whose outcome
+    /// an error or a timeout hid.
+    pub(super) async fn row_state(
+        pool: &PgPool,
+        issuer: &str,
+        spent_refresh_token: &str,
+        tokens: &GrantedTokens,
+    ) -> Result<RowState, sqlx::Error> {
+        let mut tx = begin_bounded(pool).await?;
+        Self::locked_row_state(&mut tx, issuer, spent_refresh_token, tokens).await
+    }
+
+    /// The tokens the stored sign-in holds, for leaving them out of a revocation.
+    pub(super) async fn held_tokens(
+        pool: &PgPool,
+    ) -> Result<(Option<String>, Option<String>), sqlx::Error> {
+        let stored: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT access_token, refresh_token FROM claude_gateway_accounts")
+                .fetch_optional(pool)
+                .await?;
+        Ok(stored.map_or((None, None), |(access, refresh)| {
+            (
+                secret_store::open(&ClaudeGatewayAccessToken::SPEC, &access).ok(),
+                open_refresh(refresh.as_deref()),
+            )
+        }))
+    }
+
+    async fn locked_row_state(
+        tx: &mut Transaction<'static, Postgres>,
+        issuer: &str,
+        spent_refresh_token: &str,
+        tokens: &GrantedTokens,
+    ) -> Result<RowState, sqlx::Error> {
+        let stored: Option<StoredGrant> = sqlx::query_as(
+            "SELECT issuer, access_token, refresh_token, token_expiry
+             FROM claude_gateway_accounts FOR UPDATE",
+        )
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(stored.map_or(RowState::Superseded, |stored| {
+            stored.state(issuer, spent_refresh_token, tokens)
+        }))
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredGrant {
+    issuer: String,
+    access_token: String,
+    refresh_token: Option<String>,
+    token_expiry: Option<DateTime<Utc>>,
+}
+
+impl StoredGrant {
+    /// INVARIANT: Grant first: `COALESCE` keeps the spent refresh token on a non-rotating
+    /// grant, so a landed write still holds it. Only every written field
+    /// matching proves the grant is stored. A token that does not open is not
+    /// one this engine wrote.
+    fn state(&self, issuer: &str, spent_refresh_token: &str, tokens: &GrantedTokens) -> RowState {
+        if self.issuer != issuer {
+            return RowState::Superseded;
+        }
+        let access = secret_store::open(&ClaudeGatewayAccessToken::SPEC, &self.access_token).ok();
+        let refresh = open_refresh(self.refresh_token.as_deref());
+        let holds_grant = access.as_deref() == Some(tokens.access_token.as_str())
+            && tokens
+                .refresh_token
+                .as_ref()
+                .is_none_or(|granted| refresh.as_ref() == Some(granted))
+            && self.token_expiry.map(micros) == tokens.token_expiry.map(micros);
+        if holds_grant {
+            RowState::AlreadyStored
+        } else if refresh.as_deref() == Some(spent_refresh_token) {
+            RowState::Spent
+        } else {
+            RowState::Superseded
+        }
+    }
+}
+
+/// Postgres keeps a timestamp to the microsecond.
+fn micros(at: DateTime<Utc>) -> i64 {
+    at.timestamp_micros()
+}
+
+fn open_refresh(sealed: Option<&str>) -> Option<String> {
+    sealed.and_then(|sealed| secret_store::open(&ClaudeGatewayRefreshToken::SPEC, sealed).ok())
 }
 
 struct RemovedSignIn {

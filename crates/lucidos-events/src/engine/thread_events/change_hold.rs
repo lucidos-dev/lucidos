@@ -46,12 +46,15 @@ impl PlanHold {
         match self {
             PlanHold::PlanOnlyCode => {
                 "Lucidos held this change because approval for later covers plan files alone. \
-                 Remove the code changes or mark the plan again and ask for implementation approval."
+                 Remove the code changes, or mark the plan again and ask for implementation approval. \
+                 A re-ask is a new proposal: prepare its card with the repository's option-bound \
+                 approval recipe when it has one."
             }
             PlanHold::AwaitingApproval | PlanHold::PlanOnlyAwaitingApproval => {
                 "Lucidos did not propose this branch's change. Its implementation plan still \
                  awaits the user's approval, so Apply would refuse it. Ask for approval with your \
-                 question tool, `Approve` first. Once the user approves, run \
+                 question tool, `Approve` first. Prepare the card with the repository's \
+                 option-bound approval recipe when it has one. Once the user approves, run \
                  `lucidos planned approve` and end your turn: Lucidos then proposes the change. \
                  If nobody can be asked (an unattended run), do not ask: end your turn with the \
                  `BLOCKED ON PLAN DECISION:` line the `implementation-plan` skill describes."
@@ -59,8 +62,9 @@ impl PlanHold {
             PlanHold::Changed => {
                 "Lucidos held this change because the committed plan changed after approval. \
                  Restore the approved plan text and commit it to reuse the existing approval. \
-                 If the plan needs to change, mark the revised plan and ask for approval. \
-                 Once the plan gate clears, end your turn to propose the change."
+                 If the plan needs to change, mark the revised plan and ask for approval. A re-ask \
+                 is a new proposal: prepare its card with the repository's option-bound approval \
+                 recipe when it has one. Once the plan gate clears, end your turn to propose the change."
             }
             PlanHold::Unreadable => {
                 "Lucidos could not verify the implementation plan. Check the branch and committed \
@@ -129,3 +133,24 @@ const INTEGRATED_HAS_NO_APPLY: &str =
 const CARRIED_HAS_NO_APPLY: &str =
     "This thread continued in a legacy successor thread, whose branch carries its work. Lucidos \
      never proposes it here: the successor's change carries it to Apply.";
+
+#[cfg(test)]
+mod tests {
+    use super::PlanHold;
+
+    #[test]
+    fn every_hold_that_asks_for_approval_again_names_the_option_bound_recipe() {
+        for hold in [
+            PlanHold::Changed,
+            PlanHold::AwaitingApproval,
+            PlanHold::PlanOnlyAwaitingApproval,
+            PlanHold::PlanOnlyCode,
+        ] {
+            let nudge = hold.agent_nudge();
+            assert!(
+                nudge.contains("option-bound approval recipe"),
+                "{hold:?}: {nudge}"
+            );
+        }
+    }
+}

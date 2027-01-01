@@ -27,6 +27,7 @@ use crate::engine::child_report_channel::ChildReport;
 use crate::engine::continuation_queries::{
     continuation_superseded_events_sql, CC_LIFECYCLE_EVENTS_SQL,
 };
+use crate::engine::event_bus::late_failure::RunStart;
 use crate::engine::event_bus::{EventBus, SpawnRequest};
 use crate::engine::handoff_state::between_successor_sessions;
 use crate::engine::pending_handoff::Implementer;
@@ -38,7 +39,7 @@ use crate::engine::permission::{
     raise_turn_holding_request, Action, Holder, Lifetime, PermissionCardText, PermissionChoice,
     PermissionRequest, RequestCard, RequestOption,
 };
-use crate::engine::ports::agent_loop::settle_stuck_running_thread;
+use crate::engine::ports::agent_loop::{settle_stuck_running_thread, stuck_settle_event};
 use crate::engine::ports::chat::images_for_row;
 use crate::engine::replay_inputs::{rebuilt_inputs, RebuiltInput};
 use crate::engine::session_claim::SpawnClaim;
@@ -373,6 +374,74 @@ pub async fn settle_unclaimed_running_thread(
         terminal
     };
     settle_stuck_running_thread(&engine.pool, &engine.event_bus, thread_id, actor, terminal).await
+}
+
+/// Settle a thread that a failed continuation left `running`. `Ok(false)` means nothing
+/// was left to settle, or a newer run was asked for since `started_by`.
+///
+/// INVARIANT: It holds the thread without a backend. A continuation whose own claim was
+/// refused, because its backend is not registered, still settles here.
+pub async fn settle_failed_continuation(
+    engine: &LucidosEngine,
+    thread_id: Uuid,
+    actor: MessageOrigin,
+    started_by: Uuid,
+) -> Result<bool, BoxError> {
+    let Some(_hold) = engine.hold_thread_for_worktree_reset(thread_id).await? else {
+        return Ok(false);
+    };
+    let Some((event, meta)) = stuck_settle_event(
+        &engine.pool,
+        thread_id,
+        Some(actor),
+        SettleTerminal::StuckProjection,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    engine
+        .event_bus
+        .emit_unless_newer_run(thread_id, event, meta, RunStart::stored(started_by))
+        .await
+}
+
+/// INVARIANT: A continuation over the owner's standing Stop starts no turn and sends no
+/// live input. Only a device continuation lifts a Stop, so this holds only automatic ones.
+///
+/// Its `ContinuationRequested` already set the thread `running`, and a run drops automatic
+/// input while stopped. So it settles here with `ResponseCanceled { UserStop }`. The
+/// system actor leaves the Stop fold untouched, and the parent hears "stopped".
+///
+/// The spawn consumer calls it before and after claiming, and boot recovery before its
+/// restart abort. Returns `Ok(true)` when the caller must drop the request. An unreadable
+/// Stop state is an error, never a durable "stopped" settle.
+///
+/// The settle re-reads the Stop under the append lock. A device Continue that lifted it
+/// meanwhile wins: nothing is written, and `Ok(false)` lets the request proceed.
+pub async fn settle_continuation_over_stop(
+    pool: &PgPool,
+    bus: &EventBus,
+    thread_id: Uuid,
+) -> Result<bool, BoxError> {
+    let mut connection = pool.acquire().await?;
+    if !crate::core::store::thread_stop::stopped_before(&mut connection, thread_id, i64::MAX)
+        .await?
+    {
+        return Ok(false);
+    }
+    drop(connection);
+    let Some((event, meta)) = stuck_settle_event(
+        pool,
+        thread_id,
+        Some(MessageOrigin::system()),
+        SettleTerminal::UserStop,
+    )
+    .await?
+    else {
+        return Ok(true);
+    };
+    bus.emit_while_stopped(thread_id, event, meta).await
 }
 
 pub type FolderResolutionError = BoxError;
@@ -901,6 +970,7 @@ async fn has_cc_event_after(pool: &PgPool, trigger_event_id: Uuid) -> Result<boo
              WHERE e2.aggregate_id = trig.aggregate_id \
                AND e2.sequence > trig.sequence \
                AND e2.event_type IN ({CC_LIFECYCLE_EVENTS_SQL}) \
+               AND COALESCE(e2.payload->>'request_event_id', $1::text) = $1::text \
          )"
     ))
     .bind(trigger_event_id)

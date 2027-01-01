@@ -2,7 +2,7 @@ import { test, expect } from './fixtures';
 import { navigateToApp, uniqueMessage, assertHealthy } from './helpers';
 import { createCCThreadWithChange, cleanupCCThread } from './db-helpers';
 
-test.describe('Change actions: the phone round button', () => {
+test.describe('Change actions: the phone button', () => {
   test.beforeEach(async ({ page }) => {
     await assertHealthy(page);
   });
@@ -49,6 +49,33 @@ test.describe('Change actions: the phone round button', () => {
         const body = await resp.json();
         return !(body.pending as Array<{ id: string }>).find(c => c.id === cid);
       }, changeId, { timeout: 15_000 });
+    } finally {
+      cleanupCCThread(threadId, changeId, branch, file);
+    }
+  });
+
+  test('a wide phone keeps the word on Apply, with the menu behind its caret', async ({ page }) => {
+    const suffix = uniqueMessage('splitword').replace(/[^a-z0-9-]/g, '');
+    const { threadId, changeId, branch, file } = createCCThreadWithChange(
+      'E2E Split Word', suffix, { requiresRestart: true },
+    );
+
+    try {
+      await page.setViewportSize({ width: 430, height: 844 });
+      await page.addInitScript((tid: string) => {
+        localStorage.setItem('lucidos-focused-thread', tid);
+      }, threadId);
+      await navigateToApp(page);
+
+      const banner = page.locator('.thread-action-buttons:visible');
+      await expect(banner).toHaveAttribute('data-composer-compact', 'picker', { timeout: 15_000 });
+      await expect(banner.locator('.split-button-whole')).toHaveCount(0);
+      const word = (await banner.locator('.action-slot-label').boundingBox())!;
+      expect(word.width).toBeGreaterThan(20);
+
+      await banner.locator('.split-button-caret').click();
+      await expect(page.locator('.split-button-menu:visible button[role="menuitem"]'))
+        .toHaveText([/^Discard$/, /^Hold…$/]);
     } finally {
       cleanupCCThread(threadId, changeId, branch, file);
     }

@@ -63,6 +63,16 @@ export function RepoFilesView() {
 
   const changedFiles = diffLoaded ? diffLoadable.data.files : [];
   const changedMap = new Map(changedFiles.map(f => [f.path, f]));
+  const showToolbar = Boolean(pending || repoSelectedChangeId.value);
+  let totalAdd = 0;
+  let totalDel = 0;
+  if (showToolbar && mode === 'changes') {
+    for (const f of changedFiles) {
+      const s = diffStats(f);
+      totalAdd += s.additions;
+      totalDel += s.deletions;
+    }
+  }
 
   if (!hasRepo) {
     return (
@@ -80,29 +90,34 @@ export function RepoFilesView() {
     <LoadingFade showSkeleton={showLoading} skeleton={<ListSkeletonOf fill containerClass="folder-tree" row={folderTreeSkeletonRow} />}>
       {contentReady ? (
         <>
-          {(pending || repoSelectedChangeId.value) && (
-            <div class="files-toolbar files-toolbar-bordered">
-              <span class="files-toolbar-actions">
-                <span class="repo-view-toggle">
-                  <button
-                    class={`files-toolbar-btn ${mode === 'all' ? 'active' : ''}`}
-                    onClick={() => { repoViewMode.value = 'all'; }}
-                  >
-                    All Files
-                  </button>
-                  <button
-                    class={`files-toolbar-btn ${mode === 'changes' ? 'active' : ''}`}
-                    onClick={() => { repoViewMode.value = 'changes'; }}
-                  >
-                    Changes {diffLoaded ? `(${changedFiles.length})` : '…'}
-                  </button>
-                </span>
-              </span>
+          {showToolbar && (
+            <div class="files-toolbar">
+              <div class="segmented-control" role="group" aria-label="Repository files view">
+                <button
+                  type="button"
+                  class={`segmented-btn${mode === 'all' ? ' active' : ''}`}
+                  aria-pressed={mode === 'all'}
+                  onClick={() => { repoViewMode.value = 'all'; }}
+                >
+                  All Files
+                </button>
+                <button
+                  type="button"
+                  class={`segmented-btn${mode === 'changes' ? ' active' : ''}`}
+                  aria-pressed={mode === 'changes'}
+                  onClick={() => { repoViewMode.value = 'changes'; }}
+                >
+                  Changes {diffLoaded ? `(${changedFiles.length})` : '…'}
+                </button>
+              </div>
+              {mode === 'changes' && changedFiles.length > 0 && (
+                <DiffStatsInline additions={totalAdd} deletions={totalDel} />
+              )}
             </div>
           )}
           <div class="artifacts-desktop">
             {mode === 'changes' ? (
-              <ChangesFileList files={changedFiles} />
+              <ChangesFileList files={changedFiles} showTotal={!showToolbar} />
             ) : (
               <RepoFolderTree changedMap={changedMap} />
             )}
@@ -113,7 +128,11 @@ export function RepoFilesView() {
   );
 }
 
-export function ChangesFileList({ files, activePath }: { files: DiffFile[]; activePath?: string }) {
+export function ChangesFileList({ files, activePath, showTotal = true }: {
+  files: DiffFile[];
+  activePath?: string;
+  showTotal?: boolean;
+}) {
   let totalAdd = 0;
   let totalDel = 0;
   const fileStats = files.map(f => {
@@ -125,7 +144,7 @@ export function ChangesFileList({ files, activePath }: { files: DiffFile[]; acti
 
   return (
     <div class="folder-tree">
-      {files.length > 0 && (
+      {showTotal && files.length > 0 && (
         <div class="diff-stats-total">
           <DiffStatsInline additions={totalAdd} deletions={totalDel} />
         </div>
@@ -170,7 +189,7 @@ export function ChangesFileListSkeleton() {
   return <ListSkeletonOf count={6} containerClass="folder-tree" row={() => <ChangedFileRow />} />;
 }
 
-export function InlineDiffList({ files }: { files: DiffFile[] }) {
+function InlineDiffList({ files }: { files: DiffFile[] }) {
   if (files.length === 0) {
     return <div class="empty-state">No changes</div>;
   }

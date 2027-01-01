@@ -37,8 +37,10 @@ async fn delete_data(path: &str) {
 
 #[tokio::test]
 async fn the_write_then_execute_chain_is_refused() {
-    let planted = "e2e-handshake-guard";
-    let edited = "e2e-handshake-edit";
+    // A script stays tied to its server, also for the next run in this workspace.
+    let run = uuid::Uuid::new_v4().simple();
+    let planted = format!("e2e-handshake-guard-{run}");
+    let edited = format!("e2e-handshake-edit-{run}");
     let marker = marker_path("e2e-handshake-pwned.txt");
     let _ = std::fs::remove_file(&marker);
     let planted_rel = format!("scripts/auth/{}.py", planted);
@@ -91,15 +93,8 @@ async fn the_write_then_execute_chain_is_refused() {
         marker.display()
     );
 
-    let approve = format!("{}/api/v1/handshake-scripts/approve", base_url());
-    let resp = user_client()
-        .await
-        .post(&approve)
-        .json(&serde_json::json!({ "path": edited_rel, "sha256": format!("{:x}", Sha256::digest(benign)) }))
-        .send()
-        .await
-        .expect("approve call");
-    assert_eq!(resp.status().as_u16(), 200, "approving must succeed");
+    let reply = approve(&edited_rel, benign).await;
+    assert_eq!(reply["base_url"], serde_json::Value::Null, "{reply}");
     assert_eq!(
         approved_state(&edited_rel).await,
         Some(true),
@@ -124,10 +119,48 @@ async fn the_write_then_execute_chain_is_refused() {
         "an API edit must not carry the old approval"
     );
 
+    let approved = benign.replace("60", "61");
+    approve(&edited_rel, &approved).await;
+    let url = format!("{}/api/v1/proxy/{}/anything", base_url(), edited);
+    http_client().get(&url).send().await.expect("binding call");
+    let edited_again = approved.replace("61", "62");
+    let resp = user_client()
+        .await
+        .post(&edit)
+        .json(&serde_json::json!({
+            "path": edited_rel,
+            "operations": [{ "find": "\"expires_in\": 61", "replace": "\"expires_in\": 62" }],
+        }))
+        .send()
+        .await
+        .expect("edit call");
+    assert_eq!(resp.status().as_u16(), 200, "editing must keep working");
+    let reply = approve(&edited_rel, &edited_again).await;
+    assert_eq!(
+        reply["base_url"], "https://upstream.invalid",
+        "an edit must keep the server the script is tied to: {reply}"
+    );
+
     delete_data("config/apis.json").await;
     delete_data(&planted_rel).await;
     delete_data(&edited_rel).await;
     let _ = std::fs::remove_file(&marker);
+}
+
+async fn approve(script_rel: &str, content: &str) -> serde_json::Value {
+    let url = format!("{}/api/v1/handshake-scripts/approve", base_url());
+    let resp = user_client()
+        .await
+        .post(&url)
+        .json(&serde_json::json!({
+            "path": script_rel,
+            "sha256": format!("{:x}", Sha256::digest(content)),
+        }))
+        .send()
+        .await
+        .expect("approve call");
+    assert_eq!(resp.status().as_u16(), 200, "approving must succeed");
+    resp.json().await.expect("json")
 }
 
 async fn approved_state(script_rel: &str) -> Option<bool> {

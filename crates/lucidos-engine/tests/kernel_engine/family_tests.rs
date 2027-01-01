@@ -69,6 +69,7 @@ async fn spawn_idle_parent(bus: &EventBus) -> Uuid {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do something".into(),
@@ -163,6 +164,7 @@ async fn spawn_child(bus: &EventBus, pool: &PgPool, parent_id: Uuid, bring_to_id
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "child task".into(),
@@ -240,6 +242,7 @@ async fn spawn_cc_child(
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "cc task".into(),
@@ -334,6 +337,7 @@ async fn spawn_idle_chat_child(bus: &EventBus, pool: &PgPool, parent_id: Uuid) -
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "delegated task".into(),
@@ -736,6 +740,7 @@ async fn orphaned_question_does_not_block_cascade_and_is_lookup_visible() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "cc task".into(),
@@ -864,6 +869,7 @@ async fn archive_rejects_when_fresh_cc_child_is_running_without_idle() {
         thread_id: fresh_child,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "fresh cc child".into(),

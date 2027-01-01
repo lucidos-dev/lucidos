@@ -1,3 +1,9 @@
+// @ts-expect-error: Node APIs exist at runtime via Vitest, no @types/node in project
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+// @ts-expect-error: Node APIs exist at runtime via Vitest, no @types/node in project
+import { tmpdir } from 'node:os';
+// @ts-expect-error: Node APIs exist at runtime via Vitest, no @types/node in project
+import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 // @ts-expect-error: dev tooling, JS with no type declarations
 import * as watcher from '../../dev-build-watch.mjs';
@@ -34,6 +40,9 @@ const {
   firstErrorLine,
   gitInputPaths,
   pollAction,
+  storePollAction,
+  storeFailure,
+  sourceStoreOf,
   PROJECT_DIR,
   watchDirs,
   watchFiles,
@@ -371,5 +380,50 @@ describe('the watcher signal policy', () => {
     const schedule = vi.fn();
     handleWatchError(new Error('watch lost'), { stop, schedule });
     expect(stop).toHaveBeenCalledBefore(schedule);
+  });
+});
+
+describe('the watch in a source store', () => {
+  const settled = { built: 'one', current: 'one', building: false, lastOk: true, currentHasFolder: true };
+
+  it('builds each new target once', () => {
+    expect(storePollAction({ ...settled, built: null })).toBe('build');
+    expect(storePollAction({ ...settled, current: 'two', currentHasFolder: false })).toBe('build');
+    expect(storePollAction(settled)).toBe('none');
+  });
+
+  it('waits while a build runs or the target is unreadable', () => {
+    expect(storePollAction({ ...settled, current: 'two', building: true })).toBe('none');
+    expect(storePollAction({ ...settled, current: null })).toBe('none');
+  });
+
+  it('repeats a failed target only after another process built it', () => {
+    const failed = { ...settled, lastOk: false };
+    expect(storePollAction({ ...failed, currentHasFolder: false })).toBe('none');
+    expect(storePollAction(failed)).toBe('build');
+  });
+
+  it('reports the recorded failure of its own build, and else the first error line', () => {
+    const record = { build_id: 'one', state: 'failed', error: 'npm ci failed', stage: 'install' };
+    expect(storeFailure(record, 'one', '')).toEqual({ error: 'npm ci failed', stage: 'install' });
+    const tail = 'error: broken import';
+    const own = { error: firstErrorLine(tail), stage: 'build' };
+    expect(storeFailure(record, 'two', tail)).toEqual(own);
+    expect(storeFailure({ ...record, state: 'built' }, 'one', tail)).toEqual(own);
+    expect(storeFailure(null, 'one', tail)).toEqual(own);
+  });
+
+  it('knows its store only from the frontend tree of a finished one', () => {
+    const store = mkdtempSync(join(tmpdir(), 'lucidos-store-'));
+    try {
+      const frontend = join(store, 'frontend');
+      mkdirSync(frontend);
+      expect(sourceStoreOf(frontend)).toBeNull();
+      writeFileSync(join(store, 'trusted.json'), '{}');
+      expect(sourceStoreOf(frontend)).toBe(store);
+      expect(sourceStoreOf(join(store, 'tree'))).toBeNull();
+    } finally {
+      rmSync(store, { recursive: true });
+    }
   });
 });

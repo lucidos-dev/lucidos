@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn both_module_values_are_ones_the_catalog_accepts() {
-        let spec = prefs::lookup(MEMORY_MODULE_PREFERENCE_KEY)
+        let spec = prefs::spec(MEMORY_MODULE_PREFERENCE_KEY)
             .expect("the catalog declares the memory module");
         let PrefValue::Enum(options) = spec.value else {
             panic!("the memory module is no longer an enum preference");

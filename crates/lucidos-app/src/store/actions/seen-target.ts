@@ -50,6 +50,20 @@ export function threadPaneOnScreen(loc: Pick<VisitLocation, 'mobile' | 'mobileVi
   return loc.mobile ? loc.mobileView === 'thread' : loc.drawnSplitRatio > 0;
 }
 
+export function conversationPaneOnScreen(): boolean {
+  return threadPaneOnScreen({
+    mobile: viewportIsMobile.value,
+    mobileView: mobileView.value,
+    drawnSplitRatio: drawnSplitRatio.value,
+  });
+}
+
+export function threadOnScreen(threadId: string): boolean {
+  return document.visibilityState === 'visible'
+    && focusedThreadId.value === threadId
+    && conversationPaneOnScreen();
+}
+
 export function contentPaneOnScreen(loc: VisitLocation): boolean {
   return loc.mobile ? loc.mobileView === 'content' : loc.drawnSplitRatio < 1;
 }
@@ -291,9 +305,12 @@ function endVisitsIfAway(): void {
 }
 
 function reportReplySeen(threadId: string, watchId: string): void {
-  const version = threadMap.value.get(threadId)?.meta.summaryVersion;
-  if (version === undefined) return;
-  markReplySeen(threadId, version).catch((e: unknown) => {
+  const meta = threadMap.value.get(threadId)?.meta;
+  if (!meta) return;
+  markReplySeen(threadId, {
+    summaryVersion: meta.summaryVersion,
+    readRequestGeneration: meta.readRequestGeneration,
+  }).catch((e: unknown) => {
     postClientLog('seen-target', 'reporting a read reply failed', { threadId, error: String(e) });
     waits.done.delete(watchId);
     scheduleResample();

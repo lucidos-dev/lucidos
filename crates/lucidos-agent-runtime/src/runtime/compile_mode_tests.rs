@@ -226,7 +226,7 @@ fn a_tree_that_is_not_lucidos_source_gets_no_mode_and_no_pin() {
     std::fs::create_dir_all(&tree).unwrap();
     std::fs::write(tree.join("Cargo.lock"), lockfile(VERSION)).unwrap();
     complete_prebuilt(&tmp.path().join("cache"));
-    assert!(env_for_worktree(&tree, Some(&tmp.path().join("cache"))).is_empty());
+    assert!(env_for_worktree(tmp.path(), &tree, Some(&tmp.path().join("cache")), None).is_empty());
     assert!(!tree.join("target").exists());
 }
 
@@ -236,7 +236,7 @@ fn a_lucidos_tree_with_a_prebuilt_gets_its_variables_and_a_pin() {
     let tree = lucidos_tree(tmp.path());
     let dir = complete_prebuilt(&tmp.path().join("cache"));
     assert_eq!(
-        env_for_worktree(&tree, Some(&tmp.path().join("cache"))),
+        env_for_worktree(tmp.path(), &tree, Some(&tmp.path().join("cache")), None),
         prebuilt(&dir).env()
     );
     assert_eq!(
@@ -249,7 +249,7 @@ fn a_lucidos_tree_with_a_prebuilt_gets_its_variables_and_a_pin() {
 fn with_no_cache_root_there_is_no_mode() {
     let tmp = tempfile::TempDir::new().unwrap();
     let tree = lucidos_tree(tmp.path());
-    assert!(env_for_worktree(&tree, None).is_empty());
+    assert!(env_for_worktree(tmp.path(), &tree, None, None).is_empty());
 }
 
 mod guard_tests {
@@ -276,5 +276,136 @@ mod guard_tests {
                 "the seed script lost {contract}"
             );
         }
+    }
+}
+
+#[test]
+fn a_lockfile_version_that_is_a_path_names_no_prebuilt() {
+    for planted in ["../../escape", "/etc", "300.6.1/../x", "", "1.0"] {
+        assert_eq!(
+            lockfile_openssl_src_version(&lockfile(planted)),
+            None,
+            "{planted}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_planted_link_never_carries_the_pin_out_of_the_worktree() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let tree = lucidos_tree(tmp.path());
+    let cache = tmp.path().join("cache");
+    complete_prebuilt(&cache);
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let kept = outside.join(PIN_FILE);
+    std::fs::write(&kept, "kept").unwrap();
+
+    std::os::unix::fs::symlink(&outside, tree.join("target")).unwrap();
+    env_for_worktree(tmp.path(), &tree, Some(&cache), None);
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept", "folder");
+
+    std::fs::remove_file(tree.join("target")).unwrap();
+    std::fs::create_dir(tree.join("target")).unwrap();
+    std::os::unix::fs::symlink(&kept, tree.join("target").join(PIN_FILE)).unwrap();
+    env_for_worktree(tmp.path(), &tree, Some(&cache), None);
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept", "file");
+
+    std::fs::remove_file(tree.join("target").join(PIN_FILE)).unwrap();
+    std::fs::hard_link(&kept, tree.join("target").join(PIN_FILE)).unwrap();
+    env_for_worktree(tmp.path(), &tree, Some(&cache), None);
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept", "hard link");
+}
+
+#[cfg(unix)]
+fn seed_script(tree: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = tree.join(SEED_SCRIPT);
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn wait_for(file: &Path) -> bool {
+    (0..200).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        file.is_file()
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn confined_seed_fills_the_cache_and_cannot_write_a_protected_file() {
+    use lucidos_store::core::git::test_support::{enforced_for, PlantedRepo};
+    let planted = PlantedRepo::new().await;
+    let sandbox = enforced_for(&planted.workspace);
+    let tree = lucidos_tree(&planted.repo);
+    let cache = planted.repo.join("cache");
+    seed_script(
+        &tree,
+        &format!(
+            "{}\nmkdir -p \"$3\"\necho \"$1\" > \"$3/.complete\"\n",
+            planted.command("seed")
+        ),
+    );
+    env_for_worktree(&planted.workspace, &tree, Some(&cache), Some(&sandbox));
+    assert!(
+        wait_for(&prebuilt_dir(&cache, VERSION).join(PREBUILT_COMPLETE)),
+        "the seed filled no cache"
+    );
+    planted.assert_ran_confined("seed");
+
+    let narrow = sandbox.writes_only_under(std::slice::from_ref(&planted.repo));
+    planted.reset();
+    let other = planted.repo.join("other-cache");
+    env_for_worktree(&planted.workspace, &tree, Some(&other), Some(&narrow));
+    assert!(!other.exists(), "an agent that cannot write the cache");
+}
+
+#[cfg(unix)]
+#[test]
+fn only_an_agents_own_writable_sandbox_starts_a_seed() {
+    let started_in = |seed_in: Option<&Sandbox>| {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tree = lucidos_tree(tmp.path());
+        let cache = tmp.path().join("cache");
+        seed_script(&tree, "exit 0\n");
+        env_for_worktree(tmp.path(), &tree, Some(&cache), seed_in);
+        cache.join(PREBUILT_ROOT).exists()
+    };
+    assert!(started_in(Some(&Sandbox::unsandboxed())), "opted out");
+    assert!(!started_in(None), "a strict review");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_seed_sees_no_inherited_secret() {
+    const ENV_CHILD: &str = "LUCIDOS_TEST_SEED_ROOT";
+    if let Some(root) = std::env::var_os(ENV_CHILD) {
+        let root = Path::new(&root);
+        let sandbox = Sandbox::unsandboxed();
+        let cache = root.join("cache");
+        env_for_worktree(root, &root.join("worktree"), Some(&cache), Some(&sandbox));
+        return;
+    }
+    let tmp = tempfile::TempDir::new().unwrap();
+    let tree = lucidos_tree(tmp.path());
+    seed_script(&tree, "env > partial\nmv partial seen\n");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture"])
+        .arg("runtime::compile_mode::tests::a_seed_sees_no_inherited_secret")
+        .env(ENV_CHILD, tmp.path())
+        .env("OPENAI_API_KEY", "inherited-provider-key")
+        .env("DATABASE_URL", "postgres://engine:secret@h/d")
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    assert!(wait_for(&tree.join("seen")), "the seed never ran");
+    let seen = std::fs::read_to_string(tree.join("seen")).unwrap();
+    for secret in ["inherited-provider-key", "engine:secret"] {
+        assert!(!seen.contains(secret), "{secret} reached the seed");
     }
 }

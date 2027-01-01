@@ -75,6 +75,9 @@ pub struct LaneSnapshot {
     pub gathering: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for_origin: Option<String>,
+    /// INVARIANT: The agent's error while the open batch waits to reach the AI model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrival_hold: Option<ArrivalHoldSnapshot>,
 }

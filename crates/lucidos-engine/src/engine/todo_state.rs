@@ -52,6 +52,16 @@ pub const CHILD_UNPARK_EVENT_TYPES: [&str; 3] = [
 /// turn's terminator settles the list, so the consumer leaves this one alone.
 const CHILD_WAKE_EVENT_TYPE: &str = "ChildThreadCompleted";
 
+const _: () = assert!(CHILD_UNPARK_EVENT_TYPES.len() + 1 == CHILD_RESOLUTION_EVENT_TYPES.len());
+
+/// INVARIANT: Every card that resolves a child on its parent.
+pub const CHILD_RESOLUTION_EVENT_TYPES: [&str; 4] = [
+    CHILD_WAKE_EVENT_TYPE,
+    CHILD_UNPARK_EVENT_TYPES[0],
+    CHILD_UNPARK_EVENT_TYPES[1],
+    CHILD_UNPARK_EVENT_TYPES[2],
+];
+
 /// INVARIANT: Was this thread owed a result by a live direct child as of `as_of_seq`?
 ///
 /// No event records when a child became owed: a queued spawn has no events at
@@ -71,10 +81,6 @@ async fn thread_held_live_child(
     thread_id: Uuid,
     as_of_seq: i64,
 ) -> Result<bool, sqlx::Error> {
-    let resolutions: Vec<&str> = CHILD_UNPARK_EVENT_TYPES
-        .into_iter()
-        .chain([CHILD_WAKE_EVENT_TYPE])
-        .collect();
     sqlx::query_scalar(&format!(
         "SELECT EXISTS ({owed}) \
              OR EXISTS ( \
@@ -84,7 +90,7 @@ async fn thread_held_live_child(
     ))
     .bind(thread_id)
     .bind(as_of_seq)
-    .bind(resolutions)
+    .bind(CHILD_RESOLUTION_EVENT_TYPES)
     .fetch_one(pool)
     .await
 }

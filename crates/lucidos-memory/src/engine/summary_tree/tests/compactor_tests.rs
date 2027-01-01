@@ -240,6 +240,32 @@ async fn a_new_workspace_is_ready_without_a_model_call() {
 }
 
 #[tokio::test]
+async fn an_artifact_holding_a_nul_byte_still_lets_the_backfill_finish() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    crate::engine::home_thread::ensure_home_thread(&bus, &pool)
+        .await
+        .expect("create the home thread");
+    seed_artifact(&bus, "artifacts/clip.mov", "c1", None).await;
+    age_events(&pool).await;
+    let deps = Arc::new(TestDeps {
+        provider: Some(Arc::new(EchoProvider::new())),
+        artifacts: vec![("clip.mov".to_string(), "\0\0\0\x6cmoov\0".to_string())],
+        estimate: None,
+    });
+
+    let outcomes = run_to_rest(&compactor(&pool, &bus, deps)).await;
+
+    assert!(
+        outcomes.iter().all(|(_, d)| matches!(d, Drained::Complete)),
+        "{outcomes:?}"
+    );
+    assert!(store::is_ready(&pool).await.unwrap());
+    assert!(!texts_containing(&pool, "moov").await.is_empty());
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
 async fn the_workspace_is_caught_up_only_once_its_newest_leaf_is_reflected() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());

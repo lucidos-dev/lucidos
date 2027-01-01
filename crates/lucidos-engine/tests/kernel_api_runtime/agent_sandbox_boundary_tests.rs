@@ -32,17 +32,14 @@ mod guard_tests {
     #[test]
     fn every_covered_spawn_site_builds_from_a_sandbox() {
         use crate::test_support::source_scan::{engine_source, read_production_source};
-        let covered: [(&str, &[&str]); 12] = [
+        let covered: [(&str, &[&str]); 13] = [
             ("engine/tools/bash.rs", &[]),
             (
                 "../../lucidos-engine-boot/src/engine/frontend_preview.rs",
                 &["std::process::Command::new(\"ps\")"],
             ),
             ("engine/bash_background.rs", &[]),
-            (
-                "runtime/python.rs",
-                &["tokio::process::Command::new(\"python3\")"],
-            ),
+            ("runtime/python.rs", &[]),
             ("engine/engine_impl/scripts.rs", &[]),
             ("api/proxy_script_runner.rs", &[]),
             ("engine/agent_session/background_task.rs", &[]),
@@ -51,6 +48,7 @@ mod guard_tests {
             ("codex.rs", &["tokio::process::Command::new(\"true\")"]),
             ("codex_app_server.rs", &[]),
             ("core/shell.rs", &[]),
+            ("runtime/compile_mode.rs", &[]),
         ];
         for (file, allowed) in covered {
             let source = read_production_source(&engine_source(file));

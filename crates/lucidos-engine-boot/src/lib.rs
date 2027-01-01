@@ -17,16 +17,20 @@ mod engine_build;
 pub mod follow_main;
 pub mod frontend_tasks;
 pub mod host_setup;
+#[cfg(unix)]
+pub mod login_shell;
 pub mod preflight;
 pub mod provider_context;
 pub mod release_notice_boot;
 pub mod restore_archive;
 pub mod secrets;
 pub mod snapshot;
+pub mod stored_variables;
 pub mod version_watch;
 
 pub use engine::frontend_refresh::{register_as_build_watch_consumer, BuildWatchTracker};
 pub use engine::service::{register, register_with_checkout_runner, BootService};
+pub use engine::store_frontend::choose_boot_frontend;
 
 #[cfg(any(test, feature = "test-support"))]
 pub async fn advance_served_snapshot_for_test(

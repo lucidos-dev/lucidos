@@ -169,6 +169,89 @@ impl GuardHost for TestGuardHost {
     }
 }
 
+/// Make every later write of these event types fail, as a database fault would.
+pub(crate) async fn refuse_event_writes(pool: &PgPool, event_types: &[&str]) {
+    let refused = event_types.join(",");
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION refuse_event_for_test() RETURNS trigger AS $$ \
+         BEGIN IF NEW.event_type = ANY('{{{refused}}}'::text[]) THEN \
+             RAISE EXCEPTION 'simulated write failure'; \
+         END IF; RETURN NEW; END; $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER refuse_event_for_test BEFORE INSERT ON events \
+         FOR EACH ROW EXECUTE FUNCTION refuse_event_for_test();"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Hold the thread's card slot until two identical calls share one unposted card,
+/// then make its post fail. Returns what both calls hear.
+pub(crate) async fn fail_the_post_two_calls_share<T: Send + 'static>(
+    host: &TestGuardHost,
+    pending: &Mutex<PermissionState>,
+    thread_id: Uuid,
+    request_event_type: &str,
+    ask: impl Fn() -> tokio::task::JoinHandle<T>,
+) -> [T; 2] {
+    use crate::engine::event_bus::BusEvent;
+    use crate::engine::thread_events::{EventMeta, ThreadEvent};
+    let holder = "holds-the-slot".to_string();
+    host.event_bus
+        .emit(BusEvent::Thread {
+            thread_id,
+            event: ThreadEvent::McpPermissionRequested {
+                request_id: holder.clone(),
+                tool_use_id: holder.clone(),
+                server_id: "slack".into(),
+                server_name: "Slack".into(),
+                tool_name: "channels_list".into(),
+                arguments_summary: String::new(),
+            },
+            meta: EventMeta::NONE,
+        })
+        .await
+        .unwrap();
+    let calls = [ask(), ask()];
+    let both_wait = async {
+        loop {
+            let waiting: usize = (pending.lock().unwrap().by_dedup_key.values())
+                .map(|entry| entry.tx.receiver_count())
+                .sum();
+            if waiting == 2 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), both_wait)
+        .await
+        .expect("both calls wait for one card");
+    assert_eq!(pending.lock().unwrap().by_request_id.len(), 1, "one card");
+    refuse_event_writes(&host.pool, &[request_event_type]).await;
+    crate::ports::guard::emit_mcp_permission_resolved(
+        &host.event_bus,
+        thread_id,
+        holder,
+        true,
+        None,
+        crate::engine::thread_events::CardGrant::NotAsked,
+        EventMeta::NONE,
+        "test",
+    )
+    .await;
+    let [first, second] = calls;
+    let answer = |call: tokio::task::JoinHandle<T>| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(10), call)
+            .await
+            .expect("a call whose card failed to post gets an answer")
+            .unwrap()
+    };
+    let answers = [answer(first).await, answer(second).await];
+    assert!(pending.lock().unwrap().by_request_id.is_empty());
+    answers
+}
+
 /// A judge model that fails until `up` is set, then answers with `answer`.
 pub(crate) struct SwitchableJudge {
     pub(crate) up: std::sync::atomic::AtomicBool,

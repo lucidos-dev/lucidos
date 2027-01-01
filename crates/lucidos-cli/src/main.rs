@@ -52,6 +52,7 @@ mod mcp_permission_server;
 mod merge_driver;
 mod model_prices;
 mod notify;
+mod oauth_history_repair;
 mod pair;
 mod permission_request;
 mod pi_gate;
@@ -59,6 +60,7 @@ mod planned;
 mod prepare_question;
 mod proxy;
 mod ps;
+mod react;
 mod request_read;
 mod snapshot;
 mod spawn_thread;
@@ -180,9 +182,10 @@ enum Command {
         action: ReviewCmd,
     },
     /// Run the confinement tests, the tests that apply the real agent
-    /// sandbox, outside this session's sandbox. A seatbelt never nests on
-    /// macOS, so they cannot run in place. `./scripts/confinement-tests.sh`
-    /// calls this for you when its seatbelt trial is refused.
+    /// sandbox, outside this session's sandbox. They cannot run in place: a
+    /// seatbelt never nests on macOS, and on Linux only the outermost sandbox
+    /// checks connects. `./scripts/confinement-tests.sh` calls this for you
+    /// inside such a sandbox.
     #[command(name = "confinement-tests")]
     ConfinementTests {
         #[command(subcommand)]
@@ -213,8 +216,7 @@ enum Command {
     /// rename-workspace, delete-workspace, restore-workspace. A `lucidos
     /// workspaces` verb asks for its own, so you rarely need these. A
     /// machine-made workspace's stop, start, autostart and rename never ask.
-    #[command(name = "ask-permission", alias = "ask-owner-approval")]
-    // retired alias: docs/temporary-measures.md
+    #[command(name = "ask-permission")]
     AskPermission {
         /// The act, in kebab-case: apply, archive, cancel, ...
         action: String,
@@ -424,6 +426,13 @@ enum Command {
         /// `yes` or `no`. Required: there is no default.
         answer: request_read::ReadAnswer,
     },
+    /// React to the current human message in this coding-agent thread with one emoji.
+    React {
+        emoji: String,
+        /// Remove your reaction from this message instead.
+        #[arg(long)]
+        remove: bool,
+    },
     /// State when this thread expects to wake next.
     ///
     /// Run it before you finish a turn that leaves an event wait or a child
@@ -510,6 +519,8 @@ enum Command {
     /// tokens, card by dated card, with the workspace override merged in.
     #[command(name = "model-prices")]
     ModelPrices,
+    /// Check or repair exact OAuth matches in a bounded event range with a verified device approval.
+    RepairOauthHistory(oauth_history_repair::RepairArgs),
     /// Capture, inspect, check and delete local workspace snapshots.
     Snapshot {
         #[command(subcommand)]
@@ -528,13 +539,6 @@ enum Command {
     /// Record a question card from JSON on stdin and print its id. Ask with
     /// that id in the native question tool; this command does not wait.
     PrepareQuestion,
-    // INVARIANT: Refuse every use of the retired spelling, even --help.
-    // Remove at the sunset in docs/temporary-measures.md.
-    #[command(name = "ask-user-question", hide = true, disable_help_flag = true)]
-    RetiredAskUserQuestion {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<std::ffi::OsString>,
-    },
     /// MCP stdio server invoked by Claude Code as `--permission-prompt-tool`,
     /// and by Codex as its `ask_user_question` provider. Forwards each request
     /// to the parent engine and blocks on the user's decision. Hidden from
@@ -686,11 +690,10 @@ enum Command {
     /// page to open, in a browser on the computer running Lucidos.
     #[command(name = "chatgpt-plan")]
     ChatGptPlan(ChatGptPlanCliArgs),
-    /// Sign Lucidos in with GitHub Copilot, sign it out, or show where it stands.
+    /// Show where the GitHub Copilot sign-in stands, or sign out.
     ///
     /// The GitHub Copilot provider runs models through your GitHub Copilot
-    /// subscription. The engine keeps the tokens; this shows only the device
-    /// code to enter on GitHub.
+    /// subscription. Only the owner signs in, in Settings → Providers.
     #[command(name = "github-copilot")]
     GitHubCopilot(GitHubCopilotCliArgs),
     /// Send a notification via the parent workspace. It appears in the
@@ -826,11 +829,11 @@ enum Command {
         #[command(subcommand)]
         action: generated::RecallCmd,
     },
-    /// Manage non-secret environment variables injected into every subprocess
-    /// Lucidos spawns — `list`, `set --name N --value V`, or `delete --name N`.
-    /// A subprocess sees a change on its next spawn. The engine loads its own
-    /// process env from the store only at startup, so a variable the engine
-    /// itself reads needs an engine restart.
+    /// Manage non-secret environment variables for agent commands: `list`,
+    /// `set --name N --value V`, or `delete --name N`. A command sees a change
+    /// on its next start. Lucidos itself and the thread terminal load only what
+    /// the user saved in Settings, plus a few names an agent may set. Lucidos
+    /// reads its own set at startup, so a change there needs an engine restart.
     /// Generated from the capability parity manifest; routed through the
     /// gateway-safe HTTP client. (For secrets use a credential, not this.)
     #[command(name = "env-vars")]
@@ -1399,8 +1402,6 @@ enum ThreadsCmd {
     /// Use it when told to checkpoint and pause, after committing. Messages
     /// still get answered. From inside a thread you may hold yourself or a
     /// thread below you. Home may hold any thread in its workspace.
-    /// `pause-automation` is a one-release alias.
-    #[command(alias = "pause-automation")]
     Hold {
         /// Why it is on hold, shown to the owner on the hold strip.
         #[arg(long, allow_hyphen_values = true)]
@@ -1890,11 +1891,10 @@ pub(crate) enum GitHubCopilotAction {
         #[arg(long)]
         json: bool,
     },
-    /// Start GitHub device sign-in, show the code to enter, and wait for approval.
+    /// Not available here: only the owner signs in, in Settings → Providers.
     #[command(name = "sign-in")]
     SignIn {
-        /// Optional GitHub Enterprise Cloud data-residency domain, e.g. `company.ghe.com`.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         domain: Option<String>,
     },
     /// Sign out of GitHub Copilot and cancel any pending device sign-in.
@@ -2085,8 +2085,18 @@ pub(crate) struct ProxyCliArgs {
     #[arg(short = 'i', long = "include")]
     pub(crate) include: bool,
     /// Exit non-zero on HTTP 4xx/5xx and suppress the body (`curl --fail`).
+    /// With `--single-attempt`, a 3xx exits 22 too.
     #[arg(long = "fail")]
     pub(crate) fail: bool,
+    /// Send one `POST` that reaches the upstream at most once: no redirect is
+    /// followed, no 401 is retried, and nothing is replayed. Exits 0 when the
+    /// upstream answered and 1 when nothing was sent, as on an older engine.
+    /// Exits 3 when the outcome is unknown: check the upstream before
+    /// repeating. Under `--fail`, a 3xx, 4xx or 5xx exits 22.
+    /// The engine's `x-lucidos-single-attempt` header says `answered`,
+    /// `not-sent` or `unknown`.
+    #[arg(long = "single-attempt")]
+    pub(crate) single_attempt: bool,
 }
 
 /// Wire-format actor mode accepted by `--mode`. Typed enum so clap rejects
@@ -2270,6 +2280,12 @@ pub(crate) struct SpawnThreadArgs {
     /// last child spawned that way finishes, and `no-wake` files the report.
     /// Omitted, the engine picks the parent's default: `no-wake` from the home
     /// thread, else `wake`. A failure wakes it under every mode but `no-wake`.
+    ///
+    /// The mode never says who reads the result, so name the reader in
+    /// `--message`. "Report to me" keeps a routine result out of the user's
+    /// Review. A `no-wake` report wakes nobody, so when the user waits for the
+    /// answer, use `wake` or write "The user reads this thread". For a batch,
+    /// write "Report to me", pass `wake-when-all-done` and combine the reports.
     #[arg(long)]
     pub(crate) wake_mode: Option<String>,
     /// Use `http://` instead of `https://`. Test-only. Hidden from --help.
@@ -2289,6 +2305,15 @@ enum HardenedCmd {
         /// sub-thread's tier, and the engine refuses it on any other branch.
         #[arg(long, value_enum, default_value_t = hardened::Tier::Full)]
         tier: hardened::Tier,
+        /// Certifying review cycle (engine default: harden).
+        #[arg(long)]
+        review_cycle: Option<String>,
+    },
+    /// Print the engine's review coverage for HEAD as JSON.
+    Coverage {
+        /// Certifying review cycle (engine default: harden).
+        #[arg(long)]
+        review_cycle: Option<String>,
     },
     /// Print the hardening state of the current branch (in $PWD): `FRESH`,
     /// `STALE`, or `MISSING`, for the tier the branch needs. A fast marker on a
@@ -2299,7 +2324,7 @@ enum HardenedCmd {
     Query,
     /// Print the HEAD SHA the last `/harden` recorded for the current branch
     /// (in $PWD), fresh or stale, of either tier. Exits non-zero when there
-    /// is no marker. `/harden`'s merge-only check reads it.
+    /// is no marker. Use `coverage` to find the base for the next review.
     Sha,
     /// Print the tier the current branch's marker recorded: `fast` or `full`.
     /// Exits non-zero when there is no marker.
@@ -2847,7 +2872,12 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
         Command::Hardened { action } => {
             let ws = resolve_from_env()?;
             match action {
-                HardenedCmd::Mark { tier } => hardened::cmd_mark(&ws, tier)?,
+                HardenedCmd::Mark { tier, review_cycle } => {
+                    hardened::cmd_mark(&ws, tier, review_cycle.as_deref())?
+                }
+                HardenedCmd::Coverage { review_cycle } => {
+                    hardened::cmd_coverage(&ws, review_cycle.as_deref())?
+                }
                 HardenedCmd::Query => hardened::cmd_query(&ws)?,
                 HardenedCmd::Sha => hardened::cmd_sha(&ws)?,
                 HardenedCmd::Tier => hardened::cmd_tier(&ws)?,
@@ -2915,6 +2945,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             }
             Ok(0)
         }
+        Command::RepairOauthHistory(args) => oauth_history_repair::run(args),
         Command::Snapshot { action } => snapshot::run(action),
         Command::ModelPrices => {
             model_prices::cmd(&resolve_from_env()?)?;
@@ -2959,10 +2990,6 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             prepare_question::run()?;
             Ok(0)
         }
-        Command::RetiredAskUserQuestion { .. } => Err(
-            "Run `lucidos prepare-question` with the card JSON on stdin, then ask with the printed id in your native question tool."
-                .into(),
-        ),
         Command::McpPermissionServer { permission_only } => {
             mcp_permission_server::run(if permission_only {
                 mcp_permission_server::ToolSet::PermissionOnly
@@ -3048,6 +3075,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                     body,
                     include: args.include,
                     fail: args.fail,
+                    single_attempt: args.single_attempt,
                 },
             )
         }
@@ -3094,9 +3122,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             let ws = resolve_from_env()?;
             match args.action {
                 GitHubCopilotAction::Status { json } => github_copilot::cmd_status(&ws, json)?,
-                GitHubCopilotAction::SignIn { domain } => {
-                    github_copilot::cmd_sign_in(&ws, domain.as_deref())?
-                }
+                GitHubCopilotAction::SignIn { domain: _ } => github_copilot::cmd_sign_in()?,
                 GitHubCopilotAction::SignOut => github_copilot::cmd_sign_out(&ws)?,
             }
             Ok(0)
@@ -3322,6 +3348,10 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
         Command::ConfinementTests {
             action: ConfinementTestsCmd::Run { hold_secs },
         } => confinement_tests::cmd_run(&resolve_from_env()?, hold_secs),
+        Command::React { emoji, remove } => {
+            react::run(&resolve_from_env()?, &emoji, remove)?;
+            Ok(0)
+        }
         Command::RequestRead { answer } => {
             let ws = resolve_from_env()?;
             request_read::cmd_request_read(&ws, answer)?;
@@ -4140,36 +4170,6 @@ mod tests {
                 expected
             );
         }
-    }
-
-    #[test]
-    fn the_retired_ask_spelling_still_parses_and_is_hidden() {
-        let retired = "ask-owner-approval";
-        let argv = [
-            "lucidos", retired, "apply", "--thread", "t", "--reason", "r",
-        ];
-        assert!(matches!(
-            Cli::try_parse_from(argv).map(|cli| cli.command),
-            Ok(Command::AskPermission { .. })
-        ));
-        let help = Cli::command().render_help().to_string();
-        assert!(help.contains("ask-permission"), "{help}");
-        assert!(!help.contains(retired), "{help}");
-    }
-
-    #[test]
-    fn the_retired_question_command_always_refuses_with_migration_help() {
-        let command = "ask-user-question";
-        for args in [&[][..], &["--help"], &["-h"], &["--unknown", "value"]] {
-            let cli =
-                Cli::try_parse_from(["lucidos", command].into_iter().chain(args.iter().copied()))
-                    .unwrap_or_else(|error| panic!("{args:?}: {error}"));
-            let error = run(cli).unwrap_err().to_string();
-            assert!(error.contains("lucidos prepare-question"), "{error}");
-        }
-        let help = Cli::command().render_help().to_string();
-        assert!(help.contains("prepare-question"), "{help}");
-        assert!(!help.contains(command), "{help}");
     }
 
     #[test]

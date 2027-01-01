@@ -10,6 +10,8 @@ use sha2::Sha256;
 use crate::gateway_protocol::{
     AuthenticatedGateway, GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL,
 };
+use crate::live_connections::Access;
+use crate::oauth_callback::{BrowserOrigin, LocalBrowser};
 use crate::relay_navigation::{self, Prepared};
 use crate::relay_probe_cache::{ProbeKey, Verdict};
 use crate::relay_timing::{Label, ReceiveClock, RelayClock};
@@ -29,6 +31,12 @@ pub const HEADER_RELAY_SIGNATURE: &str = "x-lucidos-relay-signature";
 pub const HEADER_RELAY_LOCAL_BROWSER: &str = "x-lucidos-relay-local-browser";
 
 const LOCAL_BROWSER_BINDING: &str = "|local-browser";
+
+pub const HEADER_RELAY_BROWSER_ORIGIN: &str = "x-lucidos-relay-browser-origin";
+
+pub const HEADER_RELAY_BROWSER_ORIGIN_SIGNATURE: &str = "x-lucidos-relay-browser-origin-signature";
+
+const BROWSER_ORIGIN_BINDING: &str = "|browser-origin|";
 
 pub const HEADER_RELAY_DIAGNOSTIC_OWNER: &str = "x-lucidos-relay-diagnostic-owner";
 
@@ -119,25 +127,15 @@ fn signed_owner_approval(
     })
 }
 
-/// The pair a gateway older than the user rename sends and reads, signed with
-/// [`LEGACY_OPERATOR_BINDING`]. A still sends it and B still reads it, because
-/// two machines never update at once (docs/temporary-measures.md, "Old relay
-/// user header").
-pub const LEGACY_HEADER_RELAY_OPERATOR: &str = "x-lucidos-relay-operator";
-pub const LEGACY_HEADER_RELAY_OPERATOR_SIGNATURE: &str = "x-lucidos-relay-operator-signature";
-const LEGACY_OPERATOR_BINDING: &str = "|operator|";
-
 use lucidos_gateway_base::gateway_event_log::{Approval, RelayFacts};
 const HEADER_ACCESS: &str = "x-lucidos-relay-device-access";
 const HEADER_ACCESS_SIGNATURE: &str = "x-lucidos-relay-device-access-signature";
 
-pub const RELAY_USER_HEADERS: [&str; 6] = [
+pub const RELAY_USER_HEADERS: [&str; 4] = [
     HEADER_ACCESS,
     HEADER_ACCESS_SIGNATURE,
     HEADER_RELAY_USER,
     HEADER_RELAY_USER_SIGNATURE,
-    LEGACY_HEADER_RELAY_OPERATOR,
-    LEGACY_HEADER_RELAY_OPERATOR_SIGNATURE,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,18 +182,9 @@ pub fn sign_user(credential: &str, claim: &str, user: &str) -> String {
 pub fn signed_user(headers: &HeaderMap, credential: &str) -> Option<RelayedUser> {
     let read = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let claim = read(HEADER_RELAY_CLAIM)?;
-    let pairs = [
-        (HEADER_RELAY_USER, HEADER_RELAY_USER_SIGNATURE, USER_BINDING),
-        (
-            LEGACY_HEADER_RELAY_OPERATOR,
-            LEGACY_HEADER_RELAY_OPERATOR_SIGNATURE,
-            LEGACY_OPERATOR_BINDING,
-        ),
-    ];
-    let (user, signature, binding) = pairs
-        .into_iter()
-        .find_map(|(value, signature, binding)| Some((read(value)?, read(signature)?, binding)))?;
-    let expected = sign(credential, &format!("{claim}{binding}{user}"));
+    let user = read(HEADER_RELAY_USER)?;
+    let signature = read(HEADER_RELAY_USER_SIGNATURE)?;
+    let expected = sign_user(credential, claim, user);
     if !auth::ct_eq(&expected, signature) {
         return None;
     }
@@ -308,6 +297,21 @@ fn stamped_local_browser(headers: &HeaderMap, credential: &str) -> bool {
         (Some(claim), Some(stamp)) => auth::ct_eq(&sign_local_browser(credential, claim), stamp),
         _ => false,
     }
+}
+
+pub fn sign_browser_origin(credential: &str, claim: &str, origin: &str) -> String {
+    sign(
+        credential,
+        &format!("{claim}{BROWSER_ORIGIN_BINDING}{origin}"),
+    )
+}
+
+fn signed_browser_origin(headers: &HeaderMap, credential: &str) -> Option<BrowserOrigin> {
+    let read = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let origin = read(HEADER_RELAY_BROWSER_ORIGIN)?;
+    let expected = sign_browser_origin(credential, read(HEADER_RELAY_CLAIM)?, origin);
+    auth::ct_eq(&expected, read(HEADER_RELAY_BROWSER_ORIGIN_SIGNATURE)?)
+        .then(|| BrowserOrigin::parse(origin))?
 }
 
 pub fn sign_diagnostic_owner(credential: &str, claim: &str) -> String {
@@ -451,7 +455,12 @@ pub async fn relay(state: &GatewayState, slug: &str, name: &str, req: Request) -
         .map(|peer| peer.remote);
     let mut clock = RelayClock::start(req.version(), peer.map(|p| p.port()));
     let flight = state.relay_traffic().enter(&route, peer);
-    let response = relay_timed(state, slug, name, &route, req, &mut clock).await;
+    let pairing = state.remote_gateways().pairing_snapshot(name);
+    let access = pairing.as_ref().map(|(remote, _)| remote.access());
+    let mut response = relay_timed(state, slug, name, &route, pairing, req, &mut clock).await;
+    if let Some(access) = access {
+        response = state.while_held(access, response);
+    }
     crate::relay_timing::timed_response(clock, flight, response)
 }
 
@@ -460,12 +469,13 @@ async fn relay_timed(
     slug: &str,
     name: &str,
     route: &str,
+    pairing: Option<(crate::remote_gateways::RemoteGateway, u64)>,
     req: Request,
     clock: &mut RelayClock,
 ) -> Response {
     let navigation = crate::auth_api::is_top_level_navigation(req.headers());
     let to_the_list = || redirect(&format!("/{}/?pick", lucidos_gateway_base::registry::SIGIL));
-    let Some((remote, generation)) = state.remote_gateways().pairing_snapshot(name) else {
+    let Some((remote, generation)) = pairing else {
         if navigation {
             return to_the_list();
         }
@@ -844,20 +854,21 @@ pub(crate) async fn preview(state: &GatewayState, key: &str, slug: &str, req: Re
         cached_open: false,
     };
     if crate::proxy::is_websocket_upgrade(&req) {
-        return peer.upgrade(&path, req, &path).await;
+        let response = peer.upgrade(&path, req, &path).await;
+        return state.while_held(remote.access(), response);
     }
-    match peer.send(&path, req, &[]).await {
+    let response = match peer.send(&path, req, &[]).await {
         Ok(response) if response.status() == StatusCode::NOT_FOUND => {
             crate::remote_browser::preview_unavailable(Some(&remote.name), false)
         }
-        Ok(response) => crate::remote_browser::data_response(
+        Ok(response) => crate::remote_browser::trusted_preview_response(
             response,
             &path,
             &format!("/~preview/{key}/{slug}"),
-            false,
         ),
         Err(response) => response,
-    }
+    };
+    state.while_held(remote.access(), response)
 }
 
 struct Peer<'a> {
@@ -950,15 +961,13 @@ impl Peer<'_> {
                 ),
             }
         });
+        let access = vec![Access::Device(device.id), self.remote.access()];
+        let still_held = || access.iter().all(|a| self.state.access_is_held(a));
         crate::proxy::track_websocket(
             splice,
-            self.state.device_splices(),
-            &device.id,
-            Some((&self.remote.name, &self.remote.pairing_id)),
-            |id| {
-                self.state.device_is_paired(id)
-                    && self.state.remote_gateways().contains_pairing(self.remote)
-            },
+            self.state.live_connections(),
+            access.clone(),
+            still_held,
         );
         out.body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -1003,8 +1012,15 @@ impl Peer<'_> {
         };
         let local_browser = parts
             .extensions
-            .get::<crate::oauth_callback::LocalBrowser>()
+            .get::<LocalBrowser>()
             .map(|_| sign_local_browser(&remote.credential, &claim));
+        let browser_origin = parts.extensions.get::<BrowserOrigin>().map(|origin| {
+            let origin = origin.as_str();
+            (
+                origin,
+                sign_browser_origin(&remote.credential, &claim, origin),
+            )
+        });
 
         let path = format!("{GATEWAY_API_PREFIX}{RELAY_PATH}/{slug}{rest}");
         let mut headers = HeaderMap::new();
@@ -1062,6 +1078,12 @@ impl Peer<'_> {
         }
         if let Some(stamp) = local_browser.and_then(|s| HeaderValue::from_str(&s).ok()) {
             headers.insert(HEADER_RELAY_LOCAL_BROWSER, stamp);
+        }
+        if let Some((Ok(origin), Ok(signature))) =
+            browser_origin.map(|(o, s)| (HeaderValue::from_str(o), HeaderValue::from_str(&s)))
+        {
+            headers.insert(HEADER_RELAY_BROWSER_ORIGIN, origin);
+            headers.insert(HEADER_RELAY_BROWSER_ORIGIN_SIGNATURE, signature);
         }
         let bound = self
             .binding
@@ -1575,19 +1597,12 @@ pub(crate) fn signed_claim_headers(
             HeaderValue::from_str(&access_signature).ok()?,
         );
         let signature = sign_user(credential, &claim, &value);
-        let legacy_signature = sign(
-            credential,
-            &format!("{claim}{LEGACY_OPERATOR_BINDING}{value}"),
-        );
-        if let (Ok(value), Ok(signature), Ok(legacy_signature)) = (
+        if let (Ok(value), Ok(signature)) = (
             HeaderValue::from_str(&value),
             HeaderValue::from_str(&signature),
-            HeaderValue::from_str(&legacy_signature),
         ) {
-            headers.insert(HEADER_RELAY_USER, value.clone());
+            headers.insert(HEADER_RELAY_USER, value);
             headers.insert(HEADER_RELAY_USER_SIGNATURE, signature);
-            headers.insert(LEGACY_HEADER_RELAY_OPERATOR, value);
-            headers.insert(LEGACY_HEADER_RELAY_OPERATOR_SIGNATURE, legacy_signature);
         }
     }
     Some((claim, headers))
@@ -1731,6 +1746,7 @@ pub async fn receive(
         None => target_path,
     };
     let local_browser = stamped_local_browser(req.headers(), credential);
+    let browser_origin = signed_browser_origin(req.headers(), credential);
     let relayed_approval = signed_owner_approval(req.headers(), credential, claim.issued_at);
     let user = signed_user(req.headers(), credential);
     let facts = signed_access(req.headers(), credential).unwrap_or_default();
@@ -1740,12 +1756,14 @@ pub async fn receive(
     };
     parts.uri = uri;
     parts.extensions.remove::<AuthenticatedDevice>();
-    parts
-        .extensions
-        .remove::<crate::oauth_callback::LocalBrowser>();
+    parts.extensions.remove::<LocalBrowser>();
+    parts.extensions.remove::<BrowserOrigin>();
     parts.extensions.remove::<RelayedOwnerApproval>();
     if local_browser {
-        parts.extensions.insert(crate::oauth_callback::LocalBrowser);
+        parts.extensions.insert(LocalBrowser);
+    }
+    if let Some(origin) = browser_origin {
+        parts.extensions.insert(origin);
     }
     if let Some(approval) = relayed_approval {
         parts.extensions.insert(approval);

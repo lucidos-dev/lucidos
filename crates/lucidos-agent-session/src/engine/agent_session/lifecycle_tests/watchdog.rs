@@ -584,7 +584,8 @@ fn transient_api_failures_are_recognized_by_the_api_error_prefix() {
     ] {
         assert!(
             is_transient_api_failure(&TerminalKind::Failed {
-                error: error.to_string()
+                error: error.to_string(),
+                provider_error: None
             }),
             "{error} is a transient upstream drop and MUST be resumable",
         );
@@ -601,11 +602,20 @@ fn deterministic_failures_are_not_transient() {
     ] {
         assert!(
             !is_transient_api_failure(&TerminalKind::Failed {
-                error: error.to_string()
+                error: error.to_string(),
+                provider_error: None
             }),
             "{error} reproduces on resume and MUST NOT auto-resume",
         );
     }
+}
+
+#[test]
+fn claude_gateway_discovery_exhaustion_does_not_auto_resume_a_turn() {
+    assert!(!is_transient_api_failure(&TerminalKind::Failed {
+        error: "503 Claude gateway sign-in is unavailable: Could not renew the Claude gateway \
+                sign-in: could not reach https://gateway.example (DNS lookup failed; 3 tries over 3 s)."
+            .into(), provider_error: None }));
 }
 
 #[test]
@@ -634,6 +644,7 @@ fn only_a_failed_terminal_can_auto_resume() {
 fn api_error_auto_resume_is_bounded() {
     let dropped = Some(TerminalKind::Failed {
         error: "API Error: Connection closed mid-response.".to_string(),
+        provider_error: None,
     });
     for spent in 0..MAX_API_ERROR_AUTO_RESUMES {
         assert!(
@@ -651,6 +662,7 @@ fn api_error_auto_resume_is_bounded() {
 fn shutdown_and_conflict_resolution_refuse_the_auto_resume() {
     let dropped = Some(TerminalKind::Failed {
         error: "API Error: Connection closed mid-response.".to_string(),
+        provider_error: None,
     });
     assert!(!auto_resume_after_api_error(&dropped, 0, true, false));
     assert!(!auto_resume_after_api_error(&dropped, 0, false, true));
@@ -730,6 +742,7 @@ fn only_a_transient_api_failure_yields_an_error_for_the_hold() {
     assert_eq!(
         transient_api_failure_error(&Some(TerminalKind::Failed {
             error: "API Error: Connection lost mid-response.".to_string(),
+            provider_error: None
         })),
         Some("API Error: Connection lost mid-response."),
         "the hold must carry what the withheld card would have said",
@@ -980,9 +993,15 @@ fn the_ceiling_reentry_is_an_engine_turn_read_after_the_idle() {
     let taken = find("let ceiling_read = ceiling_delivery.turn_ended();");
     let clean = find("turn_ended_cleanly(&last_terminal_kind, is_resolution_session, keep_alive_turn || ceiling_turn)");
     let idle_emit = find("self.emit_coding_agent_idled(");
-    const ORDINARY_END: &str = "let ceiling = if ceiling_end == CeilingTurnEnd::Reenter && emit_idle && !keep_alive_turn && !is_resolution_session {";
+    let load = find("let load_ceiling = async || {");
+    const ORDINARY_END: &str = "if ceiling_end == CeilingTurnEnd::Reenter && emit_idle && !keep_alive_turn && !is_resolution_session {";
     let gated = find(ORDINARY_END);
     let read = find("crate::engine::context_ceiling::ceiling_crossing(self.pool(), thread_id, inputs.owed() > 0)");
+    const REPAIR: &str = "let (repair_sent, checked_ceiling) = if let Some(prompt) = repair {";
+    let repair = find(REPAIR);
+    let preflight = find("let ceiling = load_ceiling().await;");
+    let settle_ceiling = find("let ceiling = match checked_ceiling {");
+    let ordinary_read = find("None => load_ceiling().await,");
     let send = find("context_ceiling::record_ceiling_reentry(");
     let head = find("ceiling_reentry_forwarded = forward_ceiling_input(");
     let idle_exit = find("match idle_action(");
@@ -990,12 +1009,18 @@ fn the_ceiling_reentry_is_an_engine_turn_read_after_the_idle() {
         taken < clean,
         "the turn consumes only its own read classification"
     );
-    assert!(idle_emit < gated, "the re-entry follows the idle");
+    assert!(load < gated && gated < read && read < repair);
     assert!(
         arm[gated + ORDINARY_END.len()..read].trim().is_empty(),
         "the reading is the clean-end gate's first statement"
     );
-    assert!(read < send && send < head && head < idle_exit);
+    assert!(repair < preflight && preflight < idle_emit);
+    assert!(
+        arm[repair + REPAIR.len()..preflight].trim().is_empty(),
+        "hook repair checks for a ceiling re-entry before sending its own turn"
+    );
+    assert!(idle_emit < settle_ceiling && settle_ceiling < ordinary_read);
+    assert!(ordinary_read < send && send < head && head < idle_exit);
 }
 
 #[test]

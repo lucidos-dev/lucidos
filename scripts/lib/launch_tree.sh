@@ -1,11 +1,13 @@
 #!/bin/bash
 # launch_tree.sh: build the engine set from a pinned snapshot (ADR 0668).
 #
-# A primary checkout moves under a running cargo whenever an Apply, a landing
-# or follow-main moves HEAD. So its engine build compiles a *launch tree*: a
-# detached git worktree at target/launch-tree/, with its own target dir. Only a
-# build holding the launch tree lock writes it, so cargo always sees one source
-# state, and the stable path keeps cargo incremental across builds.
+# A checkout moves under a running cargo whenever an Apply, a landing or
+# follow-main moves HEAD. So cargo compiles a *launch tree* that only the
+# build holding its lock writes. The stable path keeps cargo incremental.
+#
+# The owner's stack compiles the build tree of its source store
+# (source_store.sh). A build in place, such as the e2e harness's, compiles a
+# detached git worktree at target/launch-tree/ with its own target dir.
 #
 # A linked worktree builds live: only its own session moves its HEAD. So does
 # a GitHub runner, which sets LUCIDOS_LAUNCH_TREE=off.
@@ -65,19 +67,17 @@ launch_tree_ensure() { # <project> <tree>
 }
 
 # The working tree of <project> as a git tree object, beside the HEAD it
-# extends. Prints "<head> <tree>". The live index is never written: a copy
-# takes `git add -A`. A HEAD move during the add retries, so the pair is one
-# consistent state.
+# extends. Prints "<head> <tree>". The live index is neither written nor read:
+# an entry flagged `assume-unchanged` there can hold text that no file has. A
+# HEAD move during the add retries, so the pair is one consistent state.
 _launch_tree_capture() { # <project>
-    local project="$1" index scratch head after tree_id attempt=0
-    index="$(git -C "$project" rev-parse --git-path index)" || return 1
-    case "$index" in /*) ;; *) index="$project/$index" ;; esac
+    local project="$1" scratch head after tree_id attempt=0
     scratch="$(mktemp -d "${TMPDIR:-/tmp}/launch-tree.XXXXXX")" || return 1
     while [ "$attempt" -lt 5 ]; do
         attempt=$((attempt + 1))
         rm -f "$scratch/index"
         head="$(git -C "$project" rev-parse --verify HEAD)" || break
-        [ ! -f "$index" ] || cp "$index" "$scratch/index" || break
+        GIT_INDEX_FILE="$scratch/index" git -C "$project" read-tree "$head" || break
         GIT_INDEX_FILE="$scratch/index" git -C "$project" add -A || break
         tree_id="$(GIT_INDEX_FILE="$scratch/index" git -C "$project" write-tree)" || break
         after="$(git -C "$project" rev-parse --verify HEAD)" || break
@@ -108,30 +108,40 @@ launch_tree_snapshot() { # <project> <tree>
 
 # Copy the gitignored VERSION and version stamp of each crate into a tree that
 # has none, so the CalVer continues from the live checkout's. build.rs owns
-# them from then on.
+# them from then on. Agents can write the checkout's, so only a version and a
+# commit id pass.
 launch_tree_seed_versions() { # <project> <tree>
-    local project="$1" tree="$2" version crate
-    for version in "$project"/crates/*/VERSION; do
-        [ -f "$version" ] || continue
-        crate="${version#"$project"/}"
+    local project="$1" tree="$2" file crate version stamp
+    for file in "$project"/crates/*/VERSION; do
+        [ -f "$file" ] || continue
+        crate="${file#"$project"/}"
         crate="${crate%/VERSION}"
         [ -d "$tree/$crate" ] || continue
         [ ! -e "$tree/$crate/VERSION" ] || continue
-        cp "$version" "$tree/$crate/VERSION" || return 1
-        if [ -f "$project/$crate/.version_stamp" ]; then
-            cp "$project/$crate/.version_stamp" "$tree/$crate/.version_stamp" || return 1
-        fi
+        version="$(head -c 64 "$file" | tr -d '\0')"
+        [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]] || continue
+        printf '%s\n' "$version" > "$tree/$crate/VERSION" || return 1
+        [ -f "$project/$crate/.version_stamp" ] || continue
+        stamp="$(head -c 80 "$project/$crate/.version_stamp" | tr -d '\0')"
+        [[ "$stamp" =~ ^[0-9a-f]+$ ]] || continue
+        printf '%s' "$stamp" > "$tree/$crate/.version_stamp" || return 1
     done
 }
 
-# The command a build slot runs: snapshot and seed VERSION when <snapshot> is
-# set, then exec <cmd> inside the tree. Cargo reads its config and toolchain from the working
-# directory, so a --manifest-path into the tree is not enough.
-launch_tree_exec_in() { # <project> <tree> <snapshot> <cmd...>
-    local project="$1" tree="$2" snapshot="$3" head
+# The command a build slot runs: bring <tree> up to date and seed VERSION when
+# <refresh> is set, then exec <cmd> inside the tree. <refresh> is `snapshot`, or
+# the lucidos-source-store program that advances a build tree. Cargo reads its
+# config and toolchain from the working directory, so a --manifest-path into the
+# tree is not enough.
+launch_tree_exec_in() { # <project> <tree> <refresh> <cmd...>
+    local project="$1" tree="$2" refresh="$3" head
     shift 3
-    if [ -n "$snapshot" ]; then
-        head="$(launch_tree_snapshot "$project" "$tree")" || return 1
+    if [ -n "$refresh" ]; then
+        if [ "$refresh" = snapshot ]; then
+            head="$(launch_tree_snapshot "$project" "$tree")" || return 1
+        else
+            head="$("$refresh" advance "$project" --lock-held)" || return 1
+        fi
         launch_tree_seed_versions "$project" "$tree" || return 1
         echo "Building $head from the launch tree $tree" >&2
     fi
@@ -170,14 +180,13 @@ _launch_tree_hold() { # <lock> <ready> <release>
     ' "$1" "$2" "$3"
 }
 
-# Run <cmd> holding the launch tree lock of <project>, waiting for any holder.
+# Run <cmd> holding <lock>, waiting for any holder.
 # A helper process holds the lock, never this shell. Bash 3.2 lets a child
 # inherit a descriptor even through `func 5>&-`, and a daemon such as the
 # sccache server would then pin the lock for its whole life.
-launch_tree_locked() { # <project> <cmd...>
-    local lock scratch holder state="" rc=0
+launch_tree_locked() { # <lock> <cmd...>
+    local lock="$1" scratch holder state="" rc=0
     _flock_need_perl || return 1
-    lock="$(launch_tree_lock_path "$1")"
     shift
     scratch="$(mktemp -d "${TMPDIR:-/tmp}/launch-tree-lock.XXXXXX")" || return 1
     mkfifo "$scratch/ready" "$scratch/release" || { rm -rf "$scratch"; return 1; }

@@ -28,6 +28,7 @@ vi.mock('../../utils/basePath', async () => {
   const actual = await vi.importActual<typeof import('../../utils/basePath')>('../../utils/basePath');
   return {
     parseWorkspaceRoute: actual.parseWorkspaceRoute,
+    IS_PICKER: false,
     workspaceRouteSegment: actual.workspaceRouteSegment,
     workspaceRouteUrlSegment: actual.workspaceRouteUrlSegment,
     get WORKSPACE_ID() {

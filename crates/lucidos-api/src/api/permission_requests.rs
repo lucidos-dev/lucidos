@@ -161,6 +161,36 @@ pub fn host_log_ask(digest: &str, manifest: &str, reason: &str) -> Result<Ask, A
     })
 }
 
+pub(super) fn oauth_history_repair_ask(
+    workspace: &str,
+    selection: crate::core::store::oauth_history_repair::RepairSelection,
+    mode: crate::core::store::oauth_history_repair::RepairMode,
+) -> Ask {
+    use crate::core::store::oauth_history_repair::{RepairMode, MAX_REPAIR_EVENTS};
+    let thread = selection.thread();
+    let first = selection.first();
+    let last = selection.last();
+    let heading = match mode {
+        RepairMode::DryRun => "Check this event range for OAuth credentials once?",
+        RepairMode::Apply => "Redact OAuth credentials from this event range once?",
+    };
+    let effect = match mode {
+        RepairMode::DryRun => "This dry run reads and reports counts only. It cannot authorize a repair.",
+        RepairMode::Apply => "This overwrites exact matches with [REDACTED]. It does not change explicit titles or revoke credentials.",
+    };
+    Ask {
+        action: Action::RepairOAuthHistory,
+        breadth: format!("{workspace}/{thread}/{first}/{last}/{}", mode.as_str()),
+        question: PermissionCardText::new(heading)
+            .paragraph(&format!("Workspace `{workspace}` · thread `{thread}` · sequences {first} through {last}, inclusive (at most {MAX_REPAIR_EVENTS} events)."))
+            .paragraph(effect)
+            .paragraph("This also covers that thread's first-message preview, even if its source event is outside the range or unknown. Only currently stored OAuth values are matched; no secret text is returned.")
+            .finish(None),
+        device_scope: None,
+        declined: "No history is inspected or changed.",
+    }
+}
+
 pub fn workspace_ask(action: Action, target: &str, reason: &str) -> Result<Ask, ApiError> {
     if !action.is_workspace_verb() || !valid_workspace_target(action, target) {
         return Err(ApiError::bad_request(format!(

@@ -26,6 +26,18 @@ impl std::fmt::Display for AgentStartFailure {
 
 impl std::error::Error for AgentStartFailure {}
 
+/// The agent started, tried to resume its session, and could not.
+#[derive(Debug)]
+pub struct ResumeFailed(pub String);
+
+impl std::fmt::Display for ResumeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ResumeFailed {}
+
 pub fn agent_exit_of(
     error: &(dyn std::error::Error + Send + Sync + 'static),
 ) -> Option<CodingAgentExit> {

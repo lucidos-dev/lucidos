@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { panelOverlay, activeInlineForm, connectionStatus, engineRestarting, focusedThreadId, threadMap, threadsLoaded, toasts, THREAD_EVENTS_FETCH_CONCURRENCY, THREAD_LIST_REFRESH_TOAST_KEY } from '../store';
+import { panelOverlay, activeInlineForm, agentSandboxAppArmor, agentSandboxMetadataUnguarded, connectionStatus, engineRestarting, focusedThreadId, threadMap, threadsLoaded, toasts, THREAD_EVENTS_FETCH_CONCURRENCY, THREAD_LIST_REFRESH_TOAST_KEY } from '../store';
 import type { CredentialRequest, EmailConfirmRequest } from '../types';
 import { makeThreadState } from './threads-test-helpers';
 import { ApiError } from '../../api/client';
@@ -84,6 +84,22 @@ const emailConfirmForm = {
 beforeEach(() => {
   panelOverlay.value = null;
   connectionStatus.value = 'connected';
+});
+
+it.each([{}, { agent_sandbox_apparmor: null }])('clears AppArmor advice on a later health response %j', async (cleared) => {
+  const data = { status: 'ok', workspace: 'test', workspace_path: '/tmp/test', started_at: '' };
+  const advice = { executable: '/opt/lucidos/lucidos-engine', kind: 'profile-denied' as const, profile: 'existing-engine', step: 'unshare' };
+  vi.mocked(checkHealth).mockResolvedValueOnce({
+    status: 'loaded', data: { ...data, agent_sandbox_metadata_unguarded: true, agent_sandbox_apparmor: advice },
+  });
+  await checkConnection();
+  expect(agentSandboxAppArmor.value).toEqual(advice);
+  expect(agentSandboxMetadataUnguarded.value).toBe(true);
+
+  vi.mocked(checkHealth).mockResolvedValueOnce({ status: 'loaded', data: { ...data, ...cleared } });
+  await checkConnection();
+  expect(agentSandboxAppArmor.value).toBeNull();
+  expect(agentSandboxMetadataUnguarded.value).toBe(false);
 });
 
 describe('handleResume preserves email-confirm form', () => {

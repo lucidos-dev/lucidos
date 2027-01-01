@@ -3,7 +3,6 @@
 use lucidos_gateway_base::{diagnostic_log, disposable, BoxError, LUCIDOS_RELEASE};
 
 mod device_names_api;
-mod device_splices;
 mod diagnostic_once;
 mod diagnostic_report;
 mod diagnostic_transport;
@@ -16,6 +15,7 @@ mod broker;
 #[cfg(test)]
 mod chain_tests;
 mod cleanup_flow;
+mod client_log;
 mod control;
 mod control_jobs;
 mod engine_builds;
@@ -26,6 +26,7 @@ mod gateway_hop;
 mod gateway_protocol;
 mod hook_socket;
 mod host_logs;
+mod live_connections;
 mod local_updates;
 mod net_config;
 #[cfg(test)]
@@ -94,6 +95,21 @@ fn main() -> std::process::ExitCode {
     outcome
 }
 
+/// The login shell inside the agent sandbox, which only the engine can apply.
+fn confined_shell(
+    engine: Option<std::ffi::OsString>,
+    shell: &std::path::Path,
+) -> std::io::Result<std::process::Command> {
+    let engine = engine
+        .filter(|engine| !engine.is_empty())
+        .ok_or_else(|| std::io::Error::other("LUCIDOS_ENGINE_BIN is not set"))?;
+    let mut command = std::process::Command::new(engine);
+    command
+        .arg(lucidos_gateway_constants::LOGIN_SHELL_COMMAND)
+        .arg(shell);
+    Ok(command)
+}
+
 fn boot() -> Result<server::RunOutcome, BoxError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
@@ -141,7 +157,9 @@ fn boot() -> Result<server::RunOutcome, BoxError> {
     let inherited_lock_fd = server::take_inherited_lock_fd();
     let inherited_stamp_keys = stamp_handover::take_inherited();
     if disposable.is_none() {
-        lucidos_shell_env::hydrate_login_shell_env(diagnostic_log::legacy);
+        lucidos_shell_env::hydrate_login_shell_env(diagnostic_log::legacy, |shell| {
+            confined_shell(std::env::var_os("LUCIDOS_ENGINE_BIN"), shell)
+        });
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -174,6 +192,21 @@ mod tests {
     }
 
     #[test]
+    fn the_login_shell_never_runs_outside_the_engines_sandbox() {
+        let shell = std::path::Path::new("/bin/zsh");
+        let command = confined_shell(Some("/opt/lucidos-engine".into()), shell).unwrap();
+        assert_eq!(command.get_program(), "/opt/lucidos-engine");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [lucidos_gateway_constants::LOGIN_SHELL_COMMAND, "/bin/zsh"]
+        );
+        for unset in [None, Some("".into())] {
+            assert!(confined_shell(unset, shell).is_err());
+        }
+    }
+
+    #[test]
     fn boot_sets_process_env_before_it_starts_any_threads() {
         let source = include_str!("main.rs");
         let boot_start = source.find("fn boot()").expect("boot() exists");
@@ -185,7 +218,7 @@ mod tests {
         let [take, take_keys, hydrate] = [
             "server::take_inherited_lock_fd();",
             "stamp_handover::take_inherited();",
-            "lucidos_shell_env::hydrate_login_shell_env(diagnostic_log::legacy);",
+            "lucidos_shell_env::hydrate_login_shell_env(",
         ]
         .map(|env_writer| {
             let at = boot

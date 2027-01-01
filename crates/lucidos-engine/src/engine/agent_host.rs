@@ -307,14 +307,6 @@ pub trait AgentHost: Send + Sync {
         thread_id: Uuid,
     ) -> Result<SessionCopy, SideQuestionFailure>;
 
-    async fn settle_unclaimed_running_thread(
-        &self,
-        engine: &LucidosEngine,
-        thread_id: Uuid,
-        actor: Option<MessageOrigin>,
-        terminal: SettleTerminal,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
-
     #[allow(clippy::too_many_arguments)]
     async fn run_direct_agent(
         &self,
@@ -380,11 +372,22 @@ pub struct RecordedDirectRun {
 }
 
 #[doc(hidden)]
+pub struct RecordedEngineTurn {
+    pub thread_id: Uuid,
+    pub prompt: String,
+    pub on_failure: Box<dyn FnOnce(&str) + Send + 'static>,
+}
+
+#[doc(hidden)]
 #[derive(Default)]
 pub struct NoAgentHost {
+    pub engine_turn_tx: Option<tokio::sync::mpsc::UnboundedSender<RecordedEngineTurn>>,
     pub held_message_release_thread: Option<Uuid>,
     pub process_message_tx: Option<tokio::sync::mpsc::UnboundedSender<RecordedProcessMessage>>,
     pub direct_run_tx: Option<tokio::sync::mpsc::UnboundedSender<RecordedDirectRun>>,
+    /// When set, a direct run works until an error arrives here, and fails with it.
+    pub direct_run_failures:
+        Option<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>>,
     pub hardening_tx: Option<tokio::sync::mpsc::UnboundedSender<Option<Uuid>>>,
     pub merge_session_tx: Option<tokio::sync::mpsc::UnboundedSender<Uuid>>,
     pub redecide_tx: Option<tokio::sync::mpsc::UnboundedSender<(Uuid, String)>>,
@@ -667,13 +670,22 @@ impl AgentHost for NoAgentHost {
     fn spawn_engine_coding_turn_or_else(
         &self,
         _: &Arc<LucidosEngine>,
-        _: Uuid,
-        _: String,
+        thread_id: Uuid,
+        prompt: String,
         _: Option<String>,
         _: EngineReason,
-        _: Box<dyn FnOnce(&str) + Send + 'static>,
+        on_failure: Box<dyn FnOnce(&str) + Send + 'static>,
     ) {
-        panic!("move this test to the agent crate");
+        let turn = RecordedEngineTurn {
+            thread_id,
+            prompt,
+            on_failure,
+        };
+        self.engine_turn_tx
+            .as_ref()
+            .expect("move this test to the agent crate")
+            .send(turn)
+            .unwrap_or_else(|_| panic!("record engine turn"));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -733,16 +745,6 @@ impl AgentHost for NoAgentHost {
         panic!("move this test to the agent crate");
     }
 
-    async fn settle_unclaimed_running_thread(
-        &self,
-        _: &LucidosEngine,
-        _: Uuid,
-        _: Option<MessageOrigin>,
-        _: SettleTerminal,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        panic!("move this test to the agent crate");
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn run_direct_agent(
         &self,
@@ -774,6 +776,10 @@ impl AgentHost for NoAgentHost {
                 session: claim.entry.msg_tx.clone(),
             })
             .expect("test must observe the direct run");
+        if let Some(failures) = &self.direct_run_failures {
+            let error = failures.lock().await.recv().await;
+            return Err(error.expect("test must end the direct run").into());
+        }
         Ok(ProcessResult {
             response: String::new(),
             steps: Vec::new(),

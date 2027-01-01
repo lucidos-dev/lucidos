@@ -79,7 +79,7 @@ pub async fn emit_response_canceled(
 }
 
 /// INVARIANT: True iff a terminator (`ResponseGenerated`/`ResponseCanceled`/
-/// `ResponseAborted`/`ResponseFailed`) already exists in the events table
+/// `ResponseAborted`/`ResponseFailed`), or the run's late failure, already exists in the events table
 /// for `(thread_id, request_event_id)`. Shared by `emit_response_canceled`
 /// (skip-emit gate) and `agentic_loop::ensure_terminator_emitted`
 /// (post-loop fallback gate). Fails open on DB error: returns `false` so
@@ -100,7 +100,7 @@ pub async fn has_terminator_for(
     )
     .bind(thread_id.to_string())
     .bind(request_event_id.to_string())
-    .bind(ThreadEvent::TERMINATOR_EVENT_TYPES)
+    .bind(crate::engine::event_bus::late_failure::run_end_event_types())
     .fetch_one(pool)
     .await
     .unwrap_or_else(|e| {

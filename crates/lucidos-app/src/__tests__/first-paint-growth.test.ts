@@ -4,7 +4,7 @@ import type { Build, FirstPaintReport } from '../../first-paint-growth.mjs';
 import { FIRST_PAINT_BUDGET, FIRST_PAINT_REPORT_FILE } from '../../vite/chunkBudget';
 import { envWith, join, makeRepo, readIfPresent, removeDir, tempDir, writeAt, type Sandbox } from './gitSandbox.mjs';
 // @ts-expect-error: Node APIs available at runtime via Vitest, no @types/node in project
-import { existsSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
 // @ts-expect-error: same
 import { dirname } from 'node:path';
 // @ts-expect-error: same
@@ -288,6 +288,22 @@ describe('runCheck against the merge base', { timeout: 30_000 }, () => {
     expect(installed).toEqual(['{"lockfileVersion":3,"v":"old"}']);
   });
 
+  it('runs only the esbuild install step after a script-free install, since the lockfile may lack its binary for this platform', () => {
+    const bin = tempDir('fp-npm-');
+    const log = join(bin, 'calls');
+    writeAt(join(bin, 'npm'), `#!/bin/sh\n[ "$1" = config ] && { echo "${bin}/cache"; exit; }\necho "$1 $2" >> "${log}"\n`);
+    chmodSync(join(bin, 'npm'), 0o755);
+    try {
+      const env = envWith({ PATH: `${bin}:${envWith({}).PATH}` });
+      growth.npmCi(sandbox.root, env);
+      expect(readIfPresent(log)).toBe('ci --ignore-scripts\n');
+      writeAt(log, '');
+      sandbox.write('node_modules/esbuild/package.json', '{}');
+      growth.npmCi(sandbox.root, env);
+      expect(readIfPresent(log)).toBe('ci --ignore-scripts\nrebuild esbuild\n');
+    } finally { removeDir(bin); }
+  });
+
   it('fails closed when the base install fails, naming the base', () => {
     sandbox.write('package-lock.json', '{"v":"old"}');
     commitSize(1_000_000, 'base');
@@ -474,6 +490,22 @@ describe('prepareGenerated', () => {
     writeDeep(join(dir, 'crates/lucidos-app/src/generated/a.ts'), text);
     return dir;
   }
+
+  it('keeps internal codegen files in the cache during a landing build', () => {
+    const cache = rendering('generated');
+    const blocks = '.codegen/knowhow-blocks.json';
+    writeDeep(join(cache, blocks), '{}');
+    const tree = repoWithCache({ HEAD: cache });
+    growth.runLandingBuild({
+      tree, source: tree,
+      build: ({ reportPath }) => {
+        expect(readIfPresent(join(tree, 'crates/lucidos-app/src/generated/a.ts'))).toBe('generated');
+        expect(existsSync(join(tree, '.codegen'))).toBe(false);
+        writeAt(reportPath, JSON.stringify({ firstPaint: { bytes: 100, gzipBytes: 50, budgetBytes: 200 } }));
+      },
+    });
+    expect(readIfPresent(join(cache, blocks))).toBe('{}');
+  });
 
   it("copies the commit's rendering into the extracted tree", () => {
     const tree = tempDir('first-paint-tree-');

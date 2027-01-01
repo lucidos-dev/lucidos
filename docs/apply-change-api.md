@@ -297,6 +297,8 @@ worked example.
 
 ## Safety context
 
+Apply can commit pending script output under `data/` in the workspace checkout, including deletions. Other tracked or staged edits still block Apply, except for plan files. If a concurrent write overlaps the merge, the preflight check reports the path before moving `main`. Retry once the writer finishes. See [ADR 0928](adr/0928-workspace-apply-commits-data.md).
+
 The apply endpoint refuses to silently apply a change with declared files
 when the branch ref has no commits — see `recover_no_commits_branch()` in
 `crates/lucidos-core/src/engine/git_ops/`, called from

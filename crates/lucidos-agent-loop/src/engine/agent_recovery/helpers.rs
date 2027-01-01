@@ -47,6 +47,7 @@ pub async fn continue_input_for_reason(
             }
         }
         Some(REPORTS_REQUESTED_REASON) => return REPORTS_REQUESTED_MESSAGE.to_string(),
+        Some(LANE_MODEL_RETRY_REASON) => return LANE_MODEL_RETRY_MESSAGE.to_string(),
         _ => {}
     }
     if reason != Some(ANSWERED_AFTER_IDLE_REASON) {
@@ -115,6 +116,17 @@ pub(crate) fn orphan_recovery_target(
 pub(crate) use crate::engine::ports::agent_loop::recovery_repo_roots;
 
 pub(crate) const RECOVERY_GIT_CONCURRENCY: usize = 8;
+
+/// Run `work` on every item, at most [`RECOVERY_GIT_CONCURRENCY`] at a time.
+pub(crate) async fn for_each_recovering<T, F: std::future::Future<Output = ()>>(
+    items: impl IntoIterator<Item = T>,
+    work: impl Fn(T) -> F,
+) {
+    use futures::StreamExt;
+    futures::stream::iter(items)
+        .for_each_concurrent(RECOVERY_GIT_CONCURRENCY, work)
+        .await;
+}
 
 /// INVARIANT: The first root, in `roots` order, whose refs hold `refs/heads/<branch>`.
 /// Every root is asked at once, but the pick is the one a serial scan would

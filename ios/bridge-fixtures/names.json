@@ -1,0 +1,5 @@
+{
+  "handler": "lucidosShell",
+  "event": "lucidos-shell",
+  "protocol": 1
+}

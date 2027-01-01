@@ -87,6 +87,8 @@ A staging refusal or an open confirmation panel does not change the installed ve
 - A `setup_revision` that is not a positive integer (zero, negative, a string or a decimal), or a manifest with `setup_revision` and no non-empty `setup`: read the file to confirm. Severity: **broken** (install refuses the plugin). Fix: set a positive integer, or drop the field. `system-knowhow/plugins/shipping-widgets.md` § "A release can ask for setup to run again" owns the rule.
 - A `setup_reason` that spans lines, passes 200 characters, or has no `setup_revision`: read the file to confirm. Severity: **broken**, for the same reason. Fix: shorten it to one line, or add the revision.
 
+- A `source` on this machine: check it against `system-knowhow/agent-sandbox.md` § Private paths. Severity: **broken** when the repository is one that section refuses, because no install or update can read it. Fix: point `source` at another repository.
+
 ## Remediation
 
 Fixes run only on request, as the root's § Remediation says. A fix gets the

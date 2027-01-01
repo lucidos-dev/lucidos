@@ -1,13 +1,16 @@
 use super::*;
+use crate::codegen_inputs::SERVED_SDK_DIR;
+use std::path::{Path, PathBuf};
 
-static SDK_BUNDLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-pub(super) async fn serve_sdk_js() -> Response {
-    let sdk_js = if cfg!(debug_assertions) {
-        find_sdk_bundle()
-    } else {
-        SDK_BUNDLE.get_or_init(find_sdk_bundle).clone()
-    };
+pub(super) async fn serve_sdk_js(State(state): State<AppState>) -> Response {
+    static SDK: BuiltSdkFile = BuiltSdkFile::new(SDK_JS_FILE);
+    let sdk_js = SDK.read(&state).unwrap_or_else(|| {
+        r#"(function(){
+  console.warn('[Lucidos SDK] Built SDK bundle not found. Run: ./scripts/codegen.sh');
+  window.lucidos = window.lucidos || {};
+})();"#
+            .to_string()
+    });
     ([(header::CONTENT_TYPE, "application/javascript")], sdk_js).into_response()
 }
 
@@ -55,9 +58,9 @@ pub(super) async fn serve_sdk_iframe_css() -> Response {
 /// `no-cache` so a revalidation happens per load. A stale worker keeps relaying
 /// frames correctly while quietly running the previous pong aggregation, which
 /// is the failure hardest to notice.
-pub(super) async fn serve_sse_worker_js() -> Response {
+pub(super) async fn serve_sse_worker_js(State(state): State<AppState>) -> Response {
     static WORKER: BuiltSdkFile = BuiltSdkFile::new(SSE_WORKER_FILE);
-    match WORKER.read() {
+    match WORKER.read(&state) {
         Some(js) => (
             [
                 (
@@ -84,16 +87,6 @@ pub(super) async fn serve_sdk_iframe_audio_js() -> Response {
         .into_response()
 }
 
-fn find_sdk_bundle() -> String {
-    read_sdk_dist(SDK_JS_FILE).unwrap_or_else(|| {
-        r#"(function(){
-  console.warn('[Lucidos SDK] Built SDK bundle not found. Run: ./scripts/codegen.sh');
-  window.lucidos = window.lucidos || {};
-})();"#
-            .to_string()
-    })
-}
-
 const SDK_JS_FILE: &str = "sdk.js";
 pub(super) const APPEARANCE_BOOT_FILE: &str = "appearance-boot.iframe.js";
 const SSE_WORKER_FILE: &str = "sse-worker.js";
@@ -111,11 +104,31 @@ impl BuiltSdkFile {
         }
     }
 
-    pub(super) fn read(&self) -> Option<String> {
-        if cfg!(debug_assertions) {
-            return read_sdk_dist(self.name);
+    /// The script that was published with the frontend this engine serves, so
+    /// the shell and an app frame run one version.
+    pub(super) fn read(&self, state: &AppState) -> Option<String> {
+        self.read_beside(state.engine.served_frontend_dir().as_deref())
+    }
+
+    /// Only a file that no frontend carries is kept in memory. The served
+    /// folder can change while the engine runs.
+    fn read_beside(&self, served: Option<&Path>) -> Option<String> {
+        let published = served.map(|dir| dir.join(SERVED_SDK_DIR).join(self.name));
+        if let Some(js) = published.and_then(|path| std::fs::read_to_string(path).ok()) {
+            return Some(js);
         }
-        self.cached.get_or_init(|| read_sdk_dist(self.name)).clone()
+        let find = || {
+            let installed = std::env::var_os("LUCIDOS_SDK_DIR").map(PathBuf::from);
+            let checkout = own_checkout(
+                crate::paths::build_tree().ok(),
+                crate::paths::repo_root().ok(),
+            );
+            read_sdk_file(self.name, installed, checkout)
+        };
+        if cfg!(debug_assertions) {
+            return find();
+        }
+        self.cached.get_or_init(find).clone()
     }
 
     pub(super) fn missing(&self) -> Response {
@@ -131,42 +144,31 @@ impl BuiltSdkFile {
     }
 }
 
-fn read_sdk_dist(name: &str) -> Option<String> {
-    if let Some(dir) = std::env::var_os("LUCIDOS_SDK_DIR") {
-        let path = std::path::Path::new(&dir).join(name);
+/// The checkout of an engine that runs in place.
+///
+/// INVARIANT: `None` for an engine of a source store. The store's trees follow
+/// newer commits, and agents can write the checkout.
+fn own_checkout(build_tree: Option<PathBuf>, checkout: Option<PathBuf>) -> Option<PathBuf> {
+    build_tree.filter(|tree| checkout.as_ref() == Some(tree))
+}
+
+/// A packaged engine reads the folder its launcher names, and one that runs in
+/// place its own checkout.
+fn read_sdk_file(
+    name: &str,
+    installed: Option<PathBuf>,
+    checkout: Option<PathBuf>,
+) -> Option<String> {
+    if let Some(path) = installed.map(|dir| dir.join(name)) {
         match std::fs::read_to_string(&path) {
             Ok(content) => return Some(content),
-            // INVARIANT: LUCIDOS_SDK_DIR is set (packaged) but the file is missing or
-            // unreadable: a real staging defect. Log it SERVER-side so it is
-            // never invisible, then try the checkout layouts below.
             Err(e) => crate::log_legacy!(
                 "[SDK] LUCIDOS_SDK_DIR is set but {} is unreadable: {e}",
                 path.display()
             ),
         }
     }
-
-    let rel = format!("packages/lucidos-sdk/dist/{name}");
-
-    if let Ok(root) = crate::paths::repo_root() {
-        if let Ok(content) = std::fs::read_to_string(root.join(&rel)) {
-            return Some(content);
-        }
-    }
-
-    let search_paths = [rel.clone(), format!("../{rel}"), format!("../../{rel}")];
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
-    search_paths
-        .iter()
-        .map(std::path::PathBuf::from)
-        .chain(
-            exe_dir
-                .iter()
-                .flat_map(|dir| search_paths.iter().map(move |p| dir.join(p))),
-        )
-        .find_map(|path| std::fs::read_to_string(path).ok())
+    std::fs::read_to_string(checkout?.join("packages/lucidos-sdk/dist").join(name)).ok()
 }
 
 #[derive(Deserialize)]
@@ -258,7 +260,7 @@ mod tests {
     #[test]
     fn a_script_that_is_not_built_is_a_503() {
         let file = super::BuiltSdkFile::new("not-built.js");
-        assert!(file.read().is_none());
+        assert!(file.read_beside(None).is_none());
         assert_eq!(
             file.missing().status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
@@ -266,6 +268,42 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_script_comes_with_the_frontend_that_is_served() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = |name: &str, text: &str| {
+            let dir = scratch.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("one.js"), text).unwrap();
+        };
+        folder(&format!("dist/{SERVED_SDK_DIR}"), "published");
+        folder("tree/packages/lucidos-sdk/dist", "checkout");
+        folder("installed", "installed");
+        let file = BuiltSdkFile::new("one.js");
+        let served = scratch.path().join("dist");
+        assert_eq!(
+            file.read_beside(Some(&served)).as_deref(),
+            Some("published")
+        );
+        folder(&format!("dist/{SERVED_SDK_DIR}"), "next");
+        assert_eq!(file.read_beside(Some(&served)).as_deref(), Some("next"));
+
+        let tree = Some(scratch.path().join("tree"));
+        let read = |installed: Option<PathBuf>| read_sdk_file("one.js", installed, tree.clone());
+        assert_eq!(read(None).as_deref(), Some("checkout"));
+        let installed = Some(scratch.path().join("installed"));
+        assert_eq!(read(installed).as_deref(), Some("installed"));
+    }
+
+    #[test]
+    fn an_engine_of_a_store_reads_no_script_from_a_tree() {
+        let (tree, checkout) = (PathBuf::from("/store/tree"), PathBuf::from("/repo"));
+        assert_eq!(own_checkout(Some(tree), Some(checkout.clone())), None);
+        assert_eq!(own_checkout(None, None), None, "a packaged engine");
+        let in_place = own_checkout(Some(checkout.clone()), Some(checkout.clone()));
+        assert_eq!(in_place, Some(checkout));
+    }
 
     #[test]
     fn the_served_stylesheet_carries_the_theme_part_rules() {

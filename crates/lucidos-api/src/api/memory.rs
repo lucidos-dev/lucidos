@@ -178,24 +178,38 @@ pub(super) async fn get_memory_source(
     }
 }
 
+const SPEND_AGENT_REFUSAL: &str = "Only the user decides what memory may spend, so an agent cannot start or cancel a memory rebuild, or raise the Tree spending cap. Ask them to do it in Settings → System → Memory.";
+
 pub(super) async fn rebuild_memory(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    super::actor::require_attested_owner(&headers, SPEND_AGENT_REFUSAL)?;
+    let actor = super::actor::require_user_actor(&headers, state.engine.pool(), None).await?;
+    if state.memory_index.is_none() || state.engine.memory_service().is_none() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The memory index is not available, so there is nothing to rebuild.",
+        ));
+    }
     if state.engine.is_rebuilding_memory() {
-        return (
+        return Ok((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "status": "already_running" })),
-        );
+            Json(serde_json::json!({
+                "status": "already_running",
+                "error": "A memory rebuild is already running."
+            })),
+        ));
     }
     if !state.engine.embedder().is_ready() {
-        return (
+        return Ok((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "status": "embedder_not_ready",
                 "error": "The embedding model is still loading — memory rebuild is unavailable until it finishes (running it now would clear memory it can't re-index). Try again once memory is active."
             })),
-        );
+        ));
     }
     let force = params.get("force").map(|v| v == "true").unwrap_or(false);
     let re_extract_stale = params
@@ -203,11 +217,10 @@ pub(super) async fn rebuild_memory(
         .map(|v| v == "true")
         .unwrap_or(false);
     let engine = state.engine.clone();
-    let bus = state.engine.event_bus.clone();
 
     tokio::spawn(async move {
         engine
-            .rebuild_memory(force, re_extract_stale, Some(bus))
+            .rebuild_memory(force, re_extract_stale, Some(actor))
             .await;
     });
     let mode = if force {
@@ -217,26 +230,22 @@ pub(super) async fn rebuild_memory(
     } else {
         "incremental"
     };
-    (
+    Ok((
         StatusCode::OK,
         Json(serde_json::json!({ "status": "started", "mode": mode })),
-    )
+    ))
 }
 
 pub(super) async fn cancel_rebuild_memory(
     State(state): State<AppState>,
-) -> (StatusCode, Json<serde_json::Value>) {
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    super::actor::require_attested_owner(&headers, SPEND_AGENT_REFUSAL)?;
     if !state.engine.is_rebuilding_memory() {
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!({ "status": "not_running" })),
-        );
+        return Ok(Json(serde_json::json!({ "status": "not_running" })));
     }
     state.engine.cancel_memory_rebuild();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "status": "cancelling" })),
-    )
+    Ok(Json(serde_json::json!({ "status": "cancelling" })))
 }
 
 /// INVARIANT: Snapshot of where the background embedding-model loader has got to.
@@ -297,6 +306,7 @@ pub(super) async fn raise_tree_backfill_cap(
     Json(body): Json<RaiseTreeBackfillCap>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     use crate::engine::event_bus::{BusEvent, SystemEvent};
+    super::actor::require_attested_owner(&headers, SPEND_AGENT_REFUSAL)?;
     let actor = super::actor::require_user_actor(&headers, state.engine.pool(), None).await?;
     let svc = state
         .engine

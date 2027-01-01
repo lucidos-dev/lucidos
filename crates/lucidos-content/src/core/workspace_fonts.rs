@@ -2,7 +2,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::contained_path::{pin_contained, pin_under};
 use super::fonts::{weight_reaches_bold, FontGroup, FontKind, NATIVE_MONO_STACK};
+use super::pinned_path::PinnedPath;
 
 pub const FONTS_DIR: &str = "fonts";
 
@@ -322,11 +324,11 @@ pub fn validate_write(rel: &str, bytes: &[u8]) -> Checked<()> {
 
 pub fn validate_staged(rel: &str, path: &Path) -> Checked<()> {
     let file = file_in_font_dir(rel)?;
-    let dir = path.parent().unwrap_or(path);
+    let dir = PinnedPath::resolve(path.parent().unwrap_or(path)).map_err(|e| e.to_string())?;
     if file == MANIFEST_FILE {
-        return read_manifest(dir).and_then(|bytes| parse_manifest(&bytes).map(|_| ()));
+        return read_manifest(&dir).and_then(|bytes| parse_manifest(&bytes).map(|_| ()));
     }
-    check_face_on_disk(dir, file)
+    check_face_on_disk(&dir, file)
 }
 
 fn file_in_font_dir(rel: &str) -> Checked<&str> {
@@ -339,40 +341,44 @@ fn file_in_font_dir(rel: &str) -> Checked<&str> {
     Ok(file)
 }
 
-fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
+/// The first `limit` bytes of a plain file in `dir`, and its whole length.
+/// `None` when nothing has that name.
+fn read_plain(dir: &PinnedPath, file: &str, limit: u64) -> Checked<Option<(Vec<u8>, u64)>> {
     use std::io::Read;
-    let mut head = Vec::with_capacity(4);
-    std::fs::File::open(path)?.take(4).read_to_end(&mut head)?;
-    Ok(head)
+    let Ok(meta) = std::fs::symlink_metadata(dir.real().join(file)) else {
+        return Ok(None);
+    };
+    let path = pin_under(dir, file)
+        .filter(|_| meta.file_type().is_file())
+        .ok_or_else(|| format!("'{file}' is not a regular file"))?;
+    let read = path.open().and_then(|opened| {
+        let len = opened.metadata()?.len();
+        let mut bytes = Vec::new();
+        opened.take(limit).read_to_end(&mut bytes)?;
+        Ok((bytes, len))
+    });
+    read.map(Some)
+        .map_err(|e| format!("'{file}' cannot be read: {e}"))
 }
 
-fn check_face_on_disk(dir: &Path, file: &str) -> Checked<()> {
-    let path = dir.join(file);
-    let meta = std::fs::symlink_metadata(&path)
-        .map_err(|_| format!("'{file}' is named in {MANIFEST_FILE} but missing"))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("'{file}' is not a regular file"));
-    }
-    let head = read_head(&path).map_err(|e| format!("'{file}' cannot be read: {e}"))?;
-    validate_font_file(file, meta.len(), &head)
+fn check_face_on_disk(dir: &PinnedPath, file: &str) -> Checked<()> {
+    let (head, len) = read_plain(dir, file, 4)?
+        .ok_or_else(|| format!("'{file}' is named in {MANIFEST_FILE} but missing"))?;
+    validate_font_file(file, len, &head)
 }
 
-fn read_manifest(dir: &Path) -> Checked<Vec<u8>> {
-    let path = dir.join(MANIFEST_FILE);
-    let meta = std::fs::symlink_metadata(&path)
-        .map_err(|_| format!("the directory has no {MANIFEST_FILE}"))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("{MANIFEST_FILE} is not a regular file"));
-    }
-    if meta.len() > MAX_MANIFEST_BYTES as u64 {
+fn read_manifest(dir: &PinnedPath) -> Checked<Vec<u8>> {
+    let (bytes, len) = read_plain(dir, MANIFEST_FILE, MAX_MANIFEST_BYTES as u64)?
+        .ok_or_else(|| format!("the directory has no {MANIFEST_FILE}"))?;
+    if len > MAX_MANIFEST_BYTES as u64 {
         return Err(format!(
             "{MANIFEST_FILE} is larger than {MAX_MANIFEST_BYTES} bytes"
         ));
     }
-    std::fs::read(&path).map_err(|e| format!("{MANIFEST_FILE} cannot be read: {e}"))
+    Ok(bytes)
 }
 
-fn load(dir: &Path, slug: &str) -> Checked<WorkspaceFont> {
+fn load(dir: &PinnedPath, slug: &str) -> Checked<WorkspaceFont> {
     validate_slug(slug)?;
     let manifest = parse_manifest(&read_manifest(dir)?)?;
     for face in &manifest.faces {
@@ -405,20 +411,21 @@ fn is_empty_dir(dir: &Path) -> bool {
 }
 
 pub fn list_in(root: &Path) -> WorkspaceFonts {
-    let mut dirs: Vec<(String, std::path::PathBuf)> = match std::fs::read_dir(root) {
+    let mut dirs: Vec<String> = match std::fs::read_dir(root) {
         Ok(entries) => entries
             .flatten()
             // INVARIANT: Not followed: a symlinked directory could reach outside data/.
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
             .filter(|(name, path)| !name.starts_with('.') && !is_empty_dir(path))
+            .map(|(name, _)| name)
             .collect(),
         Err(_) => Vec::new(),
     };
     dirs.sort();
 
     let mut out = WorkspaceFonts::default();
-    for (slug, dir) in dirs {
+    for slug in dirs {
         let id = format!("{ID_PREFIX}{slug}");
         if out.fonts.len() == MAX_FONTS {
             out.invalid.push(InvalidWorkspaceFont {
@@ -427,7 +434,10 @@ pub fn list_in(root: &Path) -> WorkspaceFonts {
             });
             continue;
         }
-        match load(&dir, &slug) {
+        let font = pin_contained(root, &slug)
+            .ok_or_else(|| "the directory links outside its folder".to_string())
+            .and_then(|dir| load(&dir, &slug));
+        match font {
             Ok(font) => out.fonts.push(font),
             Err(reason) => out.invalid.push(InvalidWorkspaceFont { id, reason }),
         }

@@ -58,8 +58,8 @@ export function installInteractiveDelivery(register = installInteractiveDelivery
       uncertain: (request) => {
         const toastKey = `interactive-uncertain-${request.id}`;
         const owner = Symbol(toastKey);
-        const retryUncertain = () => {
-          void coordinator.retry(request.id).then(
+        const retryUncertain = (): Promise<void> => {
+          return coordinator.retry(request.id).then(
             () => {
               removeToast(toastKey);
               recovered(owner);
@@ -95,20 +95,19 @@ export function installInteractiveDelivery(register = installInteractiveDelivery
     reconsider: () => run((current) => current.reconsider()),
     retry: (id: string) => run((current) => current.retry(id)),
   };
-  function reconsider(): void {
-    const attempt = (retriedAbort: boolean) => {
-      void coordinator.reconsider().then(
+  function reconsider(): Promise<void> {
+    const attempt = (retriedAbort: boolean): Promise<void> => {
+      return coordinator.reconsider().then(
         () => recovered(backgroundError),
         (error) => {
           if (!retriedAbort && isAbortError(error)) {
-            attempt(true);
-            return;
+            return attempt(true);
           }
           failed(error, reconsider, backgroundError);
         },
       );
     };
-    attempt(false);
+    return attempt(false);
   }
   const uninstall = register(coordinator, failed, recovered);
   const stopBusy = effect(() => {

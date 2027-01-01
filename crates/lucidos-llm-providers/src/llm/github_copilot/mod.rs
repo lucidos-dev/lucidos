@@ -14,7 +14,7 @@ use lucidos_engine::llm::github_copilot::{
     wire_api_for_model, CopilotSessionToken, CopilotWireApi, DEFAULT_GITHUB_DOMAIN,
 };
 pub(crate) use lucidos_engine::llm::github_copilot::{
-    normalize_enterprise_domain, CopilotTokenError, GitHubCopilotAccountInfo,
+    normalize_enterprise_domain, CopilotTokenError, GitHubCopilotAccountInfo, SavedCopilotHost,
 };
 
 use lucidos_engine::llm::provider_factory::CopilotSessionAccess;

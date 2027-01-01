@@ -241,7 +241,7 @@ await lucidos.threads.users.unwatch(threadId); // from any of your devices
 - A push about a root thread with a driver reaches the driver's and watchers' devices. With no driver, or once a gate escalated past `driver_timeout_hours`, it reaches the whole team. A gateway with one user always pushes everyone.
 - Watch the role events (`RootThreadDriverTaken` and the rest, `thread-events.md`) through `lucidos.sse` to refresh a view. Existing subscriptions using their previous names still receive those events.
 - `lucidos.workItems` was the retired name of this namespace. An app copied before the rename must be copied again.
-- `lucidos.threads.people` is a deprecated alias of `lucidos.threads.users`, kept for apps written before the user rename (ADR 0655). Its `list()` also names the caller `person`. Write `users` in new code.
+- `lucidos.threads.people` was the name of this namespace before the user rename (ADR 0655). It is gone. Call `lucidos.threads.users`, and read `user` where `list()` returned `person`.
 
 ## lucidos.modelRequest
 

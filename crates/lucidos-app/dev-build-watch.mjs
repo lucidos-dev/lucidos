@@ -1,13 +1,20 @@
 
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, renameSync, writeFileSync, watch } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, watch } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, relative, resolve, sep } from 'node:path';
+import { basename, dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BUILD_ID_ENV, publishedBuildId, restoreLastGoodDist } from './atomic-dist.mjs';
 
 const APP_DIR = dirname(fileURLToPath(import.meta.url));
 export const PROJECT_DIR = resolve(APP_DIR, '../..');
+
+export function sourceStoreOf(projectDir) {
+  const store = dirname(projectDir);
+  return basename(projectDir) === 'frontend' && existsSync(resolve(store, 'trusted.json')) ? store : null;
+}
+
+const STORE = sourceStoreOf(PROJECT_DIR);
 const DEPS_STATE = resolve(PROJECT_DIR, 'scripts/deps-state.sh');
 const IDENTITY = resolve(PROJECT_DIR, 'scripts/lib/build_watch_identity.sh');
 const STATE_DIR = resolve(APP_DIR, '.build-watch');
@@ -18,6 +25,7 @@ const CHILDREN_FILE = resolve(STATE_DIR, 'children');
 const DEBOUNCE_MS = 200;
 const POLL_MS = 10_000;
 const PROBE_TIMEOUT_MS = 5_000;
+const WAITS_FOR_ENGINE = 5;
 
 export const DEV_BUILD_WATCH_ENV = 'LUCIDOS_DEV_BUILD_WATCH';
 export const BUDGET_LINE_PREFIX = 'lucidos-chunk-budget ';
@@ -180,6 +188,18 @@ export function pollAction({ built, current, eventSinceBuild }) {
   return 'rearm-and-build';
 }
 
+export function storePollAction({ built, current, building, lastOk, currentHasFolder }) {
+  if (current === null || building) return 'none';
+  if (current !== built) return 'build';
+  return !lastOk && currentHasFolder ? 'build' : 'none';
+}
+
+export function storeFailure(record, buildId, tail) {
+  if (record?.build_id === buildId && record.state === 'failed') {
+    return { error: record.error, stage: record.stage };
+  }
+  return { error: firstErrorLine(tail), stage: 'build' };
+}
 
 function log(message) {
   console.log(`[dev-build-watch] ${message}`);
@@ -294,7 +314,30 @@ function inputsFingerprint() {
   }
 }
 
+function storeTarget() {
+  try {
+    const checkout = readFileSync(resolve(STORE, 'checkout'), 'utf8');
+    const out = spawnSync(resolve(STORE, 'bin/lucidos-source-store'), ['target', checkout], {
+      cwd: STORE,
+      encoding: 'utf8',
+      timeout: PROBE_TIMEOUT_MS,
+    });
+    return out.status === 0 ? out.stdout.trim() || null : null;
+  } catch {
+    return null;
+  }
+}
+
+function storeBuildRecord() {
+  try {
+    return JSON.parse(readFileSync(resolve(STORE, 'frontend-build.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 let building = false;
+let lastOk = false;
 let pending = false;
 let child = null;
 const buildAlerts = createBuildAlerts({
@@ -319,7 +362,7 @@ function recordFirstBuild(ok, stage, buildId, at) {
   }
 }
 
-function recordOutcome(ok, error, stage, chunkBudgets, buildId) {
+function writeOutcome(ok, error, stage, chunkBudgets, buildId) {
   const at = new Date().toISOString();
   try {
     mkdirSync(STATE_DIR, { recursive: true });
@@ -335,6 +378,11 @@ function recordOutcome(ok, error, stage, chunkBudgets, buildId) {
   } catch (err) {
     log(`could not write status: ${err.message}`);
   }
+}
+
+function recordOutcome(ok, error, stage, chunkBudgets, buildId) {
+  lastOk = ok;
+  writeOutcome(ok, error, stage, chunkBudgets, buildId);
   buildAlerts.record(ok, error);
 
   for (const measured of Object.values(chunkBudgets)) {
@@ -345,6 +393,17 @@ function recordOutcome(ok, error, stage, chunkBudgets, buildId) {
   const { alerts, within } = budgetAlerts(budgetsWithin, chunkBudgets);
   budgetsWithin = within;
   for (const alert of alerts) raiseAlert(alert);
+}
+
+function buildCommand(buildId) {
+  if (STORE) {
+    return {
+      program: 'bash',
+      args: [resolve(PROJECT_DIR, 'scripts/build-store-frontend.sh')],
+      env: { ...process.env, [BUILD_ID_ENV]: buildId },
+    };
+  }
+  return { program: process.execPath, args: [viteBin(), 'build'], env: buildChildEnv(process.env, process.pid, buildId) };
 }
 
 function viteBin() {
@@ -388,9 +447,9 @@ async function runBuild() {
   building = true;
   buildCount += 1;
   const buildId = `${process.pid}-${buildCount}-${Date.now()}`;
-  builtFingerprint = inputsFingerprint();
+  builtFingerprint = STORE ? storeTarget() : inputsFingerprint();
   eventSinceBuild = false;
-  const installError = await ensureDeps();
+  const installError = STORE ? null : await ensureDeps();
   if (installError) {
     building = false;
     installFailures += 1;
@@ -407,9 +466,9 @@ async function runBuild() {
   installFailures = 0;
   const started = Date.now();
 
-  let bin;
+  let command;
   try {
-    bin = viteBin();
+    command = buildCommand(buildId);
   } catch (err) {
     building = false;
     log(`vite build FAILED: cannot resolve vite (${err.message})`);
@@ -418,9 +477,9 @@ async function runBuild() {
   }
 
   try {
-    child = spawn(process.execPath, [bin, 'build'], {
+    child = spawn(command.program, command.args, {
       cwd: APP_DIR,
-      env: buildChildEnv(process.env, process.pid, buildId),
+      env: command.env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (err) {
@@ -464,6 +523,13 @@ async function runBuild() {
     } else {
       killedBuilds = 0;
     }
+    if (STORE && code === WAITS_FOR_ENGINE) {
+      log('the build target waits for the engine build');
+      lastOk = false;
+      writeOutcome(true, null, null, {}, buildId);
+      drainPendingBuild();
+      return;
+    }
     measure(partialLine);
     const ms = Date.now() - started;
     const published = publishOutcome(outcome === 'ok', buildId, publishedBuildId(APP_DIR));
@@ -474,9 +540,10 @@ async function runBuild() {
       drainPendingBuild();
       return;
     }
-    const failure = outcome === 'killed' ? `vite build was killed by ${signal} twice in a row` : firstErrorLine(tail);
+    let failure = { error: `vite build was killed by ${signal} twice in a row`, stage: 'build' };
+    if (outcome !== 'killed') failure = storeFailure(STORE && storeBuildRecord(), buildId, tail);
     log(`vite build ${ok ? 'ok' : `FAILED (${outcome === 'killed' ? signal : `exit ${code}`})`} in ${ms}ms`);
-    recordOutcome(ok, ok ? null : failure, 'build', chunkBudgets, buildId);
+    recordOutcome(ok, ok ? null : failure.error, failure.stage, chunkBudgets, buildId);
     drainPendingBuild();
   });
 }
@@ -529,6 +596,28 @@ function stopWatching() {
 }
 
 let probeFailing = false;
+
+function pollStore() {
+  const current = storeTarget();
+  if (current === null && !probeFailing) log('cannot read the build target of the source store');
+  probeFailing = current === null;
+  const currentHasFolder = current !== null && existsSync(resolve(STORE, 'dists', current, 'index.html'));
+  if (building && current !== null && current !== builtFingerprint) pending = true;
+  if (storePollAction({ built: builtFingerprint, current, building, lastOk, currentHasFolder }) !== 'build') return;
+  if (current === builtFingerprint) log('another process built the target: the frontend is there');
+  runBuild();
+}
+
+function watchStoreRecord() {
+  try {
+    watch(STORE, (_event, name) => {
+      if (name === null || name === 'trusted.json') pollStore();
+    }).on('error', (err) => log(`the store watch failed, so only the poll is left: ${err.message}`));
+  } catch (err) {
+    log(`cannot watch the source store, so only the poll is left: ${err.message}`);
+  }
+}
+
 function pollInputs() {
   if (watchers.length === 0) {
     startWatching();
@@ -584,6 +673,7 @@ if (invokedDirectly) {
   });
   if (restoreLastGoodDist(APP_DIR)) log('restored the last good dist/ from dist.prev');
   runBuild();
-  startWatching();
-  setInterval(pollInputs, POLL_MS);
+  if (STORE) watchStoreRecord();
+  else startWatching();
+  setInterval(STORE ? pollStore : pollInputs, POLL_MS);
 }

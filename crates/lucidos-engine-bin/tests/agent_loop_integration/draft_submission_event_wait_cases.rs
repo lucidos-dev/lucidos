@@ -119,6 +119,7 @@ async fn open_turn(pool: &PgPool, caller: Uuid, origin: MessageOrigin) -> Uuid {
             thread_id: caller,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "instruction".into(),
@@ -223,7 +224,7 @@ pub async fn run_accepted_saved_chat_executes_with_original_identity_and_saved_p
         if lose_image {
             let blob =
                 lucidos_engine::core::blobs::resolve_blob(workspace_path, &hashes[0]).unwrap();
-            std::fs::remove_file(blob.path).unwrap();
+            std::fs::remove_file(blob.path.real()).unwrap();
         }
         engine
             .clone()

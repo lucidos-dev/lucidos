@@ -1,6 +1,7 @@
 use crate::engine::thread_events::billing_provider::{
     BillingAttribution, BillingEvidenceSource, BillingProvider, UnresolvedBillingReason,
 };
+use crate::llm::github_copilot::SavedCopilotHost;
 use crate::llm::ProviderKind;
 use crate::runtime::intelligence_ladder::ModelRoutes;
 use sqlx::PgPool;
@@ -16,11 +17,9 @@ pub async fn attribution(
             BillingEvidenceSource::CopilotAccount,
         );
     }
-    let has_account: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM github_copilot_accounts)")
-            .fetch_one(pool)
-            .await
-            .unwrap_or(false);
+    let has_account = SavedCopilotHost::read(pool)
+        .await
+        .is_ok_and(|saved| saved.is_signed_in());
     if has_account {
         BillingAttribution::known(
             BillingProvider::GithubCopilot,

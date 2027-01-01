@@ -325,7 +325,8 @@ async fn fetch_headers(
     Ok(fetched.into_iter().collect())
 }
 
-fn normalized_id(id: &str) -> &str {
+/// A message id without its angle brackets, whichever way it was written.
+pub(super) fn normalized_id(id: &str) -> &str {
     id.trim().trim_start_matches('<').trim_end_matches('>')
 }
 

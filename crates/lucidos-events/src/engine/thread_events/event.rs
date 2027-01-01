@@ -154,7 +154,32 @@ impl ToolResultOutcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ThreadEvent {
+    ReactionAdded {
+        target: super::ReactionTarget,
+        emoji: String,
+        reactor: super::Reactor,
+        wakes: bool,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_event_id: Option<uuid::Uuid>,
+    },
+    ReactionJoined {
+        reaction_event_id: uuid::Uuid,
+        request_id: String,
+    },
+    ReactionContextAttached {
+        input_event_id: uuid::Uuid,
+        reaction_event_ids: Vec<uuid::Uuid>,
+    },
+    ReactionWakeFolded {
+        reaction_event_id: uuid::Uuid,
+    },
+    ReactionRemoved {
+        reaction_event_ids: Vec<uuid::Uuid>,
+    },
     MessageReceived {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reaction_event_id: Option<uuid::Uuid>,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         user_image_hashes: Vec<String>,
@@ -456,6 +481,19 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_error: Option<ProviderError>,
     },
+    /// A coding-agent run's failure, stored after a newer run was asked for.
+    ///
+    /// INVARIANT: It ends no turn. The thread's state belongs to the newer run, so only
+    /// readers that want the old run's error match it.
+    SupersededRunFailed {
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spend_cap: Option<crate::llm::spend_cap::SpendCapNotice>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_exit: Option<CodingAgentExit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_error: Option<ProviderError>,
+    },
 
     #[serde(alias = "SessionRecovered", alias = "SessionResumed")]
     ContinuationStarted {
@@ -605,6 +643,10 @@ pub enum ThreadEvent {
         requested: String,
         served: String,
         coding_agent: CodingAgent,
+    },
+    /// The engine could not commit the coding agent's worktree edits.
+    CodingAgentAutoCommitFailed {
+        reason: String,
     },
     #[serde(alias = "ClaudeCodeTextStreamed")]
     CodingAgentTextStreamed {
@@ -814,12 +856,19 @@ pub enum ThreadEvent {
     /// INVARIANT: The user saw the reply a read request pointed at: its end stayed on
     /// screen for the seen dwell. Clears `read_requested`, or with `personal`
     /// adds the actor's device to `reply_seen_devices`. Recorded only while
-    /// the thread's summary still reads `seen_version`, so a duplicate or a
-    /// sighting older than a newer request records nothing.
+    /// the summary still holds the request the client saw: its
+    /// `read_request_generation` when sent, else its `seen_version`. So a
+    /// duplicate or a sighting older than a newer request records nothing.
+    /// A `personal` one also records nothing once any of `reader_devices`
+    /// has seen it, so one person's devices count once.
     ThreadReplySeen {
         seen_version: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_request_generation: Option<i64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         personal: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reader_devices: Vec<String>,
     },
     ThreadTriageProposed {
         entries: Vec<super::TriageProposalEntry>,
@@ -1543,6 +1592,9 @@ pub enum ThreadEvent {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         persist_scope: Option<crate::engine::thread_events::AllowScope>,
+        /// The lasting scope the owner picked, when saving it failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unsaved_scope: Option<crate::engine::thread_events::AllowScope>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standing_deny: Option<String>,
         /// The card whose standing grant allowed this one.
@@ -1575,6 +1627,9 @@ pub enum ThreadEvent {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         persist_scope: Option<crate::engine::thread_events::AllowScope>,
+        /// The lasting scope the owner picked, when saving it failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unsaved_scope: Option<crate::engine::thread_events::AllowScope>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standing_deny: Option<String>,
         /// The card whose standing grant allowed this one.
@@ -1597,38 +1652,9 @@ pub enum ThreadEvent {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         persist_scope: Option<crate::engine::thread_events::AllowScope>,
-    },
-
-    /// INVARIANT: The command guard bracketed a `ReversibleDanger` command (in-workspace
-    /// destruction) with a snapshot of the workspace's git-visible content: ADR
-    /// 0002, Phase 4 and its counting addendum. The pre image lives on
-    /// `refs/lucidos/command-checkpoints/<checkpoint_id>` and the post image on
-    /// `refs/lucidos/command-post-images/<checkpoint_id>`; `command` is the
-    /// command that ran and `summary` is the one-line card text. Persisted so
-    /// the one-click Undo affordance and the card's diff viewer survive reload.
-    ///
-    /// Emitted **after** the command returns, and only when the two images
-    /// actually differ. A command that changed nothing git-visible (the usual
-    /// cause is destruction inside a gitignored path) emits no event, because
-    /// its Undo could neither restore nor remove anything. A failed snapshot
-    /// likewise emits nothing and lets the command run unguarded, the
-    /// pre-Phase-4 behavior.
-    ///
-    /// `restores` counts the files Undo would put back (deleted or overwritten)
-    /// and `removes` the files it would delete (created by the command); both
-    /// default to 0 so events written before the addendum still deserialize,
-    /// where they mean "counts unknown, restore only".
-    CommandCheckpointed {
-        checkpoint_id: String,
-        command: String,
-        summary: String,
-        #[serde(default)]
-        restores: u32,
-        #[serde(default)]
-        removes: u32,
-    },
-    CommandCheckpointReverted {
-        checkpoint_id: String,
+        /// The lasting scope the owner picked, when saving it failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unsaved_scope: Option<crate::engine::thread_events::AllowScope>,
     },
 
     WorktreeCleaned {

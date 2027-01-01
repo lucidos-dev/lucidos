@@ -10,6 +10,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderName, Method};
 use std::collections::HashMap;
 use std::path::Path as FsPath;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,10 +69,118 @@ static UNVERIFIED_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::Lazy
         .expect("failed to build insecure proxy reqwest client")
 });
 
-fn client_for(transport: Transport) -> &'static reqwest::Client {
-    match transport {
-        Transport::Verified => &VERIFIED_CLIENT,
-        Transport::Unverified => &UNVERIFIED_CLIENT,
+/// INVARIANT: No transport layer replays a single-attempt request. `hyper-util`
+/// re-sends only a request cancelled on a reused connection, so this client
+/// keeps no idle connection, speaks only HTTP/1.1 and retries nothing.
+fn single_attempt_client_options() -> reqwest::ClientBuilder {
+    proxy_client_options()
+        .pool_max_idle_per_host(0)
+        .http1_only()
+        .retry(reqwest::retry::never())
+}
+
+static SINGLE_ATTEMPT_VERIFIED_CLIENT: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(|| {
+        single_attempt_client_options()
+            .build()
+            .expect("failed to build single-attempt proxy reqwest client")
+    });
+
+static SINGLE_ATTEMPT_UNVERIFIED_CLIENT: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(|| {
+        single_attempt_client_options()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .expect("failed to build insecure single-attempt proxy reqwest client")
+    });
+
+/// The response header a single-attempt call's outcome rides on.
+pub const SINGLE_ATTEMPT_HEADER: &str = "x-lucidos-single-attempt";
+
+/// INVARIANT: In-process only, so an upstream cannot forge it. It marks a reply
+/// the upstream finished sending. A later step that replaces the response,
+/// such as a failed speech decode, drops it, and the outcome reads `unknown`.
+#[derive(Clone, Copy)]
+struct UpstreamReply;
+
+/// How many upstream requests one proxied call may make.
+#[derive(Clone, Debug, Default)]
+pub enum Attempt {
+    /// Follows same-origin redirects, retries a cached token's 401, and uses
+    /// the pooled client.
+    #[default]
+    Retrying,
+    /// At most one upstream request. Redirects and 401s come back as they
+    /// arrived.
+    Single(Arc<SingleAttempt>),
+}
+
+/// What one single-attempt call has seen so far.
+#[derive(Debug, Default)]
+pub struct SingleAttempt {
+    /// Whether the request may have gone out.
+    may_have_sent: AtomicBool,
+    /// INVARIANT: Set on the upstream's 401 status, before the body is read,
+    /// so a body that fails afterwards still drops the rejected token.
+    rejected: AtomicBool,
+}
+
+impl Attempt {
+    pub(crate) fn single() -> Self {
+        Self::Single(Arc::default())
+    }
+
+    fn is_single(&self) -> bool {
+        matches!(self, Self::Single(_))
+    }
+
+    fn client(&self, transport: Transport) -> &'static reqwest::Client {
+        match (self, transport) {
+            (Self::Retrying, Transport::Verified) => &VERIFIED_CLIENT,
+            (Self::Retrying, Transport::Unverified) => &UNVERIFIED_CLIENT,
+            (Self::Single(_), Transport::Verified) => &SINGLE_ATTEMPT_VERIFIED_CLIENT,
+            (Self::Single(_), Transport::Unverified) => &SINGLE_ATTEMPT_UNVERIFIED_CLIENT,
+        }
+    }
+
+    fn record_may_have_sent(&self, may_have_sent: bool) {
+        if let Self::Single(state) = self {
+            state.may_have_sent.store(may_have_sent, Ordering::SeqCst);
+        }
+    }
+
+    fn record_status(&self, status: StatusCode) {
+        if let Self::Single(state) = self {
+            if status == StatusCode::UNAUTHORIZED {
+                state.rejected.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn upstream_rejected(&self) -> bool {
+        matches!(self, Self::Single(state) if state.rejected.load(Ordering::SeqCst))
+    }
+
+    /// INVARIANT: Stamp last, once nothing else can change the reply. Only a
+    /// finished upstream reply reads `answered`. Anything after the send
+    /// without one, a late engine 502 included, reads `unknown`.
+    pub(crate) fn stamp(&self, response: impl IntoResponse) -> Response {
+        let mut response = response.into_response();
+        let Self::Single(state) = self else {
+            return response;
+        };
+        let outcome = match (
+            state.may_have_sent.load(Ordering::SeqCst),
+            response.extensions().get::<UpstreamReply>().is_some(),
+        ) {
+            (false, _) => "not-sent",
+            (true, true) => "answered",
+            (true, false) => "unknown",
+        };
+        response
+            .headers_mut()
+            .insert(SINGLE_ATTEMPT_HEADER, HeaderValue::from_static(outcome));
+        response
     }
 }
 
@@ -193,8 +302,8 @@ pub fn load_proxy_config(workspace_path: &FsPath) -> ProxyConfigLoad {
         }],
         ..Default::default()
     };
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
+    let content = match super::proxy_migration::read_checked(workspace_path, &path) {
+        Ok((text, _)) => text,
         Err(e) => return file_level(format!("could not be read: {e}")),
     };
     let raw: HashMap<String, serde_json::Value> = match serde_json::from_str(&content) {
@@ -640,6 +749,7 @@ pub(crate) struct ScopedPipeline {
     base_url: String,
     layers: Vec<Arc<dyn crate::proxy_auth_layer::AuthLayer>>,
     transport: Transport,
+    attempt: Attempt,
 }
 
 impl std::fmt::Debug for ScopedPipeline {
@@ -648,6 +758,7 @@ impl std::fmt::Debug for ScopedPipeline {
             .field("base_url", &self.base_url)
             .field("layers", &self.layers.len())
             .field("transport", &self.transport)
+            .field("attempt", &self.attempt)
             .finish()
     }
 }
@@ -705,7 +816,12 @@ impl ScopedPipeline {
                 true => Transport::Unverified,
                 false => Transport::Verified,
             },
+            attempt: Attempt::Retrying,
         })
+    }
+
+    pub(crate) fn with_attempt(self, attempt: Attempt) -> Self {
+        Self { attempt, ..self }
     }
 }
 
@@ -951,6 +1067,7 @@ pub async fn forward_request(
     body: Bytes,
     transport: Transport,
     timeout: Duration,
+    attempt: &Attempt,
 ) -> Response {
     let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(m) => m,
@@ -962,7 +1079,8 @@ pub async fn forward_request(
                 .into_response();
         }
     };
-    let mut builder = client_for(transport)
+    let mut builder = attempt
+        .client(transport)
         .request(req_method, target_url)
         .timeout(timeout);
 
@@ -987,6 +1105,7 @@ pub async fn forward_request(
         Ok(request) => {
             let method = request.method().clone();
             let evidence = RequestEvidence::on_wire(&request);
+            attempt.record_may_have_sent(true);
             client.execute(request).await.map(|reply| {
                 let evidence = evidence.after_response(&method, reply.url());
                 (reply, evidence)
@@ -998,6 +1117,7 @@ pub async fn forward_request(
         Ok((resp, evidence)) => {
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            attempt.record_status(status);
             let resp_headers = resp.headers().clone();
             let resp_body = match read_capped_body(resp, MAX_PROXY_RESPONSE_BYTES).await {
                 Ok(b) => b,
@@ -1029,9 +1149,14 @@ pub async fn forward_request(
             }
             confine_proxied_response(response.headers_mut());
             response.extensions_mut().insert(evidence);
+            response.extensions_mut().insert(UpstreamReply);
             super::internal_faults::external(response)
         }
         Err(e) => {
+            // A failed connect wrote no request: this client never reuses one.
+            if e.is_connect() {
+                attempt.record_may_have_sent(false);
+            }
             let is_timeout = e.is_timeout();
             let safe_e = e.without_url();
             log_legacy!("[Proxy] forward to {} failed: {}", log_url, safe_e);
@@ -1052,12 +1177,20 @@ pub async fn forward_request(
     }
 }
 
+/// INVARIANT: Reads what follows `/<route>/<name>/` off the URI, still encoded.
+/// `Path` percent-decodes, which turns `%2F` into a separator and `%3F` into a query.
+fn raw_upstream_path(req: &axum::extract::Request) -> String {
+    let mut segments = req.uri().path().splitn(4, '/');
+    segments.nth(3).unwrap_or_default().to_string()
+}
+
 pub(super) async fn proxy_handler(
     State(state): State<AppState>,
-    Path((name, path)): Path<(String, String)>,
+    Path((name, _)): Path<(String, String)>,
     req: axum::extract::Request,
 ) -> Response {
-    proxy_handle_inner(state, name, path, req).await
+    let path = raw_upstream_path(&req);
+    proxy_handle_inner(state, name, path, req, &Attempt::Retrying).await
 }
 
 pub(super) async fn proxy_handler_root(
@@ -1065,7 +1198,40 @@ pub(super) async fn proxy_handler_root(
     Path(name): Path<String>,
     req: axum::extract::Request,
 ) -> Response {
-    proxy_handle_inner(state, name, String::new(), req).await
+    proxy_handle_inner(state, name, String::new(), req, &Attempt::Retrying).await
+}
+
+type PathResult<T> = Result<Path<T>, axum::extract::rejection::PathRejection>;
+
+/// INVARIANT: Takes the path as a `Result`, so a malformed one still gets the
+/// outcome header: nothing was sent.
+pub(super) async fn proxy_single_attempt_handler(
+    State(state): State<AppState>,
+    path: PathResult<(String, String)>,
+    req: axum::extract::Request,
+) -> Response {
+    let attempt = Attempt::single();
+    let response = match path {
+        Ok(Path((name, _))) => {
+            let path = raw_upstream_path(&req);
+            proxy_handle_inner(state, name, path, req, &attempt).await
+        }
+        Err(rejection) => rejection.into_response(),
+    };
+    attempt.stamp(response)
+}
+
+pub(super) async fn proxy_single_attempt_handler_root(
+    State(state): State<AppState>,
+    name: PathResult<String>,
+    req: axum::extract::Request,
+) -> Response {
+    let attempt = Attempt::single();
+    let response = match name {
+        Ok(Path(name)) => proxy_handle_inner(state, name, String::new(), req, &attempt).await,
+        Err(rejection) => rejection.into_response(),
+    };
+    attempt.stamp(response)
 }
 
 pub(crate) async fn reload_proxy_modules_into(
@@ -1196,6 +1362,7 @@ pub(crate) async fn dispatch_resolved(
     mut headers: HeaderMap,
     body: Bytes,
     owner: crate::api::proxy_cost::CostOwner,
+    attempt: &Attempt,
 ) -> Result<Response, (StatusCode, String)> {
     use crate::api::proxy_cost::{prepare_request, record_model_call};
     use crate::api::proxy_speech::{ask_for_usage, finish};
@@ -1224,6 +1391,7 @@ pub(crate) async fn dispatch_resolved(
                 query,
                 headers,
                 body.clone(),
+                attempt,
             )
             .await?
         }
@@ -1236,7 +1404,8 @@ pub(crate) async fn dispatch_resolved(
                 builtin.layers.clone(),
                 false,
             )
-            .await?;
+            .await?
+            .with_attempt(attempt.clone());
             let timeout = crate::api::proxy_timeout::resolve(ctx.pool, None).await?;
             dispatch_scoped(
                 name,
@@ -1268,6 +1437,7 @@ async fn proxy_handle_inner(
     name: String,
     path: String,
     req: axum::extract::Request,
+    attempt: &Attempt,
 ) -> Response {
     if !browser_proxy_request_allowed(req.headers()) {
         return forbidden_cross_origin_proxy_response();
@@ -1305,6 +1475,7 @@ async fn proxy_handle_inner(
         headers,
         body,
         owner,
+        attempt,
     )
     .await
     {
@@ -1323,6 +1494,7 @@ pub async fn dispatch_proxy_request(
     query: Option<String>,
     headers: HeaderMap,
     body: Bytes,
+    attempt: &Attempt,
 ) -> Result<Response, (StatusCode, String)> {
     let layers = build_pipeline_layers(engine, name, config).await?;
     let scoped = ScopedPipeline::bind(
@@ -1332,7 +1504,8 @@ pub async fn dispatch_proxy_request(
         layers,
         config.insecure_transport,
     )
-    .await?;
+    .await?
+    .with_attempt(attempt.clone());
     let timeout = crate::api::proxy_timeout::resolve(engine.pool(), config.timeout_secs).await?;
     dispatch_scoped(name, &scoped, timeout, method, path, query, headers, body).await
 }
@@ -1349,7 +1522,7 @@ pub(crate) async fn dispatch_scoped(
     body: Bytes,
 ) -> Result<Response, (StatusCode, String)> {
     let budget = CallBudget::start(timeout);
-    let (response, outcome) = forward_with_redirects(
+    let forwarded = forward_with_redirects(
         name,
         scoped,
         &budget,
@@ -1359,8 +1532,15 @@ pub(crate) async fn dispatch_scoped(
         &headers,
         &body,
     )
-    .await?;
+    .await;
 
+    if scoped.attempt.is_single() {
+        if scoped.attempt.upstream_rejected() {
+            crate::api::proxy_pipeline::pipeline_invalidate_rejected(&scoped.layers).await;
+        }
+        return forwarded.map(|(response, _)| response);
+    }
+    let (response, outcome) = forwarded?;
     if !crate::api::proxy_pipeline::pipeline_should_retry(
         &scoped.layers,
         &outcome,
@@ -1543,6 +1723,7 @@ async fn follow_redirects(
             body_for_send,
             scoped.transport,
             request_timeout,
+            &scoped.attempt,
         )
         .await;
 
@@ -1550,7 +1731,7 @@ async fn follow_redirects(
             first_outcome = Some(outcome);
         }
 
-        if !is_redirect_status(response.status()) {
+        if scoped.attempt.is_single() || !is_redirect_status(response.status()) {
             return Ok((response, first_outcome.unwrap()));
         }
 
@@ -1644,9 +1825,29 @@ pub fn router() -> Router<AppState> {
         .route("/proxy/:name/", any(proxy_handler_root))
         .route("/proxy/:name/*path", any(proxy_handler))
         .route("/proxy-url", any(crate::api::proxy_url::proxy_url_handler))
+        .route(
+            "/proxy-single-attempt/:name",
+            post(proxy_single_attempt_handler_root),
+        )
+        .route(
+            "/proxy-single-attempt/:name/",
+            post(proxy_single_attempt_handler_root),
+        )
+        .route(
+            "/proxy-single-attempt/:name/*path",
+            post(proxy_single_attempt_handler),
+        )
+        .route(
+            "/proxy-url-single-attempt",
+            post(crate::api::proxy_url::proxy_url_single_attempt_handler),
+        )
         .route("/proxy-modules/reload", post(proxy_modules_reload))
 }
 
 #[cfg(test)]
 #[path = "proxy_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "proxy_single_attempt_tests.rs"]
+mod single_attempt_tests;

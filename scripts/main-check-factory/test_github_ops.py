@@ -49,7 +49,6 @@ class GitHubOperationsTest(unittest.TestCase):
         for name, definitions in {
             "e2e_github.sh": '''
             e2e_github_split_specs() { echo 'remote fixture.spec.ts'; }
-            e2e_github_build_commit() { git -C "$1" rev-parse HEAD; }
             e2e_github_find_run() { echo 42; }
             ''',
             "e2e.sh": 'ts_coverage_map_path() { printf "%s\\n" "$FIXTURE_ROOT/map.json"; }\n',
@@ -151,7 +150,9 @@ case "$1:$2" in
             echo 'https://example.invalid/?sig=fixture-secret' >&2
             exit 1
         fi
-        mkdir -p "$7/e2e-plan" "$7/e2e-out-engine" "$7/e2e-out-browser/coverage"
+        mkdir -p "$7/e2e-out-engine"
+        test -z "${FIXTURE_PLAN_MISSING:-}" || exit 0
+        mkdir -p "$7/e2e-plan" "$7/e2e-out-browser/coverage"
         printf 'engine engine - 1 1\\nbrowser browser chromium 1 1\\n' >"$7/e2e-plan/entries"
         printf '0\\n' >"$7/e2e-out-engine/engine.rc"
         : >"$7/e2e-out-engine/engine.log"
@@ -219,6 +220,45 @@ esac
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
                  "commit", "-qm", "fixture", "--allow-empty")
         self.git("remote", "add", "lucidos", f"https://github.com/{self.mirror}.git")
+
+        (self.root / "WORKSPACES.md").write_text("""<!-- BEGIN private-data-denylist -->
+fixture-denied-token
+<!-- END private-data-denylist -->
+<!-- BEGIN private-data-exceptions -->
+<!-- END private-data-exceptions -->
+""")
+
+    def test_private_data_refusal_at_either_scan_is_safe_and_never_pushes(self):
+        self.prepare_preflight()
+        (self.root / "example.txt").write_text("fixture-denied-token")
+        self.git("add", "example.txt")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                 "commit", "-qm", "guard fixture")
+        for stage in ("build", "mirror"):
+            with self.subTest(stage=stage):
+                if stage == "mirror":
+                    # Supply the same rejected tree directly to the second scan.
+                    with (self.root / "scripts/lib/e2e_github.sh").open("a") as library:
+                        library.write('e2e_github_build_commit() { git -C "$1" rev-parse HEAD; }\n')
+                result = self.invoke("dispatch", "HEAD", BRANCH)
+                self.assertFalse((self.root / "push-probes").exists())
+                self.assertNotIn("fixture-denied-token", result.stdout + result.stderr)
+                self.assertEqual((result.returncode, result.stdout.strip()), (0, "refused:private-data"))
+
+    def test_token_refusal_does_not_wait_for_run_or_leak_diagnostics(self):
+        self.prepare_preflight()
+        result = self.invoke("dispatch", "HEAD", BRANCH, FIXTURE_TOKEN_FAIL="1")
+        self.assertFalse((self.root / "push-probes").exists())
+        self.assertEqual((result.returncode, result.stdout.strip(), result.stderr),
+                         (0, "refused:preflight", ""))
+
+    def test_push_error_remains_uncertain(self):
+        self.prepare_preflight()
+        result = self.invoke("dispatch", "HEAD", BRANCH)
+        self.assertTrue((self.root / "push-probes").exists(), result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("fixture-token", result.stderr)
 
     def assert_refused(self, result, reason):
         self.assertNotEqual(result.returncode, 0)
@@ -297,12 +337,6 @@ esac
         self.assert_refused(self.invoke("preflight"), "git-push-refused")
         self.env["FIXTURE_PUSH_ALLOWED"] = "1"
         self.assertEqual(self.invoke("preflight").stdout, "verified\n")
-        (self.root / "WORKSPACES.md").write_text("""<!-- BEGIN private-data-denylist -->
-fixture-denied-token
-<!-- END private-data-denylist -->
-<!-- BEGIN private-data-exceptions -->
-<!-- END private-data-exceptions -->
-""")
         dispatch = self.invoke("dispatch", "HEAD", BRANCH)
         self.assertEqual(dispatch.returncode, 0, dispatch.stderr)
         self.assertEqual(dispatch.stdout.strip(), self.url)
@@ -411,6 +445,46 @@ esac
         self.assertEqual(retry.stdout.strip(), "main-check artifact download retry")
         self.assertNotIn("fixture-secret", retry.stderr)
         self.assertFalse((self.root / "timings.jsonl").exists())
+
+    def run_with(self, **overrides):
+        return json.dumps({**json.loads(self.env["FIXTURE_RUN"]), **overrides})
+
+    def test_unrelated_run_link_is_refused_before_github_access(self):
+        self.url = self.url.replace(self.mirror, "example-org/example-repo")
+        result = self.settle(FIXTURE_API_FAIL="(HTTP 503)")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("invalid run link", result.stderr)
+
+    def test_wrong_run_identity_is_refused_even_while_pending(self):
+        fork = {"full_name": "example-org/example-repo"}
+        for wrong in ({"head_branch": "e2e/other"}, {"repository": fork}, {"head_repository": fork},
+                      {"event": "pull_request"}, {"path": ".github/workflows/release.yml"}):
+            for status in ("completed", "in_progress"):
+                with self.subTest(wrong=wrong, status=status):
+                    result = self.settle(FIXTURE_RUN=self.run_with(status=status, **wrong))
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("could not verify the workflow run identity", result.stderr)
+
+    def test_pending_run_reports_pending_and_records_nothing(self):
+        result = self.settle(FIXTURE_RUN=self.run_with(status="in_progress", conclusion=None))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "main-check pending")
+        self.assertFalse((self.root / "timings.jsonl").exists())
+
+    def assert_unavailable(self, result, summary):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"verdict": "unavailable"', result.stdout)
+        self.assertIn(summary, result.stdout)
+
+    def test_expired_artifacts_are_unavailable(self):
+        result = self.settle(FIXTURE_DOWNLOAD_FAIL="1")
+        self.assert_unavailable(result, "No shard artifacts remain")
+        self.assertNotIn("fixture-secret", result.stdout + result.stderr)
+
+    def test_download_without_the_shard_plan_is_unavailable(self):
+        self.assert_unavailable(self.settle(FIXTURE_PLAN_MISSING="1"), "The shard plan is missing")
 
     def test_cleanup_deletes_only_an_existing_disposable_branch(self):
         missing = self.invoke("cleanup", BRANCH)

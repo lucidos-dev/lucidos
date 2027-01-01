@@ -3,6 +3,7 @@ use super::*;
 use crate::engine::tools::widgets::WidgetFitExt;
 
 use crate::core::apps::WidgetSize;
+use crate::core::keep_before_change::NotKept;
 use crate::core::App;
 use crate::engine::dashboard::{self, DashboardChange, DashboardView};
 use crate::engine::thread_events::{ArrangedTile, Dashboard};
@@ -152,12 +153,12 @@ async fn set_reusable(
     widgets::check_set_reusable(&state.pool, &state.app_manager, app_id, reusable)
         .await
         .map_err(refusal)?;
-    let commit = state
+    let saved = state
         .app_manager
         .set_widget_reusable(&state.engine.event_bus, app_id, reusable, actor)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(serde_json::json!({ "commit": commit })))
+    Ok(Json(saved.reply()))
 }
 
 async fn make_reusable(
@@ -255,11 +256,14 @@ async fn change_dashboard(
     )
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "dashboard": which,
-        "made_reusable": made_reusable,
-    })))
+    let mut reply = made_reusable
+        .as_ref()
+        .map(NotKept::reply_fields)
+        .unwrap_or_default();
+    reply.insert("ok".into(), true.into());
+    reply.insert("dashboard".into(), serde_json::json!(which));
+    reply.insert("made_reusable".into(), made_reusable.is_some().into());
+    Ok(Json(reply.into()))
 }
 
 async fn add_to_dashboard(

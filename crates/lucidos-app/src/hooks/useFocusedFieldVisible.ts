@@ -1,6 +1,7 @@
 import { useEffect } from 'preact/hooks';
 import { markAnchorScroll } from '../components/chat/scrollState';
-import { getRemPx, opensSoftwareKeyboard, viewportIsKeyboardShrunk } from '../utils/dom';
+import { getRemPx, onNativeKeyboard, opensSoftwareKeyboard } from '../utils/dom';
+import { ignoresViewportKeyboard, keyboardIsUp } from '../utils/nativeKeyboard';
 import { nearestScrollableAncestor, revealScrollTop } from '../utils/focusReveal';
 import { nowMs } from '../utils/scrollActivity';
 import { postClientLog } from '../utils/clientLog';
@@ -29,8 +30,8 @@ export function installFocusedFieldVisible(): () => void {
     const viewTop = container.getBoundingClientRect().top + container.clientTop;
     const rect = field.getBoundingClientRect();
     const marginTop = REVEAL_MARGIN_REM * getRemPx();
-    const vv = window.visualViewport;
-    const keyboardUp = !!vv && viewportIsKeyboardShrunk(vv.height, window.innerHeight);
+    const keyboardUp = keyboardIsUp();
+    const accessoryPx = keyboardUp && !ignoresViewportKeyboard() ? KEYBOARD_ACCESSORY_PX : 0;
     const next = revealScrollTop({
       scrollTop: container.scrollTop,
       viewTop,
@@ -38,7 +39,7 @@ export function installFocusedFieldVisible(): () => void {
       fieldTop: rect.top,
       fieldBottom: rect.bottom,
       marginTop,
-      marginBottom: marginTop + (keyboardUp ? KEYBOARD_ACCESSORY_PX : 0),
+      marginBottom: marginTop + accessoryPx,
     });
     lastSeen = {
       field: field.tagName.toLowerCase(),
@@ -90,6 +91,10 @@ export function installFocusedFieldVisible(): () => void {
     schedule();
   }
 
+  function onViewportResize() {
+    if (!ignoresViewportKeyboard()) settle();
+  }
+
   function disarm() {
     armed = null;
     scroller = null;
@@ -117,13 +122,15 @@ export function installFocusedFieldVisible(): () => void {
   document.addEventListener('focusin', onFocusIn, { passive: true });
   document.addEventListener('focusout', onFocusOut, { passive: true });
   document.addEventListener('touchmove', disarm, { passive: true, capture: true });
-  window.visualViewport?.addEventListener('resize', settle);
+  window.visualViewport?.addEventListener('resize', onViewportResize);
+  const stopNative = onNativeKeyboard(settle);
 
   return () => {
     document.removeEventListener('focusin', onFocusIn);
     document.removeEventListener('focusout', onFocusOut);
     document.removeEventListener('touchmove', disarm, { capture: true });
-    window.visualViewport?.removeEventListener('resize', settle);
+    window.visualViewport?.removeEventListener('resize', onViewportResize);
+    stopNative();
     disarm();
   };
 }

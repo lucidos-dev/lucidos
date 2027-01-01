@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 
-vi.mock('../utils/basePath', () => ({ REMOTE_GATEWAY: 'peer', withBase: (path: string) => `/work@peer${path}` }));
+vi.mock('../utils/basePath', () => ({ REMOTE_GATEWAY: 'peer', IS_PICKER: false, withBase: (path: string) => `/work@peer${path}` }));
 vi.mock('../store/store', async () => {
   const { signal } = await import('@preact/signals');
   return { preferences: signal({ status: 'not-loaded' }), showToast: vi.fn() };

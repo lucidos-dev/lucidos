@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-14
 - **Amends**: [0536](0536-fast-test-loop.md)
+- **Amended by**: [0925](0925-harden-owed-includes-keep-retry.md)
 
 ## Context
 

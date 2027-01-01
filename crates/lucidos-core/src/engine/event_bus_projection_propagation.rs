@@ -13,7 +13,11 @@
 
 use uuid::Uuid;
 
-use super::super::EventBus;
+use super::super::{
+    public_aggregate, quoted_list, EventBus, NOT_TAKEN_BACK_SQL, TURN_START_EVENT_TYPES,
+};
+use crate::core::credentials::stored_oauth_values;
+use crate::engine::thread_events::{CACHE_KEEP_ALIVE_REASON_KIND, COVERS_THROUGH_SEQUENCE_KEY};
 use crate::engine::thread_lifecycle::{
     is_attention_needing, is_blocking, ArchiveState, ChangeStateKind, ThreadStatus, ThreadType,
 };
@@ -172,7 +176,7 @@ pub(crate) async fn load_archive_input_sample(
 /// continue to do delta updates — they always run AFTER the child row is
 /// at `status='running'`, so the next reconcile fired by a sibling event
 /// will observe and count them.
-pub(crate) async fn reconcile_parent_active_children_count(
+pub async fn reconcile_parent_active_children_count(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     child_id: Uuid,
 ) -> Result<Option<Uuid>, sqlx::Error> {
@@ -224,7 +228,7 @@ const PARENT_RECOUNT_LOCK_CLASS: i32 = 0x6368_6c64;
 /// **Every writer of a child count takes it BEFORE writing the parent row**,
 /// the two `+1` paths included. Taking it after is a lock-order inversion
 /// against a sibling's recount, and Postgres aborts one of the two events.
-pub(crate) async fn hold_parent_recount_lock(
+pub async fn hold_parent_recount_lock(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     child_id: Uuid,
 ) -> Result<Option<Uuid>, sqlx::Error> {
@@ -279,7 +283,7 @@ static AWAITED_BY_PARENT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock:
 ///
 /// The projection runs it at the end of every thread event. So it sees every
 /// input to the flag: status, waits, wake mode at spawn and the row's count.
-pub(crate) async fn reconcile_awaited_from(
+pub async fn reconcile_awaited_from(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     thread_id: Uuid,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
@@ -412,6 +416,10 @@ pub(crate) async fn mark_stopped_child(
 /// `ChildThreadCompleted` or `ChildReportFiled` for it just landed. Clears the
 /// marker and `is_stopped_child`, and returns whether the child WAS stopped.
 ///
+/// `covers_through` is the newest child event the report covers. A turn that
+/// began after it re-armed the marker for itself, so its state stays. `None`
+/// settles whatever stands: a report from an older engine names no sequence.
+///
 /// It also spends the child's wake decision: a decision governs the one report
 /// it was made for. A chat child woken by its own child's card writes no start
 /// event, so its next turn then reads undecided.
@@ -424,20 +432,121 @@ pub(crate) async fn mark_stopped_child(
 pub(crate) async fn settle_parent_callback(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     child_id: Uuid,
+    covers_through: Option<i64>,
 ) -> Result<bool, sqlx::Error> {
-    let was_stopped: Option<bool> = sqlx::query_scalar(
-        "UPDATE thread_summaries t \
-         SET parent_callback_pending = FALSE, is_stopped_child = FALSE, \
-             parent_wake_requested = NULL \
-         FROM (SELECT thread_id, is_stopped_child FROM thread_summaries \
-               WHERE thread_id = $1 FOR UPDATE) prev \
-         WHERE t.thread_id = prev.thread_id \
-         RETURNING prev.is_stopped_child",
+    let Some(was_stopped) = lock_owed_report(tx, child_id).await? else {
+        return Ok(false);
+    };
+    if let Some(sequence) = covers_through {
+        if turn_began_after(tx, child_id, sequence).await? {
+            sqlx::query(
+                "UPDATE thread_summaries SET parent_wake_requested = NULL \
+                 WHERE thread_id = $1 AND NOT EXISTS ( \
+                   SELECT 1 FROM events e WHERE e.thread_id = $1 AND e.sequence > $2 \
+                     AND e.event_type IN ('ParentWakeRequested', 'ParentWakeNotRequested'))",
+            )
+            .bind(child_id)
+            .bind(sequence)
+            .execute(&mut **tx)
+            .await?;
+            return Ok(false);
+        }
+    }
+    sqlx::query(
+        "UPDATE thread_summaries SET parent_callback_pending = FALSE, is_stopped_child = FALSE, \
+             parent_wake_requested = NULL WHERE thread_id = $1",
+    )
+    .bind(child_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(was_stopped)
+}
+
+/// Clear the marker for a terminal that sends no report, unless a turn that
+/// began after `covers_through` re-armed it.
+pub(crate) async fn clear_unreported_callback(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    child_id: Uuid,
+    covers_through: i64,
+) -> Result<(), sqlx::Error> {
+    lock_owed_report(tx, child_id).await?;
+    if !turn_began_after(tx, child_id, covers_through).await? {
+        sqlx::query(
+            "UPDATE thread_summaries SET parent_callback_pending = FALSE WHERE thread_id = $1",
+        )
+        .bind(child_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// INVARIANT: A message taken back runs no turn, so nothing later would clear
+/// the marker it armed. Clear it once the newest report covers every real turn.
+/// A child that never reported still owes its first report.
+pub(crate) async fn settle_withdrawn_callback(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    child_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    lock_owed_report(tx, child_id).await?;
+    let reported_through: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(COALESCE((r.payload->>$3)::bigint, r.sequence)) FROM events r \
+         JOIN thread_summaries c ON c.parent_thread_id = r.thread_id \
+         WHERE c.thread_id = $1 AND r.event_type = ANY($2) \
+           AND r.payload->>'child_thread_id' = $1::text",
+    )
+    .bind(child_id)
+    .bind(crate::core::store::messages::CHILD_REPORT_EVENT_TYPES)
+    .bind(COVERS_THROUGH_SEQUENCE_KEY)
+    .fetch_one(&mut **tx)
+    .await?;
+    if let Some(sequence) = reported_through {
+        clear_unreported_callback(tx, child_id, sequence).await?;
+    }
+    Ok(())
+}
+
+/// INVARIANT: Lock before [`turn_began_after`], in its own statement. A turn
+/// start writes its event and this row in one transaction. So the next
+/// statement either sees that start, or the start re-arms after this commits.
+async fn lock_owed_report(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    child_id: Uuid,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT is_stopped_child FROM thread_summaries WHERE thread_id = $1 FOR UPDATE",
     )
     .bind(child_id)
     .fetch_optional(&mut **tx)
-    .await?;
-    Ok(was_stopped.unwrap_or(false))
+    .await
+}
+
+/// INVARIANT: Whether an event that marks the parent callback pending landed on
+/// the child after `sequence`. A message taken back starts nothing. The list
+/// covers every caller of [`mark_parent_callback_pending`] and
+/// [`mark_woken_parent_callback_pending`].
+async fn turn_began_after(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    child_id: Uuid,
+    sequence: i64,
+) -> Result<bool, sqlx::Error> {
+    let marking = quoted_list(TURN_START_EVENT_TYPES.iter().copied().chain([
+        "CodingAgentInputRead",
+        "ChatTurnSettingsResolved",
+        "ChildThreadCompleted",
+    ]));
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM events e WHERE e.thread_id = $1 AND e.sequence > $2 \
+           AND e.event_type IN ({marking}) \
+           AND e.payload->>'queued_for_permission' IS DISTINCT FROM 'true' \
+           AND e.payload->'origin'->'reason'->>'kind' IS DISTINCT FROM $3 \
+           AND {NOT_TAKEN_BACK_SQL})",
+    ))
+    .bind(child_id)
+    .bind(sequence)
+    .bind(CACHE_KEEP_ALIVE_REASON_KIND)
+    .fetch_one(&mut **tx)
+    .await
 }
 
 /// INVARIANT: Bump the direct parent's `active_children_count` when an event flipped
@@ -697,6 +806,7 @@ impl EventBus {
         &self,
         thread_id: Uuid,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let masks = stored_oauth_values(&self.pool).await.ok();
         let mut tx = self.pool.begin().await?;
         lock_parent_recount(&mut tx, thread_id).await?;
         recount_active_children(&mut tx, thread_id).await?;
@@ -706,9 +816,11 @@ impl EventBus {
         touched.sort();
         touched.dedup();
         let mut aggregates = Vec::with_capacity(touched.len());
-        for id in &touched {
-            if let Some(agg) = crate::core::store::fetch_thread_aggregate(&mut *tx, *id).await? {
-                aggregates.push((*id, agg));
+        if let Some(masks) = masks.as_deref() {
+            for id in touched {
+                if let Some(agg) = public_aggregate(&mut *tx, id, masks).await {
+                    aggregates.push((id, agg));
+                }
             }
         }
         tx.commit().await?;
@@ -727,6 +839,7 @@ impl EventBus {
             return Ok(Vec::new());
         }
         let (ids, values): (Vec<Uuid>, Vec<i64>) = counts.iter().copied().unzip();
+        let masks = stored_oauth_values(&self.pool).await.ok();
         let mut tx = self.pool.begin().await?;
         let moved: Vec<Uuid> = sqlx::query_scalar(
             "UPDATE thread_summaries t SET archivable_sub_thread_count = c.n::int \
@@ -739,9 +852,11 @@ impl EventBus {
         .fetch_all(&mut *tx)
         .await?;
         let mut aggregates = Vec::with_capacity(moved.len());
-        for id in &moved {
-            if let Some(agg) = crate::core::store::fetch_thread_aggregate(&mut *tx, *id).await? {
-                aggregates.push((*id, agg));
+        if let Some(masks) = masks.as_deref() {
+            for &id in &moved {
+                if let Some(agg) = public_aggregate(&mut *tx, id, masks).await {
+                    aggregates.push((id, agg));
+                }
             }
         }
         tx.commit().await?;
@@ -927,275 +1042,6 @@ impl EventBus {
         .execute(pool)
         .await?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-    use crate::test_support::{setup_test_db, teardown_test_db};
-
-    async fn insert_thread(
-        pool: &sqlx::PgPool,
-        parent: Option<Uuid>,
-        status: &str,
-        live_waits: i32,
-    ) -> Uuid {
-        let id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO thread_summaries \
-             (thread_id, parent_thread_id, status, live_event_wait_count) \
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(id)
-        .bind(parent)
-        .bind(status)
-        .bind(live_waits)
-        .execute(pool)
-        .await
-        .unwrap();
-        id
-    }
-
-    async fn counts(pool: &sqlx::PgPool, parent: Uuid) -> (i32, i32) {
-        sqlx::query_as(
-            "SELECT active_children_count, awaited_children_count \
-             FROM thread_summaries WHERE thread_id = $1",
-        )
-        .bind(parent)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-    }
-
-    async fn overlap(
-        pool: &sqlx::PgPool,
-        first: &str,
-        first_child: Uuid,
-        second: &str,
-        second_child: Uuid,
-        reconcile_active: bool,
-    ) {
-        let mut a = pool.begin().await.unwrap();
-        sqlx::query(first)
-            .bind(first_child)
-            .execute(&mut *a)
-            .await
-            .unwrap();
-        if reconcile_active {
-            reconcile_parent_active_children_count(&mut a, first_child)
-                .await
-                .unwrap();
-        } else {
-            reconcile_awaited_from(&mut a, first_child).await.unwrap();
-        }
-
-        let pool_b = pool.clone();
-        let second = second.to_string();
-        let b = tokio::spawn(async move {
-            let mut b = pool_b.begin().await.unwrap();
-            sqlx::query(&second)
-                .bind(second_child)
-                .execute(&mut *b)
-                .await
-                .unwrap();
-            if reconcile_active {
-                reconcile_parent_active_children_count(&mut b, second_child)
-                    .await
-                    .unwrap();
-            } else {
-                reconcile_awaited_from(&mut b, second_child).await.unwrap();
-            }
-            b.commit().await.unwrap();
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(
-            !b.is_finished(),
-            "the second recount must wait for the first to commit, or this test proves nothing"
-        );
-        a.commit().await.unwrap();
-        b.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn overlapping_wait_changes_leave_the_true_awaited_count() {
-        let (pool, db_name) = setup_test_db().await;
-        let parent = insert_thread(&pool, None, "idle", 0).await;
-        let arming = insert_thread(&pool, Some(parent), "idle", 0).await;
-        let ending = insert_thread(&pool, Some(parent), "idle", 1).await;
-        sqlx::query("UPDATE thread_summaries SET awaited_by_parent = TRUE WHERE thread_id = $1")
-            .bind(ending)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE thread_summaries SET awaited_children_count = 1 WHERE thread_id = $1")
-            .bind(parent)
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        overlap(
-            &pool,
-            "UPDATE thread_summaries SET live_event_wait_count = 1 WHERE thread_id = $1",
-            arming,
-            "UPDATE thread_summaries SET live_event_wait_count = 0 WHERE thread_id = $1",
-            ending,
-            false,
-        )
-        .await;
-
-        assert_eq!(counts(&pool, parent).await.1, 1);
-
-        pool.close().await;
-        teardown_test_db(&db_name).await;
-    }
-
-    #[tokio::test]
-    async fn a_climb_racing_a_sibling_terminal_leaves_the_true_awaited_count() {
-        let (pool, db_name) = setup_test_db().await;
-        let top = insert_thread(&pool, None, "idle", 0).await;
-        let child = insert_thread(&pool, Some(top), "idle", 0).await;
-        let grandchild = insert_thread(&pool, Some(child), "running", 0).await;
-        let sibling = insert_thread(&pool, Some(top), "running", 0).await;
-        sqlx::query(
-            "UPDATE thread_summaries SET awaited_by_parent = TRUE WHERE thread_id = ANY($1)",
-        )
-        .bind([child, grandchild, sibling])
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "UPDATE thread_summaries SET awaited_children_count = \
-               CASE WHEN thread_id = $1 THEN 2 ELSE 1 END \
-             WHERE thread_id = ANY(ARRAY[$1, $2])",
-        )
-        .bind(top)
-        .bind(child)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        let idle = "UPDATE thread_summaries SET status = 'idle' WHERE thread_id = $1";
-        overlap(&pool, idle, grandchild, idle, sibling, false).await;
-
-        assert_eq!(counts(&pool, child).await.1, 0);
-        assert_eq!(counts(&pool, top).await.1, 0);
-
-        pool.close().await;
-        teardown_test_db(&db_name).await;
-    }
-
-    #[tokio::test]
-    async fn a_stopped_childs_card_racing_an_uncles_terminal_does_not_deadlock() {
-        let (pool, db_name) = setup_test_db().await;
-        let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-        let grandparent = insert_thread(&pool, None, "idle", 0).await;
-        let parent = insert_thread(&pool, Some(grandparent), "running", 0).await;
-        let stopped = insert_thread(&pool, Some(parent), "idle", 0).await;
-        let uncle = insert_thread(&pool, Some(grandparent), "running", 0).await;
-        sqlx::query(
-            "UPDATE thread_summaries SET parent_callback_pending = TRUE, is_stopped_child = TRUE \
-             WHERE thread_id = $1",
-        )
-        .bind(stopped)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query("UPDATE thread_summaries SET awaited_by_parent = TRUE WHERE thread_id = $1")
-            .bind(uncle)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "UPDATE thread_summaries SET attention_descendant_count = 1, \
-               active_children_count = CASE WHEN thread_id = $1 THEN 1 ELSE 0 END, \
-               awaited_children_count = CASE WHEN thread_id = $1 THEN 1 ELSE 0 END \
-             WHERE thread_id = ANY(ARRAY[$1, $2])",
-        )
-        .bind(grandparent)
-        .bind(parent)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        let mut uncle_tx = pool.begin().await.unwrap();
-        sqlx::query("UPDATE thread_summaries SET status = 'idle' WHERE thread_id = $1")
-            .bind(uncle)
-            .execute(&mut *uncle_tx)
-            .await
-            .unwrap();
-        hold_parent_recount_lock(&mut uncle_tx, uncle)
-            .await
-            .unwrap();
-
-        let card = tokio::spawn({
-            let pool = pool.clone();
-            async move {
-                let mut tx = pool.begin().await.unwrap();
-                bus.update_thread_projection(
-                    &mut tx,
-                    parent,
-                    &crate::engine::thread_events::ThreadEvent::ChildThreadCompleted {
-                        never_started: false,
-                        child_terminal_event_id: None,
-                        child_thread_id: stopped,
-                        child_thread_title: None,
-                        status: crate::engine::thread_events::ChildCompletionStatus::Interrupted,
-                        summary: "stopped".into(),
-                        pending_change_ids: vec![],
-                        sub_thread_pending_changes: vec![],
-                        integrated_branch: None,
-                    },
-                    &crate::engine::thread_events::EventMeta::NONE,
-                )
-                .await
-                .unwrap();
-                tx.commit().await.unwrap();
-            }
-        });
-        crate::test_support::wait_until_blocked_on_locks(&pool, 1).await;
-
-        reconcile_parent_active_children_count(&mut uncle_tx, uncle)
-            .await
-            .unwrap();
-        reconcile_awaited_from(&mut uncle_tx, uncle).await.unwrap();
-        uncle_tx.commit().await.unwrap();
-        card.await.unwrap();
-
-        assert_eq!(counts(&pool, grandparent).await, (1, 1));
-        let attention: i32 = sqlx::query_scalar(
-            "SELECT attention_descendant_count FROM thread_summaries WHERE thread_id = $1",
-        )
-        .bind(grandparent)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(attention, 0);
-
-        pool.close().await;
-        teardown_test_db(&db_name).await;
-    }
-
-    #[tokio::test]
-    async fn overlapping_terminals_leave_the_true_active_count() {
-        let (pool, db_name) = setup_test_db().await;
-        let parent = insert_thread(&pool, None, "idle", 0).await;
-        let first = insert_thread(&pool, Some(parent), "running", 0).await;
-        let second = insert_thread(&pool, Some(parent), "running", 0).await;
-        sqlx::query("UPDATE thread_summaries SET active_children_count = 2 WHERE thread_id = $1")
-            .bind(parent)
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        let idle = "UPDATE thread_summaries SET status = 'idle' WHERE thread_id = $1";
-        overlap(&pool, idle, first, idle, second, true).await;
-
-        assert_eq!(counts(&pool, parent).await.0, 0);
-
-        pool.close().await;
-        teardown_test_db(&db_name).await;
     }
 }
 

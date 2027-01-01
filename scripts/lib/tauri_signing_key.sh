@@ -56,6 +56,35 @@ resolve_tauri_signing_private_key() {
     return 0
 }
 
+# Tauri applies JSON merge patch. Return 0 for required, 1 for optional, 2 on error.
+tauri_updater_key_required() {
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+
+def merge(base, patch):
+    if not isinstance(patch, dict):
+        return patch
+    if not isinstance(base, dict):
+        base = {}
+    for key, value in patch.items():
+        if value is None:
+            base.pop(key, None)
+        else:
+            base[key] = merge(base.get(key), value)
+    return base
+
+try:
+    with open(sys.argv[1]) as f:
+        config = merge(json.load(f), json.loads(sys.argv[2]))
+    artifacts = config.get('bundle', {}).get('createUpdaterArtifacts')
+    key = config.get('plugins', {}).get('updater', {}).get('pubkey')
+except (OSError, ValueError, AttributeError) as err:
+    print(err, file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if artifacts and key else 1)
+PY
+}
+
 # tauri_signing_key_resolved: print the updater key as the SIGNER should receive
 # it, either a path to the key file or the key contents. Empty output + non-zero
 # when no key is configured at all.

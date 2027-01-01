@@ -38,7 +38,7 @@ impl PythonBackend for TestPythonBackend {
         &self.python_bin
     }
 
-    async fn ensure_venv(&self) -> Result<(), String> {
+    async fn ensure_venv(&self, _sandbox: &Sandbox) -> Result<(), String> {
         Ok(())
     }
 
@@ -165,7 +165,8 @@ async fn a_hook_allows() {
         hooks.run(&definition).await,
         HookAnswer::Allow {
             events: Vec::new(),
-            knowhow: None
+            knowhow: None,
+            trace: None
         }
     );
 }
@@ -347,7 +348,8 @@ async fn a_process_left_holding_stdout_does_not_hold_the_answer() {
         answer,
         HookAnswer::Allow {
             events: Vec::new(),
-            knowhow: None
+            knowhow: None,
+            trace: None
         }
     );
     assert!(
@@ -486,6 +488,59 @@ async fn a_secret_in_a_returned_event_is_masked() {
     };
     let payload = Value::Object(events[0].payload.clone()).to_string();
     assert!(!payload.contains("pw-0123456789abcdef"), "{payload}");
+}
+
+#[tokio::test]
+async fn a_trace_naming_a_secret_is_dropped() {
+    let hooks = fixture();
+    let secret = "6f1c2a4e-8b3d-4f7a-9c21-0d5e6b7a8c9f";
+    let visible = "0a7d5c3b-1e2f-4a6b-8c9d-3e4f5a6b7c8d";
+    let env = [("HOOK_TOKEN".to_string(), secret.to_string())];
+    for answer in [
+        r#""answer": "allow""#,
+        r#""answer": "refuse", "reason": "x""#,
+    ] {
+        for (id, kept) in [(secret, false), (visible, true)] {
+            let definition = hooks.hook(
+                "check.sh",
+                &format!(
+                    r#"printf '{{{answer}, "trace": {{"evidence": [{{"role": "approval", "event_id": "{id}"}}]}}}}'"#
+                ),
+                None,
+            );
+            let trace = match hooks
+                .run_with(&definition, &input(), &Sandbox::unsandboxed(), &env)
+                .await
+            {
+                HookAnswer::Allow { trace, .. } => trace,
+                HookAnswer::Refuse(refusal) => {
+                    assert_eq!(refusal.cause, RefusalCause::Refused, "{refusal:?}");
+                    refusal.trace
+                }
+                other => panic!("expected allow or refuse, got {other:?}"),
+            };
+            assert_eq!(trace.is_some(), kept, "{answer} with {id}: {trace:?}");
+        }
+    }
+    let shouted = secret.to_ascii_uppercase();
+    let env = [("HOOK_TOKEN".to_string(), shouted.clone())];
+    let definition = hooks.hook(
+        "check.sh",
+        &format!(
+            r#"printf '{{"answer": "allow", "trace": {{"evidence": [{{"role": "approval", "event_id": "{shouted}"}}]}}}}'"#
+        ),
+        None,
+    );
+    match hooks
+        .run_with(&definition, &input(), &Sandbox::unsandboxed(), &env)
+        .await
+    {
+        HookAnswer::Refuse(refusal) => {
+            assert_eq!(refusal.cause, RefusalCause::InvalidAnswer, "{refusal:?}");
+            assert_eq!(refusal.trace, None);
+        }
+        other => panic!("an uppercase evidence ID must be invalid, got {other:?}"),
+    }
 }
 
 #[tokio::test]

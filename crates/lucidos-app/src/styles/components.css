@@ -802,6 +802,14 @@
     justify-content: flex-end;
 }
 
+.toast-actions > .action-btn:nth-child(3) {
+    width: 100%;
+}
+
+.toast-actions:has(> :nth-child(3)) > .action-btn-secondary {
+    flex: 1 1 auto;
+}
+
 .toast-close {
     position: absolute;
     top: var(--toast-pad-y);
@@ -1456,4 +1464,11 @@
 
 :root[data-agent-icon-colors="muted"] .pi-icon {
     --pi-mark: var(--agent-icon-muted);
+}
+
+@media (--phone-layout) {
+    .folder-header,
+    .file-item {
+        min-height: var(--touch-row-height);
+    }
 }

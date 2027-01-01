@@ -280,7 +280,7 @@ export function openUrl(url: string, source?: string): void {
   pushNavState();
 }
 
-export function openLocalFile(target: string, source?: string): void {
+export function openLocalFile(target: string, source?: string): void | Promise<void> {
   if (!isTauri()) {
     const webUrl = externalWebUrl(target);
     if (webUrl) {
@@ -294,7 +294,7 @@ export function openLocalFile(target: string, source?: string): void {
     );
     return;
   }
-  void openExternal(target).catch((err) =>
+  return openExternal(target).catch((err) =>
     showToast(`Couldn't open ${target}: ${errorDetail(err)}`, 'error'),
   );
 }

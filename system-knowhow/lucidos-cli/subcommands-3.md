@@ -155,7 +155,7 @@ $ lucidos threads context-ceiling 200k
 
 ### `lucidos threads hold --reason <why> [--thread <uuid>]`
 
-Put a thread and its sub-threads on *hold* (ADR 0805): Lucidos starts no turn there by itself until the owner resumes it. Run it when told to checkpoint and pause, after committing. Wraps `POST /api/v1/threads/<id>/hold`. `--thread` defaults to this thread. `pause-automation` is a one-release alias.
+Put a thread and its sub-threads on *hold* (ADR 0805): Lucidos starts no turn there by itself until the owner resumes it. Run it when told to checkpoint and pause, after committing. Wraps `POST /api/v1/threads/<id>/hold`. `--thread` defaults to this thread.
 
 ```bash
 $ lucidos threads hold --reason "Checkpoint before the migration"

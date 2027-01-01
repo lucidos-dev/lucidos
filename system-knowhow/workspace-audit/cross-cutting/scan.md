@@ -16,6 +16,7 @@ scan cred-env "CRED_[A-Z0-9_]+" --exclude-dir=auth $all
 scan auth-header "Authorization|X-API-Key" $inc apps
 scan retired-tools "execute_intent" $all
 scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
+scan retired-thread-people "threads\??\.people([^A-Za-z0-9_]|$)" $all
 ```
 
 ## Checks
@@ -69,7 +70,8 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
   Reference: `system-knowhow/js-sdk/lucidos-media.md` § `lucidos.media`.
 
 - **Widget size hints assumed to resize tiles or emit events.** `lucidos.ui.preferSize` only hints a mounted inline card without a user pick.
-  Flag recipes expecting it to resize dashboard tiles, options or Canvas, or emit events, as **stale**.
+  The same scope applies to video dimensions from a `media` param.
+  Flag recipes expecting either hint to resize dashboard tiles, options or Canvas, or emit events, as **stale**.
   Reference: `system-knowhow/js-sdk/lucidos-ui-ui-control.md` § Sizing a widget.
 
 - **Cache warmth.** Request `generic_keep_alive_reason=true` for `unsupported_agent`.
@@ -90,7 +92,7 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 - **Home hold reach confused with resume authority.** Check recipes against `system-knowhow/lucidos-cli/subcommands-3.md` § `lucidos threads resume [--thread <uuid>]`.
   Home may hold any thread in its workspace. Only the owner resumes, or the thread's own agent inside a turn the owner's message started.
   Flag a recipe that has Home, a parent or a trigger run `lucidos threads resume` as **broken**.
-  Flag a recipe that still runs `lucidos threads pause-automation` as **stale**: it is a one-release alias of `lucidos threads hold`.
+  Flag a recipe that still runs the removed `pause-automation` name as **broken**: the command is `lucidos threads hold`.
 
 - **Ladder edits assumed open to agents.** Check ladder recipes against `system-knowhow/lucidos-cli/subcommands-4.md` § Editing a ladder.
   Include resets, individual rung switches and copies from the Lucidos Agent in this check.
@@ -99,16 +101,34 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
   Flag a recipe that expects a local grant to pay for a routed edit as **broken**.
   Flag an edit that passes `--via` or `--to <workspace>@<remote>` as **broken**: both are refused.
 
+- **Hardening recipes that skip mechanical changes.** Flag instructions to skip independent review for nonempty deltas as **stale**.
+  See `system-knowhow/lucidos-cli/subcommands-15.md` § `lucidos review spawn`.
+
 - **Disabled Codex review family requested in recipes.** Flag recipes that pass `--families codex` or `--slot codex:...` to `lucidos review spawn` as **broken**.
   Codex reviews are disabled; use an OpenAI model with Pi instead.
   See `system-knowhow/lucidos-cli/subcommands-15.md` § `lucidos review spawn`.
 
+- **Reviews started for another thread.** `lucidos review spawn` works only for the calling thread.
+  A thread that a trigger started also needs that trigger's coding-agent grant.
+  Flag a trigger or script that calls it without either as **broken**.
+
+- **GitHub Copilot sign-in from a recipe.** Only the owner signs in, in Settings → Providers.
+  Flag a recipe or script that runs `lucidos github-copilot sign-in`, or posts to its device start route, as **broken**.
+  See `system-knowhow/lucidos-cli/subcommands-14.md` § `lucidos github-copilot status`.
+
 - **Private paths treated as workspace privacy.** Private paths cover external files and folders.
   Workspace data and registered repository history remain available through Lucidos.
   Check the enforcement level in Settings → Permissions before claiming a process is confined.
+- **Recipes that reach a repository the engine refuses.** Check clones and registrations against `system-knowhow/agent-sandbox.md` § Private paths.
+  Flag a recipe that uses a repository that section refuses as **broken**.
+  Flag one that edits a `.git` folder with a file tool as **broken** too. Its fix is a git command.
 - **Home writes mistaken for sandbox probes.** Review probes against `system-knowhow/agent-sandbox.md` § Is this process sandboxed?
   Flag a successful home write treated as proof of an unsandboxed process as **broken**.
   An inherited sandbox protects the outer engine's workspace, so a probe must target that workspace.
+
+- **Recipes that change start-up machinery.** Check against `system-knowhow/agent-sandbox.md` § Start-up machinery.
+  Flag a script, trigger or knowhow file that has an agent edit a shell startup file or a user service as **broken**.
+  The fix is a terminal suggestion that the owner runs.
 
 - **Changed plans treated as missing approvals.** For a `plan_changed` hold, check whether the agent can restore the approved text.
   Flag a routine re-approval request as **broken** when restoring that text would clear the hold.
@@ -150,6 +170,7 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 
 - **Thread verdicts from history.** Read current `liveness` before calling a thread stalled, failed or done.
   Use the thread-scoped events header, a thread list/search row or `lucidos threads liveness --ids <list>`; see `system-knowhow/glossary/core-terms-10.md` § Thread liveness.
+  Local and routed `events query` put the `# thread:` status and a verdict hint on stderr, not in the JSON rows.
   Flag recipes that count a held thread as waiting on the owner because its turn status still shows an open question.
 
 - **Red main mistaken for a check stop.** Checks continue while red; continued failures retain one repair owner.
@@ -206,6 +227,8 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 - **Mutation retried after an ambiguous result.** Flag retries after an ordinary 503 or ambiguous transport failure as **broken**.
   Check boot rejections against `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md`.
   Check `workspace_repo_busy` against `system-knowhow/lucidos-cli/subcommands.md` § `lucidos data write`.
+- **A replaced file assumed to be in history.** A successful data write, edit or delete can still answer `"previous_version_kept": false`: Git ignores that file.
+  Flag code that promises an undo or an older version without reading that field as **broken**.
 
 - **Cleanup authority.** Workspace review is read-only. Refuse recipes that use local tokens for manual deletion or infer ownership from workspace names.
   Keep the gate’s reason when reporting a delete or bulk archive refusal. A device lookup failure calls for a retry.

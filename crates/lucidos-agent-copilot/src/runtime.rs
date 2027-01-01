@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{load_copilot_auth, LucidosGitHubTokenProvider};
 use crate::engine::event_bus::EventBus;
-use crate::engine::start_failure::AgentStartFailure;
+use crate::engine::start_failure::{AgentStartFailure, ResumeFailed};
 use crate::engine::thread_events::billing_provider::{
     BillingAttribution, BillingEvidenceSource, BillingProvider,
 };
@@ -151,8 +151,9 @@ impl CopilotRuntime {
         budget: StartupBudget,
         managed_root: Option<&std::path::Path>,
     ) -> Result<RunningAgent, Box<dyn std::error::Error + Send + Sync>> {
-        // INVARIANT: Errors before the session runs are AgentStartFailure::startup
-        // so the engine does not misclassify them as a failed resume and drop history.
+        // INVARIANT: Every error here is a start failure, which goes back at once. The
+        // one exception is a refused resume, which is `ResumeFailed`. An exact-write
+        // refusal keeps its own type for the review result.
         let root = match managed_root {
             Some(path) => path.to_path_buf(),
             None => managed::root()
@@ -186,6 +187,7 @@ impl CopilotRuntime {
         };
 
         place_lucidos_cli_skill(
+            args.workspace_path,
             args.worktree_path,
             args.coding_agent_kind,
             LUCIDOS_CLI_SKILL,
@@ -200,11 +202,7 @@ impl CopilotRuntime {
             )
             .await
             .map_err(AgentStartFailure::startup)?;
-            let sandbox = args
-                .sandbox
-                .for_review(&private)
-                .await
-                .map_err(AgentStartFailure::startup)?;
+            let sandbox = args.sandbox.for_review(&private).await?;
             (Some(private), sandbox)
         } else {
             (None, args.sandbox.clone())
@@ -419,10 +417,9 @@ impl CopilotRuntime {
                 )
                 .await;
                 let msg = format_startup_error(&format!("Copilot session failed: {e}"), &tail);
-                // Plain error on resume lets agent_session fall back to a fresh session;
-                // startup error on fresh create aborts cleanly without retry.
+                // INVARIANT: Only `ResumeFailed` lets agent_session start a fresh session.
                 if args.resume_session_id.is_some() {
-                    return Err(msg.into());
+                    return Err(Box::new(ResumeFailed(msg)));
                 } else {
                     return Err(AgentStartFailure::startup(msg));
                 }
@@ -1053,6 +1050,9 @@ fn map_provider_error(err: &SessionErrorData) -> Option<ProviderError> {
     Some(ProviderError {
         code: code.to_string(),
         detail: Some(err.message.clone()),
+        status: err
+            .status_code
+            .and_then(|status| u16::try_from(status).ok()),
     })
 }
 

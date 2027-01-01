@@ -1,4 +1,5 @@
 //! Repair reciprocal Git links without loading repository configuration.
+use crate::worktree_records::exists;
 use lucidos_gateway_base::BoxError;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
@@ -28,13 +29,57 @@ impl Roots<'_> {
     }
 }
 
+const POINTER_PREFIX: &[u8] = b"gitdir: ";
+
+/// The record path in the contents of a worktree's `.git` file.
+fn pointer(contents: &[u8]) -> Result<&Path, BoxError> {
+    link_path(
+        contents
+            .strip_prefix(POINTER_PREFIX)
+            .ok_or("invalid Git worktree pointer")?,
+    )
+}
+
+/// Where a pointer can lead, before and after the workspace moved.
+fn candidates(roots: &Roots<'_>, worktree: &Path, pointer: &Path) -> [PathBuf; 2] {
+    [
+        joined(worktree, pointer),
+        roots.rebase(&joined(&roots.old_location(worktree), pointer)),
+    ]
+}
+
+/// The record a worktree points at, when the system says it does not exist.
+/// Any other failure to look is an error, because it proves nothing.
+pub(crate) fn missing_record(
+    recorded: &Path,
+    source: &Path,
+    target: &Path,
+    worktree: &Path,
+) -> Result<Option<PathBuf>, BoxError> {
+    let dot_git = worktree.join(".git");
+    match fs::symlink_metadata(&dot_git) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let roots = Roots {
+        recorded,
+        source,
+        target,
+    };
+    let [here, moved] = candidates(&roots, worktree, pointer(&control_file(&dot_git)?)?);
+    let found = exists(&here)? || exists(&moved)?;
+    Ok((!found).then_some(moved))
+}
+
 struct Link {
     path: PathBuf,
     old: Vec<u8>,
     new: Vec<u8>,
 }
 
-fn control_file(path: &Path) -> Result<Vec<u8>, BoxError> {
+pub(crate) fn control_file(path: &Path) -> Result<Vec<u8>, BoxError> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() || meta.len() > 16 * 1024 {
         return Err(format!("invalid Git link: {}", path.display()).into());
@@ -42,7 +87,7 @@ fn control_file(path: &Path) -> Result<Vec<u8>, BoxError> {
     Ok(fs::read(path)?)
 }
 
-fn link_path(bytes: &[u8]) -> Result<&Path, BoxError> {
+pub(crate) fn link_path(bytes: &[u8]) -> Result<&Path, BoxError> {
     if bytes.is_empty() || bytes.contains(&0) {
         return Err("invalid Git link path".into());
     }
@@ -51,7 +96,7 @@ fn link_path(bytes: &[u8]) -> Result<&Path, BoxError> {
     )))
 }
 
-fn joined(base: &Path, path: &Path) -> PathBuf {
+pub(crate) fn joined(base: &Path, path: &Path) -> PathBuf {
     let mut joined = PathBuf::new();
     for part in base.join(path).components() {
         if part == Component::ParentDir {
@@ -76,7 +121,7 @@ fn relative_to(base: &Path, path: &Path) -> PathBuf {
         .collect()
 }
 
-fn link_contents(prefix: &[u8], previous: &Path, base: &Path, target: &Path) -> Vec<u8> {
+pub(crate) fn link_contents(prefix: &[u8], previous: &Path, base: &Path, target: &Path) -> Vec<u8> {
     let path = if previous.is_relative() {
         relative_to(base, target)
     } else {
@@ -101,18 +146,9 @@ fn worktree_links(
         Ok(_) => {}
     }
     let forward = control_file(&dot_git)?;
-    let prefix = b"gitdir: ";
-    let pointer = link_path(
-        forward
-            .strip_prefix(prefix)
-            .ok_or("invalid Git worktree pointer")?,
-    )?;
-    let old_worktree = roots.old_location(worktree);
-    let candidates = [
-        joined(worktree, pointer),
-        roots.rebase(&joined(&old_worktree, pointer)),
-    ];
-    for candidate in candidates {
+    let prefix = POINTER_PREFIX;
+    let pointer = pointer(&forward)?;
+    for candidate in candidates(roots, worktree, pointer) {
         let admin = match candidate.canonicalize() {
             Ok(admin) if fs::symlink_metadata(&candidate)?.is_dir() => admin,
             Ok(_) => return Err("Git worktree record is not a physical directory".into()),

@@ -185,5 +185,45 @@ expect_eq "strict memory refusal preserves exit 72" 72 "$?"
 expect_eq "strict memory is probed without a prior receipt" --memory "$(cat "$TMP/strict-memory.calls")"
 expect_eq "strict memory refusal prevents execution" missing "$(cat "$TMP/build.ran" 2>/dev/null || echo missing)"
 
+echo "a source store's CLI serves the store and its checkout"
+(
+    # shellcheck source=scripts/lib/source_store.sh
+    source "$SCRIPT_DIR/source_store.sh"
+    export HOME="$TMP"
+    unset LUCIDOS_PRIVATE_DIR
+    source_store_dir "$TMP"
+) > "$TMP/store.path"
+STORE="$(cat "$TMP/store.path")"
+broker() { # <path>: a CLI that names itself and runs the build
+    mkdir -p "$(dirname "$1")"
+    # shellcheck disable=SC2016 # expanded by the written script
+    printf '#!/bin/bash\n[ "$2" != --help ] || exit 0\necho "%s" >> "%s"\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n' \
+        "$1" "$TMP/broker.ran" > "$1"
+    chmod +x "$1"
+}
+# shellcheck disable=SC2329 # run in a subshell below
+slot_of() { # <tree>: prints the CLI that a build of <tree> used
+    rm -f "$TMP/broker.ran"
+    env -i HOME="$TMP" PATH="$SAFE_PATH" bash "$1/scripts/with-build-slot.sh" --label x -- true 2>/dev/null
+    cat "$TMP/broker.ran" 2>/dev/null || echo none
+}
+for lib in source_store storage_root launch_tree protected_build; do
+    cp "$SCRIPT_DIR/$lib.sh" "$TMP/scripts/lib/"
+done
+git -C "$TMP" init -q
+mkdir -p "$STORE/tree"
+cp -R "$TMP/scripts" "$STORE/tree/"
+rm "$TMP/scripts/build-prerequisites.sh"
+OWN="$STORE/tree/.launch/debug/plain/lucidos"
+broker "$TMP/bin/lucidos"
+expect_eq "a store without its own CLI trusts none on PATH" none "$(slot_of "$STORE/tree")"
+broker "$OWN"
+expect_eq "a store uses the CLI it published" "$OWN" "$(slot_of "$STORE/tree")"
+expect_eq "a checkout uses the one on PATH" "$TMP/bin/lucidos" "$(slot_of "$TMP")"
+rm "$TMP/bin/lucidos"
+expect_eq "an unfinished store serves no checkout" none "$(slot_of "$TMP")"
+echo '{}' > "$STORE/trusted.json"
+expect_eq "without one, a checkout uses its store's" "$OWN" "$(slot_of "$TMP")"
+
 echo "Passed: $PASS  Failed: $FAIL"
 [ "$FAIL" -eq 0 ]

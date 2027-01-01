@@ -8,8 +8,11 @@ use uuid::Uuid;
 
 use crate::api::error::ApiError;
 use crate::api::AppState;
+use crate::core::keep_before_change::NotKept;
 use crate::core::store::memory_table_exists;
-use crate::engine::event_bus::turn_state;
+use crate::engine::event_bus::{turn_state, Append, CommittedSystemEvent, EventBus, SystemEvent};
+use crate::engine::ports::event_wait::ThreadQueueHandle;
+use crate::engine::thread_events::MessageOrigin;
 use crate::engine::thread_lifecycle::Blocker;
 use crate::engine::worktree_cleanup::BranchDisposal;
 
@@ -42,6 +45,27 @@ fn internal(e: impl std::fmt::Display) -> Rejection {
             "message": e.to_string(),
         })),
     )
+}
+
+fn history_busy() -> Rejection {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "reason": "thread_history_busy",
+            "message": "Thread history is being updated. Try deleting it again.",
+        })),
+    )
+}
+
+/// A delete statement that failed: busy when a lock wait ran out.
+fn refused(e: sqlx::Error) -> Rejection {
+    const LOCK_NOT_AVAILABLE: &str = "55P03";
+    let code = e.as_database_error().and_then(|db| db.code());
+    if code.as_deref() == Some(LOCK_NOT_AVAILABLE) {
+        history_busy()
+    } else {
+        internal(e)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -102,7 +126,12 @@ pub(in crate::api) async fn delete_preflight(
         ));
     }
     let ids = every_member(&family);
-    let event_ids = family_event_ids(&mut tx, &ids).await.map_err(internal)?;
+    let event_ids = family_events(&mut tx, &ids)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(|event| event.id)
+        .collect::<Vec<_>>();
     let memory_count = count_memory_rows(&mut tx, &event_ids)
         .await
         .map_err(internal)?;
@@ -170,26 +199,20 @@ pub(in crate::api) async fn delete_thread_family(
     .await
     .map_err(gate_rejection)?;
 
-    let mut tx = state.engine.pool().begin().await.map_err(internal)?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(crate::engine::user_only_message_delivery::DELIVERY_LOCK)
-        .execute(&mut *tx)
+    let mut append = begin_delete(&state.engine.event_bus)
         .await
-        .map_err(internal)?;
-    crate::engine::event_bus::EventBus::lock_card_topology_for_removal(&mut tx)
+        .map_err(refused)?;
+    let family = load_family(append.tx(), thread_uuid)
         .await
-        .map_err(internal)?;
-    let family = load_family(&mut tx, thread_uuid).await.map_err(internal)?;
+        .map_err(refused)?;
 
     if let FamilyDecision::Reject { status, body } =
         classify_family(&family, thread_uuid, FamilyVerb::Delete)
     {
-        let _ = tx.rollback().await;
         return Err((status, Json(body)));
     }
     let live = blocking_members(&state, &family, thread_uuid, &Default::default()).await;
     if !live.is_empty() {
-        let _ = tx.rollback().await;
         return Err((
             StatusCode::CONFLICT,
             Json(live_session_body(live, thread_uuid)),
@@ -197,9 +220,9 @@ pub(in crate::api) async fn delete_thread_family(
     }
 
     let ids = every_member(&family);
-    let surviving_parent = parent_outside_family(&mut tx, thread_uuid)
+    let surviving_parent = parent_outside_family(append.tx(), thread_uuid)
         .await
-        .map_err(internal)?;
+        .map_err(refused)?;
     let owed_card = match surviving_parent {
         Some(_) => {
             state
@@ -210,16 +233,22 @@ pub(in crate::api) async fn delete_thread_family(
         }
         None => None,
     };
-    let coding_agents = recorded_branches(&mut tx, &coding_agent_members(&family))
+    let coding_agents = recorded_branches(append.tx(), &coding_agent_members(&family))
         .await
-        .map_err(internal)?;
+        .map_err(refused)?;
 
-    let counts = delete_family_rows(&mut tx, &ids).await?;
-    tx.commit().await.map_err(internal)?;
+    let (counts, committed) = delete_and_record(
+        &state.engine.event_bus,
+        &state.engine.thread_queue,
+        append,
+        &ids,
+        &actor,
+    )
+    .await?;
 
     drop_live_subscriptions(&state, &ids).await;
     let worktrees_removed = reclaim_worktrees(&state, &coding_agents).await;
-    let widgets_removed = remove_owned_widgets(&state, &ids, &actor).await;
+    let (widgets_removed, not_kept) = remove_owned_widgets(&state, &ids, &actor).await;
     if let Some(parent) = surviving_parent {
         repair_ancestor_counts(&state, parent).await;
     }
@@ -227,40 +256,79 @@ pub(in crate::api) async fn delete_thread_family(
         state.engine.event_bus.deliver_owed_child_card(card).await;
     }
 
-    state
-        .engine
-        .event_bus
-        .emit_or_log(
-            crate::engine::event_bus::BusEvent::System(
-                crate::engine::event_bus::SystemEvent::ThreadsDeleted {
-                    thread_ids: ids.clone(),
-                    event_count: counts.events,
-                    memory_count: counts.memory,
-                    worktrees_removed,
-                    widgets_removed,
-                    actor: Some(actor),
-                },
-            ),
-            "[Delete] ThreadsDeleted",
-        )
-        .await;
+    state.engine.event_bus.publish_system_event(committed);
 
     state.engine.broadcast_changes_updated().await;
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "deleted": ids,
         "event_count": counts.events,
         "memory_count": counts.memory,
         "worktrees_removed": worktrees_removed,
         "widgets_removed": widgets_removed,
-    })))
+    });
+    if let Some(reply) = reply.as_object_mut() {
+        reply.extend(not_kept.reply_fields());
+    }
+    Ok(Json(reply))
+}
+
+/// Longest wait for any one lock. The append lock is held meanwhile, and an
+/// event wait being armed anywhere in the workspace queues behind it.
+const DELETE_LOCK_WAIT: &str = "5s";
+
+/// INVARIANT: The append lock first, then the notice lock, the card topology
+/// lock and the family rows.
+async fn begin_delete(bus: &EventBus) -> Result<Append, sqlx::Error> {
+    let mut append = bus.begin_append().await?;
+    let tx = append.tx();
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(DELETE_LOCK_WAIT)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::engine::user_only_message_delivery::DELIVERY_LOCK)
+        .execute(&mut **tx)
+        .await?;
+    EventBus::lock_card_topology_for_removal(tx).await?;
+    Ok(append)
+}
+
+/// INVARIANT: The rows go and `ThreadsDeleted` lands in one commit. The record
+/// is what keeps a deleted thread's id from being reserved again.
+///
+/// Work still waiting on a removed queue record is withheld until the commit
+/// settles, so it can never start on text that is gone.
+async fn delete_and_record(
+    bus: &EventBus,
+    queue: &ThreadQueueHandle,
+    mut append: Append,
+    ids: &[Uuid],
+    actor: &MessageOrigin,
+) -> Result<(DeletedCounts, CommittedSystemEvent), Rejection> {
+    let counts = delete_family_rows(append.tx(), ids).await?;
+    let record = SystemEvent::ThreadsDeleted {
+        thread_ids: ids.to_vec(),
+        event_count: counts.events,
+        memory_count: counts.memory,
+        actor: Some(actor.clone()),
+    };
+    let _withheld = queue.withhold(&counts.queue_entries);
+    let committed = bus
+        .commit_system_event(append, Uuid::new_v4(), record, 0, None)
+        .await
+        .map_err(|e| match e.downcast::<sqlx::Error>() {
+            Ok(e) => refused(*e),
+            Err(e) => internal(e),
+        })?;
+    Ok((counts, committed))
 }
 
 async fn remove_owned_widgets(
     state: &AppState,
     ids: &[Uuid],
-    actor: &crate::engine::thread_events::MessageOrigin,
-) -> usize {
+    actor: &MessageOrigin,
+) -> (usize, NotKept) {
     let owned = match state.app_manager.widgets_owned_by_async(ids).await {
         Ok(owned) => owned,
         Err(e) => {
@@ -268,28 +336,29 @@ async fn remove_owned_widgets(
                 "[Delete] Could not read the deleted threads' widgets: {}",
                 e
             );
-            return 0;
+            return (0, NotKept::default());
         }
     };
     if owned.is_empty() {
-        return 0;
+        return (0, NotKept::default());
     }
     match state
         .app_manager
         .delete_widgets(&state.engine.event_bus, &owned, Some(actor.clone()))
         .await
     {
-        Ok(removed) => removed.len(),
+        Ok((removed, not_kept)) => (removed.len(), not_kept),
         Err(e) => {
             log_legacy!(
                 "[Delete] Could not remove every widget of {:?}: {}",
                 owned,
                 e
             );
-            owned
+            let gone = owned
                 .iter()
                 .filter(|id| !state.app_manager.app_exists(id))
-                .count()
+                .count();
+            (gone, NotKept::default())
         }
     }
 }
@@ -297,6 +366,8 @@ async fn remove_owned_widgets(
 struct DeletedCounts {
     events: i64,
     memory: i64,
+    /// The queue entries whose `ThreadQueued` record was removed.
+    queue_entries: Vec<Uuid>,
 }
 
 async fn lock_removal_key(
@@ -305,17 +376,11 @@ async fn lock_removal_key(
 ) -> Result<(), Rejection> {
     if turn_state::try_lock_for_deletion(tx, id)
         .await
-        .map_err(internal)?
+        .map_err(refused)?
     {
         Ok(())
     } else {
-        Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "reason": "thread_history_busy",
-                "message": "Thread history is being updated. Try deleting it again.",
-            })),
-        ))
+        Err(history_busy())
     }
 }
 
@@ -330,23 +395,16 @@ async fn delete_family_rows(
     // A historical row can project into two distinct keys. Snapshot the rows
     // after locking the family and reconcile the other keys of turn rows only.
     let thread_texts = thread_id_texts(ids);
-    let history: Vec<(Uuid, String, Option<Uuid>, Option<String>)> = sqlx::query_as(&format!(
-        "SELECT id, event_type, thread_id, aggregate_id FROM events WHERE {FAMILY_EVENT_PREDICATE}"
-    ))
-    .bind(ids)
-    .bind(&thread_texts)
-    .bind(crate::engine::event_bus::SystemEvent::SUB_THREAD_CARD_AGGREGATE)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(internal)?;
+    let history = family_events(tx, ids).await.map_err(refused)?;
     let mut affected: std::collections::BTreeSet<_> = ids.iter().copied().collect();
-    for (_, event_type, thread, aggregate) in &history {
-        if !turn_state::contributes(event_type) {
+    for event in &history {
+        if !turn_state::contributes(&event.event_type) {
             continue;
         }
-        affected.extend(*thread);
+        affected.extend(event.thread_id);
         affected.extend(
-            aggregate
+            event
+                .aggregate_id
                 .as_deref()
                 .and_then(turn_state::canonical_thread_key),
         );
@@ -356,10 +414,15 @@ async fn delete_family_rows(
             lock_removal_key(tx, id).await?;
         }
     }
-    let event_ids: Vec<_> = history.into_iter().map(|(id, ..)| id).collect();
+    let queue_entries: Vec<Uuid> = history
+        .iter()
+        .filter(|event| event.event_type == QUEUE_RECORD)
+        .filter_map(|event| event.aggregate_id.as_deref()?.parse().ok())
+        .collect();
+    let event_ids: Vec<_> = history.into_iter().map(|event| event.id).collect();
     let event_id_texts: Vec<String> = event_ids.iter().map(|id| id.to_string()).collect();
 
-    let memory = if memory_table_exists(&mut **tx).await.map_err(internal)? {
+    let memory = if memory_table_exists(&mut **tx).await.map_err(refused)? {
         sqlx::query(
             "DELETE FROM memory_entries \
              WHERE source->>'type' = 'event' AND source->>'id' = ANY($1)",
@@ -367,96 +430,152 @@ async fn delete_family_rows(
         .bind(&event_id_texts)
         .execute(&mut **tx)
         .await
-        .map_err(internal)?
+        .map_err(refused)?
         .rows_affected() as i64
     } else {
         0
     };
 
     sqlx::query("DELETE FROM user_only_message_notices WHERE event_id = ANY($1) OR notice->>'thread_id' = ANY($2)")
-        .bind(&event_ids).bind(&thread_texts).execute(&mut **tx).await.map_err(internal)?;
+        .bind(&event_ids).bind(&thread_texts).execute(&mut **tx).await.map_err(refused)?;
 
     sqlx::query("DELETE FROM notifications WHERE thread_id = ANY($1) OR event_id = ANY($2)")
         .bind(ids)
         .bind(&event_ids)
         .execute(&mut **tx)
         .await
-        .map_err(internal)?;
+        .map_err(refused)?;
 
     sqlx::query("DELETE FROM changes WHERE thread_id = ANY($1)")
         .bind(ids)
         .execute(&mut **tx)
         .await
-        .map_err(internal)?;
+        .map_err(refused)?;
 
-    sqlx::query("DELETE FROM thread_queue WHERE thread_id = ANY($1)")
+    sqlx::query("DELETE FROM thread_queue WHERE thread_id = ANY($1) OR id = ANY($2)")
         .bind(ids)
+        .bind(&queue_entries)
         .execute(&mut **tx)
         .await
-        .map_err(internal)?;
+        .map_err(refused)?;
     sqlx::query("DELETE FROM standing_applies WHERE thread_id = ANY($1)")
         .bind(ids)
         .execute(&mut **tx)
         .await
-        .map_err(internal)?;
+        .map_err(refused)?;
     sqlx::query("DELETE FROM thread_input_chains WHERE thread_id = ANY($1)")
         .bind(ids)
         .execute(&mut **tx)
         .await
-        .map_err(internal)?;
+        .map_err(refused)?;
     sqlx::query("DELETE FROM permissions WHERE holder_kind = 'thread' AND holder_id = ANY($1)")
         .bind(&thread_texts)
         .execute(&mut **tx)
         .await
-        .map_err(internal)?;
+        .map_err(refused)?;
 
     let events = sqlx::query("DELETE FROM events WHERE id = ANY($1)")
         .bind(&event_ids)
         .execute(&mut **tx)
         .await
-        .map_err(internal)?
+        .map_err(refused)?
         .rows_affected() as i64;
     for id in affected {
-        turn_state::rebuild_locked(tx, id).await.map_err(internal)?;
+        turn_state::rebuild_locked(tx, id).await.map_err(refused)?;
     }
 
     sqlx::query("DELETE FROM thread_summaries WHERE thread_id = ANY($1)")
         .bind(ids)
         .execute(&mut **tx)
         .await
-        .map_err(internal)?;
+        .map_err(refused)?;
 
     crate::engine::summary_tree::store::delete_family(tx, ids)
         .await
-        .map_err(internal)?;
+        .map_err(refused)?;
 
-    Ok(DeletedCounts { events, memory })
+    Ok(DeletedCounts {
+        events,
+        memory,
+        queue_entries,
+    })
 }
 
 fn thread_id_texts(ids: &[Uuid]) -> Vec<String> {
     ids.iter().map(|id| id.to_string()).collect()
 }
 
-const FAMILY_EVENT_PREDICATE: &str =
-    "thread_id = ANY($1) OR (aggregate = 'thread' AND aggregate_id = ANY($2))
-     OR (aggregate = $3 AND (
-         aggregate_id = ANY($2)
-         OR payload#>>'{data,source_thread_id}' = ANY($2)
-         OR payload#>>'{data,child_thread_id}' = ANY($2)
-     ))";
+/// The events a family owns. `$1` is its thread ids, `$2` the same as text.
+///
+/// INVARIANT: `data.thread_id` on a system event names the thread that owns the
+/// record. A field naming a thread the record only mentions has another name.
+///
+/// The last arm is a trigger's copy recorded without its source event.
+fn family_event_predicate() -> String {
+    let card = SystemEvent::SUB_THREAD_CARD_AGGREGATE;
+    format!(
+        "thread_id = ANY($1)
+         OR (aggregate = 'thread' AND aggregate_id = ANY($2))
+         OR (aggregate = 'review' AND aggregate_id = ANY($2))
+         OR (aggregate = '{card}' AND aggregate_id = ANY($2))
+         OR (aggregate = '{card}' AND payload#>>'{{data,source_thread_id}}' = ANY($2))
+         OR (aggregate = '{card}' AND payload#>>'{{data,child_thread_id}}' = ANY($2))
+         OR (aggregate <> 'thread' AND aggregate <> 'domain'
+             AND payload->'data'->>'thread_id' = ANY($2))
+         OR (event_type = 'ThreadQueued'
+             AND payload->'data'->'request'->>'source_event_id' IS NULL
+             AND payload->'data'->'request'->>'origin_thread_id' = ANY($2))"
+    )
+}
 
-async fn family_event_ids(
+/// The events that exist only because of another event. `$1` is the ids of
+/// those others, as text.
+///
+/// A trigger's queue record holds a whole copy of the event that fired it.
+const LINKED_EVENT_PREDICATE: &str =
+    "(event_type = 'NotificationCreated' AND payload->'data'->>'event_id' = ANY($1))
+     OR (event_type = 'ThreadQueued'
+         AND payload->'data'->'request'->>'source_event_id' = ANY($1))";
+
+const QUEUE_RECORD: &str = "ThreadQueued";
+
+#[derive(sqlx::FromRow)]
+struct FamilyEvent {
+    id: Uuid,
+    event_type: String,
+    thread_id: Option<Uuid>,
+    aggregate_id: Option<String>,
+}
+
+/// Every event that goes with the family: the ones it owns, then the ones
+/// linked to those, until a pass finds nothing new.
+async fn family_events(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ids: &[Uuid],
-) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(&format!(
-        "SELECT id FROM events WHERE {FAMILY_EVENT_PREDICATE}"
-    ))
-    .bind(ids)
-    .bind(thread_id_texts(ids))
-    .bind(crate::engine::event_bus::SystemEvent::SUB_THREAD_CARD_AGGREGATE)
-    .fetch_all(&mut **tx)
-    .await
+) -> Result<Vec<FamilyEvent>, sqlx::Error> {
+    const COLUMNS: &str = "SELECT id, event_type, thread_id, aggregate_id FROM events WHERE";
+    let mut found: Vec<FamilyEvent> =
+        sqlx::query_as(&format!("{COLUMNS} {}", family_event_predicate()))
+            .bind(ids)
+            .bind(thread_id_texts(ids))
+            .fetch_all(&mut **tx)
+            .await?;
+    let mut seen: std::collections::HashSet<Uuid> = found.iter().map(|event| event.id).collect();
+    let mut newest = 0;
+    while newest < found.len() {
+        let sources: Vec<String> = found[newest..]
+            .iter()
+            .map(|event| event.id.to_string())
+            .collect();
+        newest = found.len();
+        let linked: Vec<FamilyEvent> =
+            sqlx::query_as(&format!("{COLUMNS} {LINKED_EVENT_PREDICATE}"))
+                .bind(sources)
+                .fetch_all(&mut **tx)
+                .await?;
+        found.extend(linked.into_iter().filter(|event| seen.insert(event.id)));
+    }
+    Ok(found)
 }
 
 async fn count_memory_rows(
@@ -796,7 +915,6 @@ async fn parent_outside_family(
 }
 
 async fn repair_ancestor_counts(state: &AppState, surviving_parent: Uuid) {
-    use crate::engine::event_bus::EventBus;
     if let Err(e) = EventBus::rebuild_children_counts(&state.pool).await {
         log_legacy!("[Delete] Could not rebuild the child counts: {}", e);
     }

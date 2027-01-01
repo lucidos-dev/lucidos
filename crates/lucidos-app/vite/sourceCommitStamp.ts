@@ -16,10 +16,10 @@ const ENGINE_CONSTANTS = resolve(
 
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 
-export function sourceCommitFile(): string {
+export function engineConstant(name: 'SOURCE_COMMIT_FILE' | 'SERVED_SDK_DIR'): string {
   const text = fs.readFileSync(ENGINE_CONSTANTS, 'utf8');
-  const found = /^export const SOURCE_COMMIT_FILE = "([^"]+)";$/m.exec(text);
-  if (!found) throw new Error(`${ENGINE_CONSTANTS} no longer exports SOURCE_COMMIT_FILE as a string`);
+  const found = new RegExp(`^export const ${name} = "([^"]+)";$`, 'm').exec(text);
+  if (!found) throw new Error(`${ENGINE_CONSTANTS} no longer exports ${name} as a string`);
   return found[1];
 }
 
@@ -44,7 +44,7 @@ export function sourceCommitStamp(
     },
     writeBundle(options) {
       if (!commit) return;
-      fs.writeFileSync(resolve(options.dir ?? defaultOutDir, sourceCommitFile()), `${commit}\n`);
+      fs.writeFileSync(resolve(options.dir ?? defaultOutDir, engineConstant('SOURCE_COMMIT_FILE')), `${commit}\n`);
     },
   };
 }

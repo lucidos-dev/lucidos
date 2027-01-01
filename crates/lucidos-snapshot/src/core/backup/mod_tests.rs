@@ -1914,59 +1914,157 @@ async fn tar_and_compress_carries_the_pending_change_bundles() {
     }
 }
 
-#[tokio::test]
-async fn restore_archive_into_brings_back_pending_change_branches() {
+struct PendingArchive {
+    root: tempfile::TempDir,
+    repo: PathBuf,
+    tip: String,
+    archive: tempfile::NamedTempFile,
+    key: crypto::OpeningKey,
+}
+
+/// A sealed archive that holds `dump` and one pending branch, which its
+/// repository no longer has.
+async fn archive_with_a_pending_branch(dump: Option<&[u8]>) -> PendingArchive {
     use pending_bundles::tests::{git, pending_branch, repo_at};
-    let tmp = tempfile::tempdir().unwrap();
-    let src = tmp.path().join("src");
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
     std::fs::create_dir_all(src.join("data")).unwrap();
     std::fs::write(src.join("data/note.md"), "note").unwrap();
-    let repo = repo_at(&tmp.path().join("repo")).await;
+    let repo = repo_at(&root.path().join("repo")).await;
     let tip = pending_branch(&repo, "change").await;
-    let bundles = tmp.path().join(pending_bundles::ARCHIVE_DIR);
+    let bundles = root.path().join(pending_bundles::ARCHIVE_DIR);
     let rows = [(repo.to_string_lossy().into_owned(), "change".to_string())];
     assert!(pending_bundles::write_bundles(&src, &rows, &bundles)
         .await
         .unwrap());
 
-    let compressed = tempfile::NamedTempFile::new().unwrap();
-    {
-        let file = std::fs::File::create(compressed.path()).unwrap();
-        let mut builder = tar::Builder::new(zstd::Encoder::new(file, 3).unwrap());
-        builder.append_dir_all("data", src.join("data")).unwrap();
+    let mut builder = tar::Builder::new(zstd::Encoder::new(Vec::new(), 3).unwrap());
+    builder.append_dir_all("data", src.join("data")).unwrap();
+    builder
+        .append_dir_all(pending_bundles::ARCHIVE_DIR, &bundles)
+        .unwrap();
+    if let Some(dump) = dump {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), dump).unwrap();
         builder
-            .append_dir_all(pending_bundles::ARCHIVE_DIR, &bundles)
+            .append_path_with_name(file.path(), DATABASE_DUMP)
             .unwrap();
-        builder.into_inner().unwrap().finish().unwrap();
     }
+    let (archive, key) = sealed(builder);
+    git(&repo, &["branch", "-D", "change"]).await;
+    PendingArchive {
+        root,
+        repo,
+        tip,
+        archive,
+        key,
+    }
+}
+
+type ArchiveBuilder = tar::Builder<zstd::Encoder<'static, Vec<u8>>>;
+
+fn sealed(builder: ArchiveBuilder) -> (tempfile::NamedTempFile, crypto::OpeningKey) {
+    let compressed = builder.into_inner().unwrap().finish().unwrap();
     let (identity, recipient) = crypto::generate_key_pair();
-    let encrypted = tempfile::NamedTempFile::new().unwrap();
+    let mut archive = tempfile::NamedTempFile::new().unwrap();
     crypto::seal(
         &crypto::SealingKey::Recipient(recipient),
-        std::fs::File::open(compressed.path()).unwrap(),
-        &mut std::fs::File::create(encrypted.path()).unwrap(),
+        compressed.as_slice(),
+        archive.as_file_mut(),
     )
     .unwrap();
-    git(&repo, &["branch", "-D", "change"]).await;
+    (archive, crypto::OpeningKey::Age(identity))
+}
 
-    let ws_dir = tmp.path().join("restored");
+/// The restore reads these entries itself, so a link would hand it a file or a
+/// folder of this machine.
+#[tokio::test]
+async fn a_restore_refuses_an_archive_that_links_one_of_its_own_entries() {
+    let outside = tempfile::tempdir().unwrap();
+    for name in [
+        DATABASE_DUMP,
+        SECRET_STORE_KEY_ENTRY,
+        pending_bundles::ARCHIVE_DIR,
+    ] {
+        for target in [outside.path().to_path_buf(), outside.path().join("gone")] {
+            let mut builder = tar::Builder::new(zstd::Encoder::new(Vec::new(), 3).unwrap());
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            builder.append_link(&mut link, name, &target).unwrap();
+            let (archive, key) = sealed(builder);
+            let ws_dir = outside.path().join("restored");
+            let refused = restore_archive_into(
+                &ws_dir,
+                "postgres://unused@nowhere/none-should-not-be-touched",
+                key,
+                archive.path(),
+                |_phase, _cur, _total| {},
+            )
+            .await;
+            let why = refused.expect_err(name).to_string();
+            assert!(why.contains(name) && why.contains("link"), "{why}");
+            assert!(!ws_dir.exists(), "{name} reached the workspace");
+        }
+    }
+}
+
+#[tokio::test]
+async fn restore_archive_into_brings_back_pending_change_branches() {
+    let saved = archive_with_a_pending_branch(None).await;
+    let ws_dir = saved.root.path().join("restored");
     let warnings = restore_archive_into(
         &ws_dir,
         "postgres://unused@nowhere/none-should-not-be-touched",
-        crypto::OpeningKey::Age(identity),
-        encrypted.path(),
+        saved.key,
+        saved.archive.path(),
         |_phase, _cur, _total| {},
     )
     .await
     .unwrap();
 
     assert_eq!(warnings, Vec::<String>::new());
-    assert_eq!(git(&repo, &["rev-parse", "refs/heads/change"]).await, tip);
+    let restored =
+        pending_bundles::tests::git(&saved.repo, &["rev-parse", "refs/heads/change"]).await;
+    assert_eq!(restored, saved.tip);
     assert!(ws_dir.join("data/note.md").exists());
     assert!(
         !ws_dir.join(pending_bundles::ARCHIVE_DIR).exists(),
         "the bundles go back into their repositories, not the workspace"
     );
+}
+
+/// Git can start a program an agent planted, so it waits until the database
+/// is restored and never finds the dump in the workspace.
+#[tokio::test]
+async fn a_restore_starts_no_git_before_the_database_is_back() {
+    use lucidos_store::test_support::{setup_test_db, teardown_test_db, test_db_url};
+    let (pool, database) = setup_test_db().await;
+    pool.close().await;
+    let saved = archive_with_a_pending_branch(Some(b"not a database dump")).await;
+    let ws_dir = saved.root.path().join("restored");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
+    let outcome = lucidos_store::core::git::with_git_sandbox(
+        move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(lucidos_store::core::agent_sandbox::Sandbox::unsandboxed())
+        },
+        restore_archive_into(
+            &ws_dir,
+            &test_db_url(&database),
+            saved.key,
+            saved.archive.path(),
+            |_, _, _| {},
+        ),
+    )
+    .await;
+
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("pg_restore"), "{error}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(!ws_dir.join(DATABASE_DUMP).exists());
+    teardown_test_db(&database).await;
 }
 
 #[test]

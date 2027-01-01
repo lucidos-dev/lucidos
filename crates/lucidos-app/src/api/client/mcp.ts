@@ -101,7 +101,8 @@ export async function removeMcpServer(id: string): Promise<void> {
 
 export async function setMcpToolDisabled(
   id: string,
-  wireName: string,
+  toolName: string,
+  wireName: string | null,
   disabled: boolean,
 ): Promise<{ disabled_tools: string[] }> {
   const resp = await mutatingFetch(
@@ -109,7 +110,7 @@ export async function setMcpToolDisabled(
     {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ wire_name: wireName, disabled }),
+      body: JSON.stringify({ tool_name: toolName, wire_name: wireName ?? undefined, disabled }),
     },
   );
   await throwIfNotOk(resp);

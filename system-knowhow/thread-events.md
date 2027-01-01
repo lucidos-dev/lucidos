@@ -7,7 +7,7 @@ description: Every thread event by family, with its current name, payload, persi
 
 <!-- domain-event: HabitCompleted: Example domain event emitted by a habit-tracker app. -->
 <!-- domain-event: OuraDataImported: Example domain event emitted by a wearable-data integration. -->
-<!-- domain-event: LucidosReleased: Release automation announces a published version. Optional `commits` lists source main-line merges since the previous release. -->
+<!-- domain-event: LucidosReleased: Release automation announces a published version. Optional `commits` lists all source merges since the nearest earlier ancestor release tag. -->
 
 # ThreadEvent Reference
 
@@ -78,7 +78,7 @@ This doc is split into parts so each one fits a coding agent's tool output. Load
 | `system-knowhow/thread-events/event-wait-a-thread-holding-a-subscripti` | Event wait (a thread holding a subscription) (A subscription does not hold the turn; The re-entry anchor; Both agents, one registration; Limits; The cache keep-alive status; The expected wake; The ping plan) |
 | `system-knowhow/thread-events/voice-session-a-thread-being-spoken-to` | Voice session (a thread being spoken to); Which call each purpose names; Transient: never persisted, broadcast over SSE only; Indexable text; Concrete payload shapes (selected) |
 | `system-knowhow/thread-events/thread-terminal` | Thread terminal |
-| `system-knowhow/thread-events/concrete-payload-shapes-selected` | Concrete payload shapes (selected) (continued) (`MessageReceived`; `QueuedMessageRemoved`; `ImageDescribed`; `ConversationSummarized`; `ResponseGenerated`; `ResponseCanceled` / `ResponseAborted` / `ResponseFailed`) |
+| `system-knowhow/thread-events/concrete-payload-shapes-selected` | Concrete payload shapes (selected) (continued) (`MessageReceived`; `QueuedMessageRemoved`; `ImageDescribed`; `ConversationSummarized`; `ResponseGenerated`; `SupersededRunFailed`; `ResponseCanceled` / `ResponseAborted` / `ResponseFailed`) |
 | `system-knowhow/thread-events/concrete-payload-shapes-selected-2` | Concrete payload shapes (selected) (continued) (`BackgroundBashStarted` / `BackgroundBashCompleted`; `ContextCaptured`; `ModelCallFailed`; Provider spend-cap holds) |
 | `system-knowhow/thread-events/concrete-payload-shapes-selected-3` | Concrete payload shapes (selected) (continued) (`ToolResult`; Plan and implementation stages; `ChangeProposed`; `ProposalWithheld`; `ChangeWithdrawn`; `ChangeApplied`; `ChildThreadCompleted`; `ChildReportFiled`; `ChildThreadStopped`; `ChildThreadDetached`) |
 | `system-knowhow/thread-events/concrete-payload-shapes-selected-4` | Concrete payload shapes (selected) (continued) (`TriggerStarted` / `TriggerCompleted`; `TriggerRunInterrupted`; `ScriptTriggerRetryFinished`; `WorktreeCleaned`; `ContinuationStarted`); How a workspace would actually trigger on these; Recipe-shaped guidance (Workspace snapshot events) |

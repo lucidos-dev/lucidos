@@ -12,7 +12,7 @@ const state = vi.hoisted(() => ({
   observe: vi.fn(async () => {}), preserve: vi.fn<import('./restoreGenerationRecords').RestoreIntentStore['preserve']>(async () => {}),
   create: vi.fn(async () => {}), complete: vi.fn(async () => {}), reload: vi.fn(),
 }));
-vi.mock('../utils/basePath', () => ({ WORKSPACE_ID: 'test-workspace' }));
+vi.mock('../utils/basePath', () => ({ WORKSPACE_ID: 'test-workspace', IS_PICKER: false }));
 vi.mock('../utils/lazyComponent', () => ({ lazyModule: <M>(load: () => Promise<M>) => {
   let loaded: M | undefined;
   return { preload: async () => { loaded = await load(); return true; }, isLoaded: () => loaded !== undefined, get: () => loaded! };

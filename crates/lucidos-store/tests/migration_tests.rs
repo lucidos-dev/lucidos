@@ -1263,4 +1263,250 @@ mod migration_tests {
 
         teardown_test_db(&db_name).await;
     }
+
+    const REMOVE_DELETE_LEFTOVERS_SQL: &str =
+        include_str!("../migrations/20261227144625_remove_what_earlier_thread_deletes_left.sql");
+
+    async fn insert_system_event(
+        pool: &PgPool,
+        (event_type, aggregate, aggregate_id): (&str, &str, &str),
+        data: Value,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO events (id, event_type, aggregate, aggregate_id, payload)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(event_type)
+        .bind(aggregate)
+        .bind(aggregate_id)
+        .bind(json!({ "type": event_type, "data": data }))
+        .execute(pool)
+        .await
+        .expect("insert system event");
+        id
+    }
+
+    async fn insert_trigger_copy(
+        pool: &PgPool,
+        origin: Option<Uuid>,
+        source: Option<Uuid>,
+        copied: Value,
+    ) -> Uuid {
+        let entry = Uuid::new_v4();
+        let request = json!({
+            "type": "event-trigger", "trigger_id": "t", "event_type": "X", "depth": 1,
+            "event_payload": copied, "origin_thread_id": origin, "source_event_id": source,
+        });
+        sqlx::query(
+            "INSERT INTO thread_queue (id, kind, request) VALUES ($1, 'event-trigger', $2)",
+        )
+        .bind(entry)
+        .bind(&request)
+        .execute(pool)
+        .await
+        .expect("insert queue entry");
+        insert_system_event(
+            pool,
+            ("ThreadQueued", "thread_queue", &entry.to_string()),
+            json!({ "entry_id": entry, "kind": "event-trigger", "request": request }),
+        )
+        .await
+    }
+
+    async fn insert_notification(pool: &PgPool, thread: Uuid) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO notifications (id, title, message, thread_id) VALUES ($1, 'a', 'b', $2)",
+        )
+        .bind(id)
+        .bind(thread)
+        .execute(pool)
+        .await
+        .expect("insert notification");
+        id
+    }
+
+    async fn sorted_ids(pool: &PgPool, sql: &str) -> Vec<Uuid> {
+        sqlx::query_scalar(sql).fetch_all(pool).await.unwrap()
+    }
+
+    async fn history_generation(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT generation FROM event_history_generation")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
+        ids.sort();
+        ids
+    }
+
+    const EVENT_IDS: &str = "SELECT id FROM events ORDER BY id";
+
+    #[tokio::test]
+    async fn clean_up_removes_only_what_recorded_deletes_left() {
+        let (pool, db_name) = setup_test_db().await;
+        let [deleted, reused, live, unrecorded] = [(); 4].map(|()| Uuid::new_v4());
+        let gone = || Some(Uuid::new_v4());
+        let ops = ("ThreadsDeleted", "ops", "global");
+        let note = ("NotificationCreated", "notification", "n");
+
+        let mut kept = vec![
+            insert_system_event(&pool, ops, json!({ "thread_ids": [deleted, reused] })).await,
+            insert_system_event(&pool, ops, json!({ "thread_ids": ["not-an-id", 7] })).await,
+            insert_system_event(&pool, ops, json!({ "thread_ids": "not-a-list" })).await,
+            insert_system_event(&pool, ops, json!({})).await,
+            insert_system_event(
+                &pool,
+                ("ThreadsDeleted", "domain", "d"),
+                json!({ "thread_ids": [live] }),
+            )
+            .await,
+        ];
+        for thread in [reused, live] {
+            sqlx::query("INSERT INTO thread_summaries (thread_id) VALUES ($1)")
+                .bind(thread)
+                .execute(&pool)
+                .await
+                .expect("insert summary");
+        }
+
+        let owned = insert_system_event(&pool, note, json!({ "thread_id": deleted })).await;
+        let mut removed = vec![owned];
+        let id_text = deleted.to_string();
+        for (event, data) in [
+            (
+                ("ThreadQueueAdmitted", "thread_queue", "e"),
+                json!({ "thread_id": deleted }),
+            ),
+            (
+                ("ReviewVerdictRecorded", "review", &*id_text),
+                json!({ "text": "x" }),
+            ),
+            (
+                ("SubThreadCardOpened", "sub_thread_card", "c"),
+                json!({ "child_thread_id": deleted }),
+            ),
+            (
+                ("SubThreadCardOpened", "sub_thread_card", "c"),
+                json!({ "source_thread_id": deleted }),
+            ),
+            (note, json!({ "event_id": owned })),
+        ] {
+            removed.push(insert_system_event(&pool, event, data).await);
+        }
+        let by_origin =
+            insert_trigger_copy(&pool, Some(deleted), gone(), json!({ "text": "x" })).await;
+        let nested =
+            insert_trigger_copy(&pool, None, Some(by_origin), json!({ "text": "x" })).await;
+        removed.extend([
+            by_origin,
+            nested,
+            insert_trigger_copy(&pool, None, Some(nested), json!({ "text": "x" })).await,
+            insert_trigger_copy(&pool, Some(deleted), None, json!({ "text": "x" })).await,
+            insert_trigger_copy(&pool, None, gone(), json!({ "thread_id": deleted })).await,
+            insert_trigger_copy(
+                &pool,
+                None,
+                gone(),
+                json!({ "steps": [{ "receipt": { "parent_thread_id": deleted } }] }),
+            )
+            .await,
+            insert_trigger_copy(&pool, None, Some(owned), json!({ "text": "x" })).await,
+        ]);
+
+        let domain = insert_system_event(
+            &pool,
+            ("DataImported", "domain", "d"),
+            json!({ "thread_id": deleted }),
+        )
+        .await;
+        let mention = json!({ "writer_thread_id": deleted });
+        kept.extend([
+            domain,
+            insert_system_event(&pool, ("ArtifactUpdated", "artifact", "a"), mention).await,
+            insert_trigger_copy(
+                &pool,
+                Some(deleted),
+                Some(domain),
+                json!({ "thread_id": deleted }),
+            )
+            .await,
+            insert_trigger_copy(&pool, None, gone(), json!({ "note": deleted })).await,
+            insert_trigger_copy(&pool, None, gone(), json!({ "thread_ids": [deleted] })).await,
+        ]);
+        for thread in [reused, live, unrecorded] {
+            kept.push(insert_system_event(&pool, note, json!({ "thread_id": thread })).await);
+            kept.push(
+                insert_trigger_copy(&pool, Some(thread), gone(), json!({ "thread_id": thread }))
+                    .await,
+            );
+        }
+        insert_notification(&pool, deleted).await;
+        let kept_notifications = vec![
+            insert_notification(&pool, reused).await,
+            insert_notification(&pool, live).await,
+        ];
+
+        let mut all = kept.clone();
+        all.extend(&removed);
+        assert_eq!(sorted_ids(&pool, EVENT_IDS).await, sorted(all));
+
+        let mut generations = Vec::new();
+        for _ in 0..2 {
+            sqlx::raw_sql(REMOVE_DELETE_LEFTOVERS_SQL)
+                .execute(&pool)
+                .await
+                .expect("the migration runs");
+            generations.push(history_generation(&pool).await);
+        }
+
+        assert_eq!(sorted_ids(&pool, EVENT_IDS).await, sorted(kept));
+        assert_eq!(
+            sorted_ids(&pool, "SELECT id FROM thread_queue ORDER BY id").await,
+            sorted_ids(
+                &pool,
+                "SELECT aggregate_id::uuid FROM events WHERE event_type = 'ThreadQueued' ORDER BY 1",
+            )
+            .await,
+            "a queue entry goes with its record, and only then"
+        );
+        assert_eq!(
+            sorted_ids(&pool, "SELECT id FROM notifications ORDER BY id").await,
+            sorted(kept_notifications)
+        );
+        assert_eq!(
+            generations[0], generations[1],
+            "a second run removes nothing"
+        );
+
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn clean_up_leaves_a_workspace_without_deletes_untouched() {
+        let (pool, db_name) = setup_test_db().await;
+        insert_trigger_copy(
+            &pool,
+            Some(Uuid::new_v4()),
+            Some(Uuid::new_v4()),
+            json!({ "thread_id": Uuid::new_v4() }),
+        )
+        .await;
+        let events = sorted_ids(&pool, EVENT_IDS).await;
+        let generation = history_generation(&pool).await;
+
+        sqlx::raw_sql(REMOVE_DELETE_LEFTOVERS_SQL)
+            .execute(&pool)
+            .await
+            .expect("the migration runs");
+
+        assert_eq!(sorted_ids(&pool, EVENT_IDS).await, events);
+        assert_eq!(history_generation(&pool).await, generation);
+
+        teardown_test_db(&db_name).await;
+    }
 }

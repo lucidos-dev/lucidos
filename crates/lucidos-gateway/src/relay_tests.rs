@@ -10,6 +10,9 @@ use tower::ServiceExt as _;
 #[path = "relay_isolation_tests.rs"]
 mod isolation;
 
+#[path = "relay_revocation_tests.rs"]
+mod revocation;
+
 #[path = "relay_trusted_tests.rs"]
 mod trusted;
 
@@ -435,6 +438,7 @@ async fn terminal_and_voice_upgrades_cross_both_gateways_and_close_on_revoke() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let p = paired().await;
+    p.b.set_stamp_key_for_test("dev", lucidos_gateway_stamp::StampKey::generate().unwrap());
     let a = serve_https(crate::server::gateway_router(p.a.clone()));
     let client = lucidos_local_token::client::client_builder()
         .http1_only()
@@ -492,6 +496,13 @@ async fn terminal_and_voice_upgrades_cross_both_gateways_and_close_on_revoke() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let seen = p.last_seen().unwrap();
+        assert!(seen.contains("upgrade: websocket"), "{seen}");
+        assert_eq!(seen_header(&seen, "origin"), None, "{seen}");
+        assert_eq!(
+            seen_header(&seen, "x-lucidos-browser-origin"),
+            Some(origin.clone())
+        );
         assert_eq!(
             response.headers()["sec-websocket-accept"],
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
@@ -1257,6 +1268,162 @@ async fn b_honours_a_local_browser_stamp_only_under_the_pairing_credential() {
     assert!(p.last_seen().unwrap().contains(LOCAL_STAMP));
 }
 
+const PHONE_ORIGIN: &str = "https://lucidos.corp.example:8443";
+
+fn phone_post(p: &Paired, path: &str, extra: &[(&str, &str)]) -> axum::http::Request<Body> {
+    let mut builder = axum::http::Request::post(path)
+        .header(header::COOKIE, p.cookie())
+        .header(header::HOST, "lucidos.corp.example:8443")
+        .header("content-type", "application/json");
+    for (name, value) in extra {
+        builder = builder.header(*name, *value);
+    }
+    let mut req = builder.body(Body::from("{}")).unwrap();
+    req.extensions_mut().insert(crate::pairing::Peer {
+        remote: "100.64.0.9:50000".parse().unwrap(),
+        local: "100.64.0.5:8443".parse().unwrap(),
+        public_listener: false,
+    });
+    req
+}
+
+fn same_origin_phone() -> [(&'static str, &'static str); 2] {
+    [("origin", PHONE_ORIGIN), ("sec-fetch-site", "same-origin")]
+}
+
+fn seen_header(seen: &str, name: &str) -> Option<String> {
+    let mut values = seen
+        .lines()
+        .filter_map(|l| l.strip_prefix(&format!("{name}: ")));
+    let value = values.next().map(str::to_string);
+    assert_eq!(values.next(), None, "{name} arrived twice: {seen}");
+    value
+}
+
+#[tokio::test]
+async fn a_phones_https_origin_crosses_both_gateways_as_a_stamped_value() {
+    let p = paired().await;
+    let key = lucidos_gateway_stamp::StampKey::read_handover("cd".repeat(32).as_bytes()).unwrap();
+    let verifier =
+        lucidos_gateway_stamp::StampKey::read_handover("cd".repeat(32).as_bytes()).unwrap();
+    p.b.set_stamp_key_for_test("dev", key);
+    let path = "/dev@cloud/api/v1/oauth/reauthorize";
+    let response = p.to_a(phone_post(&p, path, &same_origin_phone())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let seen = p.last_seen().unwrap();
+    assert_eq!(
+        seen_header(&seen, "x-lucidos-browser-origin").as_deref(),
+        Some(PHONE_ORIGIN)
+    );
+    assert_eq!(seen_header(&seen, "origin"), None, "{seen}");
+    assert_eq!(seen_header(&seen, "sec-fetch-site"), None, "{seen}");
+    assert!(!seen.contains("local-browser"), "{seen}");
+    assert!(!seen.contains("x-lucidos-relay-"), "{seen}");
+
+    let stamp = seen_header(&seen, "x-lucidos-browser-origin-stamp").unwrap();
+    let device = namespaced_device_id(&p.pairing_id, "device-1");
+    let claim = |workspace_id, device_id, origin| lucidos_gateway_stamp::Claim::BrowserOrigin {
+        workspace_id,
+        device_id,
+        origin,
+    };
+    assert!(verifier.verify_now(&stamp, claim("dev", &device, PHONE_ORIGIN)));
+    assert!(!verifier.verify_now(&stamp, claim("dev", "device-1", PHONE_ORIGIN)));
+    assert!(!verifier.verify_now(&stamp, claim("other", &device, PHONE_ORIGIN)));
+    assert!(!verifier.verify_now(&stamp, claim("dev", &device, "https://evil.example")));
+}
+
+#[tokio::test]
+async fn a_phone_cannot_forge_its_origin_on_either_hop() {
+    let p = paired().await;
+    p.b.set_stamp_key_for_test("dev", lucidos_gateway_stamp::StampKey::generate().unwrap());
+    let forged = [
+        ("x-lucidos-browser-origin", "https://evil.example"),
+        ("x-lucidos-browser-origin-stamp", "v1.1.00"),
+        (HEADER_RELAY_BROWSER_ORIGIN, "https://evil.example"),
+        (HEADER_RELAY_BROWSER_ORIGIN_SIGNATURE, "00"),
+    ];
+    let path = "/dev@cloud/api/v1/oauth/reauthorize";
+    let response = p.to_a(phone_post(&p, path, &forged)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let seen = p.last_seen().unwrap();
+    assert!(!seen.contains("browser-origin"), "{seen}");
+    assert!(!seen.contains("evil.example"), "{seen}");
+}
+
+#[tokio::test]
+async fn b_honours_an_origin_only_under_the_pairing_credential_and_its_own_claim() {
+    let p = paired().await;
+    p.b.set_stamp_key_for_test("dev", lucidos_gateway_stamp::StampKey::generate().unwrap());
+    let path = "/dev/api/v1/threads/list";
+    let claim = fresh(Some(device("device-1")));
+    let with = |origin: &str, signature: Option<String>| {
+        let mut headers = credential_and_claim(&p.credential, &claim, &p.credential);
+        headers.insert(HEADER_RELAY_BROWSER_ORIGIN, origin.parse().unwrap());
+        if let Some(signature) = signature {
+            headers.insert(
+                HEADER_RELAY_BROWSER_ORIGIN_SIGNATURE,
+                signature.parse().unwrap(),
+            );
+        }
+        headers
+    };
+    let other_claim = fresh(Some(device("device-2"))).encode();
+    for refused in [
+        with(PHONE_ORIGIN, None),
+        with(
+            PHONE_ORIGIN,
+            Some(sign_browser_origin("other", &claim.encode(), PHONE_ORIGIN)),
+        ),
+        with(
+            PHONE_ORIGIN,
+            Some(sign_browser_origin(
+                &p.credential,
+                &other_claim,
+                PHONE_ORIGIN,
+            )),
+        ),
+        with(
+            "https://evil.example",
+            Some(sign_browser_origin(
+                &p.credential,
+                &claim.encode(),
+                PHONE_ORIGIN,
+            )),
+        ),
+        with(
+            "null",
+            Some(sign_browser_origin(&p.credential, &claim.encode(), "null")),
+        ),
+    ] {
+        assert_eq!(to_b(&p, path, refused).await, 200);
+        let seen = p.last_seen().unwrap();
+        assert!(!seen.contains("browser-origin"), "{seen}");
+    }
+
+    let signature = sign_browser_origin(&p.credential, &claim.encode(), PHONE_ORIGIN);
+    assert_eq!(
+        to_b(&p, path, with(PHONE_ORIGIN, Some(signature))).await,
+        200
+    );
+    let seen = p.last_seen().unwrap();
+    assert_eq!(
+        seen_header(&seen, "x-lucidos-browser-origin").as_deref(),
+        Some(PHONE_ORIGIN)
+    );
+}
+
+#[tokio::test]
+async fn an_origin_goes_to_no_engine_without_a_stamp_key() {
+    let p = paired().await;
+    let path = "/dev@cloud/api/v1/oauth/reauthorize";
+    let response = p.to_a(phone_post(&p, path, &same_origin_phone())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let seen = p.last_seen().unwrap();
+    assert!(!seen.contains("browser-origin"), "{seen}");
+}
+
 #[tokio::test]
 async fn a_relayed_device_arrives_with_as_user() {
     let p = paired().await;
@@ -1324,7 +1491,7 @@ async fn an_unsigned_or_forged_user_names_nobody() {
 }
 
 #[tokio::test]
-async fn an_older_a_with_the_operator_header_still_names_its_user() {
+async fn an_older_a_with_the_operator_header_is_served_and_names_nobody() {
     let p = paired().await;
     let claim = fresh(Some(device("device-1")));
     let user = RelayedUser {
@@ -1334,40 +1501,17 @@ async fn an_older_a_with_the_operator_header_still_names_its_user() {
     }
     .encode();
     let mut headers = credential_and_claim(&p.credential, &claim, &p.credential);
-    headers.insert(LEGACY_HEADER_RELAY_OPERATOR, user.parse().unwrap());
+    headers.insert("x-lucidos-relay-operator", user.parse().unwrap());
     let signature = sign(
         &p.credential,
         &format!("{}|operator|{user}", claim.encode()),
     );
     headers.insert(
-        LEGACY_HEADER_RELAY_OPERATOR_SIGNATURE,
+        "x-lucidos-relay-operator-signature",
         signature.parse().unwrap(),
     );
     assert_eq!(to_b(&p, "/dev/api/v1/threads/list", headers).await, 200);
-    assert_eq!(p.b.directory().relayed[0].name, "Sam");
-    let seen = p.last_seen().unwrap();
-    assert!(!seen.contains(LEGACY_HEADER_RELAY_OPERATOR), "{seen}");
-}
-
-#[tokio::test]
-async fn a_new_a_also_signs_the_operator_header_for_an_older_b() {
-    let p = paired().await;
-    let (_, mut headers) = signed_claim_headers(
-        &p.a,
-        &p.credential,
-        "/dev/".into(),
-        Some(device("device-1")),
-    )
-    .unwrap();
-    let user = headers.get(HEADER_RELAY_USER).unwrap().clone();
-    assert_eq!(headers.get(LEGACY_HEADER_RELAY_OPERATOR), Some(&user));
-    headers.remove(HEADER_RELAY_USER);
-    headers.remove(HEADER_RELAY_USER_SIGNATURE);
-    let older_b_reads = signed_user(&headers, &p.credential).unwrap();
-    assert_eq!(
-        older_b_reads.name,
-        lucidos_gateway_base::gateway_event_log::FIRST_USER_NAME
-    );
+    assert!(p.b.directory().relayed.is_empty());
 }
 
 #[test]

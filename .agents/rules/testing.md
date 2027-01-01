@@ -43,7 +43,7 @@ Every e2e script sends a whole suite to GitHub's runners when it can (ADRs 0382,
 - **A local run takes an *e2e slot*** (`acquire_e2e_slots`, `scripts/lib/e2e_lock.sh`). A Chromium-only run takes the first free of `e2e-test` and `e2e-test-2`. A WebKit run or the umbrella takes both.
 - **Confinement goes to GitHub only when Linux cannot apply the sandbox**,
   pinned to the start commit. A local failure stays local; no verdict exits 75.
-  macOS keeps the owner permission (ADRs 0690, 0692).
+  A sandboxed session needs the owner permission (ADRs 0690, 0692, 0968).
 - **A GitHub run reuses a built engine** whose *engine input manifest* (`scripts/lib/engine_manifest.sh`) matches the tree. A miss builds under the `e2e` cargo profile.
 - **`LUCIDOS_E2E_LOCAL=1` keeps nested scripts local**, so a caller inside a run never pushes a second run.
 - **What runs where.** Linux runs API, WASM, embedder, `chromium` and `mobile`. macOS runs the WebKit projects. A spec with a `@real-claude-code` test runs on this host as the local leg. Every other spec meets the *fake Claude Code*.
@@ -138,17 +138,17 @@ cargo test -p lucidos-engine --features real-embedder-tests   # All lib tests + 
 
 ## Packaged Build Smoke Test (macOS)
 
-`scripts/e2e-packaged.sh` checks packaged macOS boot, resources, embedded Postgres and serving through the gateway.
+Run `./scripts/e2e-packaged.sh` alone or `./scripts/e2e.sh --packaged` for the full suite.
+Use a clean checkout with `APPLE_SIGNING_IDENTITY` (Developer ID Application), no updater or notary credentials.
+The smoke always rebuilds via `build-dmg.sh --local-qa`. Both scripts verify signatures, timestamps, hardened runtime, entitlements and gateway build ID (ADR 0943).
 
-```bash
-./scripts/e2e-packaged.sh            # rebuild this checkout's signed package
-./scripts/e2e-packaged.sh --rebuild  # compatibility alias; always rebuilds
-./scripts/e2e.sh --packaged          # run it as a final phase of the full suite
-```
+`Lucidos --disposable-service <new-root> <port>` uses fresh owned storage, worktrees included (ADR 0702). Test boot, resources, embedded Postgres and gateway serving, not WKWebView (ADR 0016).
 
-It runs `Lucidos --disposable-service <new-root> <port>` with fresh owned storage and a bounded supervisor (ADR 0702), including from coding-agent worktrees. Each run needs `APPLE_SIGNING_IDENTITY` for a Developer ID Application certificate; the dev signing fallback cannot pass. It checks authenticated proxy/Python round trips plus normal shutdown, cancellation and controller loss with real bundled Postgres and closed engine/gateway listeners. Failure retains the disposable scope and logs. It does **not** drive the WKWebView UI (ADR 0016). The Tauri layer's non-UI logic is unit-tested in `crates/lucidos-app` (`cargo test -p lucidos-app`, which needs a built `crates/lucidos-app/dist/`).
+It drives the web UI from `crates/lucidos-app/e2e/packaged/`, one fresh scope per leg. `check-package.mjs` renders the picker on three browsers, then `journeys.mjs` runs eight user journeys through rendered UI. Each step is `real` or `simulated` in `.lucidos/packaged-journeys/`. `fake-model.mjs` is the model; `lucidos-packaged-fixtures`' `seal_fixture` seals the archive.
 
-**macOS-only** and **heavy**: standalone and NOT in the default `e2e.sh` run. The nightly opts in with `--packaged` or `LUCIDOS_E2E_PACKAGED=1`.
+The Tauri layer's non-UI logic is unit-tested in `crates/lucidos-app` (`cargo test -p lucidos-app`, which needs a built `crates/lucidos-app/dist/`).
+
+**macOS-only** and **heavy**: standalone and NOT in the default `e2e.sh` run.
 
 ADR 0016 also defines the signed proxy/script assertions and failure diagnostics.
 

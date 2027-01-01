@@ -74,6 +74,13 @@ fn proposed(change_id: Uuid, description: &str, files: &[String], set_aside: boo
     }
 }
 
+fn in_repo(mut event: ThreadEvent, repo: &Path) -> ThreadEvent {
+    if let ThreadEvent::ChangeProposed { repo_root, .. } = &mut event {
+        *repo_root = repo.to_string_lossy().to_string();
+    }
+    event
+}
+
 async fn payloads(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -245,7 +252,12 @@ async fn handed_off_work_withdraws_the_pending_change_unannounced() {
     let (_tmp, repo, thread_id) = thread_with_work(&bus).await;
     let plan = files(&["docs/plans/x.md"]);
     let change_id = Uuid::new_v4();
-    emit(&bus, thread_id, proposed(change_id, "plan", &plan, false)).await;
+    emit(
+        &bus,
+        thread_id,
+        in_repo(proposed(change_id, "plan", &plan, false), &repo),
+    )
+    .await;
 
     let withdrew = withhold_handed_off_work(&pool, &bus, thread_id, &repo, BRANCH)
         .await
@@ -269,7 +281,12 @@ async fn handed_off_work_withdraws_the_pending_change_unannounced() {
     assert_eq!(payloads(&pool, thread_id, "ChangeWithdrawn").await.len(), 1);
 
     let parked = Uuid::new_v4();
-    emit(&bus, thread_id, proposed(parked, "plan", &plan, true)).await;
+    emit(
+        &bus,
+        thread_id,
+        in_repo(proposed(parked, "plan", &plan, true), &repo),
+    )
+    .await;
     emit(
         &bus,
         thread_id,
@@ -3467,6 +3484,7 @@ async fn a_refusing_hook_withholds_a_proposal_and_keeps_its_sibling() {
             label: "Plan".into(),
             prompt: "Write a plan.".into(),
         })),
+        trace: None,
     }));
     bus.install_event_hook_asker(asker.clone()).await.unwrap();
     arm_hook(bus, "require-a-plan", "ChangeProposed").await;
@@ -3830,6 +3848,7 @@ async fn observing_change_proposed_hook_sees_legacy_rejected_exact_sha_without_s
             label: "Shadow".into(),
             prompt: "Shadow action".into(),
         })),
+        trace: None,
     }));
     bus.install_event_hook_asker(asker.clone()).await.unwrap();
     arm_observing_hook(bus, "shadow-proposal", "ChangeProposed").await;

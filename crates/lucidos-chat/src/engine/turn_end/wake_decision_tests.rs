@@ -306,25 +306,37 @@ fn the_report_wakes_the_parent_exactly_as_the_fan_in_delivers_it() {
                     batch_still_working,
                 );
                 assert_eq!(
-                    settled.wakes_parent(TurnFinish::Finished(status), decision),
-                    delivered == Delivery::Wake,
+                    settled.delivery(TurnFinish::Finished(status), decision),
+                    Some(delivered),
                     "{status:?} {wake_mode:?} batch={batch_still_working} {decision:?}"
                 );
             }
         }
     }
     let no = Some(WakeDecision::NotRequested);
-    assert!(owed(false).wakes_parent(TurnFinish::CutShort, no));
+    assert_eq!(
+        owed(false).delivery(TurnFinish::CutShort, no),
+        Some(Delivery::Wake)
+    );
     let no_wake = OwedReport {
         wake_mode: Some(WakeMode::NoWake),
         ..owed(false)
     };
-    assert!(
-        !no_wake.wakes_parent(TurnFinish::CutShort, None),
+    assert_eq!(
+        no_wake.delivery(TurnFinish::CutShort, None),
+        Some(Delivery::File),
         "a no-wake child's cut-short turn is filed too"
     );
     let yes = Some(WakeDecision::Requested);
-    assert!(!owed(true).wakes_parent(TurnFinish::Finished(Success), yes));
+    assert_eq!(
+        owed(true).delivery(TurnFinish::Finished(Success), yes),
+        None
+    );
+    let waiting_no_wake = OwedReport {
+        wake_mode: Some(WakeMode::NoWake),
+        ..owed(true)
+    };
+    assert_eq!(waiting_no_wake.delivery(TurnFinish::CutShort, None), None);
 }
 
 #[tokio::test]
@@ -427,6 +439,7 @@ mod db {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: text.into(),
@@ -502,9 +515,9 @@ mod db {
         .await;
 
         let clean = TurnFinish::Finished(ChildCompletionStatus::Success);
-        for (child, wakes) in [(filed, false), (woken, true)] {
+        for (child, delivery) in [(filed, Delivery::File), (woken, Delivery::Wake)] {
             let owed = OwedReport::of_thread(&pool, child).await.unwrap();
-            assert_eq!(owed.wakes_parent(clean, owed.decision), wakes);
+            assert_eq!(owed.delivery(clean, owed.decision), Some(delivery));
         }
 
         pool.close().await;

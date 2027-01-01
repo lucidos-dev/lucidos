@@ -1,4 +1,6 @@
-use super::{follow_round, wait_for_next_round, Follower, HANDED_OFF_POLL};
+use super::{
+    follow_round, should_spawn_follow_main, wait_for_next_round, Follower, HANDED_OFF_POLL,
+};
 use crate::engine::follow_main::{async_trait, FollowHost};
 use lucidos_core::engine::git_ops::{FollowOutcome, LandingOrder};
 use std::path::Path;
@@ -74,6 +76,7 @@ struct StubHost {
     manual_builds: std::sync::atomic::AtomicBool,
     refusals: Mutex<Vec<String>>,
     followed: Mutex<Vec<(String, String)>>,
+    settled_before_build: AtomicUsize,
     nudge: Notify,
 }
 
@@ -120,6 +123,12 @@ impl FollowHost for StubHost {
     async fn main_followed(&self, from: String, to: String) {
         self.followed.lock().unwrap().push((from, to));
     }
+
+    async fn settle_main(&self) {
+        if self.builds.load(Ordering::SeqCst) == 0 {
+            self.settled_before_build.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 fn followed() -> FollowOutcome {
@@ -138,6 +147,7 @@ async fn a_followed_main_starts_a_build_and_wakes_the_lane() {
         *host.followed.lock().unwrap(),
         vec![("a".to_string(), "b".to_string())]
     );
+    assert_eq!(host.settled_before_build.load(Ordering::SeqCst), 1);
     assert_eq!(host.builds.load(Ordering::SeqCst), 1);
     assert_eq!(host.answered.load(Ordering::SeqCst), 1);
     assert!(host.refusals.lock().unwrap().is_empty());
@@ -181,6 +191,7 @@ async fn only_a_paired_engine_follows_origin() {
     let host = Arc::new(StubHost::default());
     let mut follower = Follower::default();
     follow_round(&host, &mut follower).await;
+    assert_eq!(host.settled_before_build.load(Ordering::SeqCst), 1);
     assert_eq!(host.follows.load(Ordering::SeqCst), 1);
 
     *host.order.lock().unwrap() = Some(LandingOrder::LocalFirst);
@@ -208,6 +219,14 @@ async fn a_refusal_is_reported_once_until_it_clears() {
     follower.react(&host, refused()).await;
     assert_eq!(host.refusals.lock().unwrap().len(), 2);
     assert_eq!(host.builds.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn should_spawn_follow_main_skips_packaged_and_origin_isolated_engines() {
+    assert!(should_spawn_follow_main(false, false));
+    assert!(!should_spawn_follow_main(true, false));
+    assert!(!should_spawn_follow_main(false, true));
+    assert!(!should_spawn_follow_main(true, true));
 }
 
 #[test]

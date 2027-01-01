@@ -726,6 +726,7 @@ async fn open_turn(pool: &sqlx::PgPool, caller: Uuid, origin: MessageOrigin) -> 
             thread_id: caller,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "instruction".into(),
@@ -829,6 +830,7 @@ async fn saved_acceptance_retains_its_place_between_ordinary_inputs() {
             reasoning_effort: None,
             provider: None,
             origin: Some(serde_json::from_value(raw["origin"].clone()).unwrap()),
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
         },

@@ -93,3 +93,9 @@
 .whats-new-notes > :first-child {
     margin-top: 0;
 }
+
+@media (--phone-layout) {
+    .whats-new-release-header {
+        min-height: var(--icon-tap-target);
+    }
+}

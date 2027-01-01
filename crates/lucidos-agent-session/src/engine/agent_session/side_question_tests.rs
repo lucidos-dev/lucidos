@@ -377,6 +377,30 @@ async fn finishing_a_routed_side_question_never_duplicates_its_captures() {
     teardown_test_db(&db).await;
 }
 
+#[tokio::test]
+async fn a_coding_agent_side_answer_carries_no_turn_markers() {
+    use crate::runtime::agent_runtime::SessionCopyCost;
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let answer = finish_driver_side_question(
+        &bus,
+        Uuid::new_v4(),
+        "unused-aggregate-model",
+        "question",
+        &crate::core::coding_agent::CodingAgent::Pi.agent_id(),
+        SessionCopyReply {
+            answer: Ok("Here's why.\n\n<!-- commit: fix: example -->\n<!-- read:yes -->".into()),
+            model: None,
+            cost: SessionCopyCost::CapturedByRoute,
+        },
+    )
+    .await;
+    assert_eq!(answer, Ok("Here's why.".into()));
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
 #[test]
 fn a_pi_thread_asks_pi_and_an_unknown_backend_is_refused() {
     let registry = crate::runtime::AgentRegistry::test_builtin();

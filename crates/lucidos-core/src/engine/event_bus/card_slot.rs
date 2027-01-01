@@ -126,7 +126,7 @@ async fn check_prepared_claim(
         return Err(super::super::permission::prepare::QUESTION_REPLAY_MISMATCH.into());
     }
     if used {
-        return Err("That prepared question card was already asked. Run `lucidos prepare-question` for a new card.".into());
+        return Err("Another call already claimed this prepared card. Call the question tool again with the same id.".into());
     }
     Ok(())
 }
@@ -233,4 +233,36 @@ pub(super) async fn first_opening(
     .fetch_one(tx)
     .await?;
     Ok((first == event_id).then_some(kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{
+        seed_coding_thread, seed_open_card, setup_test_db, teardown_test_db,
+    };
+
+    #[tokio::test]
+    async fn losing_the_claim_race_directs_the_caller_to_the_same_id() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _callbacks) = super::super::EventBus::new(pool.clone());
+        let thread = seed_coding_thread(&bus, None).await;
+        let card = "qcard-example";
+        seed_open_card(
+            &pool,
+            thread,
+            "UserQuestionAsked",
+            serde_json::json!({
+                "tool_use_id":"first#q0", "prepared_card":card
+            }),
+        )
+        .await;
+        let mut tx = pool.begin().await.unwrap();
+        let error = check_prepared_claim(&mut tx, thread, "second#q0", Some(card))
+            .await
+            .unwrap_err();
+        tx.rollback().await.unwrap();
+        assert!(error.to_string().contains("with the same id"), "{error}");
+        teardown_test_db(&db).await;
+    }
 }

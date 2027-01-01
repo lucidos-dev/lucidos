@@ -1049,3 +1049,34 @@ fn a_script_path_passes_the_traversal_check_as_well_as_the_extension() {
     let run = json!({ "type": "script", "path": "../../evil.sh" });
     assert!(parse_run_arg(&run).is_err());
 }
+
+#[tokio::test]
+async fn the_trigger_list_labels_its_last_run_as_utc() {
+    use crate::test_support::{boot_mock_engine, setup_test_db, teardown_test_db};
+    use chrono::TimeZone as _;
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_mock_engine(&db).await;
+    let mut config = crate::triggers::TriggerConfig::from_created_payload(&json!({
+        "trigger_id": "t-daily", "name": "Daily", "schedule": [], "timezone": "Europe/Oslo",
+        "run": { "type": "intent", "intent": "summarize my day" },
+        "on": [{ "event_type": "DayEnded" }],
+    }))
+    .unwrap();
+    config.last_run = Some(chrono::Utc.with_ymd_and_hms(2026, 7, 1, 6, 30, 0).unwrap());
+    engine
+        .trigger_configs
+        .write()
+        .unwrap()
+        .insert(config.id.clone(), config);
+
+    let list = engine
+        .execute_scheduler_tool("list_triggers", &json!({}), uuid::Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(list.contains("Last run: 2026-07-01 06:30 UTC\n"), "{list}");
+
+    engine.pool().close().await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}

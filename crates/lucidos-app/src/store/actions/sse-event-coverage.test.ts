@@ -66,10 +66,18 @@ const NO_UI_STATE: Record<string, string> = {
     'the lane snapshot names the hold, and rides the ChangesUpdated the lane sends beside it',
   LaneArrivalsReleased:
     'the lane snapshot drops the hold, and rides the ChangesUpdated the lane sends beside it',
+  LaneBatchBaseVerified:
+    'The lane records a verified origin tip for review coverage. This does not change the batch or its members.',
   LaneBatchFailureRequested:
     'The lane waits for origin to accept failure results before closing the batch.',
+  LaneMissingMergesRetried:
+    'A durable retry record for the landing lane. The batch remains open in the lane snapshot.',
+  LaneIntegrationPaused:
+    'A durable pause record for the landing lane. NotificationCreated carries the user alert.',
   RemoteChangesLanded:
     'The lander records the main move. The lane snapshot arrives in ChangesUpdated.',
+  MainTrusted:
+    'A durable record of who trusted a commit. The version status carries what the shell shows.',
   MainFollowed:
     'A durable record consumed by the Software Factory. The shell holds no follow state.',
   MemoryExtractionFailed:

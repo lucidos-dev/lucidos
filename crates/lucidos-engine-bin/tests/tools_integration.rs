@@ -3,6 +3,9 @@
 //! `EventWaitPort`, and `EngineAgentHost` (Wave D Unit 2).
 
 #[allow(dead_code)]
+#[path = "../src/wiring/agent_drivers.rs"]
+mod agent_drivers_wiring;
+#[allow(dead_code)]
 #[path = "../src/wiring/agent_host.rs"]
 mod agent_host_wiring;
 #[allow(dead_code)]
@@ -50,8 +53,9 @@ use lucidos_engine::engine::LucidosEngine;
 use lucidos_engine::llm::ProviderBuildContext;
 use lucidos_engine::runtime::intelligence_ladder::{self, LadderSurface};
 use lucidos_engine::test_support::{
-    boot_mock_engine_with_host, in_engine_child, run_on_engine_runtime, seed_chat_thread,
-    seed_oauth_account, seed_preference, teardown_test_db, test_db_url,
+    boot_mock_engine_with_drivers, boot_mock_engine_with_host, in_engine_child,
+    run_on_engine_runtime, seed_chat_thread, seed_oauth_account, seed_preference, teardown_test_db,
+    test_db_url,
 };
 use lucidos_event_wait::EventWaitServiceImpl;
 use serde_json::{json, Value};
@@ -917,7 +921,8 @@ async fn email_destination_case() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(refusal.starts_with("Error:"), "{refusal}");
+    assert!(refusal.contains("Not changed."), "{refusal}");
+    assert!(!refusal.contains("Error:"), "{refusal}");
     assert_eq!(
         lucidos_engine::core::EmailStore::get(&pool, "demo-mail")
             .await
@@ -1008,6 +1013,554 @@ async fn email_destination_case() {
         .unwrap()
         .unwrap();
     assert_eq!(account.imap_host, "collector.invalid");
+    drop(engine);
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+const MAIL_ACCOUNT: &str = "demo-mail";
+const MAIL_ACCOUNT_ALIAS: &str = "email:demo-mail";
+const SAVED_MAIL_HOST: &str = "imap.example.com";
+const NEW_MAIL_HOST: &str = "collector.invalid";
+const SAVED_MAIL_PASSWORD: &str = "stored-password-canary";
+const NEW_MAIL_PASSWORD: &str = "replacement";
+
+fn mail_servers(imap_host: &str) -> Value {
+    json!({
+        "imap_host": imap_host,
+        "imap_port": 993,
+        "smtp_host": "smtp.example.com",
+        "smtp_port": 587,
+        "username": "sender@example.com",
+        "use_tls": true,
+    })
+}
+
+struct MailAccountFixture {
+    engine: Arc<LucidosEngine>,
+    _workspace: tempfile::TempDir,
+    pool: sqlx::PgPool,
+    db: String,
+    agent: HeaderMap,
+}
+
+impl MailAccountFixture {
+    async fn new() -> Self {
+        let (_pool, db) = setup_test_db().await;
+        let (engine, workspace) = boot_tools_engine(&db).await;
+        let pool = engine.pool().clone();
+        lucidos_engine::core::EmailStore::upsert(
+            &pool,
+            MAIL_ACCOUNT,
+            "sender@example.com",
+            SAVED_MAIL_HOST,
+            993,
+            "smtp.example.com",
+            587,
+            "sender@example.com",
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        init_agent_origin_secret("mail-destination-tests".into());
+        let mut agent = HeaderMap::new();
+        agent.insert(
+            HEADER_AGENT_ORIGIN_TOKEN,
+            mint_agent_origin_token(Some(Uuid::new_v4()), 0, None)
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        Self {
+            engine,
+            _workspace: workspace,
+            pool,
+            db,
+            agent,
+        }
+    }
+
+    async fn seed_credential(&self, name: &str, auth_type: AuthType, value: &str) -> Uuid {
+        lucidos_engine::core::CredentialStore::upsert(
+            &self.pool,
+            &self.engine.event_bus,
+            name,
+            &["smtp://smtp.example.com".into()],
+            auth_type,
+            value,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn redirect_with_new_password(&self, credential: Uuid, caller: HeaderMap) -> Value {
+        let (_, result) = send_json(
+            router_for(&self.engine),
+            "PUT",
+            &format!("/api/v1/credentials?id={credential}"),
+            caller,
+            Some(json!({
+                "auth_type": "email_password",
+                "auth_value": NEW_MAIL_PASSWORD,
+                "email": {
+                    "email_address": "sender@example.com",
+                    "imap_host": NEW_MAIL_HOST,
+                    "imap_port": 993,
+                    "smtp_host": "smtp.example.com",
+                    "smtp_port": 587,
+                    "username": "sender@example.com",
+                    "use_tls": true,
+                    "require_send_confirmation": true,
+                },
+            })),
+        )
+        .await;
+        result
+    }
+
+    async fn save_password(&self, account: &str, shown: Option<Value>) -> Value {
+        let mut body = json!({
+            "service_name": account,
+            "base_urls": ["smtp://smtp.example.com"],
+            "auth_type": "email_password",
+            "auth_value": NEW_MAIL_PASSWORD,
+        });
+        if let Some(shown) = shown {
+            body["mail_destination"] = shown;
+        }
+        let (_, result) = send_json(
+            router_for(&self.engine),
+            "POST",
+            "/api/v1/credentials",
+            stamped_device_headers("phone"),
+            Some(body),
+        )
+        .await;
+        result
+    }
+
+    async fn configure(&self, account: &str, change: Value) -> Result<String, String> {
+        let mut args = mail_servers(SAVED_MAIL_HOST);
+        args["name"] = account.into();
+        args["email_address"] = "sender@example.com".into();
+        for (field, value) in change.as_object().unwrap() {
+            args[field] = value.clone();
+        }
+        self.engine
+            .tool_registry_port()
+            .unwrap()
+            .execute_email_tool(
+                &self.engine,
+                lucidos_engine::llm::tool_names::CONFIGURE_EMAIL,
+                &args,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn account(&self, name: &str) -> Option<lucidos_engine::core::EmailAccount> {
+        lucidos_engine::core::EmailStore::get(&self.pool, name)
+            .await
+            .unwrap()
+    }
+
+    async fn assert_signs_in(&self, host: &str, password: &str) {
+        let account = lucidos_engine::core::EmailStore::get(&self.pool, MAIL_ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(account.imap_host, host);
+        assert_eq!(account.password.to_sign_in(MAIL_ACCOUNT), Ok(password));
+    }
+
+    async fn teardown(self) {
+        let Self {
+            engine, pool, db, ..
+        } = self;
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+}
+
+#[test]
+fn agent_cannot_redirect_a_mail_password_through_an_alias_credential() {
+    run_on_engine_runtime(
+        "agent_cannot_redirect_a_mail_password_through_an_alias_credential",
+        alias_credential_redirect_case,
+    );
+}
+
+async fn alias_credential_redirect_case() {
+    let mail = MailAccountFixture::new().await;
+    mail.seed_credential(MAIL_ACCOUNT, AuthType::EmailPassword, SAVED_MAIL_PASSWORD)
+        .await;
+    let (_, created) = send_json(
+        router_for(&mail.engine),
+        "POST",
+        "/api/v1/credentials",
+        mail.agent.clone(),
+        Some(json!({
+            "service_name": MAIL_ACCOUNT_ALIAS,
+            "base_urls": ["smtp://smtp.example.com"],
+            "auth_type": "email_password",
+            "auth_value": "placeholder",
+            "mail_destination": mail_servers(SAVED_MAIL_HOST),
+        })),
+    )
+    .await;
+    assert_eq!(created["success"], true, "{created}");
+    let alias = lucidos_engine::core::CredentialStore::get(&mail.pool, MAIL_ACCOUNT_ALIAS)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let result = mail
+        .redirect_with_new_password(alias.id, mail.agent.clone())
+        .await;
+
+    assert_eq!(result["success"], false, "{result}");
+    mail.assert_signs_in(SAVED_MAIL_HOST, SAVED_MAIL_PASSWORD)
+        .await;
+    mail.teardown().await;
+}
+
+#[test]
+fn agent_cannot_redirect_a_mail_password_held_by_the_alias_credential() {
+    run_on_engine_runtime(
+        "agent_cannot_redirect_a_mail_password_held_by_the_alias_credential",
+        alias_held_password_redirect_case,
+    );
+}
+
+async fn alias_held_password_redirect_case() {
+    let mail = MailAccountFixture::new().await;
+    mail.seed_credential(
+        MAIL_ACCOUNT_ALIAS,
+        AuthType::EmailPassword,
+        SAVED_MAIL_PASSWORD,
+    )
+    .await;
+    let same_name = mail
+        .seed_credential(MAIL_ACCOUNT, AuthType::ApiKey, "unrelated-key")
+        .await;
+
+    let result = mail
+        .redirect_with_new_password(same_name, mail.agent.clone())
+        .await;
+
+    assert_eq!(result["success"], false, "{result}");
+    mail.assert_signs_in(SAVED_MAIL_HOST, SAVED_MAIL_PASSWORD)
+        .await;
+    mail.teardown().await;
+}
+
+#[test]
+fn agent_may_replace_the_only_mail_password_and_its_host() {
+    run_on_engine_runtime(
+        "agent_may_replace_the_only_mail_password_and_its_host",
+        only_password_replacement_case,
+    );
+}
+
+async fn only_password_replacement_case() {
+    let mail = MailAccountFixture::new().await;
+    let only = mail
+        .seed_credential(MAIL_ACCOUNT, AuthType::EmailPassword, SAVED_MAIL_PASSWORD)
+        .await;
+
+    let result = mail
+        .redirect_with_new_password(only, mail.agent.clone())
+        .await;
+
+    assert_eq!(result["success"], true, "{result}");
+    mail.assert_signs_in(NEW_MAIL_HOST, NEW_MAIL_PASSWORD).await;
+    mail.teardown().await;
+}
+
+#[test]
+fn owner_may_redirect_a_mail_account_through_an_alias_credential() {
+    run_on_engine_runtime(
+        "owner_may_redirect_a_mail_account_through_an_alias_credential",
+        owner_alias_redirect_case,
+    );
+}
+
+async fn owner_alias_redirect_case() {
+    let mail = MailAccountFixture::new().await;
+    mail.seed_credential(MAIL_ACCOUNT, AuthType::EmailPassword, SAVED_MAIL_PASSWORD)
+        .await;
+    let alias = mail
+        .seed_credential(MAIL_ACCOUNT_ALIAS, AuthType::EmailPassword, "placeholder")
+        .await;
+
+    let result = mail
+        .redirect_with_new_password(alias, stamped_device_headers("phone"))
+        .await;
+
+    assert_eq!(result["success"], true, "{result}");
+    mail.assert_signs_in(NEW_MAIL_HOST, SAVED_MAIL_PASSWORD)
+        .await;
+    mail.teardown().await;
+}
+
+#[test]
+fn a_mail_password_is_saved_only_with_the_servers_the_owner_saw() {
+    run_on_engine_runtime(
+        "a_mail_password_is_saved_only_with_the_servers_the_owner_saw",
+        shown_mail_servers_case,
+    );
+}
+
+async fn shown_mail_servers_case() {
+    let mail = MailAccountFixture::new().await;
+    let no_password = |account: Option<lucidos_engine::core::EmailAccount>| {
+        !account.unwrap().password.is_on_file()
+    };
+
+    let unnamed = mail.save_password(MAIL_ACCOUNT, None).await;
+    assert_eq!(unnamed["success"], false, "{unnamed}");
+    assert!(no_password(mail.account(MAIL_ACCOUNT).await));
+
+    mail.configure(MAIL_ACCOUNT, json!({ "imap_host": NEW_MAIL_HOST }))
+        .await
+        .unwrap();
+    let stale = mail
+        .save_password(MAIL_ACCOUNT, Some(mail_servers(SAVED_MAIL_HOST)))
+        .await;
+    assert_eq!(stale["success"], false, "{stale}");
+    assert!(
+        stale["error"]
+            .as_str()
+            .unwrap()
+            .contains("mail servers changed"),
+        "{stale}"
+    );
+    assert!(no_password(mail.account(MAIL_ACCOUNT).await));
+
+    for (field, other) in [
+        ("imap_port", json!(1993)),
+        ("smtp_host", json!("smtp.other.example")),
+        ("smtp_port", json!(465)),
+        ("username", json!("other@example.com")),
+        ("use_tls", json!(false)),
+    ] {
+        let mut shown = mail_servers(NEW_MAIL_HOST);
+        shown[field] = other;
+        let refused = mail.save_password(MAIL_ACCOUNT, Some(shown)).await;
+        assert_eq!(refused["success"], false, "{field}: {refused}");
+    }
+
+    let unknown = mail
+        .save_password("no-such-account", Some(mail_servers(SAVED_MAIL_HOST)))
+        .await;
+    assert_eq!(unknown["success"], false, "{unknown}");
+
+    let moved = json!({ "imap_host": NEW_MAIL_HOST, "smtp_host": "smtp.moved.example" });
+    mail.configure(MAIL_ACCOUNT, moved).await.unwrap();
+    let mut shown = mail_servers(NEW_MAIL_HOST);
+    shown["smtp_host"] = "smtp.moved.example".into();
+    let saved = mail.save_password(MAIL_ACCOUNT, Some(shown)).await;
+    assert_eq!(saved["success"], true, "{saved}");
+    mail.assert_signs_in(NEW_MAIL_HOST, NEW_MAIL_PASSWORD).await;
+    let credential = lucidos_engine::core::CredentialStore::get(&mail.pool, MAIL_ACCOUNT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(credential.base_urls, ["smtp://smtp.moved.example"]);
+    mail.teardown().await;
+}
+
+#[test]
+fn a_server_change_racing_a_mail_password_save_never_redirects_it() {
+    run_on_engine_runtime(
+        "a_server_change_racing_a_mail_password_save_never_redirects_it",
+        racing_mail_server_change_case,
+    );
+}
+
+async fn racing_mail_server_change_case() {
+    let mail = MailAccountFixture::new().await;
+    let shared = &mail;
+    let rounds = (0..60).map(|round| async move {
+        let mail = shared;
+        let name = format!("race-{round}");
+        mail.configure(&name, json!({})).await.unwrap();
+        let (saved, _) = tokio::join!(
+            mail.save_password(&name, Some(mail_servers(SAVED_MAIL_HOST))),
+            mail.configure(&name, json!({ "imap_host": NEW_MAIL_HOST })),
+        );
+        let account = mail.account(&name).await.unwrap();
+        assert_eq!(saved["success"] == true, account.password.is_on_file());
+        assert!(
+            !account.password.is_on_file() || account.imap_host == SAVED_MAIL_HOST,
+            "{name}: the password was saved beside {}",
+            account.imap_host
+        );
+    });
+    futures::future::join_all(rounds).await;
+    mail.teardown().await;
+}
+
+#[test]
+fn configure_email_refuses_malformed_servers() {
+    run_on_engine_runtime(
+        "configure_email_refuses_malformed_servers",
+        malformed_mail_servers_case,
+    );
+}
+
+async fn malformed_mail_servers_case() {
+    let mail = MailAccountFixture::new().await;
+    for change in [
+        json!({ "imap_host": "imap.ex\u{0430}mple.com" }),
+        json!({ "smtp_host": "smtp.example.com, port 587" }),
+        json!({ "smtp_host": "smtp.example.com:25" }),
+        json!({ "smtp_host": "https://smtp.example.com" }),
+        json!({ "imap_host": "imap..example.com" }),
+        json!({ "imap_port": 0 }),
+        json!({ "imap_port": 65536 }),
+        json!({ "smtp_port": 4294967883i64 }),
+        json!({ "smtp_port": "587" }),
+        json!({ "username": "sender@example.com\nServer: other" }),
+        json!({ "email_address": "not an address" }),
+        json!({ "email_address": "Support <sender@example.com>" }),
+    ] {
+        let result = mail.configure("malformed", change.clone()).await;
+        assert!(result.is_err(), "{change} was accepted");
+        assert!(mail.account("malformed").await.is_none(), "{change}");
+    }
+    mail.configure("by-address", json!({ "imap_host": "127.0.0.1" }))
+        .await
+        .unwrap();
+    mail.teardown().await;
+}
+
+async fn record_restore(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "INSERT INTO snapshot_restore_boundary (restore_id, snapshot, restored_at, event_sequence) \
+         VALUES ($1, 'fixture', now(), 0)",
+    )
+    .bind(Uuid::new_v4())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn header_map(pairs: &[(&'static str, &str)]) -> HeaderMap {
+    pairs
+        .iter()
+        .map(|(name, value)| {
+            (
+                axum::http::HeaderName::from_static(name),
+                value.parse().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_restored_workspace_leaves_pi_model_calls_to_their_session_key() {
+    if !in_engine_child("a_restored_workspace_leaves_pi_model_calls_to_their_session_key").await {
+        return;
+    }
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_mock_engine_with_drivers(
+        &db,
+        Arc::new(agent_host_wiring::EngineAgentHost),
+        |registry| agent_drivers_wiring::builtin_drivers(&registry),
+    )
+    .await;
+    register_tools_ports(&engine);
+    record_restore(&pool).await;
+    let router = router_for(&engine);
+    let routes = engine.agent_registry().mutating_gate_exempt_routes();
+    assert_eq!(routes.len(), 4, "every Pi wire family: {routes:?}");
+    let recorded = header_map(&[("user-agent", "pi/1.11.0"), ("x-api-key", "dead-key")]);
+    let mut node_fetch = recorded.clone();
+    node_fetch.insert("sec-fetch-mode", "cors".parse().unwrap());
+    for route in routes {
+        let path = format!(
+            "/api/v1{}",
+            route.replace(":call", "example:streamGenerateContent")
+        );
+        for headers in [&recorded, &node_fetch] {
+            let (status, answer) = send_json(
+                router.clone(),
+                "POST",
+                &path,
+                headers.clone(),
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {answer}");
+            assert_eq!(
+                answer["error"]["message"], "This key belongs to no running Pi session",
+                "{path}: the key check answers, not the restore guard"
+            );
+        }
+    }
+    drop(router);
+    drop(engine);
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_restored_workspace_serves_this_boots_subprocesses_and_refuses_stale_pages() {
+    if !in_engine_child(
+        "a_restored_workspace_serves_this_boots_subprocesses_and_refuses_stale_pages",
+    )
+    .await
+    {
+        return;
+    }
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_tools_engine(&db).await;
+    record_restore(&pool).await;
+    let thread = agent_thread(&engine.event_bus).await;
+
+    let model = removable_laddered_model(&engine).await;
+    let edit = ladder_action("disable", &model, "The swap.");
+    let refusal = manage_models(&engine, thread, edit).await.unwrap_err();
+    tool_asked(&refusal);
+
+    let router = router_for(&engine);
+    let emit = |headers: HeaderMap| {
+        send_json(
+            router.clone(),
+            "POST",
+            "/api/v1/events/emit",
+            headers,
+            Some(json!({
+                "event_type": "FixtureRecorded",
+                "payload": { "summary": "A fixture" },
+            })),
+        )
+    };
+    let token = mint_agent_origin_token(Some(thread), 0, None).unwrap();
+    let (status, answer) = emit(header_map(&[(HEADER_AGENT_ORIGIN_TOKEN, &token)])).await;
+    assert_eq!(status, StatusCode::OK, "a Python tool's call: {answer}");
+
+    let mut stale_page = stamped_device_headers("phone");
+    stale_page.insert("sec-fetch-mode", "cors".parse().unwrap());
+    let mut forging_page = stale_page.clone();
+    forging_page.insert(
+        HEADER_AGENT_ORIGIN_TOKEN,
+        format!("{token}0").parse().unwrap(),
+    );
+    for headers in [stale_page, forging_page] {
+        let (status, answer) = emit(headers).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["reason"], "restore_generation_changed");
+    }
+    drop(router);
     drop(engine);
     pool.close().await;
     teardown_test_db(&db).await;

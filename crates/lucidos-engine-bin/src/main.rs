@@ -196,6 +196,15 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| lucidos_engine_boot::login_shell::is_asked_by(&a.to_string_lossy()))
+    {
+        let args = std::env::args_os().skip(2);
+        return Err(lucidos_engine_boot::login_shell::become_shell(args).into());
+    }
+
     if std::env::args().skip(1).any(|a| a == "--wasm-selftest") {
         return match build_runtime()?.block_on(lucidos_api_proxy::jit_selftest()) {
             Ok(()) => {
@@ -247,7 +256,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 async fn run_preflight() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use lucidos_engine::core::secret_store::key_store;
 
-    let _ = dotenvy::dotenv();
     let workspace = std::env::var("LUCIDOS_WORKSPACE")
         .map_err(|_| "preflight: LUCIDOS_WORKSPACE env var is required")?;
     let scratch = PathBuf::from(workspace).join(".lucidos");
@@ -317,7 +325,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let launched_as = lucidos_engine::runtime::lucidos_cli::launch_file_id();
     lucidos_engine::net_config::install_crypto_provider();
 
-    lucidos_engine::core::load_database_environment();
+    lucidos_engine::core::scrub_database_url_from_process_env();
     lucidos_engine::gateway_devices::configure_from_launch_env();
 
     lucidos_engine_boot::host_setup::prepare();
@@ -495,7 +503,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     log_legacy!("[Startup] PostgreSQL connected");
     boot_stages.lap("engine setup");
 
-    lucidos_engine::core::environment_variables::migrate_env_file_to_db(
+    lucidos_engine_boot::stored_variables::migrate_env_file_to_db(
         engine.pool(),
         &engine.event_bus,
         &workspace_path,
@@ -511,6 +519,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .await;
     engine.upgrade_chat_ladder_from_enabled().await;
     lucidos_engine::core::environment_variables::apply_to_process_env(engine.pool()).await;
+    lucidos_engine_boot::stored_variables::announce_unloaded_variables(
+        engine.pool(),
+        &engine.event_bus,
+    )
+    .await;
     if let Err(e) = lucidos_engine::diagnostic_log::start(&workspace_path) {
         log_legacy!("[Startup] diagnostic log not started: {e}");
     }
@@ -969,6 +982,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     lucidos_engine_boot::engine::change_summary_consumer::spawn(shared_engine.clone());
     lucidos_engine_boot::engine::pending_change_watch::spawn(shared_engine.clone());
     lucidos_engine::engine::card_queue::spawn(shared_engine.clone());
+    lucidos_engine::engine::raw_credential_cleanup::spawn(shared_engine.clone());
     wiring::guard::spawn_words(&guard_service);
     wired_memory.spawn_summary_tree();
     lucidos_agent_loop::engine::agent_recovery::spawn_branch_work_net(shared_engine.clone());
@@ -1038,6 +1052,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     log_ignored_network_bind(&shared_engine).await;
 
+    lucidos_engine_boot::choose_boot_frontend().await;
     let started_at = chrono::Utc::now();
     let app = create_router_with_api_surface(
         shared_engine.clone(),
@@ -1062,6 +1077,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         lucidos_engine_boot::frontend_tasks::spawn_build_watch_tracking(shared_engine.clone());
     let _version_status_watch =
         lucidos_engine_boot::version_watch::spawn_version_status_watch(shared_engine.clone());
+    let _store_upkeep =
+        lucidos_engine_boot::frontend_tasks::spawn_store_upkeep(shared_engine.clone());
+    lucidos_engine_boot::frontend_tasks::spawn_main_review(shared_engine.clone());
     lucidos_engine_boot::frontend_tasks::init_frontend_preview(shared_engine.clone());
     let _db_health_probe = lucidos_engine_boot::db_health_probe::spawn(shared_engine.clone());
     let aux_backfill = shared_engine.clone();

@@ -28,7 +28,6 @@ bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 cron = "0.15"
-dotenvy = "0.15"
 fs2 = "0.4"
 futures = "0.3"
 git2 = { version = "0.20", features = ["vendored-openssl"] }
@@ -55,5 +54,6 @@ urlencoding = "2.1.3"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [dev-dependencies]
+lucidos-events = { path = "../lucidos-events", features = ["test-support"] }
 lucidos-local-token = { path = "../lucidos-local-token", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }

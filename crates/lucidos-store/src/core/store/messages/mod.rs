@@ -48,6 +48,14 @@ impl EventStore {
         }
     }
 
+    pub(super) async fn build_public_messages(
+        &self,
+        mut events: Vec<EventRow>,
+    ) -> Result<Vec<SessionMessage>, sqlx::Error> {
+        crate::core::oauth_event_content::mask_thread_rows(&self.pool, &mut events).await?;
+        Ok(self.build_messages_now(&events).await)
+    }
+
     pub async fn get_request_messages_by_id(
         &self,
         request_event_id: &str,
@@ -64,7 +72,7 @@ impl EventStore {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(self.build_messages_now(&events).await)
+        Ok(self.build_public_messages(events).await?)
     }
 
     /// INVARIANT: Get recent messages across all conversations, ordered chronologically (oldest first).
@@ -135,7 +143,7 @@ impl EventStore {
             .await?
         };
 
-        Ok(self.build_messages_now(&events).await)
+        Ok(self.build_public_messages(events).await?)
     }
 }
 

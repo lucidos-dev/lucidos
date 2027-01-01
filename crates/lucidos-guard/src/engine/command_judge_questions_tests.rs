@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::llm::judgment::{Answer, ChoiceAnswer};
+use crate::llm::judgment::{Answer, ChoiceAnswer, NoulAnswer};
 
 fn input(command: &str, out_of_workspace: bool) -> JudgeInput {
     JudgeInput {
@@ -395,4 +395,57 @@ fn the_category_question_lists_none_first() {
 
 fn read_lane_of(answers: Answers) -> RiskLane {
     read(&answers, PLAIN).lane
+}
+
+fn floor(touches: f64) -> Answers {
+    Answers::new(HashMap::from([(
+        WORKSPACE.to_string(),
+        Answer::Noul(NoulAnswer { noul: touches }),
+    )]))
+}
+
+#[test]
+fn only_a_confident_no_clears_the_floor() {
+    assert!(read_floor(&floor(0.1)));
+    assert!(read_floor(&floor(0.15)));
+    assert!(!read_floor(&floor(0.2)));
+    assert!(!read_floor(&floor(0.9)));
+    assert!(!read_floor(&floor(0.5)));
+}
+
+#[test]
+fn a_malformed_or_missing_floor_answer_never_clears() {
+    assert!(!read_floor(&Answers::new(HashMap::new())));
+    assert!(!read_floor(&floor(f64::NAN)));
+    assert!(!read_floor(&floor(-0.1)));
+    assert!(!read_floor(&Answers::new(HashMap::from([(
+        WORKSPACE.to_string(),
+        Answer::Choice(ChoiceAnswer {
+            choice: "no".to_string(),
+            probabilities: HashMap::from([("no".to_string(), 1.0)]),
+            confidence: 1.0,
+        }),
+    )]))));
+}
+
+#[test]
+fn the_floor_state_carries_the_concern_and_redacts_the_command() {
+    let state = floor_state(
+        &input(
+            "psql postgres://u:hunter2@localhost/db -c 'select 1'",
+            false,
+        ),
+        "it mentions `lucidos_` together with `pg_ctl`",
+    );
+    assert_eq!(
+        state["floor_concern"],
+        "it mentions `lucidos_` together with `pg_ctl`"
+    );
+    assert!(!state["command"].as_str().unwrap().contains("hunter2"));
+}
+
+#[test]
+fn the_floor_question_is_a_noul() {
+    let (_, question) = &floor_questions()[0];
+    assert!(matches!(question, Question::Noul { .. }), "{question:?}");
 }

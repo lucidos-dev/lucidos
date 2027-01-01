@@ -1,4 +1,4 @@
-import { connectionStatus, databaseReachable, dismissToast, removeToast, showToast, workspaceName, workspacePath, engineStartedAt, lucidosRelease, lucidosReleaseDirty, engineVersion, latestEngineVersion, latestTauriAppVersion, enginePackaged, llmConfigured, agentSandboxUnavailable, agentSandboxTruncationUnguarded, agentSandboxMetadataUnguarded, configuredProviders, updateAvailable, focusedThreadId, threadMap, engineRestarting, threadsLoaded, threadListFetched, restartRequired, engineVersionReady, TOAST_AUTO_DISMISS_MS, THREAD_EVENTS_FETCH_CONCURRENCY, RESTART_PROBE_INTERVAL_MS } from '../store';
+import { connectionStatus, databaseReachable, dismissToast, removeToast, showToast, workspaceName, workspacePath, engineStartedAt, lucidosRelease, lucidosReleaseDirty, engineVersion, latestEngineVersion, latestTauriAppVersion, enginePackaged, llmConfigured, agentSandboxUnavailable, agentSandboxTruncationUnguarded, agentSandboxMetadataUnguarded, agentSandboxAppArmor, agentSandboxDockerReachable, configuredProviders, updateAvailable, focusedThreadId, threadMap, engineRestarting, threadsLoaded, threadListFetched, restartRequired, engineVersionReady, TOAST_AUTO_DISMISS_MS, THREAD_EVENTS_FETCH_CONCURRENCY, RESTART_PROBE_INTERVAL_MS } from '../store';
 import { effect } from '@preact/signals';
 import { checkHealth } from '../../api/client';
 import type { HealthInfo } from '../../api/client';
@@ -318,6 +318,8 @@ async function runConnectionCheck(): Promise<boolean> {
     agentSandboxUnavailable.value = health.agent_sandbox_unavailable ?? null;
     agentSandboxTruncationUnguarded.value = health.agent_sandbox_truncation_unguarded === true;
     agentSandboxMetadataUnguarded.value = health.agent_sandbox_metadata_unguarded === true;
+    agentSandboxAppArmor.value = health.agent_sandbox_apparmor ?? null;
+    agentSandboxDockerReachable.value = health.agent_sandbox_docker_reachable === true;
     if (health.configured_providers !== undefined) {
       configuredProviders.value = health.configured_providers;
     }

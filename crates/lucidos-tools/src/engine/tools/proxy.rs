@@ -12,12 +12,11 @@
 //! `auth-modules/` content.
 
 use super::super::LucidosEngine;
-use super::http::render_http_body;
+use super::http::{render_http_body, request_body, request_headers};
 use crate::engine::ports::proxy::{request_path_has_traversal, CostOwner};
 use crate::engine::ports::tools::ToolExecutionOutcome;
 use crate::engine::thread_events::http_tool_failure;
-use axum::body::Bytes;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{Method, StatusCode};
 use axum::response::Response;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -84,11 +83,11 @@ pub(crate) impl LucidosEngine {
             );
         }
         let method_str = args.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
-        let body = args
-            .get("body")
-            .and_then(|v| v.as_str())
-            .map(|s| Bytes::copy_from_slice(s.as_bytes()))
-            .unwrap_or_default();
+        let body = request_body(args).unwrap_or_default();
+        let headers = match request_headers(args) {
+            Ok(headers) => headers,
+            Err(refusal) => return ToolExecutionOutcome::error(format!("Error: {refusal}")),
+        };
 
         let method = match Method::from_bytes(method_str.to_uppercase().as_bytes()) {
             Ok(method) => method,
@@ -102,20 +101,6 @@ pub(crate) impl LucidosEngine {
             return ToolExecutionOutcome::error("Error: Proxy port not registered");
         };
         let engine_arc = self.clone_arc();
-
-        let mut headers = HeaderMap::new();
-        if let Some(h) = args.get("headers").and_then(|v| v.as_object()) {
-            for (key, value) in h {
-                if let Some(v) = value.as_str() {
-                    if let (Ok(name), Ok(val)) = (
-                        HeaderName::from_bytes(key.as_bytes()),
-                        HeaderValue::from_str(v),
-                    ) {
-                        headers.insert(name, val);
-                    }
-                }
-            }
-        }
 
         log_legacy!("[Proxy LLM] {} {}", method.as_str(), name);
         let response = proxy_port
@@ -182,6 +167,46 @@ mod tests {
                 Some("proxy 'stripe' is not configured".into()),
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_request_sends_its_whole_body_and_refuses_a_bad_header() {
+        use super::super::proxy_port_fixture::{refused_headers, sent_bodies, RecordingProxyPort};
+        use crate::engine::thread_events::ToolResultOutcome;
+        use crate::test_support::{boot_mock_engine, setup_test_db, teardown_test_db};
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let port = std::sync::Arc::new(RecordingProxyPort::default());
+        engine.register_proxy_port(port.clone());
+
+        for (mut args, body) in sent_bodies() {
+            args["name"] = "example".into();
+            args["method"] = "POST".into();
+            let (outcome, text, _) = engine
+                .execute_proxy_tool(&args, uuid::Uuid::new_v4())
+                .await
+                .into_parts();
+            assert_eq!(outcome, ToolResultOutcome::Success, "{args}: {text}");
+            let (headers, sent) = port.sent.lock().unwrap().pop().expect("one dispatch");
+            assert_eq!(sent, body.as_bytes(), "{args}");
+            assert!(headers.is_empty(), "{args}");
+        }
+
+        for (headers, named) in refused_headers() {
+            let args = serde_json::json!({"name": "example", "headers": headers});
+            let (outcome, text, _) = engine
+                .execute_proxy_tool(&args, uuid::Uuid::new_v4())
+                .await
+                .into_parts();
+            assert_eq!(outcome, ToolResultOutcome::Error, "{args}");
+            assert!(text.contains(named), "{args}: {text}");
+            assert!(port.sent.lock().unwrap().is_empty(), "{args} was sent");
+        }
+
+        engine.pool().close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
     }
 
     #[test]

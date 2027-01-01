@@ -230,9 +230,16 @@ The command resolves `--base` and `--head` to 40-character commit SHAs in the
 current worktree and posts `POST /api/v1/review/spawn`. `--scope full` (the
 default) computes a deterministic *review tier* (`light`, `standard`, or
 `deep`) and targets a shared `coding_band` per family (ADR 0854). `--tier`
-escalates upward only. `--scope delta` defaults to one reviewer. It can skip
-small mechanical edits after a clean review, unless the caller requests an
-explicit panel, tier, set of families or explicit `--slot` list.
+escalates upward only. `--scope delta` defaults to one reviewer.
+
+A thread starts reviewers only for itself. A thread that a trigger started also
+needs that trigger's coding-agent grant. Without either, the answer is a `403`
+that names the reason, and no reviewer starts.
+
+The engine can skip only an empty delta after a clean review of its base.
+An explicit panel, tier, family selection or `--slot` list prevents that skip.
+For hardening, use `--cycle harden` and the base from `lucidos hardened coverage`.
+A skip records no verdict.
 
 `--slot` is repeatable and conflicts with `--families` and `--reviewers`. When
 the same harness appears in multiple slots, titles include the model family
@@ -362,7 +369,7 @@ For Claude Code sessions it also writes a skill file at `<worktree>/.claude/skil
 ## Implementation
 
 - Source: `crates/lucidos-cli/`
-- Shared engine wiring: `crates/lucidos-agent-runtime/src/runtime/lucidos_cli.rs`. `lucidos_cli_dir` discovers the binary, `ensure_workspace_bin_symlink` installs the workspace-relative symlink, `workspace_script_env_vars` builds the env var bundle.
+- Shared engine wiring: `crates/lucidos-agent-runtime/src/runtime/lucidos_cli.rs`. `lucidos_cli_dir` discovers the binary, `ensure_bin_symlink` installs the workspace-relative symlink, `workspace_script_env_vars` builds the env var bundle.
 - Used by `claude_code.rs` (Claude Code sessions) and `build_script_env_vars` in `crates/lucidos-engine/src/engine/engine_impl/scripts.rs` (Python and bash tool calls, scheduled scripts).
 - For the in-browser equivalent used by app UIs, see [`js-sdk.md`](.././js-sdk.md).
 

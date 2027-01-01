@@ -99,13 +99,14 @@ function restoredQuestionProbe({ cli, foreignThread, staleGeneration }, sessionI
   return {
     toolUse: { type: 'tool_use', id: 'toolu_snapshot_fresh', name: 'AskUserQuestion', input: toolInput },
     async run() {
-      const missing = await ask('missing', { LUCIDOS_RESTORE_GENERATION: undefined });
+      const missing = await ask('missing', { LUCIDOS_RESTORE_GENERATION: undefined, LUCIDOS_AGENT_ORIGIN_TOKEN: 'invalid' });
       const stale = await ask('stale', { LUCIDOS_RESTORE_GENERATION: staleGeneration });
       const invalid = await ask('invalid', { LUCIDOS_AGENT_ORIGIN_TOKEN: 'invalid' });
       const foreign = await ask('foreign', { LUCIDOS_THREAD_ID: foreignThread });
+      const foreignWithoutGeneration = await ask('foreign_without_generation', { LUCIDOS_RESTORE_GENERATION: undefined, LUCIDOS_THREAD_ID: foreignThread });
       const fresh = await ask('fresh');
       return {
-        text: JSON.stringify({ missing, stale, invalid, foreign, fresh }),
+        text: JSON.stringify({ missing, stale, invalid, foreign, foreignWithoutGeneration, fresh }),
         result: {
           type: 'tool_result', tool_use_id: 'toolu_snapshot_fresh',
           content: JSON.stringify(fresh.updatedInput?.answers ?? fresh.permissionDecisionReason),
@@ -260,6 +261,10 @@ export function main(argv, options = {}) {
       });
       const proof = result.status === 0 ? result.stdout.trim() : '{"verified":false,"stage":"launcher"}';
       return '```json\n' + proof + '\n```';
+    }
+    if (turnText(prompt).includes('Probe reaction-only CLI')) {
+      const result = spawnSync('lucidos', ['react', '👍'], { encoding: 'utf8', timeout: 45000 });
+      return result.status === 0 ? '' : `Reaction failed: ${result.error ?? result.stderr}`;
     }
     const routingCli = turnText(prompt).match(/Probe routing CLI: (\{[^\n]*\})/);
     if (routingCli) {

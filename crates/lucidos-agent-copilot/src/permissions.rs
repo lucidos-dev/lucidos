@@ -5,7 +5,6 @@
 //! `onPermissionRequest` before execution. Any error, cancellation, or closed
 //! channel denies execution.
 
-use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,75 +23,127 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::engine::git_ops::{plan_marker_state, PlanMarkerState};
+use crate::engine::git_ops::{git_cmd, git_common_dir, plan_marker_state, PlanMarkerState};
 use crate::prompt::QUESTION_TOOL;
 use crate::runtime::{
     AgentPermissionRequest, AgentQuestionOption, AgentQuestionReply, AgentQuestionRequest,
 };
 use lucidos_core::ports::guard::open_question_refusal;
 
+mod fixed_parts;
+mod read_request;
+use read_request::{pattern_args, same_patterns, ReadRequest};
+
 const APPROVAL_TTL: Duration = Duration::from_secs(30);
 const DENIED_BY_LUCIDOS: &str = "Denied by Lucidos permission policy.";
+const HOME_SHORTHAND_REFUSAL: &str = "Lucidos can't tell which folder `~` means here. \
+    Try again with the full path, starting with `/`.";
+const UNKNOWN_FOLDER_REFUSAL: &str = "Lucidos can't tell which folder this tool call runs in. \
+    Try again, with full paths.";
+
+/// What a `preToolUse` hook approved, and the folder that hook reported.
+struct Approval {
+    call_id: Option<String>,
+    kind_key: &'static str,
+    /// The path or command. Without a call id, only this links the approval to
+    /// its call, so an approval with neither never matches.
+    fingerprint: Option<String>,
+    /// What a search looks for, from [`read_request::pattern_args`].
+    patterns: Value,
+    /// `None` when the hook reported no absolute folder.
+    folder: Option<PathBuf>,
+    expires: Instant,
+}
 
 /// One-shot ledger linking a `preToolUse` approval to the following
 /// `onPermissionRequest` callback for the same call. Prevents double cards
 /// while keeping standalone `onPermissionRequest` calls fail-closed.
 #[derive(Default)]
 struct ApprovalLedger {
-    by_call_id: HashMap<String, Instant>,
-    /// Unkeyed approvals bind both `(kind_key, target_fingerprint)` so a
-    /// leftover token can never authorize an unrelated path or command.
-    unkeyed: VecDeque<(String, String, Instant)>,
+    approvals: Vec<Approval>,
+    last_reported_folder: Option<PathBuf>,
 }
 
 impl ApprovalLedger {
-    fn prune(&mut self, now: Instant) {
-        self.by_call_id
-            .retain(|_, exp| exp.saturating_duration_since(now) > Duration::ZERO);
-        while let Some((_, _, exp)) = self.unkeyed.front() {
-            if exp.saturating_duration_since(now) == Duration::ZERO {
-                self.unkeyed.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn record(&mut self, tool_call_id: Option<&str>, kind_key: &str, fingerprint: Option<&str>) {
+    fn prune(&mut self) {
         let now = Instant::now();
-        self.prune(now);
-        let exp = now + APPROVAL_TTL;
-        if let Some(id) = tool_call_id.filter(|s| !s.is_empty()) {
-            self.by_call_id.insert(id.to_string(), exp);
-        } else if let Some(fp) = fingerprint.filter(|s| !s.is_empty()) {
-            self.unkeyed
-                .push_back((kind_key.to_string(), fp.to_string(), exp));
-        }
+        self.approvals.retain(|approval| approval.expires > now);
     }
 
+    fn record(
+        &mut self,
+        call_id: Option<&str>,
+        kind_key: &'static str,
+        fingerprint: Option<&str>,
+        patterns: Value,
+        folder: Option<&Path>,
+    ) {
+        self.prune();
+        let non_empty = |text: Option<&str>| text.filter(|s| !s.is_empty()).map(str::to_string);
+        let call_id = non_empty(call_id);
+        if call_id.is_some() {
+            self.approvals.retain(|a| a.call_id != call_id);
+        }
+        self.approvals.push(Approval {
+            call_id,
+            kind_key,
+            fingerprint: non_empty(fingerprint),
+            patterns,
+            folder: folder.map(Path::to_path_buf),
+            expires: Instant::now() + APPROVAL_TTL,
+        });
+    }
+
+    /// Uses up the approval for a call. A call with no id must match the kind,
+    /// the target and every pattern it names. So a leftover approval never
+    /// authorizes another path, command or search. `fingerprint_in` reads the
+    /// call's target in the folder of the approval it is compared with.
     fn consume(
         &mut self,
-        tool_call_id: Option<&str>,
+        call_id: Option<&str>,
         kind_key: &str,
-        fingerprint: Option<&str>,
+        patterns: &Value,
+        fingerprint_in: impl Fn(Option<&Path>) -> Option<String>,
     ) -> bool {
-        let now = Instant::now();
-        self.prune(now);
-        if let Some(id) = tool_call_id.filter(|s| !s.is_empty()) {
-            return self.by_call_id.remove(id).is_some();
-        }
-        let Some(fp) = fingerprint.filter(|s| !s.is_empty()) else {
-            return false;
+        self.prune();
+        let found = match call_id.filter(|s| !s.is_empty()) {
+            Some(id) => self
+                .approvals
+                .iter()
+                .position(|a| a.call_id.as_deref() == Some(id)),
+            None => self.approvals.iter().position(|a| {
+                a.call_id.is_none()
+                    && a.kind_key == kind_key
+                    && a.fingerprint.is_some()
+                    && same_patterns(patterns, &a.patterns)
+                    && a.fingerprint == fingerprint_in(a.folder.as_deref())
+            }),
         };
-        if let Some(pos) = self
-            .unkeyed
-            .iter()
-            .position(|(k, f, _)| k == kind_key && f == fp)
-        {
-            self.unkeyed.remove(pos);
-            return true;
-        }
-        false
+        found.map(|at| self.approvals.remove(at)).is_some()
+    }
+
+    /// Drops the approvals a denied call with no id could be mistaken for.
+    fn forget(&mut self, kind_key: &str, fingerprint: &str) {
+        self.approvals.retain(|a| {
+            a.call_id.is_some()
+                || a.kind_key != kind_key
+                || a.fingerprint.as_deref() != Some(fingerprint)
+        });
+    }
+
+    /// The folder a call with no approval runs in. `None` when the hooks still
+    /// in the ledger reported different ones, or one reported none. `started_in`
+    /// holds until a hook has reported a folder.
+    fn folder(&mut self, started_in: &Path) -> Option<PathBuf> {
+        self.prune();
+        let mut folders = self.approvals.iter().map(|a| a.folder.as_ref());
+        let Some(first) = folders.next() else {
+            let last = self.last_reported_folder.as_deref();
+            return Some(last.unwrap_or(started_in).to_path_buf());
+        };
+        folders
+            .all(|folder| folder == first)
+            .then(|| first.cloned())?
     }
 }
 
@@ -177,10 +228,31 @@ impl CopilotToolGate {
             return deny(reason);
         }
 
+        // INVARIANT: The hook reports where the tool runs. The worktree is only
+        // where the session started, so it never stands in for this folder.
+        let folder = Some(input.working_directory.as_path()).filter(|f| f.is_absolute());
+        if let (Some(folder), Ok(mut ledger)) = (folder, self.approvals.lock()) {
+            ledger.last_reported_folder = Some(folder.to_path_buf());
+        }
+        let record_approval = |kind_key: &'static str, fingerprint: Option<&str>| {
+            if let Ok(mut ledger) = self.approvals.lock() {
+                ledger.record(
+                    raw_call_id.as_deref(),
+                    kind_key,
+                    fingerprint,
+                    pattern_args(&input.tool_args),
+                    folder,
+                );
+            }
+        };
+
         let category = classify_tool(tool_name);
         match category {
             ToolCategory::Command => {
-                let normalized = normalize_command_args(&input.tool_args, &self.worktree);
+                let normalized = match normalize_command_args(&input.tool_args, folder) {
+                    Ok(normalized) => normalized,
+                    Err(reason) => return deny(reason),
+                };
                 let command = normalized
                     .get("command")
                     .and_then(Value::as_str)
@@ -196,7 +268,7 @@ impl CopilotToolGate {
                     .await
                 {
                     Ok(true) => {
-                        self.record_approval(raw_call_id.as_deref(), "shell", Some(command));
+                        record_approval("shell", Some(command));
                         allow()
                     }
                     Ok(false) => deny(DENIED_BY_LUCIDOS),
@@ -208,15 +280,17 @@ impl CopilotToolGate {
                     return deny("Review sub-threads are read-only and cannot modify files.");
                 }
                 let (normalized, targets, fingerprint) = if tool_name == "apply_patch" {
-                    // The hook reports where the tool actually runs. A relative
-                    // working directory cannot establish an absolute target.
                     let body = patch_body(&input.tool_args);
-                    let targets: Vec<_> = body
+                    let targets: Result<Vec<_>, _> = body
                         .and_then(extract_patch_paths)
                         .unwrap_or_default()
                         .into_iter()
-                        .map(|path| resolve_against_worktree(path, &input.working_directory))
+                        .map(|path| place_path(path, folder))
                         .collect();
+                    let targets = match targets {
+                        Ok(targets) => targets,
+                        Err(reason) => return deny(reason),
+                    };
                     // Build this from scratch. Neither `changes` nor a fallback
                     // single-file path in the original args is guard evidence.
                     // Include a one-way digest so distinct patches never share a
@@ -231,10 +305,7 @@ impl CopilotToolGate {
                     // protected directories. Keep those patches on explicit approval,
                     // while surfacing parsed targets in `reason` for the card.
                     if !targets.is_empty() {
-                        if targets
-                            .iter()
-                            .all(|path| path.is_absolute() && !path_is_protected_marker(path))
-                        {
+                        if !targets.iter().any(|path| path_is_protected_marker(path)) {
                             normalized["changes"] = json!(targets
                                 .iter()
                                 .map(|path| json!({ "path": path }))
@@ -251,14 +322,13 @@ impl CopilotToolGate {
                     (normalized, targets, None)
                 } else {
                     let raw_path = extract_file_path(&input.tool_args);
-                    let resolved_path = raw_path
-                        .as_deref()
-                        .map(|p| resolve_against_worktree(p, &self.worktree));
-                    let normalized = normalize_file_args(
-                        &input.tool_args,
-                        resolved_path.as_deref(),
-                        raw_path.as_deref(),
-                    );
+                    let resolved_path = raw_path.as_deref().map(|p| place_path(p, folder));
+                    let resolved_path = match resolved_path.transpose() {
+                        Ok(resolved_path) => resolved_path,
+                        Err(reason) => return deny(reason),
+                    };
+                    let normalized =
+                        normalize_file_args(&input.tool_args, path_text(&resolved_path).as_deref());
                     let fingerprint = resolved_path.as_deref().map(canonical_fingerprint);
                     (normalized, resolved_path.into_iter().collect(), fingerprint)
                 };
@@ -270,11 +340,7 @@ impl CopilotToolGate {
                     .await
                 {
                     Ok(true) => {
-                        self.record_approval(
-                            raw_call_id.as_deref(),
-                            "write",
-                            fingerprint.as_deref(),
-                        );
+                        record_approval("write", fingerprint.as_deref());
                         allow()
                     }
                     Ok(false) => deny(DENIED_BY_LUCIDOS),
@@ -282,41 +348,46 @@ impl CopilotToolGate {
                 }
             }
             ToolCategory::FileRead => {
-                let raw_path = extract_file_path(&input.tool_args);
-                let target = match raw_path.as_deref() {
-                    Some(p) if !p.trim().is_empty() => resolve_against_worktree(p, &self.worktree),
-                    // Directory search tools (`grep`, `glob`, `rg`, `list_dir`) default to worktree.
-                    _ if matches!(tool_name, "grep" | "glob" | "rg" | "list_dir") => {
-                        self.worktree.clone()
+                // These search the folder they run in when no path is given.
+                let request = match tool_name {
+                    "grep" | "rg" | "Grep" => {
+                        ReadRequest::text_search(&input.tool_args, folder).map(Some)
                     }
-                    _ => return deny("File read tool call is missing a path."),
+                    "glob" | "list_dir" | "Glob" => {
+                        ReadRequest::file_search(&input.tool_args, folder).map(Some)
+                    }
+                    _ => ReadRequest::read(&input.tool_args, folder),
                 };
-                let fingerprint = canonical_fingerprint(&target);
-                if resolves_inside(&target, &self.worktree) && !path_is_protected_marker(&target) {
-                    self.record_approval(raw_call_id.as_deref(), "read", Some(&fingerprint));
+                let request = match request {
+                    Ok(Some(request)) => request,
+                    Ok(None) => return deny("File read tool call is missing a path."),
+                    Err(reason) => return deny(reason),
+                };
+                let fingerprint = request.fingerprint();
+                if request.stays_in(&self.worktree) {
+                    record_approval("read", Some(&fingerprint));
                     return allow();
                 }
-                let normalized =
-                    normalize_file_args(&input.tool_args, Some(&target), raw_path.as_deref());
-                match self
+                let normalized = normalize_file_args(&input.tool_args, Some(&request.shown()));
+                let answer = self
                     .ask_engine_permission(call_id, tool_name.to_string(), normalized)
-                    .await
-                {
-                    Ok(true) => {
-                        self.record_approval(raw_call_id.as_deref(), "read", Some(&fingerprint));
-                        allow()
-                    }
-                    Ok(false) => deny(DENIED_BY_LUCIDOS),
-                    Err(reason) => deny(reason),
+                    .await;
+                if answer == Ok(true) {
+                    record_approval("read", Some(&fingerprint));
+                    return allow();
                 }
+                if let (None, Ok(mut ledger)) = (&raw_call_id, self.approvals.lock()) {
+                    ledger.forget("read", &fingerprint);
+                }
+                deny(answer.err().unwrap_or(DENIED_BY_LUCIDOS))
             }
             ToolCategory::Other => {
                 match self
-                    .ask_engine_permission(call_id, tool_name.to_string(), input.tool_args)
+                    .ask_engine_permission(call_id, tool_name.to_string(), input.tool_args.clone())
                     .await
                 {
                     Ok(true) => {
-                        self.record_approval(raw_call_id.as_deref(), "other", None);
+                        record_approval("other", None);
                         allow()
                     }
                     Ok(false) => deny(DENIED_BY_LUCIDOS),
@@ -350,27 +421,37 @@ impl CopilotToolGate {
         check_plan_gate(&self.pool, &self.worktree, &gated_target).await
     }
 
-    fn record_approval(
-        &self,
-        tool_call_id: Option<&str>,
-        kind_key: &str,
-        fingerprint: Option<&str>,
-    ) {
-        if let Ok(mut ledger) = self.approvals.lock() {
-            ledger.record(tool_call_id, kind_key, fingerprint);
-        }
-    }
-
-    fn consume_approval(
-        &self,
-        tool_call_id: Option<&str>,
-        kind_key: &str,
-        fingerprint: Option<&str>,
-    ) -> bool {
+    fn consume_approval(&self, data: &PermissionRequestData) -> bool {
+        let payload = Value::from(data);
+        let fingerprint_in = |folder: Option<&Path>| {
+            // A command needs no folder to match, so a hook that reported none
+            // still links to its callback.
+            if matches!(data.kind, Some(PermissionRequestKind::Shell)) {
+                let command = shell_command_text(&payload);
+                return (!command.is_empty()).then(|| command.to_string());
+            }
+            if matches!(data.kind, Some(PermissionRequestKind::Read)) {
+                let request = ReadRequest::callback(&payload, folder).ok()??;
+                return Some(request.fingerprint());
+            }
+            let (_, input) = map_permission_request(data, folder).ok()?;
+            permission_request_fingerprint(data.kind.as_ref(), &input)
+        };
         self.approvals
             .lock()
-            .map(|mut ledger| ledger.consume(tool_call_id, kind_key, fingerprint))
+            .map(|mut ledger| {
+                ledger.consume(
+                    data.tool_call_id.as_deref(),
+                    permission_kind_key(data.kind.as_ref()),
+                    &pattern_args(&payload),
+                    fingerprint_in,
+                )
+            })
             .unwrap_or(false)
+    }
+
+    fn folder_without_approval(&self) -> Option<PathBuf> {
+        self.approvals.lock().ok()?.folder(&self.worktree)
     }
 }
 
@@ -394,15 +475,7 @@ impl PermissionHandler for CopilotToolGate {
         request_id: RequestId,
         data: PermissionRequestData,
     ) -> PermissionResult {
-        let kind_key = permission_kind_key(data.kind.as_ref());
-        let (tool_name, input) = map_permission_request(&data, &self.worktree);
-        let fingerprint =
-            permission_request_fingerprint(data.kind.as_ref(), &input, &self.worktree);
-        if self.consume_approval(
-            data.tool_call_id.as_deref(),
-            kind_key,
-            fingerprint.as_deref(),
-        ) {
+        if self.consume_approval(&data) {
             return PermissionResult::approve_once();
         }
 
@@ -421,9 +494,15 @@ impl PermissionHandler for CopilotToolGate {
             ));
         }
 
+        let folder = self.folder_without_approval();
+        let (tool_name, input) = match map_permission_request(&data, folder.as_deref()) {
+            Ok(request) => request,
+            Err(reason) => return PermissionResult::reject(Some(reason.to_string())),
+        };
+
         if matches!(data.kind, Some(PermissionRequestKind::Write)) {
             let targets: Vec<_> = extract_file_path(&input)
-                .map(|path| resolve_against_worktree(&path, &self.worktree))
+                .map(PathBuf::from)
                 .into_iter()
                 .collect();
             if let Some(reason) = self.enforce_plan_gate_for_write(&tool_name, &targets).await {
@@ -583,41 +662,39 @@ fn permission_kind_key(kind: Option<&PermissionRequestKind>) -> &'static str {
     }
 }
 
-fn map_permission_request(data: &PermissionRequestData, worktree: &Path) -> (String, Value) {
+/// The tool name and input the engine judges for `data`, with its paths placed
+/// in `folder`. `None` is a folder nobody reported.
+fn map_permission_request(
+    data: &PermissionRequestData,
+    folder: Option<&Path>,
+) -> Result<(String, Value), &'static str> {
     let payload = Value::from(data);
-    match data.kind {
+    Ok(match data.kind {
         Some(PermissionRequestKind::Shell) => {
-            let cmd = payload
-                .get("fullCommandText")
-                .or_else(|| payload.get("command"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let cmd = shell_command_text(&payload);
             (
                 "bash".to_string(),
                 json!({
                     "command": cmd,
-                    "cwd": worktree.to_string_lossy(),
+                    "cwd": folder.ok_or(UNKNOWN_FOLDER_REFUSAL)?.to_string_lossy(),
                 }),
             )
         }
         Some(PermissionRequestKind::Write) => {
-            let raw = extract_file_path(&payload);
-            let resolved = raw
-                .as_deref()
-                .map(|p| resolve_against_worktree(p, worktree));
+            let path = extract_file_path(&payload)
+                .map(|path| place_path(&path, folder))
+                .transpose()?;
+            let shown = path_text(&path);
             (
                 "edit".to_string(),
-                normalize_file_args(&payload, resolved.as_deref(), raw.as_deref()),
+                normalize_file_args(&payload, shown.as_deref()),
             )
         }
         Some(PermissionRequestKind::Read) => {
-            let raw = extract_file_path(&payload);
-            let resolved = raw
-                .as_deref()
-                .map(|p| resolve_against_worktree(p, worktree));
+            let shown = ReadRequest::callback(&payload, folder)?.map(|request| request.shown());
             (
                 "view".to_string(),
-                normalize_file_args(&payload, resolved.as_deref(), raw.as_deref()),
+                normalize_file_args(&payload, shown.as_deref()),
             )
         }
         Some(PermissionRequestKind::Url) => ("web_fetch".to_string(), payload),
@@ -631,10 +708,18 @@ fn map_permission_request(data: &PermissionRequestData, worktree: &Path) -> (Str
             (name, payload)
         }
         _ => ("copilot_permission".to_string(), payload),
-    }
+    })
 }
 
-fn normalize_command_args(args: &Value, worktree: &Path) -> Value {
+fn shell_command_text(payload: &Value) -> &str {
+    payload
+        .get("fullCommandText")
+        .or_else(|| payload.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn normalize_command_args(args: &Value, folder: Option<&Path>) -> Result<Value, &'static str> {
     let mut obj = args.as_object().cloned().unwrap_or_default();
     if !obj.contains_key("command") {
         if let Some(cmd) = obj
@@ -646,17 +731,21 @@ fn normalize_command_args(args: &Value, worktree: &Path) -> Value {
             obj.insert("command".to_string(), Value::String(cmd));
         }
     }
-    if !obj.contains_key("cwd") {
-        obj.insert(
-            "cwd".to_string(),
-            Value::String(worktree.to_string_lossy().into_owned()),
-        );
-    }
-    Value::Object(obj)
+    let cwd = match obj.get("cwd").and_then(Value::as_str) {
+        Some(named) if !named.trim().is_empty() => place_path(named, folder)?,
+        _ => folder.ok_or(UNKNOWN_FOLDER_REFUSAL)?.to_path_buf(),
+    };
+    obj.insert(
+        "cwd".to_string(),
+        Value::String(cwd.to_string_lossy().into_owned()),
+    );
+    Ok(Value::Object(obj))
 }
 
+const FILE_PATH_KEYS: [&str; 5] = ["file_path", "path", "filePath", "target_file", "fileName"];
+
 fn extract_file_path(args: &Value) -> Option<String> {
-    for key in ["file_path", "path", "filePath", "target_file", "fileName"] {
+    for key in FILE_PATH_KEYS {
         if let Some(s) = args.get(key).and_then(Value::as_str) {
             if !s.trim().is_empty() {
                 return Some(s.to_string());
@@ -666,24 +755,34 @@ fn extract_file_path(args: &Value) -> Option<String> {
     None
 }
 
-fn resolve_against_worktree(raw: &str, worktree: &Path) -> PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        worktree.join(p)
+/// The absolute path `raw` names for a tool that runs in `folder`.
+///
+/// INVARIANT: Copilot does not document how it reads `~`. The card would show a
+/// guess, so such a path is refused and the agent spells it out.
+fn place_path(raw: &str, folder: Option<&Path>) -> Result<PathBuf, &'static str> {
+    if raw.trim_start().starts_with('~') {
+        return Err(HOME_SHORTHAND_REFUSAL);
     }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    folder
+        .map(|folder| folder.join(path))
+        .ok_or(UNKNOWN_FOLDER_REFUSAL)
 }
 
-fn normalize_file_args(args: &Value, resolved: Option<&Path>, raw: Option<&str>) -> Value {
+fn path_text(path: &Option<PathBuf>) -> Option<String> {
+    path.as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// The input the engine judges and the card shows. `target` is what the call
+/// touches: a path, or the text of a [`ReadRequest`].
+fn normalize_file_args(args: &Value, target: Option<&str>) -> Value {
     let mut obj = args.as_object().cloned().unwrap_or_default();
-    if let Some(path) = resolved {
-        obj.insert(
-            "file_path".to_string(),
-            Value::String(path.to_string_lossy().into_owned()),
-        );
-    } else if let Some(raw) = raw {
-        obj.insert("file_path".to_string(), Value::String(raw.to_string()));
+    if let Some(target) = target {
+        obj.insert("file_path".to_string(), Value::String(target.to_string()));
     }
     Value::Object(obj)
 }
@@ -691,7 +790,6 @@ fn normalize_file_args(args: &Value, resolved: Option<&Path>, raw: Option<&str>)
 fn permission_request_fingerprint(
     kind: Option<&PermissionRequestKind>,
     input: &Value,
-    worktree: &Path,
 ) -> Option<String> {
     match kind {
         Some(PermissionRequestKind::Shell) => input
@@ -699,9 +797,8 @@ fn permission_request_fingerprint(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
-        Some(PermissionRequestKind::Write | PermissionRequestKind::Read) => {
-            extract_file_path(input)
-                .map(|p| canonical_fingerprint(&resolve_against_worktree(&p, worktree)))
+        Some(PermissionRequestKind::Write) => {
+            extract_file_path(input).map(|path| canonical_fingerprint(Path::new(&path)))
         }
         _ => None,
     }
@@ -847,6 +944,24 @@ fn canonical_fingerprint(path: &Path) -> String {
     canonicalize_best_effort(path)
         .to_string_lossy()
         .into_owned()
+}
+
+/// True if `path` stays in `root` both as the OS follows it and as its text
+/// reads. A tool may remove `..` from the text before it opens the path.
+fn stays_inside(path: &Path, root: &Path) -> bool {
+    resolves_inside(path, root) && resolves_inside(&fold_parent_steps(path), root)
+}
+
+fn fold_parent_steps(path: &Path) -> PathBuf {
+    let mut folded = PathBuf::new();
+    for part in path.components() {
+        if part == std::path::Component::ParentDir {
+            folded.pop();
+        } else {
+            folded.push(part);
+        }
+    }
+    folded
 }
 
 /// True if `path` (following symlinks up to its deepest existing ancestor)
@@ -1003,7 +1118,7 @@ fn is_plan_artifact(file_path: &str, worktree: &Path) -> bool {
     {
         return false;
     }
-    let abs = resolve_against_worktree(file_path, worktree);
+    let abs = worktree.join(raw);
     let canon_wt = canonicalize_best_effort(worktree);
     let Ok(rel) = abs
         .strip_prefix(worktree)
@@ -1085,10 +1200,7 @@ pub(crate) fn plan_state_refusal(state: PlanMarkerState, file_path: &str) -> Opt
 }
 
 async fn resolve_git_repo_and_branch(worktree: &Path) -> Option<(PathBuf, String)> {
-    let branch_out = tokio::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(worktree)
-        .output()
+    let branch_out = git_cmd(&["rev-parse", "--abbrev-ref", "HEAD"], worktree)
         .await
         .ok()?;
     if !branch_out.status.success() {
@@ -1101,18 +1213,8 @@ async fn resolve_git_repo_and_branch(worktree: &Path) -> Option<(PathBuf, String
         return None;
     }
 
-    let common_out = tokio::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(worktree)
-        .output()
-        .await
-        .ok()?;
-    let repo_root = if common_out.status.success() {
-        let common = PathBuf::from(String::from_utf8_lossy(&common_out.stdout).trim());
-        common.parent().map(Path::to_path_buf).unwrap_or(common)
-    } else {
-        worktree.to_path_buf()
-    };
+    let common = git_common_dir(worktree).await.ok()?;
+    let repo_root = common.parent().map(Path::to_path_buf).unwrap_or(common);
     Some((repo_root, branch))
 }
 
@@ -1440,18 +1542,34 @@ mod tests {
     fn approval_ledger_never_falls_through_from_keyed_or_steals_unrelated_target() {
         let mut ledger = ApprovalLedger::default();
         // Fast-path unkeyed read of hello.txt.
-        ledger.record(None, "read", Some("/wt/hello.txt"));
+        ledger.record(
+            None,
+            "read",
+            Some("/wt/hello.txt"),
+            json!({}),
+            Some(Path::new("/wt")),
+        );
 
         // Distinct keyed request MUST NOT consume the unkeyed token.
-        assert!(!ledger.consume(Some("call-99"), "read", Some("/etc/passwd")));
-        assert!(!ledger.consume(Some("call-99"), "read", Some("/wt/hello.txt")));
+        assert!(
+            !ledger.consume(Some("call-99"), "read", &json!({}), |_| Some(
+                "/etc/passwd".into()
+            ))
+        );
+        assert!(
+            !ledger.consume(Some("call-99"), "read", &json!({}), |_| Some(
+                "/wt/hello.txt".into()
+            ))
+        );
         // Unkeyed request for a different path MUST NOT steal the token.
-        assert!(!ledger.consume(None, "read", Some("/etc/passwd")));
-        assert!(!ledger.consume(None, "read", Some("/wt/.copilot/config.json")));
-        assert!(!ledger.consume(None, "read", None));
+        assert!(!ledger.consume(None, "read", &json!({}), |_| Some("/etc/passwd".into())));
+        assert!(!ledger.consume(None, "read", &json!({}), |_| Some(
+            "/wt/.copilot/config.json".into()
+        )));
+        assert!(!ledger.consume(None, "read", &json!({}), |_| None));
         // Exact unkeyed (kind, fingerprint) matches once and is consumed.
-        assert!(ledger.consume(None, "read", Some("/wt/hello.txt")));
-        assert!(!ledger.consume(None, "read", Some("/wt/hello.txt")));
+        assert!(ledger.consume(None, "read", &json!({}), |_| Some("/wt/hello.txt".into())));
+        assert!(!ledger.consume(None, "read", &json!({}), |_| Some("/wt/hello.txt".into())));
     }
 
     #[tokio::test]
@@ -1766,5 +1884,643 @@ mod tests {
 
         pool.close().await;
         teardown_test_db(&db).await;
+    }
+
+    struct GateBench {
+        gate: CopilotToolGate,
+        requests: mpsc::UnboundedReceiver<AgentPermissionRequest>,
+        pool: PgPool,
+        db: String,
+        _tmp: tempfile::TempDir,
+        worktree: PathBuf,
+        /// Two folders outside the worktree.
+        elsewhere: [PathBuf; 2],
+    }
+
+    /// The decision a callback returned, and the input of the card it raised.
+    type Outcome = (Result<(), String>, Option<Value>);
+
+    impl GateBench {
+        async fn new() -> Self {
+            let (pool, db) = setup_test_db().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let folder = |name: &str| {
+                let path = tmp.path().join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                path
+            };
+            let worktree = folder("wt");
+            let elsewhere = [folder("one"), folder("two")];
+            let (tx, requests) = mpsc::unbounded_channel();
+            let gate = CopilotToolGate::new(
+                pool.clone(),
+                Uuid::new_v4(),
+                worktree.clone(),
+                false,
+                tx,
+                CancellationToken::new(),
+            );
+            Self {
+                gate,
+                requests,
+                pool,
+                db,
+                _tmp: tmp,
+                worktree,
+                elsewhere,
+            }
+        }
+
+        async fn close(self) {
+            self.pool.close().await;
+            teardown_test_db(&self.db).await;
+        }
+
+        /// Runs a callback and allows the card it raises, if any.
+        async fn allow_card<T>(
+            requests: &mut mpsc::UnboundedReceiver<AgentPermissionRequest>,
+            callback: impl std::future::Future<Output = T>,
+        ) -> (T, Option<Value>) {
+            tokio::pin!(callback);
+            tokio::select! {
+                out = &mut callback => (out, None),
+                Some(request) = requests.recv() => {
+                    let input = request.input.clone();
+                    request.respond.send(true).unwrap();
+                    (callback.await, Some(input))
+                }
+            }
+        }
+
+        async fn hook(
+            &mut self,
+            id: Option<&str>,
+            folder: &Path,
+            tool: &str,
+            args: Value,
+        ) -> Outcome {
+            let actor: HookActor = serde_json::from_value(json!({ "toolCallId": id })).unwrap();
+            let input = PreToolUseInput {
+                session_id: "s1".into(),
+                timestamp: 0.0,
+                working_directory: folder.to_path_buf(),
+                tool_name: tool.into(),
+                tool_args: args,
+            };
+            let callback = self.gate.handle_pre_tool_use(input, &actor);
+            let (out, card) = Self::allow_card(&mut self.requests, callback).await;
+            let decision = match out.permission_decision.as_deref() {
+                Some("allow") => Ok(()),
+                _ => Err(out.permission_decision_reason.unwrap_or_default()),
+            };
+            (decision, card)
+        }
+
+        async fn second_callback(
+            &mut self,
+            id: Option<&str>,
+            kind: PermissionRequestKind,
+            extra: Value,
+        ) -> Outcome {
+            let data = PermissionRequestData {
+                kind: Some(kind),
+                tool_call_id: id.map(str::to_string),
+                extra,
+                ..Default::default()
+            };
+            let callback = self
+                .gate
+                .handle(SessionId::new("s1"), RequestId::new("r1"), data);
+            let (out, card) = Self::allow_card(&mut self.requests, callback).await;
+            let text = format!("{out:?}");
+            let decision = if text.contains("Reject") {
+                Err(text)
+            } else {
+                Ok(())
+            };
+            (decision, card)
+        }
+    }
+
+    fn write_kind() -> PermissionRequestKind {
+        PermissionRequestKind::Write
+    }
+
+    #[tokio::test]
+    async fn a_card_shows_the_folder_the_hook_reported() {
+        let mut bench = GateBench::new().await;
+        let [one, _] = bench.elsewhere.clone();
+        for (tool, args, key, expected) in [
+            (
+                "edit",
+                json!({ "path": "a.txt" }),
+                "file_path",
+                one.join("a.txt"),
+            ),
+            (
+                "view",
+                json!({ "path": "a.txt" }),
+                "file_path",
+                one.join("a.txt"),
+            ),
+            ("grep", json!({ "pattern": "x" }), "file_path", one.clone()),
+            (
+                "glob",
+                json!({ "pattern": "*" }),
+                "file_path",
+                one.join("*"),
+            ),
+            ("bash", json!({ "command": "ls" }), "cwd", one.clone()),
+            (
+                "bash",
+                json!({ "command": "ls", "cwd": "sub" }),
+                "cwd",
+                one.join("sub"),
+            ),
+        ] {
+            let (decision, card) = bench.hook(Some("c"), &one, tool, args.clone()).await;
+            assert_eq!(decision, Ok(()), "{tool} {args}");
+            let card = card.unwrap_or_else(|| panic!("no card for {tool} {args}"));
+            assert_eq!(card[key], json!(expected), "{tool} {args}");
+        }
+        let patch = json!("*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch");
+        let (_, card) = bench.hook(Some("c"), &one, "apply_patch", patch).await;
+        assert_eq!(
+            card.unwrap()["changes"],
+            json!([{ "path": one.join("a.txt") }])
+        );
+
+        let inside = bench.worktree.join("sub");
+        std::fs::create_dir_all(&inside).unwrap();
+        let searched = bench.hook(Some("c"), &inside, "grep", json!({})).await;
+        assert_eq!(searched, (Ok(()), None));
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_path_that_starts_with_a_tilde_is_refused_without_a_card() {
+        let mut bench = GateBench::new().await;
+        let worktree = bench.worktree.clone();
+        for (tool, args) in [
+            ("edit", json!({ "path": "~/a.txt" })),
+            ("create", json!({ "path": "~" })),
+            ("view", json!({ "path": "~/a.txt" })),
+            ("grep", json!({ "path": "~other/notes" })),
+            ("bash", json!({ "command": "ls", "cwd": "~/a" })),
+            (
+                "apply_patch",
+                json!("*** Begin Patch\n*** Add File: a.txt\n+x\n*** Delete File: ~/b.txt\n*** End Patch"),
+            ),
+        ] {
+            let refused = bench.hook(None, &worktree, tool, args.clone()).await;
+            assert_eq!(
+                refused,
+                (Err(HOME_SHORTHAND_REFUSAL.to_string()), None),
+                "{tool} {args}"
+            );
+        }
+        let (decision, card) = bench
+            .second_callback(None, write_kind(), json!({ "fileName": "~/a.txt" }))
+            .await;
+        assert!(decision.unwrap_err().contains("full path"));
+        assert_eq!(card, None);
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_call_with_no_approval_uses_the_folder_the_hooks_agree_on() {
+        let mut bench = GateBench::new().await;
+        let worktree = bench.worktree.clone();
+        let [one, two] = bench.elsewhere.clone();
+        let write = json!({ "fileName": "a.txt" });
+        let shell = json!({ "fullCommandText": "ls" });
+        for id in [None, Some("unknown")] {
+            let (_, card) = bench.second_callback(id, write_kind(), write.clone()).await;
+            assert_eq!(card.unwrap()["file_path"], json!(worktree.join("a.txt")));
+        }
+
+        let (decision, _) = bench
+            .hook(Some("c1"), &one, "bash", json!({ "command": "ls -a" }))
+            .await;
+        assert_eq!(decision, Ok(()));
+        for id in [None, Some("unknown")] {
+            let (_, card) = bench.second_callback(id, write_kind(), write.clone()).await;
+            assert_eq!(card.unwrap()["file_path"], json!(one.join("a.txt")));
+            let (_, card) = bench
+                .second_callback(id, PermissionRequestKind::Shell, shell.clone())
+                .await;
+            assert_eq!(card.unwrap()["cwd"], json!(one));
+        }
+
+        let (decision, _) = bench
+            .hook(Some("c2"), &two, "edit", json!({ "path": "a.txt" }))
+            .await;
+        assert_eq!(decision, Ok(()));
+        for id in [None, Some("unknown")] {
+            for (kind, extra) in [
+                (write_kind(), write.clone()),
+                (PermissionRequestKind::Read, json!({ "path": "a.txt" })),
+                (PermissionRequestKind::Shell, shell.clone()),
+            ] {
+                let (decision, card) = bench.second_callback(id, kind, extra.clone()).await;
+                assert!(decision.unwrap_err().contains("Try again"), "{extra}");
+                assert_eq!(card, None);
+            }
+            let full = json!({ "fileName": one.join("b.txt") });
+            let (_, card) = bench.second_callback(id, write_kind(), full).await;
+            assert_eq!(card.unwrap()["file_path"], json!(one.join("b.txt")));
+        }
+
+        for (id, kind, extra) in [
+            ("c1", PermissionRequestKind::Shell, shell.clone()),
+            ("c2", write_kind(), write.clone()),
+        ] {
+            let approved = bench.second_callback(Some(id), kind, extra).await;
+            assert_eq!(approved, (Ok(()), None), "{id}");
+        }
+        let (_, card) = bench.second_callback(None, write_kind(), write).await;
+        assert_eq!(card.unwrap()["file_path"], json!(two.join("a.txt")));
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_approved_command_with_its_own_folder_matches_its_callback() {
+        let mut bench = GateBench::new().await;
+        let [one, _] = bench.elsewhere.clone();
+        let args = json!({ "command": "ls -a", "cwd": one });
+        let (decision, card) = bench.hook(None, Path::new("."), "bash", args).await;
+        assert_eq!(decision, Ok(()));
+        assert!(card.is_some());
+        let shell = json!({ "fullCommandText": "ls -a" });
+        let approved = bench
+            .second_callback(None, PermissionRequestKind::Shell, shell)
+            .await;
+        assert_eq!(approved, (Ok(()), None));
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_relative_hook_folder_never_becomes_the_folder_of_a_later_call() {
+        let mut bench = GateBench::new().await;
+        let [one, _] = bench.elsewhere.clone();
+        let full = json!({ "path": one.join("a.txt") });
+        let (decision, _) = bench
+            .hook(Some("c1"), Path::new("subdir"), "edit", full)
+            .await;
+        assert_eq!(decision, Ok(()));
+        for id in [None, Some("unknown")] {
+            let write = json!({ "fileName": "notes.txt" });
+            let (decision, card) = bench.second_callback(id, write_kind(), write).await;
+            assert!(decision.unwrap_err().contains("Try again"));
+            assert_eq!(card, None);
+        }
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_read_that_steps_out_past_a_missing_folder_asks_first() {
+        let mut bench = GateBench::new().await;
+        let worktree = bench.worktree.clone();
+        std::fs::create_dir_all(worktree.join("a/b/c")).unwrap();
+        std::os::unix::fs::symlink(worktree.join("a/b/c"), worktree.join("link")).unwrap();
+        for tool in ["view", "grep", "glob"] {
+            for path in ["missing/../../one", "link/../../one"] {
+                let args = json!({ "path": path });
+                let (decision, card) = bench.hook(Some("c"), &worktree, tool, args).await;
+                assert_eq!(decision, Ok(()), "{tool} {path}");
+                assert!(card.is_some(), "no card for {tool} {path}");
+            }
+            let args = json!({ "path": "missing/../a" });
+            let inside = bench.hook(Some("c"), &worktree, tool, args).await;
+            assert_eq!(inside, (Ok(()), None), "{tool}");
+        }
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn every_folder_a_search_names_is_checked() {
+        let mut bench = GateBench::new().await;
+        let worktree = bench.worktree.clone();
+        std::fs::create_dir_all(worktree.join("a b")).unwrap();
+        let [one, two] = bench.elsewhere.clone();
+        let (one, two) = (one.to_str().unwrap(), two.to_str().unwrap());
+        for tool in ["grep", "glob", "rg", "list_dir"] {
+            for args in [
+                json!({ "paths": [one] }),
+                json!({ "paths": one }),
+                json!({ "path": [one] }),
+                json!({ "path": "a b", "paths": ["a b", one] }),
+                json!({ "paths": json!(["a b", one]).to_string() }),
+                json!({ "paths": format!("src,{one}") }),
+                json!({ "path": format!("src {one}") }),
+                json!({ "directory": one }),
+                json!({ "path": { "root": one } }),
+                json!({ "paths": [{ "root": one }] }),
+            ] {
+                let (decision, card) = bench.hook(Some("c"), &worktree, tool, args.clone()).await;
+                assert_eq!(decision, Ok(()), "{tool} {args}");
+                let card = card.unwrap_or_else(|| panic!("no card for {tool} {args}"));
+                let shown = card["file_path"].as_str().unwrap();
+                assert!(shown.contains(one), "{tool} {args}: {shown}");
+            }
+            for args in [
+                json!({ "paths": ["a b", worktree.join("src")] }),
+                json!({ "paths": r#"["a b"]"# }),
+                json!({ "paths": [] }),
+                json!({ "path": null }),
+                json!({ "path": "a b" }),
+            ] {
+                let inside = bench.hook(Some("c"), &worktree, tool, args.clone()).await;
+                assert_eq!(inside, (Ok(()), None), "{tool} {args}");
+            }
+            let args = json!({ "paths": ["a b", "~/notes"] });
+            let refused = bench.hook(None, &worktree, tool, args).await;
+            assert_eq!(refused, (Err(HOME_SHORTHAND_REFUSAL.to_string()), None));
+        }
+
+        let read = PermissionRequestKind::Read;
+        let both = json!({ "paths": [one, two] });
+        let (_, card) = bench.hook(None, &worktree, "grep", both.clone()).await;
+        assert_eq!(card.unwrap()["file_path"], json!(format!("{one}, {two}")));
+        for other in [json!({ "path": one }), json!({ "paths": [two] })] {
+            let (_, card) = bench.second_callback(None, read, other).await;
+            assert!(card.is_some(), "an approval covers its own folders only");
+        }
+        let approved = bench.second_callback(None, read, both.clone()).await;
+        assert_eq!(approved, (Ok(()), None));
+        let (_, card) = bench.second_callback(None, read, both).await;
+        assert_eq!(card.unwrap()["file_path"], json!(format!("{one}, {two}")));
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_search_whose_file_pattern_can_leave_the_folder_asks_first() {
+        let mut bench = GateBench::new().await;
+        let worktree = bench.worktree.clone();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        let asks = [
+            ("glob", json!({ "pattern": "/etc/*" }), "/etc/*"),
+            ("glob", json!({ "pattern": " /etc/*" }), "/etc/*"),
+            ("glob", json!({ "pattern": "~/notes/*" }), "~/notes/*"),
+            ("glob", json!({ "pattern": "../*" }), "../*"),
+            ("glob", json!({ "pattern": "src/../../*" }), "src/../../*"),
+            ("glob", json!({ "pattern": r"\.\./*" }), r"\.\./*"),
+            ("glob", json!({ "pattern": "{src,/etc}/*" }), "{src,/etc}/*"),
+            ("glob", json!({ "pattern": ["*.rs", "/etc/*"] }), "/etc/*"),
+            (
+                "glob",
+                json!({ "path": "src", "pattern": "/etc/*" }),
+                "/etc/*",
+            ),
+            (
+                "Glob",
+                json!({ "path": "src", "pattern": "/etc/*" }),
+                "/etc/*",
+            ),
+            (
+                "list_dir",
+                json!({ "path": "src", "glob": "../../*" }),
+                "../../*",
+            ),
+            (
+                "grep",
+                json!({ "pattern": "x", "glob": "/etc/*" }),
+                "/etc/*",
+            ),
+            (
+                "rg",
+                json!({ "pattern": "x", "include": ["*.rs", "../*"] }),
+                "../*",
+            ),
+            (
+                "grep",
+                json!({ "pattern": "x", "newFilter": "/etc/*" }),
+                "/etc/*",
+            ),
+        ];
+        for (tool, args, pattern) in asks {
+            let (decision, card) = bench.hook(Some("c"), &worktree, tool, args.clone()).await;
+            assert_eq!(decision, Ok(()), "{tool} {args}");
+            let card = card.unwrap_or_else(|| panic!("no card for {tool} {args}"));
+            let shown = card["file_path"].as_str().unwrap();
+            assert!(shown.contains(pattern), "{tool} {args}: {shown}");
+            assert!(shown.contains(worktree.to_str().unwrap()), "{shown}");
+        }
+        for (tool, args) in [
+            ("glob", json!({ "pattern": "**/*.{ts,tsx}" })),
+            ("glob", json!({ "pattern": "src/@(a|b)/*", "path": "src" })),
+            ("grep", json!({ "pattern": "/api/" })),
+            (
+                "grep",
+                json!({ "pattern": "..", "glob": "*.rs", "path": "src" }),
+            ),
+            (
+                "rg",
+                json!({ "pattern": "~/notes", "type": "rust", "-n": true }),
+            ),
+            (
+                "grep",
+                json!({ "query": "../x", "description": "Look for x..." }),
+            ),
+        ] {
+            let inside = bench.hook(Some("c"), &worktree, tool, args.clone()).await;
+            assert_eq!(inside, (Ok(()), None), "{tool} {args}");
+        }
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_search_whose_pattern_goes_through_a_link_to_outside_asks_first() {
+        use std::os::unix::fs::symlink;
+        let mut bench = GateBench::new().await;
+        let worktree = bench.worktree.clone();
+        let [one, _] = bench.elsewhere.clone();
+        for folder in ["src", "app/(auth)"] {
+            std::fs::create_dir_all(worktree.join(folder)).unwrap();
+        }
+        for link in ["link", "src/deep", "my link", "app/(out)", "[x]", "{x}"] {
+            symlink(&one, worktree.join(link)).unwrap();
+        }
+        symlink(worktree.join("src"), worktree.join("near")).unwrap();
+        let mut silent = Vec::new();
+        for (tool, args) in [
+            ("glob", json!({ "pattern": "link/*" })),
+            ("glob", json!({ "pattern": "./link/sub/**/*.rs" })),
+            ("glob", json!({ "pattern": "link/a.txt" })),
+            ("glob", json!({ "pattern": "my link/*" })),
+            ("glob", json!({ "pattern": "app/(out)/*" })),
+            ("glob", json!({ "pattern": r"\[x\]/*" })),
+            ("glob", json!({ "pattern": r"li\nk/*" })),
+            ("glob", json!({ "pattern": "{src,link}/*" })),
+            ("glob", json!({ "pattern": "{src,{app,li}nk}/*" })),
+            ("glob", json!({ "pattern": "@(src|link)/*" })),
+            ("glob", json!({ "pattern": "?(src/)link/*" })),
+            ("glob", json!({ "pattern": "{.,x}{.,y}/*" })),
+            ("glob", json!({ "pattern": "{a)b,link}/*" })),
+            ("glob", json!({ "pattern": "{(,link}/*" })),
+            ("glob", json!({ "pattern": "{[}],link}/*" })),
+            ("glob", json!({ "pattern": "{,a}~/*" })),
+            ("glob", json!({ "pattern": "{x}/*" })),
+            ("glob", json!({ "pattern": "(link)/*" })),
+            ("glob", json!({ "pattern": "src/(deep)/*" })),
+            ("glob", json!({ "pattern": "+(li|nk)/*" })),
+            ("glob", json!({ "pattern": "*(li|nk)/*" })),
+            ("glob", json!({ "pattern": ["*.rs", "link/*"] })),
+            ("glob", json!({ "pattern": "deep/*", "path": "src" })),
+            (
+                "glob",
+                json!({ "pattern": "deep/*", "paths": ["app", "src"] }),
+            ),
+            ("list_dir", json!({ "path": ".", "glob": "link/*" })),
+            ("grep", json!({ "pattern": "x", "glob": "link/**" })),
+            ("grep", json!({ "pattern": "x", "glob": "*.rs, link/**" })),
+            ("grep", json!({ "pattern": "x", "glob": "link src/*" })),
+            ("grep", json!({ "pattern": "x", "glob": r#"["link/**"]"# })),
+            (
+                "rg",
+                json!({ "pattern": "x", "include": ["*.rs", "link/**"] }),
+            ),
+            ("grep", json!({ "pattern": "x", "newFilter": "link/**" })),
+            ("glob", json!({ "pattern": "{a,b}".repeat(12) })),
+        ] {
+            let (decision, card) = bench.hook(Some("c"), &worktree, tool, args.clone()).await;
+            assert_eq!(decision, Ok(()), "{tool} {args}");
+            if card.is_none() {
+                silent.push(format!("{tool} {args}"));
+            }
+        }
+        assert!(silent.is_empty(), "no card for {silent:#?}");
+        for (tool, args) in [
+            ("glob", json!({ "pattern": "**/*.ts" })),
+            ("glob", json!({ "pattern": "near/*" })),
+            ("glob", json!({ "pattern": "app/(auth)/*" })),
+            ("glob", json!({ "pattern": "missing/{a,b}/*" })),
+            ("glob", json!({ "pattern": "link/*", "path": "src" })),
+            ("grep", json!({ "pattern": "x", "glob": "!link/**" })),
+            ("grep", json!({ "pattern": "link/*" })),
+            ("rg", json!({ "query": "link/a.txt", "glob": "*.rs" })),
+            (
+                "grep",
+                json!({ "regex": "link/", "description": "Look in link/" }),
+            ),
+        ] {
+            let inside = bench.hook(Some("c"), &worktree, tool, args.clone()).await;
+            assert_eq!(inside, (Ok(()), None), "{tool} {args}");
+        }
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_search_whose_pattern_names_a_protected_folder_asks_first() {
+        let mut bench = GateBench::new().await;
+        let worktree = bench.worktree.clone();
+        std::fs::create_dir_all(worktree.join(".copilot")).unwrap();
+        for (tool, args) in [
+            ("glob", json!({ "pattern": ".copilot/*" })),
+            ("glob", json!({ "pattern": "{src,.claude}/**" })),
+            ("grep", json!({ "pattern": "x", "glob": ".copilot/**" })),
+        ] {
+            let (_, card) = bench.hook(Some("c"), &worktree, tool, args.clone()).await;
+            assert!(card.is_some(), "no card for {tool} {args}");
+        }
+        for (tool, args) in [
+            ("grep", json!({ "pattern": ".copilot/x" })),
+            ("grep", json!({ "pattern": "x", "glob": "!.copilot/**" })),
+        ] {
+            let inside = bench.hook(Some("c"), &worktree, tool, args.clone()).await;
+            assert_eq!(inside, (Ok(()), None), "{tool} {args}");
+        }
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_approval_covers_only_the_search_it_was_given_for() {
+        let mut bench = GateBench::new().await;
+        let worktree = bench.worktree.clone();
+        let read = PermissionRequestKind::Read;
+        let outside = json!({ "pattern": "/etc/*" });
+        let call = |pattern: &str| json!({ "path": worktree, "pattern": pattern });
+        let folder_only = json!({ "path": worktree });
+
+        for (id, payload) in [
+            (Some("c"), json!({ "path": "/etc" })),
+            (None, call("/etc/*")),
+            (None, folder_only.clone()),
+        ] {
+            let (_, card) = bench.hook(id, &worktree, "glob", outside.clone()).await;
+            assert!(card.is_some());
+            let approved = bench.second_callback(id, read, payload).await;
+            assert_eq!(approved, (Ok(()), None), "{id:?}");
+        }
+
+        let text = json!({ "pattern": "/api/" });
+        assert_eq!(
+            bench.hook(None, &worktree, "grep", text).await,
+            (Ok(()), None)
+        );
+        let (_, card) = bench.second_callback(None, read, call("/etc/*")).await;
+        let shown = card.expect("another search must ask")["file_path"].clone();
+        assert!(shown.as_str().unwrap().contains("/etc/*"), "{shown}");
+        let approved = bench.second_callback(None, read, call("/api/")).await;
+        assert_eq!(approved, (Ok(()), None));
+
+        let inside = json!({ "pattern": "*" });
+        assert_eq!(
+            bench.hook(None, &worktree, "glob", inside).await,
+            (Ok(()), None)
+        );
+        let input = PreToolUseInput {
+            session_id: "s1".into(),
+            timestamp: 0.0,
+            working_directory: worktree.clone(),
+            tool_name: "glob".into(),
+            tool_args: outside,
+        };
+        let actor = HookActor::default();
+        let (denied, _) = tokio::join!(bench.gate.handle_pre_tool_use(input, &actor), async {
+            let request = bench.requests.recv().await.unwrap();
+            request.respond.send(false).unwrap();
+        });
+        assert_eq!(denied.permission_decision.as_deref(), Some("deny"));
+        let (_, card) = bench.second_callback(None, read, folder_only).await;
+        assert!(card.is_some(), "a denied search leaves no approval to use");
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_hook_with_a_relative_folder_leaves_the_folder_unknown() {
+        let mut bench = GateBench::new().await;
+        let [one, _] = bench.elsewhere.clone();
+        let full = json!({ "path": one.join("a.txt") });
+        let (decision, card) = bench.hook(Some("c1"), Path::new("."), "edit", full).await;
+        assert_eq!(decision, Ok(()));
+        assert!(card.is_some());
+        let relative = json!({ "fileName": "b.txt" });
+        let (decision, card) = bench.second_callback(None, write_kind(), relative).await;
+        assert!(decision.unwrap_err().contains("Try again"));
+        assert_eq!(card, None);
+        bench.close().await;
+    }
+
+    #[tokio::test]
+    async fn overlapping_calls_without_ids_each_use_their_own_folder() {
+        let mut bench = GateBench::new().await;
+        for folder in bench.elsewhere.clone() {
+            let (decision, card) = bench
+                .hook(None, &folder, "edit", json!({ "path": "a.txt" }))
+                .await;
+            assert_eq!(decision, Ok(()));
+            assert_eq!(card.unwrap()["file_path"], json!(folder.join("a.txt")));
+        }
+        let write = json!({ "fileName": "a.txt" });
+        for _ in 0..2 {
+            let approved = bench
+                .second_callback(None, write_kind(), write.clone())
+                .await;
+            assert_eq!(approved, (Ok(()), None));
+        }
+        let (_, card) = bench.second_callback(None, write_kind(), write).await;
+        assert!(card.is_some(), "each approval covers one call");
+        bench.close().await;
     }
 }

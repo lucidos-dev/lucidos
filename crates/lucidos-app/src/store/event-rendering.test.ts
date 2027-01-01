@@ -140,15 +140,6 @@ describe('drawsResponseRow', () => {
     const markers: ResponseEvent[] = [
       { type: 'image', base64: '', mime_type: 'image/png' },
       {
-        type: 'checkpoint',
-        checkpoint_id: 'c1',
-        command: 'rm -rf build',
-        summary: 'Removed the build directory',
-        reverted: false,
-        restores: 0,
-        removes: 3,
-      },
-      {
         type: 'event_wait',
         wait_id: 'w1',
         subscriptions: [{ event_type: 'ChangeApplied' }],

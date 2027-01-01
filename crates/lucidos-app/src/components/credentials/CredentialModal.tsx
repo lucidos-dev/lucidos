@@ -1,5 +1,7 @@
 import { useRef, useEffect, useState } from 'preact/hooks';
-import { activeInlineForm, credentials, knownOAuthProviders, showToast } from '../../store/store';
+import type { ComponentChildren } from 'preact';
+import { checkEngineVersion } from '../../store/actions/engine-update';
+import { activeInlineForm, closeInlineFormIfActive, credentials, knownOAuthProviders, showToast, type OriginSetup } from '../../store/store';
 import {
   closeCredentialForm,
   submitNewCredential,
@@ -10,17 +12,19 @@ import {
 import { loadKnownOAuthProviders } from '../../store/actions/oauth';
 import {
   describeMissingFields,
+  isKnownProvidersOwn,
   oauthClientSubmitError,
   rowForService,
   secretIsExpected,
 } from './oauthClientForm';
+import { MailServerList, useMailServers } from './MailServerList';
 import { ConsoleLink } from './providerConsoleHint';
 import { FieldLabel } from '../shared/Explainer';
 import { FormSkeleton } from '../shared/FormSkeleton';
 import { LoadingFade } from '../shared/LoadingFade';
 import { loadedOr, toFailed } from '../../store/types';
 import type { AuthType, CredentialInfo, CredentialRequest, EmailAccountInfo, Loadable } from '../../store/types';
-import { getCredentialValue, getEmailAccount } from '../../api/client';
+import { ApiError, getCredentialValue, getEmailAccount, saveOriginAccess } from '../../api/client';
 import type { UpdateCredentialBody } from '../../api/client/settings';
 import { Dropdown } from '../shared/Dropdown';
 import { copyToClipboard } from '../../utils/clipboard';
@@ -48,8 +52,69 @@ import { inlineFormKey } from '../layout/contentViewKey';
 import { linkifyText } from '../shared/linkifyText';
 import { useDelayedFlag } from '../../hooks/useDelayedLoading';
 
-export function CredentialInstructions({ text }: { text: string }) {
-  return <blockquote class="credential-instructions">{linkifyText(text)}</blockquote>;
+export function CredentialInstructions({ text, children }: { text?: string; children?: ComponentChildren }) {
+  return <blockquote class="credential-instructions">{text ? linkifyText(text) : children}</blockquote>;
+}
+
+function OriginAccessForm({ guide, total }: OriginSetup) {
+  const input = useRef<HTMLInputElement>(null);
+  const pending = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const page = guide.token_page;
+  useEffect(() => () => { if (!pending.current) void checkEngineVersion(); }, []);
+
+  async function submit(event: Event) {
+    event.preventDefault();
+    const form = activeInlineForm.peek();
+    if (pending.current || !form || !input.current) return;
+    pending.current = true;
+    setSaving(true);
+    setError('');
+    try {
+      const { trusted } = await saveOriginAccess(guide.address, input.current.value.trim());
+      closeInlineFormIfActive(form);
+      const result = trusted
+        ? `${total === 1 ? 'The commit matches' : `All ${total} commits match`} main there. Building the new version…`
+        : 'Access works. Some commits still need your review.';
+      showToast(result, 'success', { title: `Lucidos can now check ${guide.host}` });
+      void checkEngineVersion();
+    } catch (e) {
+      const reason = e instanceof ApiError ? e.reason : 'Lucidos couldn’t check access. Try again.';
+      if (activeInlineForm.peek() === form) setError(reason);
+      else {
+        showToast(reason, 'error');
+        void checkEngineVersion();
+      }
+    } finally {
+      pending.current = false;
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div class="inline-form protected-surface">
+      <CredentialInstructions>
+        {`Lucidos needs a read-only token to check commits on ${guide.host}/${guide.repository}.\n\n1. `}
+        {page ? (
+          <>
+            <a class="accent-link" href={page.url} target="_blank" rel="noopener noreferrer">Create a token on {page.name}</a>
+            {`. ${page.steps.map((step, i) => i ? `${i + 1}. ${step}` : step).join('\n')}`}
+          </>
+        ) : `Create a read-only token for this repository on ${guide.host} and copy it.`}
+        {`\n${page ? page.steps.length + 1 : 2}. Come back here, paste it below and save.`}
+        {!page && `\n\nIf your server requires a username, cancel and use Add Credential or edit the existing credential instead. Choose Basic Auth, enter username:token and set Base URLs to ${guide.address}.`}
+      </CredentialInstructions>
+      {error && <p class="form-error" role="alert">{error}</p>}
+      <form onSubmit={submit}>
+        <SecretField label={<label>Token</label>} inputRef={input} initialValue="" placeholder="Paste the token" references={guide.references} required />
+        <div class="form-actions">
+          <button type="button" class="btn-cancel" disabled={saving} onClick={closeCredentialForm}>Cancel</button>
+          <button type="submit" class="btn-save" disabled={saving}>{saving ? 'Checking…' : 'Save and check'}</button>
+        </div>
+      </form>
+    </div>
+  );
 }
 
 /** The `email_accounts.name` an `email_password` credential belongs to.
@@ -70,6 +135,7 @@ export function CredentialModal() {
   const form = activeInlineForm.value;
   if (form?.type !== 'credential') return null;
 
+  if (form.origin) return <OriginAccessForm key={form.origin.guide.address} {...form.origin} />;
   if (form.editing) return <CredentialStoredLoader key={form.editing} credentialId={form.editing} />;
 
   const targetedRow = form.request?.existing_credential_id;
@@ -242,6 +308,15 @@ function CredentialFormInner({
     auth_url: initialAuthUrl,
     token_url: initialTokenUrl,
   });
+  const endpointsAreKnown = isKnownProvidersOwn(
+    registryRow ? [registryRow] : knownProviders,
+    {
+      auth_url: initialAuthUrl,
+      token_url: initialTokenUrl,
+      userinfo_url: initialUserinfoUrl,
+      redirect_uri: initialRedirectUri,
+    },
+  );
   const repairNamedEndpoints = !!request?.missing?.some(
     (m) => m === 'auth_url' || m === 'token_url',
   );
@@ -307,6 +382,11 @@ function CredentialFormInner({
   const isSecret = selectedAuthType === 'secret';
   const isSingleValue = !isEmailPassword && !isPassword && !isOAuthClient;
   const showEmailSettings = isEmailPassword && !!editing;
+  const asksMailPassword = isEmailPassword && !editing;
+  const { servers: mailServers, reread: rereadMailServers } = useMailServers(
+    asksMailPassword ? emailAccountName(initialService) : null,
+  );
+  const mailServersUnseen = asksMailPassword && mailServers.status !== 'loaded';
 
   function getAuthLabel(authType: string): string {
     switch (authType) {
@@ -349,6 +429,7 @@ function CredentialFormInner({
 
   async function handleSubmit(e: Event) {
     e.preventDefault();
+    if (mailServersUnseen) return;
     const service = serviceRef.current?.value.trim() || '';
     const scopes = selectedAuthType === 'secret' ? [] : submittedScopes(baseUrls);
     if (selectedAuthType !== 'secret' && scopes.length === 0) {
@@ -400,7 +481,9 @@ function CredentialFormInner({
       };
       await submitCredentialEdit(editing, body);
     } else if (request) {
-      await submitRequestedCredential(
+      const mailDestination =
+        asksMailPassword && mailServers.status === 'loaded' ? mailServers.data : undefined;
+      const saved = await submitRequestedCredential(
         request,
         service,
         scopes,
@@ -408,7 +491,9 @@ function CredentialFormInner({
         authValue,
         envVarName,
         authHeaderRef.current?.value.trim() || initialAuthHeader,
+        mailDestination,
       );
+      if (!saved && mailDestination) rereadMailServers();
     } else {
       await submitNewCredential(service, scopes, authType, authValue, envVarName);
     }
@@ -527,6 +612,9 @@ function CredentialFormInner({
           <>
             <input ref={serviceRef} type="hidden" value={initialService} />
           </>
+        )}
+        {asksMailPassword && (
+          <MailServerList servers={mailServers} onRetry={rereadMailServers} />
         )}
         {showEmailSettings && (
           <>
@@ -694,7 +782,7 @@ function CredentialFormInner({
             </div>
             <details
               class="credential-oauth-endpoints"
-              open={!hasPrefilledEndpoints || repairNamedEndpoints}
+              open={!hasPrefilledEndpoints || !endpointsAreKnown || repairNamedEndpoints}
             >
               <summary>
                 {hasPrefilledEndpoints
@@ -822,7 +910,7 @@ function CredentialFormInner({
           <button type="button" class="btn-cancel" onClick={closeCredentialForm}>
             Cancel
           </button>
-          <button type="submit" class="btn-save">
+          <button type="submit" class="btn-save" disabled={mailServersUnseen}>
             Save
           </button>
         </div>

@@ -36,6 +36,10 @@ impl ThreadEvent {
         "ResponseFailed",
     ];
 
+    /// A run's failure, whichever way it landed.
+    pub const RUN_FAILURE_EVENT_TYPES: &'static [&'static str] =
+        &["ResponseFailed", "SupersededRunFailed"];
+
     pub const QUESTION_OVERTAKEN_EVENT_TYPES: &'static [&'static str] = &[
         "ResponseAborted",
         "ResponseCanceled",
@@ -109,6 +113,11 @@ impl ThreadEvent {
     pub fn event_type(&self) -> &'static str {
         match self {
             Self::MessageReceived { .. } => "MessageReceived",
+            Self::ReactionAdded { .. } => "ReactionAdded",
+            Self::ReactionJoined { .. } => "ReactionJoined",
+            Self::ReactionRemoved { .. } => "ReactionRemoved",
+            Self::ReactionContextAttached { .. } => "ReactionContextAttached",
+            Self::ReactionWakeFolded { .. } => "ReactionWakeFolded",
             Self::QueuedMessageRemoved { .. } => "QueuedMessageRemoved",
             Self::MessageHeld { .. } => "MessageHeld",
             Self::HeldMessageReleased { .. } => "HeldMessageReleased",
@@ -129,6 +138,7 @@ impl ThreadEvent {
             Self::ResponseCanceled { .. } => "ResponseCanceled",
             Self::ResponseAborted { .. } => "ResponseAborted",
             Self::ResponseFailed { .. } => "ResponseFailed",
+            Self::SupersededRunFailed { .. } => "SupersededRunFailed",
             Self::ContinuationStarted { .. } => "ContinuationStarted",
             Self::SessionStarted { .. } => "SessionStarted",
             Self::SessionEnded { .. } => "SessionEnded",
@@ -219,6 +229,7 @@ impl ThreadEvent {
             Self::ChatTurnSettingsResolved { .. } => "ChatTurnSettingsResolved",
             Self::CodingAgentCompacted { .. } => "CodingAgentCompacted",
             Self::CodingAgentModelSubstituted { .. } => "CodingAgentModelSubstituted",
+            Self::CodingAgentAutoCommitFailed { .. } => "CodingAgentAutoCommitFailed",
             Self::SuccessorThreadSpawned { .. } => "SuccessorThreadSpawned",
             Self::SessionHandedOff { .. } => "SessionHandedOff",
             Self::HandoffCheckpointReached { .. } => "HandoffCheckpointReached",
@@ -255,8 +266,6 @@ impl ThreadEvent {
             Self::CommandPermissionResolved { .. } => "CommandPermissionResolved",
             Self::McpPermissionRequested { .. } => "McpPermissionRequested",
             Self::McpPermissionResolved { .. } => "McpPermissionResolved",
-            Self::CommandCheckpointed { .. } => "CommandCheckpointed",
-            Self::CommandCheckpointReverted { .. } => "CommandCheckpointReverted",
             Self::WorktreeCleaned { .. } => "WorktreeCleaned",
             Self::ChildThreadCompleted { .. } => "ChildThreadCompleted",
             Self::ChildReportFiled { .. } => "ChildReportFiled",
@@ -308,6 +317,11 @@ impl ThreadEvent {
     pub const RESERVED_TYPE_NAMES: &'static [&'static str] = &[
         "MessageReceived",
         "HookStartParked",
+        "ReactionAdded",
+        "ReactionJoined",
+        "ReactionRemoved",
+        "ReactionWakeFolded",
+        "ReactionContextAttached",
         "QueuedMessageRemoved",
         "MessageHeld",
         "HeldMessageReleased",
@@ -328,6 +342,7 @@ impl ThreadEvent {
         "ResponseCanceled",
         "ResponseAborted",
         "ResponseFailed",
+        "SupersededRunFailed",
         "ContinuationStarted",
         "SessionStarted",
         "SessionEnded",
@@ -417,6 +432,7 @@ impl ThreadEvent {
         "ChatTurnSettingsResolved",
         "CodingAgentCompacted",
         "CodingAgentModelSubstituted",
+        "CodingAgentAutoCommitFailed",
         "SuccessorThreadSpawned",
         "SessionHandedOff",
         "HandoffCheckpointReached",
@@ -453,8 +469,6 @@ impl ThreadEvent {
         "CommandPermissionResolved",
         "McpPermissionRequested",
         "McpPermissionResolved",
-        "CommandCheckpointed",
-        "CommandCheckpointReverted",
         "WorktreeCleaned",
         "ChildThreadCompleted",
         "ChildReportFiled",
@@ -785,6 +799,34 @@ mod renamed_event_tests {
             assert_eq!(event.event_type(), format!("RootThread{suffix}"));
             assert!(ThreadEvent::is_reserved_type_name(&legacy));
         }
+    }
+
+    #[test]
+    fn a_reply_sighting_keeps_its_contract_five_wire() {
+        let stored = serde_json::json!({ "seen_version": 33, "personal": true });
+        let ThreadEvent::ThreadReplySeen {
+            seen_version,
+            read_request_generation,
+            personal,
+            reader_devices,
+        } = ThreadEvent::from_stored("ThreadReplySeen", stored).unwrap()
+        else {
+            panic!("a reply sighting");
+        };
+        assert_eq!((seen_version, read_request_generation), (33, None));
+        assert!(personal && reader_devices.is_empty());
+
+        let current = ThreadEvent::ThreadReplySeen {
+            seen_version: 34,
+            read_request_generation: Some(2),
+            personal: false,
+            reader_devices: Vec::new(),
+        }
+        .to_payload(&EventMeta::NONE);
+        assert_eq!(
+            current,
+            serde_json::json!({ "seen_version": 34, "read_request_generation": 2 })
+        );
     }
 
     #[test]

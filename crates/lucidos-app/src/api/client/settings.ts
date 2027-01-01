@@ -10,6 +10,7 @@ import type {
   AuthType,
   EmailAccountInfo,
   KnownOAuthProviders,
+  MailDestination,
   Notification,
   OAuthAccountInfo,
 } from '../../store/types';
@@ -80,6 +81,7 @@ export function createCredential(body: {
   auth_value: string;
   env_var_name?: string;
   form_request_id?: string;
+  mail_destination?: MailDestination;
 }): Promise<ApiResult> {
   return json(`${API}/credentials`, {
     method: 'POST',

@@ -185,6 +185,17 @@ It prints one JSON object on stdout, and exits 0:
   Cancel records a `missing-input` refusal. The starter stays visible in the transcript.
   Proposal and Apply hooks refuse missing input immediately.
 
+An `allow` or `refuse` answer may add a `trace` for observations:
+`{"evidence": [{"role": "proposal", "event_id": "<uuid>"}], "failure": "git"}`.
+Both keys are optional. A `role` is `proposal`, `approval` or `certificate`,
+with at most eight entries. An `event_id` is a lowercase hyphenated UUID.
+A `failure` is `database`, `git` or `evidence`.
+Any other key or value makes the answer invalid, so a trace never carries free
+text.
+
+The engine drops a trace that names a masked secret, and keeps the verdict.
+An engine older than the `trace` field reads such an answer as invalid.
+
 A hook can include a `choices` array in the answer.
 Each choice has a `value`, a display `label`, and optional `description` and `create` fields.
 If `choices` is omitted and a choices script is configured, Lucidos asks it with an empty query.
@@ -252,6 +263,17 @@ Every non-skipped observing run records `EventHookObserved` with `slug`,
 `argument`, and a bounded secret-masked `reason`. Condition-mismatched skips
 emit nothing. The outcomes are `allowed`, `refused`, `needs-input`,
 `timed-out`, `crashed`, `invalid-answer`, `changed` and `unavailable`.
+
+Each observation also names what it observed, so join on IDs, never on time:
+
+| Field | Value |
+|---|---|
+| `request_event_id` | The written event that was asked about, such as a `ChangeApplyRequested` row. Absent when no row was written: a deferred refusal, a held proposal, a lane landing, or a failed write. |
+| `subject` | `change_id`, `attempt`, `snapshot_sha`, `commit_sha` and `batch_id` from the asked payload. Each key is present only when valid. |
+| `built_in_refused` | Whether the built-in gate refused, on change and lane events. |
+| `trace` | The hook's own `trace`, when its answer gave one. |
+
+A row written before these fields existed has none of them.
 
 Read observations with `lucidos events query --type EventHookObserved`.
 Settings → Event Hooks also shows a 7-day summary on each observing row. If a

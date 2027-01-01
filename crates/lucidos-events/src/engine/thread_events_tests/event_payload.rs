@@ -402,6 +402,7 @@ fn cc_tool_called_backward_compat_no_description() {
 fn message_received_with_image_hashes() {
     let event = ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: "look at this".into(),
@@ -431,6 +432,7 @@ fn message_received_with_image_hashes() {
 fn message_received_without_optional_fields() {
     let event = ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: "hello".into(),
@@ -595,6 +597,7 @@ fn a_failure_with_a_provider_error_round_trips_and_an_old_row_still_reads() {
         provider_error: Some(ProviderError {
             code: "misalignment_policy_violation".into(),
             detail: None,
+            status: None,
         }),
     };
     let wire = serde_json::to_value(&blocked).unwrap();

@@ -91,6 +91,20 @@ fn not_shown_yet(normalized: &str) -> Option<&'static str> {
     }
 }
 
+fn html_artifact_hint(normalized: &str) -> Option<&'static str> {
+    const HINT: &str =
+        "Standalone HTML: use 0.75rem for body text, 0.8125rem for labels, and 1rem \
+        for headings. Leave the root font size unset; the preview applies the UI scale. \
+        See `system-knowhow/best-practices/workspace-layout` for the full type scale.";
+    let extension = std::path::Path::new(normalized.strip_prefix("artifacts/")?)
+        .extension()?
+        .to_str()?;
+    ["html", "htm"]
+        .iter()
+        .any(|ext| extension.eq_ignore_ascii_case(ext))
+        .then_some(HINT)
+}
+
 fn is_image(file_name: &str) -> bool {
     const IMAGE_EXTENSIONS: &[&str] = &["gif", "jpeg", "jpg", "png", "svg", "webp"];
     file_name.rsplit_once('.').is_some_and(|(_, ext)| {
@@ -162,12 +176,16 @@ pub(crate) fn cmd_write(
     let reply = send_expect_success("PUT", &url, req)?;
 
     let mut stderr = io::stderr();
-    if let Some(warning) = write_warning(&reply) {
-        writeln!(stderr, "{warning}")
-            .map_err(|e| format!("Failed to write status to stderr: {}", e))?;
-    }
-    if let Some(reminder) = not_shown_yet(&normalized) {
-        writeln!(stderr, "{reminder}")
+    for status in [
+        reply_text(&reply, "warning").as_deref(),
+        reply_text(&reply, "note").as_deref(),
+        not_shown_yet(&normalized),
+        html_artifact_hint(&normalized),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        writeln!(stderr, "{status}")
             .map_err(|e| format!("Failed to write status to stderr: {}", e))?;
     }
     writeln!(stderr, "{}", abs.display())
@@ -201,6 +219,7 @@ pub(crate) fn cmd_write_routed(
 ) -> Result<(), BoxError> {
     use base64::Engine as _;
     let path = normalize_data_path(relative)?;
+    let hint = html_artifact_hint(&path);
     let content_base64 = base64::engine::general_purpose::STANDARD.encode(read_source(source)?);
     crate::routing::print_act(
         ws,
@@ -209,7 +228,12 @@ pub(crate) fn cmd_write_routed(
             path,
             content_base64,
         },
-    )
+    )?;
+    if let Some(hint) = hint {
+        writeln!(io::stderr(), "{hint}")
+            .map_err(|e| format!("Failed to write status to stderr: {}", e))?;
+    }
+    Ok(())
 }
 
 /// Print a `data/` file's bytes, from this workspace or the one `--workspace`
@@ -252,9 +276,9 @@ pub(crate) fn cmd_read(
     Ok(())
 }
 
-fn write_warning(reply: &str) -> Option<String> {
+fn reply_text(reply: &str, field: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(reply).ok()?;
-    value.get("warning")?.as_str().map(str::to_owned)
+    value.get(field)?.as_str().map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -549,6 +573,28 @@ mod tests {
     }
 
     #[test]
+    fn html_type_scale_hint_is_only_for_html_artifacts() {
+        for path in [
+            "report.html",
+            "artifacts/nested/report.htm",
+            "artifacts/report.HTML",
+        ] {
+            let path = normalize_data_path(path).unwrap();
+            let hint = html_artifact_hint(&path).expect(&path);
+            for rule in ["0.75rem", "0.8125rem", "1rem", "root", "workspace-layout"] {
+                assert!(hint.contains(rule), "{hint}");
+            }
+        }
+        for path in [
+            "artifacts/report.html.md",
+            "artifacts/report.html/image.png",
+            "apps/demo/index.html",
+        ] {
+            assert_eq!(html_artifact_hint(path), None, "{path}");
+        }
+    }
+
+    #[test]
     fn chat_link_for_a_non_image_with_an_image_like_name_stays_a_link() {
         assert_eq!(
             chat_link("artifacts/png-notes.md", None),
@@ -559,8 +605,8 @@ mod tests {
     #[test]
     fn a_write_reply_warning_is_read_and_its_absence_is_none() {
         let warned = r#"{"success":true,"path":"knowhow/a.md","warning":"too big"}"#;
-        assert_eq!(write_warning(warned).as_deref(), Some("too big"));
-        assert_eq!(write_warning(r#"{"success":true}"#), None);
-        assert_eq!(write_warning("not json"), None);
+        assert_eq!(reply_text(warned, "warning").as_deref(), Some("too big"));
+        assert_eq!(reply_text(warned, "note"), None);
+        assert_eq!(reply_text("not json", "warning"), None);
     }
 }

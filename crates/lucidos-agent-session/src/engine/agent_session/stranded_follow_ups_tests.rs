@@ -38,6 +38,7 @@ impl Thread {
     async fn message(&self, text: &str, mode: ActorMode) -> Uuid {
         self.emit(ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: text.into(),
@@ -1021,6 +1022,7 @@ async fn an_offered_child_report_also_held_by_stop_is_queued_once() {
         thread
             .emit(ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "resume".into(),

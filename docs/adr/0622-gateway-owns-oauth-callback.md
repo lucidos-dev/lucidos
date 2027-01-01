@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-11-05
+- **Amended by**: [0941](0941-browser-origin-crosses-the-relay-signed.md), on how the engine learns the browser's origin
 
 Supersedes the per-engine bind in [ADR 0068](0068-oauth-callback-port-has-one-owner.md).
 Its supersede slot stays in force for `LUCIDOS_NO_GATEWAY` engines.

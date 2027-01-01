@@ -1,7 +1,9 @@
 # 0002 — Lucidos Agent command safety: gate the dangerous slice, not every command
 
 - **Status:** Accepted; its off-by-default ("ships dark") is superseded by
-  [ADR 0644](0644-command-guard-on-by-default.md): the guard defaults on
+  [ADR 0644](0644-command-guard-on-by-default.md): the guard defaults on.
+  [ADR 0948](0948-safety-copy-replaces-command-undo.md) replaces the Undo card
+  with a safety copy that the agent restores from
 - **Date:** 2026-06-08
 
 ## Context
@@ -1019,3 +1021,23 @@ Literal in-workspace moves and a plain stdin-only `tail` can count as covered;
 writes and other programs still need a grant. This proof does not change
 static classification, the existing root `cd` rule or the precedence of hard
 refusals and standing denies.
+
+## Addendum (2026-12-30): the MCP server list hides secret arguments
+
+A key can sit in a server's arguments, as in `--api-key <value>`. The server
+list printed it, and every thread can read that list.
+
+**Decision.** The list masks each secret argument as `[REDACTED]`: the agent's
+list, the API and `lucidos mcp list`. It uses the masker of the spawn log. The
+guard, its card, the launch approval and the list's own static verdict still
+read every argument.
+
+The owner chose this over masking the card too. A card that hides an argument
+asks for a yes to a command nobody can read in full.
+
+`McpLaunchLine` holds both lines, and only the shown one can be serialized or
+logged. The arguments stay unsealed in the database.
+
+**Known limits.** No authority says which argument is a secret, so the masker
+goes by name and shape. A bare key with no telling name or token shape is still
+shown, and so is a value shorter than 8 characters.

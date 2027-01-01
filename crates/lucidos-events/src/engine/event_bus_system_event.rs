@@ -198,6 +198,17 @@ pub enum SystemEvent {
         total: usize,
         percent: usize,
     },
+    /// INVARIANT: Every started memory rebuild sends exactly one, after its last
+    /// `MemoryRebuildProgress` frame and once the running flag is free.
+    MemoryRebuildEnded {
+        outcome: crate::engine::thread_events::MemoryRebuildOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        partly_stored: usize,
+        not_stored: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
     EmbeddingModelStatusChanged {
         model_id: String,
         load_state: crate::engine::thread_events::EmbeddingModelLoadState,
@@ -387,14 +398,15 @@ pub enum SystemEvent {
         permanent: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         suggestion: Option<crate::engine::thread_events::permission::JudgeSuggestion>,
+        /// True when no owner notification could follow, as for the floor judge, so
+        /// the notification window skips the row. A row without it may have notified.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        quiet: bool,
     },
     ThreadsDeleted {
         thread_ids: Vec<Uuid>,
         event_count: i64,
         memory_count: i64,
-        worktrees_removed: usize,
-        #[serde(default)]
-        widgets_removed: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<MessageOrigin>,
     },
@@ -542,6 +554,14 @@ pub enum SystemEvent {
         argument: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_event_id: Option<uuid::Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<Box<crate::core::event_hooks::ObservedSubject>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        built_in_refused: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace: Option<Box<crate::core::event_hooks::HookTrace>>,
     },
     /// INVARIANT: Domain event emitted via emit_event (e.g. SlideTextEdited, SleepImported).
     /// Persisted through EventBus with the inner `event_type` as the stored event type.
@@ -1279,22 +1299,31 @@ pub enum SystemEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<MessageOrigin>,
     },
-    /// INVARIANT: Which of a server's tools are switched off changed. `disabled_tools` is
-    /// the resulting set in full, by WIRE name, not a delta: the user picks a
-    /// selection, and one event that states it is easier to read back than a
-    /// pair of added/removed lists.
+    /// INVARIANT: Which of a server's tools are switched off changed. Both lists
+    /// are the resulting sets in full, not a delta: one event that states them is
+    /// easier to read back than added/removed pairs.
+    ///
+    /// `keyed_by` says what the names are. A row from before ADR 0980 holds wire
+    /// names, and Undo never replays one as a tool name.
     ///
     /// Its own variant rather than a field on `McpServerUpdated`, which is an
     /// auto-approve change. A disabled tool leaves every request, so this moves
     /// the agent's tool surface the way `McpServerRemoved` does for a whole
     /// server.
     ///
-    /// `previous` is the set before, which Undo restores. `None` on older rows.
+    /// The `previous` fields are the sets before, which Undo reads. `None` on
+    /// older rows.
     McpServerDisabledToolsChanged {
         server_id: String,
+        #[serde(default)]
+        keyed_by: crate::core::mcp_servers::McpToolKey,
         disabled_tools: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        legacy_reenabled_tools: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_legacy_reenabled_tools: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<MessageOrigin>,
     },
@@ -1575,6 +1604,10 @@ pub enum SystemEvent {
         base_sha: String,
         lane_thread_id: Uuid,
     },
+    LaneBatchBaseVerified {
+        batch_id: Uuid,
+        base_sha: String,
+    },
     LaneBatchLanded {
         batch_id: Uuid,
         pre_sha: String,
@@ -1606,6 +1639,16 @@ pub enum SystemEvent {
         reason: String,
         actor: Option<MessageOrigin>,
     },
+    LaneMissingMergesRetried {
+        batch_id: Uuid,
+        missing_change_ids: Vec<Uuid>,
+    },
+    LaneIntegrationPaused {
+        batch_id: Uuid,
+        head_sha: String,
+        reason: String,
+        notification_id: Uuid,
+    },
     /// INVARIANT: The lane batch's catch-up changed its hardened head, so it hardens
     /// again. Until it lands or fails, or the cap passes, the lane queues
     /// clean arrivals instead of landing them, so `main` holds still.
@@ -1629,6 +1672,12 @@ pub enum SystemEvent {
         repo: String,
         from_sha: String,
         to_sha: String,
+    },
+    MainTrusted {
+        repo: String,
+        commit: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
     },
     RemoteChangesLanded {
         repo: String,
@@ -1889,6 +1938,9 @@ impl SystemEvent {
     }
 
     pub const PERSISTED_TYPE_NAMES: &'static [&'static str] = &[
+        "LaneBatchBaseVerified",
+        "LaneMissingMergesRetried",
+        "LaneIntegrationPaused",
         "ReviewVerdictRecorded",
         "DiagnosticBundleDeleted",
         "CodingAgentInstallStarted",
@@ -2021,6 +2073,7 @@ impl SystemEvent {
         "MainPushFailed",
         "MainFollowRefused",
         "MainFollowed",
+        "MainTrusted",
         "RemoteChangesLanded",
         "MainCheckStarted",
         "MainCheckRunLinked",
@@ -2073,6 +2126,7 @@ impl SystemEvent {
         "RecommendedCleanupStarted",
         "RecommendedCleanupCompleted",
         "RecommendedCleanupFailed",
+        "MemoryRebuildEnded",
         "TreeBackfillCompleted",
         "TreeBackfillReset",
         "TreeBackfillStarted",
@@ -2129,6 +2183,7 @@ impl SystemEvent {
             Self::CopilotInstallFailed { .. } => "CopilotInstallFailed",
             Self::CopilotRemoved { .. } => "CopilotRemoved",
             Self::MemoryRebuildProgress { .. } => "MemoryRebuildProgress",
+            Self::MemoryRebuildEnded { .. } => "MemoryRebuildEnded",
             Self::EmbeddingModelStatusChanged { .. } => "EmbeddingModelStatusChanged",
             Self::TreeBackfillProgressed { .. } => "TreeBackfillProgressed",
             Self::TreeBackfillCompleted { .. } => "TreeBackfillCompleted",
@@ -2303,16 +2358,20 @@ impl SystemEvent {
             Self::StandingApplyFired { .. } => "StandingApplyFired",
             Self::StandingApplyDropped { .. } => "StandingApplyDropped",
             Self::LaneBatchStarted { .. } => "LaneBatchStarted",
+            Self::LaneBatchBaseVerified { .. } => "LaneBatchBaseVerified",
             Self::LaneBatchLanded { .. } => "LaneBatchLanded",
             Self::ReviewVerdictRecorded { .. } => "ReviewVerdictRecorded",
             Self::HardenCertificateCarried { .. } => "HardenCertificateCarried",
             Self::LaneBatchFailed { .. } => "LaneBatchFailed",
             Self::LaneBatchFailureRequested { .. } => "LaneBatchFailureRequested",
+            Self::LaneMissingMergesRetried { .. } => "LaneMissingMergesRetried",
+            Self::LaneIntegrationPaused { .. } => "LaneIntegrationPaused",
             Self::LaneArrivalsHeld { .. } => "LaneArrivalsHeld",
             Self::LaneArrivalsReleased { .. } => "LaneArrivalsReleased",
             Self::MainPushFailed { .. } => "MainPushFailed",
             Self::MainFollowRefused { .. } => "MainFollowRefused",
             Self::MainFollowed { .. } => "MainFollowed",
+            Self::MainTrusted { .. } => "MainTrusted",
             Self::RemoteChangesLanded { .. } => "RemoteChangesLanded",
             Self::MainCheckStarted { .. } => "MainCheckStarted",
             Self::MainCheckRunLinked { .. } => "MainCheckRunLinked",
@@ -2373,6 +2432,9 @@ impl SystemEvent {
     /// `SystemEvent` enum — the `reserved_type_names_match_event_type`
     /// test catches drift.
     pub const RESERVED_TYPE_NAMES: &'static [&'static str] = &[
+        "LaneBatchBaseVerified",
+        "LaneMissingMergesRetried",
+        "LaneIntegrationPaused",
         "ReviewVerdictRecorded",
         "DiagnosticBundleDeleted",
         "NotificationCreated",
@@ -2397,6 +2459,7 @@ impl SystemEvent {
         "CopilotInstallFailed",
         "CopilotRemoved",
         "MemoryRebuildProgress",
+        "MemoryRebuildEnded",
         "EmbeddingModelStatusChanged",
         "TreeBackfillProgressed",
         "TreeBackfillCompleted",
@@ -2569,6 +2632,7 @@ impl SystemEvent {
         "MainPushFailed",
         "MainFollowRefused",
         "MainFollowed",
+        "MainTrusted",
         "RemoteChangesLanded",
         "MainCheckStarted",
         "MainCheckRunLinked",
@@ -2727,6 +2791,7 @@ impl SystemEvent {
             | Self::OrdinarySubmissionAccepted { .. } => "thread",
             Self::MemoryExtractionFailed { .. }
             | Self::MemoryCorrected { .. }
+            | Self::MemoryRebuildEnded { .. }
             | Self::TreeBackfillProgressed { .. }
             | Self::TreeBackfillCompleted { .. }
             | Self::TreeBackfillReset { .. }
@@ -2803,16 +2868,20 @@ impl SystemEvent {
             | Self::StandingApplyFired { .. }
             | Self::StandingApplyDropped { .. } => "standing_apply",
             Self::LaneBatchStarted { .. }
+            | Self::LaneBatchBaseVerified { .. }
             | Self::LaneBatchLanded { .. }
             | Self::HardenCertificateCarried { .. }
             | Self::LaneBatchFailureRequested { .. }
             | Self::LaneBatchFailed { .. }
+            | Self::LaneMissingMergesRetried { .. }
+            | Self::LaneIntegrationPaused { .. }
             | Self::LaneArrivalsHeld { .. }
             | Self::LaneArrivalsReleased { .. }
             | Self::RemoteChangesLanded { .. } => "landing_lane",
             Self::ReviewVerdictRecorded { .. } => "review",
             Self::MainPushFailed { .. } => "main_push",
             Self::MainFollowRefused { .. } | Self::MainFollowed { .. } => "main_follow",
+            Self::MainTrusted { .. } => "source_store",
             Self::MainCheckStarted { .. }
             | Self::MainCheckRunLinked { .. }
             | Self::MainCheckPassed { .. }
@@ -3006,10 +3075,13 @@ impl SystemEvent {
             | Self::StandingApplyFired { thread_id, .. }
             | Self::StandingApplyDropped { thread_id, .. } => thread_id.to_string(),
             Self::LaneBatchStarted { batch_id, .. }
+            | Self::LaneBatchBaseVerified { batch_id, .. }
             | Self::LaneBatchLanded { batch_id, .. }
             | Self::HardenCertificateCarried { batch_id, .. }
             | Self::LaneBatchFailureRequested { batch_id, .. }
             | Self::LaneBatchFailed { batch_id, .. }
+            | Self::LaneMissingMergesRetried { batch_id, .. }
+            | Self::LaneIntegrationPaused { batch_id, .. }
             | Self::LaneArrivalsHeld { batch_id }
             | Self::LaneArrivalsReleased { batch_id, .. } => batch_id.to_string(),
             Self::ReviewVerdictRecorded {
@@ -3018,6 +3090,7 @@ impl SystemEvent {
             Self::MainPushFailed { repo, .. }
             | Self::MainFollowRefused { repo, .. }
             | Self::MainFollowed { repo, .. }
+            | Self::MainTrusted { repo, .. }
             | Self::RemoteChangesLanded { repo, .. } => repo.clone(),
             Self::MainCheckStarted { check_id, .. }
             | Self::MainCheckRunLinked { check_id, .. }

@@ -31,6 +31,11 @@ it.
 - **Other held work keeps its request**: a missing plan, a plan awaiting
   approval, a turn left unfinished, work outside the bound, or unproposed work
   with no reason.
+- **An auto-commit failure needs a read request.** The engine withdraws any
+  open proposal it can and emits `CodingAgentAutoCommitFailed`. Its projection
+  clears a stale `hardening_missing` reason before the read request arrives.
+  Recovery does not propose from a reply followed by this failure. A change
+  already queued in the landing lane stays queued.
 
 ## Rationale
 

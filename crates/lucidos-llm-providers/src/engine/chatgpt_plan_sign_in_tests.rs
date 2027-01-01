@@ -4,7 +4,9 @@ use axum::http::StatusCode;
 
 use super::*;
 use crate::core::oauth::CallbackPageState;
-use crate::core::oauth_callback::{deliver_callback, BrowserContext, CallbackDelivery};
+use crate::core::oauth_callback::{
+    deliver_callback, BrowserContext, BrowserOrigin, CallbackDelivery,
+};
 use crate::llm::chatgpt_plan::id_token::test_support::signed_id_token;
 use crate::llm::chatgpt_plan::mock_auth::MockAuth;
 use crate::llm::chatgpt_plan_error::ChatGptPlanError;
@@ -20,7 +22,7 @@ fn through_gateway(local: bool) -> CallbackRoute {
     CallbackRoute::Gateway(BrowserContext {
         prefix: format!("/plan-{}/", uuid::Uuid::new_v4().simple()),
         local,
-        origin: Some("https://host.example".into()),
+        origin: BrowserOrigin::Known("https://host.example".into()),
     })
 }
 

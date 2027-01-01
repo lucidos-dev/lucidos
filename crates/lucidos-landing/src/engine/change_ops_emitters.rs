@@ -7,7 +7,10 @@ use crate::engine::apply_all_driver::ApplyAllDriveMsg;
 use crate::engine::build_deferral::BuildRequest;
 use crate::engine::change_ops::AppliedMerge;
 use crate::engine::event_bus::{BusEvent, SystemEvent};
-use crate::engine::git_ops::{consume_harden_marker, consume_plan_marker, git_cmd};
+use crate::engine::git_ops::{
+    consume_harden_marker, consume_plan_marker, git_answer_when_ok, git_cmd, is_external_repo_path,
+    GitAnswer,
+};
 use crate::engine::thread_events::{
     EngineReason, EventChannel, EventMeta, MessageOrigin, ThreadEvent,
 };
@@ -503,8 +506,12 @@ impl LandingServiceImpl {
     /// it (search reads disk) but `openAppById` doesn't (it reads cache) —
     /// the "no app with id" toast.
     ///
+    /// App events cover the workspace's own repository alone. `repo_root` is the
+    /// change's repository.
+    ///
     /// Detection per entity uses (post-merge disk existence, pre-merge git
-    /// existence):
+    /// existence). For an app, a git answer that could not be read counts as
+    /// "existed":
     ///   `(true, false)` → Created
     ///   `(true, true)`  → Updated
     ///   `(false, true)` → Deleted
@@ -518,6 +525,7 @@ impl LandingServiceImpl {
     /// architectural gap to address separately.
     pub async fn emit_entity_events_for_change_apply(
         &self,
+        repo_root: &std::path::Path,
         files: &[String],
         pre_merge_sha: Option<&str>,
         post_merge_sha: Option<&str>,
@@ -568,6 +576,7 @@ impl LandingServiceImpl {
         };
         let events = compute_entity_events_for_change_apply(
             self.workspace_path(),
+            repo_root,
             pre_merge_sha,
             post_merge_sha,
             files,
@@ -849,8 +858,10 @@ impl LandingServiceImpl {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn compute_entity_events_for_change_apply(
     workspace_path: &std::path::Path,
+    repo_root: &std::path::Path,
     pre_merge_sha: Option<&str>,
     post_merge_sha: Option<&str>,
     files: &[String],
@@ -858,13 +869,15 @@ pub(crate) async fn compute_entity_events_for_change_apply(
     writer_thread_id: Option<Uuid>,
     writer: Option<crate::engine::event_bus::ArtifactWriter>,
 ) -> Vec<SystemEvent> {
+    // INVARIANT: Another repository's `data/apps/` says nothing about this workspace's apps.
+    let own_repo = !is_external_repo_path(repo_root, workspace_path);
     let mut app_ids: BTreeSet<String> = BTreeSet::new();
     let mut artifact_paths: BTreeSet<String> = BTreeSet::new();
     for file in files {
         if let Some(rest) = file.strip_prefix("data/apps/") {
             if let Some(slash) = rest.find('/') {
                 let app_id = &rest[..slash];
-                if !app_id.is_empty() {
+                if own_repo && !app_id.is_empty() {
                     app_ids.insert(app_id.to_string());
                 }
             }
@@ -880,22 +893,24 @@ pub(crate) async fn compute_entity_events_for_change_apply(
     for app_id in app_ids {
         let manifest_relpath = format!("data/apps/{}/manifest.json", app_id);
         let exists_post = workspace_path.join(&manifest_relpath).exists();
-        let exists_pre = match pre_merge_sha {
+        let existed = match pre_merge_sha {
             Some(sha) => git_path_exists_at(workspace_path, sha, &manifest_relpath).await,
-            None => false,
+            None => GitAnswer::Unknown,
         };
-        let event = match (exists_post, exists_pre) {
-            (true, false) => Some(SystemEvent::AppCreated {
+        // INVARIANT: An unknown answer never announces a new app, which would end a
+        // live app's token grant, and never drops a removal, which must be stored.
+        let event = match (exists_post, existed) {
+            (true, GitAnswer::No) => Some(SystemEvent::AppCreated {
                 app_id: app_id.clone(),
-                name: read_app_name(workspace_path, &app_id),
+                name: crate::core::apps::app_name_on_disk(workspace_path, &app_id),
                 actor: actor.clone(),
             }),
-            (true, true) => Some(SystemEvent::AppUpdated {
+            (true, GitAnswer::Yes | GitAnswer::Unknown) => Some(SystemEvent::AppUpdated {
                 app_id: app_id.clone(),
-                name: read_app_name(workspace_path, &app_id),
+                name: crate::core::apps::app_name_on_disk(workspace_path, &app_id),
                 actor: actor.clone(),
             }),
-            (false, true) => Some(SystemEvent::AppDeleted {
+            (false, GitAnswer::Yes | GitAnswer::Unknown) => Some(SystemEvent::AppDeleted {
                 kind: match pre_merge_sha {
                     Some(sha) => app_kind_at(workspace_path, sha, &app_id).await,
                     None => None,
@@ -903,7 +918,7 @@ pub(crate) async fn compute_entity_events_for_change_apply(
                 app_id: app_id.clone(),
                 actor: actor.clone(),
             }),
-            (false, false) => None,
+            (false, GitAnswer::No) => None,
         };
         if let Some(ev) = event {
             events.push(ev);
@@ -915,7 +930,9 @@ pub(crate) async fn compute_entity_events_for_change_apply(
         let full = format!("data/artifacts/{}", path);
         let exists_post = workspace_path.join(&full).exists();
         let exists_pre = match pre_merge_sha {
-            Some(sha) => git_path_exists_at(workspace_path, sha, &full).await,
+            Some(sha) => git_path_exists_at(workspace_path, sha, &full)
+                .await
+                .or_unknown(false),
             None => false,
         };
         // INVARIANT: A failed provenance lookup must not invent a writer or suppress
@@ -952,33 +969,15 @@ pub(crate) async fn compute_entity_events_for_change_apply(
     events
 }
 
-/// INVARIANT: Return true iff `path` exists in the tree at `sha`. Uses `git cat-file -e`
-/// (exit 0 = present, exit 1 = missing). Any other failure (timeout, repo
-/// error, broken sha) is treated as "missing" so the caller doesn't spuriously
-/// emit `*Deleted` for an Updated path. That miss has a cost in the other
-/// direction (an Updated becomes a Created — frontend reloads list, no harm;
-/// a Deleted is suppressed — list stays stale until next event), so log the
-/// unexpected exit code path so flake is greppable in `[Changes] git cat-file`.
-async fn git_path_exists_at(repo_root: &std::path::Path, sha: &str, path: &str) -> bool {
-    let spec = format!("{}:{}", sha, path);
-    match git_cmd(&["cat-file", "-e", &spec], repo_root).await {
-        Ok(o) if o.status.success() => true,
-        Ok(o) => {
-            if o.status.code() != Some(1) {
-                log_legacy!(
-                    "[Changes] git cat-file -e {} exited {:?} stderr={}",
-                    spec,
-                    o.status.code(),
-                    String::from_utf8_lossy(&o.stderr).trim()
-                );
-            }
-            false
-        }
-        Err(e) => {
-            log_legacy!("[Changes] git cat-file -e {} failed: {}", spec, e);
-            false
-        }
-    }
+/// INVARIANT: `git ls-tree` exits 0 with no output for a missing path and fails
+/// for a bad commit. `git cat-file -e` exits 128 for both.
+async fn git_path_exists_at(repo_root: &std::path::Path, sha: &str, path: &str) -> GitAnswer {
+    git_answer_when_ok(
+        &["ls-tree", "--full-tree", "--name-only", sha, "--", path],
+        repo_root,
+        |out| !out.stdout.is_empty(),
+    )
+    .await
 }
 
 async fn app_kind_at(repo_root: &std::path::Path, sha: &str, app_id: &str) -> Option<AppKind> {
@@ -1004,18 +1003,6 @@ async fn app_kind_at(repo_root: &std::path::Path, sha: &str, app_id: &str) -> Op
         app_id,
         manifest.get("kind").and_then(|k| k.as_str()),
     ))
-}
-
-fn read_app_name(workspace_path: &std::path::Path, app_id: &str) -> Option<String> {
-    let manifest = workspace_path
-        .join("data/apps")
-        .join(app_id)
-        .join("manifest.json");
-    let raw = std::fs::read_to_string(&manifest).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    v.get("name")
-        .and_then(|n| n.as_str())
-        .map(|s| s.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1598,6 +1585,7 @@ mod tests {
         let post_sha = commit_all(ws, "Apply mixed change").await;
         let events = compute_entity_events_for_change_apply(
             ws,
+            ws,
             Some(&pre_sha),
             Some(&post_sha),
             &[
@@ -1620,6 +1608,57 @@ mod tests {
         )));
     }
 
+    async fn app_events(
+        ws: &std::path::Path,
+        repo_root: &std::path::Path,
+        pre_sha: &str,
+    ) -> Vec<&'static str> {
+        compute_entity_events_for_change_apply(
+            ws,
+            repo_root,
+            Some(pre_sha),
+            Some("HEAD"),
+            &["data/apps/clock/manifest.json".to_string()],
+            None,
+            None,
+            None,
+        )
+        .await
+        .iter()
+        .map(SystemEvent::event_type)
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_commit_never_announces_a_new_app_or_hides_a_removal() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        init_repo(ws).await;
+        let unreadable = "0123456789012345678901234567890123456789";
+        write_app_manifest(ws, "clock", "Clock");
+        assert_eq!(app_events(ws, ws, unreadable).await, ["AppUpdated"]);
+        std::fs::remove_dir_all(ws.join("data/apps/clock")).unwrap();
+        assert_eq!(app_events(ws, ws, unreadable).await, ["AppDeleted"]);
+    }
+
+    #[tokio::test]
+    async fn only_the_workspaces_own_repository_announces_app_events() {
+        let (tmp, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        init_repo(&ws).await;
+        let other_sha = init_repo(other.path()).await;
+        write_app_manifest(&ws, "clock", "Clock");
+        write_app_manifest(other.path(), "clock", "Someone else's clock");
+        assert!(app_events(&ws, other.path(), &other_sha).await.is_empty());
+
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&ws, &linked).unwrap();
+        commit_all(&ws, "Add clock").await;
+        assert_eq!(app_events(&linked, &ws, "HEAD").await, ["AppUpdated"]);
+        assert_eq!(app_events(&ws, &linked, "HEAD").await, ["AppUpdated"]);
+    }
+
     #[tokio::test]
     async fn cc_apply_creating_a_new_app_emits_app_created() {
         let tmp = TempDir::new().unwrap();
@@ -1630,6 +1669,7 @@ mod tests {
         let post_sha = commit_all(ws, "Create app habit-tracker").await;
 
         let events = compute_entity_events_for_change_apply(
+            ws,
             ws,
             Some(&pre_sha),
             Some(&post_sha),
@@ -1684,6 +1724,7 @@ mod tests {
 
         let events = compute_entity_events_for_change_apply(
             ws,
+            ws,
             Some(&pre_sha),
             Some(&post_sha),
             &["data/apps/habit-tracker/index.html".to_string()],
@@ -1722,6 +1763,7 @@ mod tests {
         let post_sha = commit_all(ws, "Delete going-away").await;
 
         let events = compute_entity_events_for_change_apply(
+            ws,
             ws,
             Some(&pre_sha),
             Some(&post_sha),
@@ -1766,6 +1808,7 @@ mod tests {
 
         let events = compute_entity_events_for_change_apply(
             ws,
+            ws,
             Some(&with_widget),
             Some(&post_sha),
             &["data/apps/fare-grid/manifest.json".to_string()],
@@ -1800,6 +1843,7 @@ mod tests {
         let post_sha = commit_all(ws, "Add artifact").await;
 
         let events = compute_entity_events_for_change_apply(
+            ws,
             ws,
             Some(&pre_sha),
             Some(&post_sha),
@@ -1843,6 +1887,7 @@ mod tests {
         let post_sha = commit_all(ws, "non-entity changes").await;
 
         let events = compute_entity_events_for_change_apply(
+            ws,
             ws,
             Some(&pre_sha),
             Some(&post_sha),

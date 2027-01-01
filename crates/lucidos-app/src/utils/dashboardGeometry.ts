@@ -11,8 +11,8 @@ export const DASHBOARD_PAD_X_REM = 1;
 export const WIDGET_SIZE_CELLS: Record<WidgetSize, { columns: number; rows: number }> = {
   small: { columns: 1, rows: 1 },
   medium: { columns: 2, rows: 1 },
-  tall: { columns: 1, rows: 2 },
   large: { columns: 2, rows: 2 },
+  tall: { columns: 2, rows: 3 },
   xl: { columns: 4, rows: 2 },
 };
 

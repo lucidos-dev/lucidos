@@ -28,8 +28,8 @@ function canShareFile(file: File): boolean {
     return typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] });
 }
 
-function shareFile(file: File): void {
-    void navigator.share({ files: [file], title: file.name }).catch((err: unknown) => {
+function shareFile(file: File): Promise<void> {
+    return navigator.share({ files: [file], title: file.name }).catch((err: unknown) => {
         if (isAbortError(err)) return;
         showToast(`Couldn't share ${file.name}: ${errorDetail(err)}`, 'error');
     });

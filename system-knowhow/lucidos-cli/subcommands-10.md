@@ -172,9 +172,13 @@ Local coverage requires a matching, scheduled, unpaused, owner-authorized
 trigger and successful preflight. Without it, the landing setting can
 specify `another-host`; otherwise `/harden` runs the full round.
 
-### `lucidos hardened mark [--tier fast|full]` / `query` / `sha` / `tier` / `expected-tier` / `base` / `reviewed-heads`
+### `lucidos hardened mark [--tier fast|full] [--review-cycle LABEL]` / `query` / `sha` / `tier` / `expected-tier` / `base` / `reviewed-heads`
 
-Record or read the hardening marker (see *Hardening* in the glossary): the HEAD SHA the last `/harden` run covered on a *Lucidos-source* coding-agent branch, and the tier it ran. Every subcommand resolves repo_root and branch from `$PWD`'s git worktree. They wrap `POST /api/v1/internal/mark-hardened`, `GET /api/v1/internal/hardened-state` and `GET /api/v1/internal/reviewed-heads`. `mark` must run from a Lucidos-spawned process (a coding-agent session or an engine-spawned script) or from a shell on the machine holding the machine-local token. The engine refuses anyone else with 403, including a request that came through the gateway.
+The hardening marker records the exact commit and tier of a `/harden` run on a Lucidos-source coding-agent branch.
+Every subcommand resolves the repository and branch from `$PWD`'s Git worktree.
+They wrap `POST /api/v1/internal/mark-hardened`, `GET /api/v1/internal/hardened-state` and `GET /api/v1/internal/reviewed-heads`.
+Run `mark` from a Lucidos-spawned process or a shell on the machine holding the machine-local token.
+The engine refuses anyone else with 403, including a request through the gateway.
 
 ```bash
 lucidos hardened mark              # /harden Phase 5: record HEAD as hardened, full tier
@@ -199,7 +203,24 @@ Still waiting on: the release build to finish. Ending your turn leaves this thre
 
 A wait still live means the session is not finished: say so, or stand it down with `lucidos event-waits cancel`. From your own shell, `mark` stops nothing.
 
-`query` prints `FRESH`, `STALE`, `MISSING` or `NOT_NEEDED`, which `/harden` Phase 0 and the `pre-push.sh` hook compare literally. `sha` feeds `/harden`'s merge-only check: is every commit since that SHA a merge of main? Apply consumes the marker, so a freshly applied branch reads `MISSING`. `/harden` drives these, so you rarely call them by hand.
+`query` prints `FRESH`, `STALE`, `MISSING` or `NOT_NEEDED`, which `/harden` Phase 0 and the `pre-push.sh` hook compare literally. `sha` reports the recorded marker, not the base for the next review. Use `coverage` for that base. Apply consumes the marker, so a freshly applied branch reads `MISSING`.
+
+### `lucidos hardened coverage [--review-cycle LABEL]`
+
+`GET /api/v1/internal/review-coverage` checks independent review of HEAD without writing a marker.
+It prints JSON with `state` (`covered`, `uncovered` or `unknown`), `head_sha`, `covered_head`, `reason` and `links`.
+Only verdict links carry an `event_id`. A covered commit need not have any verdict links.
+`covered_head` is the newest covered commit on the first-parent chain, or `null` without one.
+
+`coverage` uses the expected tier. For an integrated sub-thread, a fast marker can cover just the range from its recorded fork.
+A full marker must also cover the parent's work before that fork.
+
+Both `coverage` and `mark` default to the `harden` cycle. Pass the same `--review-cycle` to both for another repository's certifying cycle. Plan reviews never count.
+
+`mark` requires coverage at both tiers, including from a local shell. It refuses with HTTP 409 in either case:
+
+- `review-coverage-missing`: request independent review from `covered_head` to HEAD. Without a base, review the full branch.
+- `review-coverage-unknown`: the engine could not verify the history or evidence. Resolve the failed probe before retrying.
 
 ### `lucidos integration mode` / `check-start` / `ready --attempt-id <ID> --head-sha <SHA>`
 

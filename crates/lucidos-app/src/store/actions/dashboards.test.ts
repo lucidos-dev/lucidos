@@ -65,3 +65,17 @@ describe('rereadLoadedDashboards', () => {
     expect(fetchDashboardMock).toHaveBeenCalledWith('desktop');
   });
 });
+
+describe('addToDashboard', () => {
+  it('warns with the note when the old manifest was not kept', async () => {
+    const widgets = await import('../../api/client/widgets');
+    const store = await import('../store');
+    const note = 'No copy of the old version was kept: Git ignores `data/apps/fares/manifest.json`.';
+    vi.mocked(widgets.addToDashboardApi).mockResolvedValue({ made_reusable: true, previous_version_kept: false, note });
+    const { addToDashboard } = await import('./dashboards');
+
+    await addToDashboard('phone', { appId: 'fares' }, 'Fares', 'widget');
+
+    expect(store.showToast).toHaveBeenCalledWith(expect.stringContaining(note), 'warning');
+  });
+});

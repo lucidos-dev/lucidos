@@ -5,9 +5,12 @@
 // crates/lucidos-engine/src.
 
 /** `VERSION` in `../../lucidos-gateway-stamp/src/workspace_client.rs`. */
-export const WORKSPACE_CLIENT_VERSION = 5;
+export const WORKSPACE_CLIENT_VERSION = 6;
 
-/** `CLIENT_LOG_MAX_BATCH` in `api/internal.rs`. */
+/** `SIGIL` in `../../lucidos-gateway-constants/src/lib.rs`. */
+export const GATEWAY_SIGIL = "~";
+
+/** `CLIENT_LOG_MAX_BATCH` in `../../lucidos-diagnostic-log/src/client.rs`. */
 export const CLIENT_LOG_MAX_BATCH = 100;
 
 /** `SSE_KEEPALIVE_INTERVAL` in `api/history.rs`. */
@@ -20,7 +23,7 @@ export const SSE_KEEPALIVE_EVENT = "keepalive";
 export const WIDGET_PARAMS_MAX_BYTES = 2048;
 
 /** `WidgetSize::ALL` in `core/apps.rs`. */
-export const WIDGET_SIZES = ["small", "medium", "tall", "large", "xl"] as const;
+export const WIDGET_SIZES = ["small", "medium", "large", "tall", "xl"] as const;
 
 /** `LivenessState::ALL` in `engine/thread_liveness.rs`. */
 export const LIVENESS_STATES = ["working", "quiet", "waiting_for_user_answer", "paused", "failed", "queued", "held", "stalled", "waiting", "idle"] as const;
@@ -52,17 +55,32 @@ export const QUERY_SOCKET_TICKET = "ticket";
 /** `DISABLED_REASON` in `engine/terminal/lifecycle.rs`. */
 export const TERMINAL_DISABLED_REASON = "terminal-disabled";
 
+/** `INPUT_FRAME_BYTES` in `engine/terminal/input.rs`. */
+export const TERMINAL_INPUT_FRAME_BYTES = 65536;
+
+/** `INPUT_QUEUE_BYTES` in `engine/terminal/input.rs`. */
+export const TERMINAL_INPUT_QUEUE_BYTES = 1048576;
+
 /** `BUSY_REASON` in `engine/terminal/suggestion.rs`. */
 export const TERMINAL_BUSY_REASON = "terminal-busy";
 
 /** `MEMORY_MODULE_WHILE_UNSET` in `core/preference_catalog.rs`. */
 export const MEMORY_MODULE_WHILE_UNSET = "classic" as const;
 
-/** `SOURCE_COMMIT_FILE` in `api/frontend_snapshot.rs`. */
+/** `SERVED_SDK_DIR` in `codegen_inputs.rs`. */
+export const SERVED_SDK_DIR = "sdk";
+
+/** `SOURCE_COMMIT_FILE` in `codegen_inputs.rs`. */
 export const SOURCE_COMMIT_FILE = "source-commit";
 
 /** `TURN_RUNNING_REASON` in `engine/chat/rung.rs`. */
 export const TURN_RUNNING_REASON = "turn-running";
+
+/** `FAILED_BATCH_REFUSAL_PREFIX` in `engine/ports/landing.rs`. */
+export const FAILED_BATCH_REFUSAL_PREFIX = "This landing batch failed: ";
+
+/** `LANDED_BATCH_REFUSAL` in `engine/ports/landing.rs`. */
+export const LANDED_BATCH_REFUSAL = "This landing batch landed. Start a new coding-agent thread for follow-up work.";
 
 /** `GUARD_SHELLS` in `engine/command_guard.rs`. */
 export const GUARD_SHELLS = ["sh", "bash", "zsh", "dash", "ksh", "ash"] as const;
@@ -105,6 +123,9 @@ export const HANDOFF_REQUESTED_REASON = "handoff_requested";
 
 /** `REPORTS_REQUESTED_REASON` in `engine/agent_recovery/helpers.rs`. */
 export const REPORTS_REQUESTED_REASON = "reports_requested";
+
+/** `LANE_MODEL_RETRY_REASON` in `engine/agent_recovery/helpers.rs`. */
+export const LANE_MODEL_RETRY_REASON = "lane_model_retry";
 
 /** `EFFORT_RESTART_REASON` in `engine/agent_recovery/helpers.rs`. */
 export const EFFORT_RESTART_REASON = "effort_restart";

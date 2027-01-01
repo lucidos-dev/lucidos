@@ -57,6 +57,7 @@ export {
   onDeepLinkClaimed,
   onDeepLinkResolved,
   deepLinkHasResolved,
+  consumeSettledDeepLink,
   isHeaderPinnedForScroll,
   type DeepLinkOptions,
   type EventDeepLinkOptions,

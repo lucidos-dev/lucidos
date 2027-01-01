@@ -1,6 +1,7 @@
 extern crate self as lucidos_diagnostic_log;
 
 pub mod bundle;
+pub mod client;
 pub mod diagnostic_drop;
 pub mod fault;
 pub mod query;

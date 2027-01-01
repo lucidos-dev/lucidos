@@ -15,7 +15,7 @@ pub(super) fn capture_workspace_archive(
 
     crate::log_legacy!("[Backup] Phase 1/4: pg_dump");
     progress("dumping_db", 1, 100);
-    let dump_path = temp_path.join("lucidos_backup.dump");
+    let dump_path = temp_path.join(super::DATABASE_DUMP);
     pg_dump(database_url, &dump_path)?;
     let secret_key_path = temp_path.join(SECRET_STORE_KEY_ENTRY);
     lucidos_local_token::write_owner_only(
@@ -35,6 +35,51 @@ pub(super) fn capture_workspace_archive(
         &ignore,
     )?;
     Ok(compressed_path)
+}
+
+/// Seal a backup archive of `workspace` into the file `output` with the capture and
+/// seal a scheduled backup uses. It bundles no pending change branch and claims no
+/// backup origin. The private scratch sits beside `output`, which must lie outside
+/// the workspace.
+pub async fn seal_workspace_archive(
+    workspace: &Path,
+    database_url: &str,
+    key: crypto::SealingKey,
+    output: &Path,
+) -> Result<(), BoxError> {
+    pg_tools_preflight(database_url)?;
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or("the archive path has no parent directory")?
+        .canonicalize()?;
+    if parent.starts_with(workspace.canonicalize()?) {
+        return Err("the archive must be written outside the workspace".into());
+    }
+    let workspace = workspace.to_path_buf();
+    let database_url = database_url.to_owned();
+    let output = output.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(), BoxError> {
+        let ws_bytes = workspace_backup_size(&workspace, &BackupIgnore::load(&workspace));
+        let scratch = backup_scratch_in(&parent)?;
+        let compressed = capture_workspace_archive(
+            &workspace,
+            &database_url,
+            scratch.path(),
+            None,
+            ws_bytes,
+            &|_, _, _| {},
+        )?;
+        let sealed = scratch.path().join("sealed");
+        crypto::seal(
+            &key,
+            std::fs::File::open(&compressed)?,
+            &mut std::fs::File::create(&sealed)?,
+        )?;
+        std::fs::rename(&sealed, &output)?;
+        Ok(())
+    })
+    .await?
 }
 
 #[derive(Debug, Serialize, Deserialize)]

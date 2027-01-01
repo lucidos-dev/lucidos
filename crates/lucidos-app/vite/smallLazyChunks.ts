@@ -147,7 +147,6 @@ const SHELL_MODULES = [
 
 const FILE_VIEWS = [
   '/src/components/changes/ChangesView.tsx',
-  '/src/components/chat/CheckpointDiffModal.tsx',
   '/src/components/files/ChangeSelector.tsx',
   '/src/components/files/DiffView.tsx',
   '/src/components/files/FilePreviewModal.tsx',
@@ -204,6 +203,7 @@ const WORKSPACE_SEARCH = [
 
 const CREDENTIAL_EDITOR = [
   '/src/components/credentials/CredentialModal.tsx',
+  '/src/components/credentials/MailServerList.tsx',
   '/src/components/credentials/SecretField.tsx',
   '/src/components/credentials/credentialAutofocus.ts',
   '/src/components/credentials/credentialScopes.ts',

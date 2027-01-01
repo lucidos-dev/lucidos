@@ -273,6 +273,7 @@ async fn message_received_overrides_stale_compose_source_on_composing_to_active(
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "send via lucidos".into(),
@@ -322,6 +323,7 @@ async fn stuck_thread_eviction_emits_aborted_with_system_actor() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "first message".into(),
@@ -395,6 +397,7 @@ async fn stuck_thread_eviction_uses_child_thread_completed_as_req_id_for_chat() 
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "previous question".into(),
@@ -524,6 +527,7 @@ async fn child_thread_completed_failure_summary_capped_at_200_chars() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do thing".into(),
@@ -548,6 +552,7 @@ async fn child_thread_completed_failure_summary_capped_at_200_chars() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "subtask".into(),
@@ -640,6 +645,7 @@ async fn system_actor_activity_event_does_not_resurrect_terminated_thread() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do a thing".into(),
@@ -736,6 +742,7 @@ async fn system_actor_activity_event_does_not_resurrect_terminated_thread() {
         thread_id: live_thread,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "live".into(),
@@ -822,6 +829,7 @@ async fn interrupted_coding_agent_thread_keeps_paused_status() {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "fix the thing".into(),
@@ -1473,6 +1481,7 @@ async fn only_a_user_switch_teardown_settles_a_thread_at_paused() {
             thread_id,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "do the thing".into(),
@@ -1547,6 +1556,7 @@ async fn shutdown_phantom_cancel_does_not_clear_the_abort_error_status() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "summarize the log".into(),
@@ -1607,6 +1617,7 @@ async fn shutdown_phantom_cancel_does_not_clear_the_abort_error_status() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "try again".into(),

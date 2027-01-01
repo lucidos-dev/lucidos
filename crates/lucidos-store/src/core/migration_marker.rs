@@ -1,32 +1,13 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use lucidos_gateway_constants::database_marker::{cluster_of, entry};
+pub use lucidos_gateway_constants::database_marker::{forget, path, write, FILE_NAME};
 use sqlx::PgPool;
 
-pub const FILE_NAME: &str = "database-migrated";
-
-pub fn path(workspace: &Path) -> PathBuf {
-    workspace.join(".lucidos").join(FILE_NAME)
-}
-
 pub fn read(workspace: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path(workspace)).ok()?;
-    let identity = text.trim();
-    (!identity.is_empty()).then(|| identity.to_string())
-}
-
-pub fn write(workspace: &Path, identity: &str) -> std::io::Result<()> {
-    let marker = path(workspace);
-    if let Some(dir) = marker.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(marker, format!("{identity}\n"))
-}
-
-pub fn forget(workspace: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path(workspace)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    lucidos_gateway_constants::database_marker::read(workspace)
+        .ok()
+        .flatten()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +30,7 @@ pub async fn migration_table(pool: &PgPool) -> MigrationTable {
 
 fn identity_of(cluster: Option<&str>, database: &str) -> String {
     match cluster {
-        Some(cluster) => format!("{cluster}/{database}"),
+        Some(cluster) => entry(cluster, database),
         None => database.to_string(),
     }
 }
@@ -84,10 +65,20 @@ pub async fn refuse_wiped_database(
     wiped.then(|| crate::boot_failure::wiped_database_message(workspace))
 }
 
+/// INVARIANT: A bare name never replaces the full entry of the same database.
+/// The gateway needs the cluster to tell one Docker from another.
+fn replaces(known: Option<&str>, identity: &str) -> bool {
+    known.is_none_or(|known| known != identity && cluster_of(known, identity).is_none())
+}
+
 pub async fn record_migrated(workspace: &Path, database_url: &str, pool: &PgPool) {
     let Some(identity) = database_identity(database_url, pool).await else {
         return;
     };
+    let known = read(workspace);
+    if !replaces(known.as_deref(), &identity) {
+        return;
+    }
     if let Err(e) = write(workspace, &identity) {
         crate::log_legacy!(
             "[Startup] Could not write the migration marker {}: {}",
@@ -105,6 +96,20 @@ mod tests {
     fn the_identity_names_the_cluster_when_it_is_known() {
         assert_eq!(identity_of(Some("7695"), "lucidos_dev"), "7695/lucidos_dev");
         assert_eq!(identity_of(None, "lucidos_dev"), "lucidos_dev");
+    }
+
+    #[test]
+    fn a_bare_name_never_replaces_the_full_entry_of_the_same_database() {
+        assert!(!replaces(Some("7695/lucidos_dev"), "lucidos_dev"));
+        assert!(!replaces(Some("lucidos_dev"), "lucidos_dev"));
+        for (known, identity) in [
+            (None, "lucidos_dev"),
+            (Some("lucidos_dev"), "7695/lucidos_dev"),
+            (Some("7695/lucidos_dev"), "7696/lucidos_dev"),
+            (Some("7695/lucidos"), "lucidos_dev"),
+        ] {
+            assert!(replaces(known, identity), "{known:?} then {identity}");
+        }
     }
 
     #[test]
@@ -187,6 +192,16 @@ mod tests {
 
     mod guard_tests {
         use super::*;
+
+        #[test]
+        fn the_launcher_names_the_same_marker() {
+            let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scripts/lib/workspace.sh");
+            let text = std::fs::read_to_string(&script).expect("read workspace.sh");
+            assert!(text.contains(&format!(
+                "_database_marker() {{ echo \"$WORKSPACE/.lucidos/{FILE_NAME}\"; }}"
+            )));
+        }
 
         #[test]
         fn the_e2e_database_reset_forgets_the_marker() {

@@ -228,6 +228,7 @@ impl PermissionRequest {
             && !self.choices.is_empty()
             && self.action != Action::UseRawCredential
             && self.action != Action::ContinueOnMeteredBilling
+            && self.action != Action::RepairOAuthHistory
     }
 
     pub fn waits_for_turn_end(&self) -> bool {

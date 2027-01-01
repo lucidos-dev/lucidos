@@ -2,7 +2,9 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use lucidos_core::core::agent_sandbox::Sandbox;
+use lucidos_core::core::agent_sandbox::{
+    exact_write_scope_guidance, ExactWriteScopeUnavailable, Sandbox,
+};
 use lucidos_core::core::event_hooks::{
     effective_timeout, ArmedHook, EventHookAsker, HookAsk, HookChoice, HookChoiceContext,
     HookDefinition, HookListing, HookVerdict, ObservingPreflight, PendingEvent, Refusal,
@@ -293,7 +295,7 @@ impl EventHookAsker for WorkspaceHookAsker {
             .map_err(|e| e.to_string())?
             .for_hook_choices()
             .await
-            .ok_or("Hook choices need a sandbox that confines file contents and metadata.")?;
+            .map_err(choices_scope_failure)?;
         let env = engine.build_event_hook_choices_env_vars().await;
         let mut secrets = lucidos_engine::engine::engine_impl::stored_secret_values(engine.pool())
             .await
@@ -325,6 +327,19 @@ impl EventHookAsker for WorkspaceHookAsker {
             &secrets,
         )
         .await
+    }
+}
+
+fn choices_scope_failure(error: std::io::Error) -> String {
+    match error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ExactWriteScopeUnavailable>())
+    {
+        Some(reason) => format!(
+            "Hook choices need a sandbox that confines file contents and metadata. {}",
+            exact_write_scope_guidance(reason)
+        ),
+        None => error.to_string(),
     }
 }
 
@@ -400,7 +415,15 @@ fn condition_matches(definition: &HookDefinition, pending: &PendingEvent) -> boo
 
 fn verdict_of(definition: &HookDefinition, answer: HookAnswer) -> HookVerdict {
     match answer {
-        HookAnswer::Allow { events, knowhow } => HookVerdict::Allowed { events, knowhow },
+        HookAnswer::Allow {
+            events,
+            knowhow,
+            trace,
+        } => HookVerdict::Allowed {
+            events,
+            knowhow,
+            trace,
+        },
         HookAnswer::NeedsInput { argument, choices } => match definition.arguments.get(&argument) {
             Some(declared) => HookVerdict::NeedsInput {
                 argument,

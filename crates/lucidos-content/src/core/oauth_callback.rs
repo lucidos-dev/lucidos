@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderName, Method};
 
 use super::oauth::{
     callback_page, parse_callback_query, query_param, CallbackPageState, PageReply, ReceivedGrant,
@@ -34,32 +34,105 @@ pub struct BrowserContext {
     /// Whether it runs on the machine of the gateway it reached, which the
     /// gateway stamps. Only such a browser can follow a loopback redirect.
     pub local: bool,
-    /// Its own origin (`https://host.example`), from `Origin`. A browser sends
-    /// one on a POST, not on every request.
-    pub origin: Option<String>,
+    pub origin: BrowserOrigin,
+}
+
+/// A browser's own origin, or why this engine does not know it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserOrigin {
+    /// `scheme://host[:port]`, vouched for by the gateway the browser reached.
+    Known(String),
+    /// The device has sent nothing that would carry one yet.
+    NotSeen,
+    /// A request that should carry an origin arrived with none a gateway
+    /// vouched for. A gateway on its path is too old to pass it on.
+    NotConfirmed,
+    /// This engine cannot verify its gateway's stamps.
+    NoSharedKey,
+}
+
+impl BrowserOrigin {
+    /// This request's origin, joined with what the device showed before.
+    fn after(self, earlier: Option<&Self>) -> Self {
+        match (earlier, self) {
+            (_, known @ Self::Known(_)) => known,
+            (Some(known @ Self::Known(_)), _) => known.clone(),
+            (Some(Self::NotConfirmed), Self::NotSeen) => Self::NotConfirmed,
+            (_, unknown) => unknown,
+        }
+    }
+}
+
+/// What the gateway's stamps prove about one request. The API layer verifies
+/// them, because it holds the stamp key.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GatewayProof<'a> {
+    pub device: bool,
+    pub origin: Option<&'a str>,
 }
 
 impl BrowserContext {
     /// The context a request carries, or `None` when no gateway proxied it.
-    pub fn from_headers(headers: &HeaderMap) -> Option<Self> {
-        crate::core::base_path::arrived_through_gateway_proxy(headers).then(|| Self {
+    pub fn of_request(
+        method: &Method,
+        headers: &HeaderMap,
+        proof: GatewayProof<'_>,
+    ) -> Option<Self> {
+        if !crate::core::base_path::arrived_through_gateway_proxy(headers) {
+            return None;
+        }
+        let origin = proof
+            .origin
+            .or_else(|| raw_same_origin(headers))
+            .and_then(web_origin);
+        let origin = match origin {
+            Some(origin) => BrowserOrigin::Known(origin),
+            None if !proof.device => BrowserOrigin::NoSharedKey,
+            None if matches!(*method, Method::GET | Method::HEAD) => BrowserOrigin::NotSeen,
+            None => BrowserOrigin::NotConfirmed,
+        };
+        Some(Self {
             prefix: crate::core::base_path::forwarded_prefix(headers),
             local: headers
                 .get(HEADER_LOCAL_BROWSER)
                 .is_some_and(|v| v.as_bytes() == b"1"),
-            origin: headers
-                .get(axum::http::header::ORIGIN)
-                .and_then(|v| v.to_str().ok())
-                .and_then(web_origin),
+            origin,
         })
     }
 
-    /// The *web redirect URI* on this browser's origin, if it has one.
-    pub fn web_redirect_uri(&self) -> Option<String> {
-        self.origin
-            .as_ref()
-            .map(|origin| format!("{origin}{OAUTH_WEB_CALLBACK_PATH}"))
+    /// A browser on this machine, at this engine's own workspace.
+    pub fn on_this_machine() -> Self {
+        Self::at_own_workspace(true)
     }
+
+    fn at_own_workspace(local: bool) -> Self {
+        Self {
+            prefix: crate::core::base_path::workspace_id()
+                .map_or_else(|| "/".to_string(), |slug| format!("/{slug}/")),
+            local,
+            origin: BrowserOrigin::NotSeen,
+        }
+    }
+}
+
+/// The *web redirect URI* on a browser's `origin`.
+pub fn web_redirect_uri(origin: &str) -> String {
+    format!("{origin}{OAUTH_WEB_CALLBACK_PATH}")
+}
+
+/// The raw `Origin` a gateway passed on from its own https page.
+///
+/// INVARIANT: only for a gateway older than the origin stamp, or an engine with
+/// no stamp key (docs/temporary-measures.md, "Raw browser origin"). A gateway
+/// drops `Origin` from every relayed request, so this never names a relayed one.
+fn raw_same_origin(headers: &HeaderMap) -> Option<&str> {
+    let only = |name: HeaderName| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(value)
+    };
+    (only(HeaderName::from_static("sec-fetch-site")) == Some("same-origin"))
+        .then(|| only(axum::http::header::ORIGIN))?
 }
 
 /// An `Origin` value as `scheme://host[:port]`. `None` for `null` and anything
@@ -79,19 +152,18 @@ fn web_origin(value: &str) -> Option<String> {
 static BROWSERS: LazyLock<Mutex<HashMap<String, BrowserContext>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Remember how `device_id` reached this engine.
+/// Remember how `device_id` reached this engine, and answer what is now known.
 ///
-/// A request without `Origin` keeps the origin the device last sent, since a
+/// A request without an origin keeps the one the device last sent, since a
 /// browser sends one only on some requests.
-pub fn note_browser(device_id: &str, mut browser: BrowserContext) {
+pub fn note_browser(device_id: &str, mut browser: BrowserContext) -> BrowserContext {
     let mut browsers = BROWSERS.lock().unwrap_or_else(|e| e.into_inner());
     let known = browsers.get(device_id);
-    if browser.origin.is_none() {
-        browser.origin = known.and_then(|b| b.origin.clone());
-    }
+    browser.origin = browser.origin.after(known.map(|b| &b.origin));
     if known != Some(&browser) {
-        browsers.insert(device_id.to_string(), browser);
+        browsers.insert(device_id.to_string(), browser.clone());
     }
+    browser
 }
 
 /// How `device_id` last reached this engine, if it has since the engine began.
@@ -103,21 +175,8 @@ pub fn browser_for_device(device_id: &str) -> Option<BrowserContext> {
         .cloned()
 }
 
-/// Record the browser context of every request a gateway proxied for a device.
-pub async fn note_browser_context(
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    let headers = request.headers();
-    let device = headers
-        .get(crate::core::subprocess_origin::HEADER_DEVICE_ID)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|d| !d.is_empty());
-    if let (Some(device), Some(browser)) = (device, BrowserContext::from_headers(headers)) {
-        note_browser(device, browser);
-    }
-    next.run(request).await
+fn last_seen_browser(device_id: &str) -> BrowserContext {
+    browser_for_device(device_id).unwrap_or_else(|| BrowserContext::at_own_workspace(false))
 }
 
 /// How a flow's callback will arrive.
@@ -136,27 +195,22 @@ impl CallbackRoute {
     /// falls back to its own workspace prefix and a local browser, which is
     /// right for a browser on this machine.
     pub fn for_browser(browser: Option<BrowserContext>) -> Self {
-        let under_gateway = crate::core::base_path::gateway_port().is_some();
-        Self::select(
-            under_gateway,
-            browser,
-            crate::core::base_path::workspace_id(),
-        )
+        Self::select(crate::core::base_path::gateway_port().is_some(), browser)
     }
 
-    fn select(
-        under_gateway: bool,
-        browser: Option<BrowserContext>,
-        own_slug: Option<String>,
-    ) -> Self {
+    /// The route for a flow whose page opens on `device_id`.
+    ///
+    /// INVARIANT: a named device this engine has not heard from is never taken
+    /// for a local one. A phone would get a loopback redirect it cannot follow.
+    pub fn for_device(device_id: Option<&str>) -> Self {
+        Self::for_browser(device_id.map(last_seen_browser))
+    }
+
+    fn select(under_gateway: bool, browser: Option<BrowserContext>) -> Self {
         if !under_gateway {
             return Self::OwnListener;
         }
-        Self::Gateway(browser.unwrap_or_else(|| BrowserContext {
-            prefix: own_slug.map_or_else(|| "/".to_string(), |slug| format!("/{slug}/")),
-            local: true,
-            origin: None,
-        }))
+        Self::Gateway(browser.unwrap_or_else(BrowserContext::on_this_machine))
     }
 
     /// The `state` an authorization request carries for `nonce`.

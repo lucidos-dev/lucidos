@@ -1291,6 +1291,7 @@ async fn persist_message(
     bus.emit(crate::engine::event_bus::BusEvent::Thread {
         thread_id,
         event: ThreadEvent::MessageReceived {
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: text.into(),

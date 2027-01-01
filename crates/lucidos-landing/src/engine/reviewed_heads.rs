@@ -12,9 +12,11 @@ use uuid::Uuid;
 /// branch, each member snapshot its member's full marker certifies.
 pub async fn reviewed_heads(
     pool: &sqlx::PgPool,
+    repo_root: &Path,
     branch_name: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let mut heads = crate::engine::integrated::integrated_child_heads(pool, branch_name).await?;
+    let mut heads =
+        crate::engine::integrated::integrated_child_heads(pool, repo_root, branch_name).await?;
     if let Some(batch_id) = lane_branch_batch(branch_name) {
         heads.extend(certified_member_heads(pool, batch_id).await?);
     }
@@ -127,16 +129,17 @@ mod tests {
         .expect("batch started");
 
         let lane = crate::core::git::lane_branch(batch_id);
+        let repo = Path::new("/tmp");
         assert_eq!(
-            reviewed_heads(&pool, &lane).await.expect("heads"),
+            reviewed_heads(&pool, repo, &lane).await.expect("heads"),
             vec!["aaa1".to_string()]
         );
         let other_lane = crate::core::git::lane_branch(Uuid::new_v4());
-        assert!(reviewed_heads(&pool, &other_lane)
+        assert!(reviewed_heads(&pool, repo, &other_lane)
             .await
             .expect("heads")
             .is_empty());
-        assert!(reviewed_heads(&pool, "claude-code/certified")
+        assert!(reviewed_heads(&pool, repo, "claude-code/certified")
             .await
             .expect("heads")
             .is_empty());

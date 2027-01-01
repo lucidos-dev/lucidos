@@ -718,30 +718,66 @@ pub async fn boot_mock_engine_with_host(
     db: &str,
     agent_host: Arc<dyn crate::engine::agent_host::AgentHost>,
 ) -> (Arc<crate::engine::LucidosEngine>, tempfile::TempDir) {
+    boot_mock_engine_with_drivers(db, agent_host, default_drivers).await
+}
+
+fn default_drivers(registry: ModelRegistry) -> Vec<Arc<dyn CodingAgentDriver>> {
+    test_coding_agent_drivers(Arc::new(move || registry.clone()))
+}
+
+pub async fn boot_mock_engine_with_context(
+    db: &str,
+    configure: impl FnOnce(&mut crate::llm::ProviderBuildContext),
+) -> (Arc<crate::engine::LucidosEngine>, tempfile::TempDir) {
+    boot_mock_engine_configured(
+        db,
+        Arc::new(crate::engine::agent_host::NoAgentHost::default()),
+        default_drivers,
+        configure,
+    )
+    .await
+}
+
+pub async fn boot_mock_engine_with_drivers(
+    db: &str,
+    agent_host: Arc<dyn crate::engine::agent_host::AgentHost>,
+    drivers: impl FnOnce(ModelRegistry) -> Vec<Arc<dyn CodingAgentDriver>>,
+) -> (Arc<crate::engine::LucidosEngine>, tempfile::TempDir) {
+    boot_mock_engine_configured(db, agent_host, drivers, |_| {}).await
+}
+
+async fn boot_mock_engine_configured(
+    db: &str,
+    agent_host: Arc<dyn crate::engine::agent_host::AgentHost>,
+    drivers: impl FnOnce(ModelRegistry) -> Vec<Arc<dyn CodingAgentDriver>>,
+    configure: impl FnOnce(&mut crate::llm::ProviderBuildContext),
+) -> (Arc<crate::engine::LucidosEngine>, tempfile::TempDir) {
     crate::core::secret_store::key_store::install_test_key_store();
     let workspace =
         tempfile::tempdir_in(tempfile::env::temp_dir().canonicalize().unwrap()).unwrap();
     let registry = ModelRegistry::default();
+    let mut context = crate::llm::ProviderBuildContext {
+        default_model: "mock".into(),
+        model_is_mock: true,
+        vertex_project_id: String::new(),
+        vertex_location: crate::llm::vertex_defaults::location_handle(String::new()),
+        vertex_token_cache: None,
+        model_registry: registry.clone(),
+        not_served: Default::default(),
+        claude_gateway_access: None,
+        chatgpt_plan_access: None,
+        github_copilot_token_cache: None,
+    };
+    configure(&mut context);
     let engine = Arc::new(
         crate::engine::LucidosEngine::new_with_settlement(
             workspace.path().to_path_buf(),
             &test_db_url(db),
-            crate::llm::ProviderBuildContext {
-                default_model: "mock".into(),
-                model_is_mock: true,
-                vertex_project_id: String::new(),
-                vertex_location: crate::llm::vertex_defaults::location_handle(String::new()),
-                vertex_token_cache: None,
-                model_registry: registry.clone(),
-                not_served: Default::default(),
-                claude_gateway_access: None,
-                chatgpt_plan_access: None,
-                github_copilot_token_cache: None,
-            },
+            context,
             agent_host,
             Box::new(crate::engine::provider_test_support::TestProviders::default()),
             Arc::new(crate::runtime::StubAgentBackend),
-            test_coding_agent_drivers(Arc::new(move || registry.clone())),
+            drivers(registry),
             None,
             &crate::engine::restore_boot::NormalRestoreSettlement,
         )

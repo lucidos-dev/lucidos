@@ -76,7 +76,7 @@ set -euo pipefail
 # ── configuration (all overridable via environment) ─────────────────────────
 LUCIDOS_PREFIX="${LUCIDOS_PREFIX:-$HOME/.lucidos}"            # install prefix used at install time
 LUCIDOS_INSTANCE="${LUCIDOS_INSTANCE:-}"                     # target instance slug (--name); empty = the sole instance, or list if several
-LUCIDOS_GATEWAY_DATA="${LUCIDOS_GATEWAY_DATA:-}"            # override the (single) instance data dir; empty = <prefix>/<slug>
+LUCIDOS_GATEWAY_DATA="${LUCIDOS_GATEWAY_DATA:-}"            # with --name: the instance's data folder; empty = the one in its unit, else <prefix>/<slug>
 LUCIDOS_ALL="${LUCIDOS_ALL:-}"                              # set to 1 (or --all) to act on every instance
 LUCIDOS_LIST="${LUCIDOS_LIST:-}"                            # set to 1 (or --list) to just list instances
 LUCIDOS_PURGE="${LUCIDOS_PURGE:-}"                          # set to 1 (or --purge) to delete data (with --all, also the shared runtime)
@@ -168,6 +168,40 @@ lucidos_private_entry() {
 # gateway_data_dir: $LUCIDOS_GATEWAY_DATA, else the private entry gateway.
 gateway_data_dir() {
     printf '%s\n' "${LUCIDOS_GATEWAY_DATA:-$(lucidos_private_entry gateway)}"
+}
+
+# lucidos_record_install <prefix> <data>: record a headless install, so the
+# agent sandbox protects its runtime. lucidos_installs::records writes the same
+# shape, and a repeat adds no second file.
+lucidos_record_install() {
+    local dir prefix data text name staged newline='
+'
+    prefix="$(cd "$1" && pwd -P)" || return 1
+    data="$(cd "$2" 2>/dev/null && pwd -P)" || data="$2"
+    case "$data" in /*) ;; *) data="$(pwd -P)/$data" ;; esac
+    case "$prefix$data" in *"$newline"*) return 1 ;; esac
+    dir="$(lucidos_private_entry installs)"
+    ensure_storage_root "$(dirname "$dir")" || return 1
+    ensure_storage_root "$dir" || return 1
+    text="prefix=$prefix${newline}data=$data"
+    for name in "$dir"/*; do
+        if [ -f "$name" ] && [ "$(cat "$name")" = "$text" ]; then return 0; fi
+    done
+    staged="$(mktemp "$dir/.install-XXXXXXXX")" || return 1
+    printf '%s\n' "$text" > "$staged" && mv "$staged" "$dir/${staged##*/.}"
+}
+
+# lucidos_forget_install <prefix>: drop every record of <prefix>.
+lucidos_forget_install() {
+    local dir name prefix
+    prefix="$(cd "$1" 2>/dev/null && pwd -P)" || prefix="$1"
+    dir="$(lucidos_private_entry installs)"
+    for name in "$dir"/*; do
+        [ -f "$name" ] || continue
+        if [ "$(sed -n 's/^prefix=//p' "$name")" = "$prefix" ]; then
+            rm -f "$name" || return 1
+        fi
+    done
 }
 
 # ensure_storage_root <dir>: create <dir> and any missing parents owner-only,
@@ -267,6 +301,32 @@ service_is_port_number() {
 }
 
 # ── paths ────────────────────────────────────────────────────────────────────
+
+# service_absolute_path <path>: <path> from the root, with no `.` or `..` left.
+# A unit runs in another folder, and systemd wants a normalized
+# WorkingDirectory. A `..` climbs from the real folder, so a symlinked parent
+# works; behind a missing folder it climbs by name. An empty path stays empty,
+# for the callers' `:?` guards.
+service_absolute_path() {
+    local rest="$1" out="" part real
+    [ -n "$rest" ] || return 0
+    service_is_absolute_path "$rest" || rest="$PWD/$rest"
+    while [ -n "$rest" ]; do
+        part="${rest%%/*}"
+        case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+        case "$part" in
+            '' | .) ;;
+            ..)
+                real="$(cd -P "${out:-/}" 2>/dev/null && pwd -P)" || real="$out"
+                out="${real%/*}"
+                ;;
+            *) out="$out/$part" ;;
+        esac
+    done
+    printf '%s' "${out:-/}"
+}
+
+service_is_absolute_path() { case "$1" in /*) return 0 ;; *) return 1 ;; esac; }
 
 # service_instance_data_dir <prefix> <slug> — the per-instance data dir
 # `<prefix>/<slug>` (registry + embedded PG + fastembed + logs + `port` marker).
@@ -584,28 +644,33 @@ service_systemd_escape_env() {
 }
 
 # service_unit_env_value <manager> <unit-contents> <NAME>: the value the unit
-# sets for NAME ("" when it sets none). Reads back what service_launchd_plist or
-# service_systemd_unit wrote, undoing their escapes, so a value round-trips
-# byte-identical. Decoding runs in awk because bash 5.2 reads `&` in a
-# ${s//pattern/replacement} as the match.
+# sets for NAME, "" when it sets none or in a form no renderer here writes.
+# Reads back what service_launchd_plist or service_systemd_unit wrote, undoing
+# their escapes, so a value round-trips byte-identical. Decoding runs in awk
+# because bash 5.2 reads `&` in a ${s//pattern/replacement} as the match. The
+# Rust twin is unit_env_value in crates/lucidos-installs, tested against this.
 service_unit_env_value() {
     local manager="$1" contents="$2" name="$3"
     case "$manager" in
         launchd)
             printf '%s\n' "$contents" | awk -v k="<key>$name</key>" '
+                { line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line) }
                 found {
-                    sub(/^[[:space:]]*<string>/, ""); sub(/<\/string>[[:space:]]*$/, "")
-                    gsub(/&lt;/, "<"); gsub(/&gt;/, ">"); gsub(/&amp;/, "\\&")
-                    print; exit
+                    if (line !~ /^<string>.*<\/string>$/) exit
+                    sub(/^<string>/, "", line); sub(/<\/string>$/, "", line)
+                    gsub(/&lt;/, "<", line); gsub(/&gt;/, ">", line); gsub(/&amp;/, "\\&", line)
+                    print line; exit
                 }
-                { line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line); if (line == k) found = 1 }'
+                line == k { found = 1 }'
             ;;
         systemd-user)
             printf '%s\n' "$contents" | awk -v p="Environment=\"$name=" '
                 index($0, p) == 1 {
-                    s = substr($0, length(p) + 1); sub(/"$/, "", s); out = ""
+                    s = substr($0, length(p) + 1); out = ""
+                    if (!sub(/"$/, "", s)) exit
                     for (i = 1; i <= length(s); i++) {
                         c = substr(s, i, 1)
+                        if (c == "\"") exit
                         if ((c == "\\" || c == "%") && i < length(s)) { i++; c = substr(s, i, 1) }
                         out = out c
                     }
@@ -855,18 +920,133 @@ service_port_in_use() {
     ( exec 3<>"/dev/tcp/127.0.0.1/$port" ) >/dev/null 2>&1
 }
 
-# service_list_instance_names <prefix> — print the slug of every registered
-# instance (the subdirs of <prefix> that carry a `port` marker; `runtime` and
-# other dirs are skipped), one per line.
-service_list_instance_names() {
-    local prefix="${1%/}" entry base
-    [ -d "$prefix" ] || return 0
-    for entry in "$prefix"/*/; do
-        [ -d "$entry" ] || continue
-        [ -f "${entry}port" ] || continue
-        base="$(basename "$entry")"
-        printf '%s\n' "$base"
+# ── the unit as the record of an instance's folders (ADR 0959) ──────────────
+#
+# An instance's data folder and prefix are wherever its unit says. The folder is
+# often <prefix>/<slug>, but LUCIDOS_GATEWAY_DATA puts it anywhere, and only the
+# unit remembers. Units are per user, so they can belong to several prefixes.
+
+# service_same_dir <a> <b>: true if both name one folder, through links too.
+service_same_dir() {
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    [ "${1%/}" = "${2%/}" ] || [ "$1" -ef "$2" ]
+}
+
+# service_unit_files <home> [xdg-config-home]: every installer unit of this
+# user, one "<manager> <slug> <path>" per line.
+service_unit_files() {
+    local file slug
+    for file in "${1%/}/Library/LaunchAgents/com.lucidos.gateway."*.plist; do
+        slug="${file##*/com.lucidos.gateway.}"; slug="${slug%.plist}"
+        if [ -f "$file" ] && service_is_instance_name "$slug"; then printf 'launchd %s %s\n' "$slug" "$file"; fi
     done
+    for file in "$(dirname "$(service_systemd_unit_path "$1" x "${2:-}")")/lucidos-gateway-"*.service; do
+        slug="${file##*/lucidos-gateway-}"; slug="${slug%.service}"
+        if [ -f "$file" ] && service_is_instance_name "$slug"; then printf 'systemd-user %s %s\n' "$slug" "$file"; fi
+    done
+}
+
+# service_read_unit <manager> <path>: read a unit's folders into
+#   SERVICE_UNIT_DATA, SERVICE_UNIT_PREFIX   "" when the unit names none
+#   SERVICE_UNIT_DATA_BAD, SERVICE_UNIT_PREFIX_BAD   why a named one is unusable
+# Each BAD is a phrase that follows the unit's path in a message.
+# shellcheck disable=SC2034 # out-params, read by install.sh and uninstall.sh
+service_read_unit() {
+    local manager="$1" path="$2" contents engine tail=/runtime/current/lucidos-engine
+    SERVICE_UNIT_FILE="$path"
+    SERVICE_UNIT_DATA="" SERVICE_UNIT_PREFIX="" SERVICE_UNIT_DATA_BAD="" SERVICE_UNIT_PREFIX_BAD=""
+    if ! contents="$(cat "$path" 2>/dev/null)"; then
+        SERVICE_UNIT_DATA_BAD="cannot be read"; SERVICE_UNIT_PREFIX_BAD="cannot be read"
+        return 0
+    fi
+    SERVICE_UNIT_DATA="$(service_unit_env_value "$manager" "$contents" LUCIDOS_GATEWAY_DATA)"
+    engine="$(service_unit_env_value "$manager" "$contents" LUCIDOS_ENGINE_BIN)"
+    case "$SERVICE_UNIT_DATA" in
+        /*) SERVICE_UNIT_DATA="$(service_absolute_path "$SERVICE_UNIT_DATA")" ;;
+        '') case "$contents" in *LUCIDOS_GATEWAY_DATA*)
+            SERVICE_UNIT_DATA_BAD="sets LUCIDOS_GATEWAY_DATA in a form this script cannot read" ;; esac ;;
+        *)
+            SERVICE_UNIT_DATA_BAD="names its data folder by a relative path ($SERVICE_UNIT_DATA)"
+            SERVICE_UNIT_DATA="" ;;
+    esac
+    case "$engine" in
+        /*"$tail") SERVICE_UNIT_PREFIX="$(service_absolute_path "${engine%"$tail"}")" ;;
+        '') case "$contents" in *LUCIDOS_ENGINE_BIN*)
+            SERVICE_UNIT_PREFIX_BAD="sets LUCIDOS_ENGINE_BIN in a form this script cannot read" ;; esac ;;
+        /*) SERVICE_UNIT_PREFIX_BAD="sets LUCIDOS_ENGINE_BIN to a path that is not in an install's runtime ($engine)" ;;
+        *) SERVICE_UNIT_PREFIX_BAD="names its runtime by a relative path in LUCIDOS_ENGINE_BIN ($engine)" ;;
+    esac
+}
+
+# service_read_instance_unit <home> <xdg-config-home> <slug>: service_read_unit
+# for the instance's unit. False when it has none.
+service_read_instance_unit() {
+    local manager slug path
+    while read -r manager slug path; do
+        if [ "$slug" = "$3" ] && [ -n "$path" ]; then
+            service_read_unit "$manager" "$path"
+            return 0
+        fi
+    done <<EOF
+$(service_unit_files "$1" "$2")
+EOF
+    return 1
+}
+
+# service_unit_belongs <prefix> <slug>: true if the unit last read belongs to
+# <prefix>. It runs from that prefix's runtime, or its data folder is the
+# prefix's own <slug>.
+service_unit_belongs() {
+    service_same_dir "$SERVICE_UNIT_PREFIX" "$1" \
+        || service_same_dir "$SERVICE_UNIT_DATA" "$(service_instance_data_dir "$1" "$2")"
+}
+
+# service_folder_owner <home> <xdg-config-home> <data> <slug>: the first instance
+# other than <slug> whose service uses <data>, "" when none does. A unit whose
+# folder is unreadable counts when its text holds the path.
+service_folder_owner() {
+    local manager slug path
+    while read -r manager slug path; do
+        [ -n "$path" ] && [ "$slug" != "$4" ] || continue
+        service_read_unit "$manager" "$path"
+        if service_same_dir "$SERVICE_UNIT_DATA" "$3" \
+            || { [ -n "$SERVICE_UNIT_DATA_BAD" ] && grep -qF -- "$3" "$path" 2>/dev/null; }; then
+            printf '%s' "$slug"
+            return 0
+        fi
+    done <<EOF
+$(service_unit_files "$1" "$2")
+EOF
+}
+
+# service_list_instance_names <prefix> [<home> [<xdg-config-home>]]: the slug of
+# every instance of <prefix>, one per line. An instance is a subfolder with a
+# `port` marker. With <home>, it is also a unit that belongs to the prefix, and
+# a subfolder that is another instance's data folder is left out.
+service_list_instance_names() {
+    local prefix="${1%/}" home="${2:-}" xdg="${3:-}" entry base seen=" " manager slug path
+    if [ -d "$prefix" ]; then
+        for entry in "$prefix"/*/; do
+            [ -d "$entry" ] || continue
+            [ -f "${entry}port" ] || continue
+            base="$(basename "$entry")"
+            [ -z "$home" ] || [ -z "$(service_folder_owner "$home" "$xdg" "${entry%/}" "$base")" ] || continue
+            seen="$seen$base "
+            printf '%s\n' "$base"
+        done
+    fi
+    [ -n "$home" ] || return 0
+    while read -r manager slug path; do
+        [ -n "$path" ] || continue
+        case "$seen" in *" $slug "*) continue ;; esac
+        service_read_unit "$manager" "$path"
+        if service_unit_belongs "$prefix" "$slug"; then
+            seen="$seen$slug "
+            printf '%s\n' "$slug"
+        fi
+    done <<EOF
+$(service_unit_files "$home" "$xdg")
+EOF
 }
 
 # service_write_file <path> <content> [mode]: create the parent dir and write
@@ -1182,15 +1362,110 @@ service_stop_embedded_runtime() {
 }
 # <<< inlined from scripts/lib/service.sh
 
-# instance_data_dir <slug> — the data dir for <slug>: the override (only honored
-# for a single explicit instance) else <prefix>/<slug>.
-instance_data_dir() {
-    local slug="$1"
-    if [ -n "$LUCIDOS_GATEWAY_DATA" ] && [ -n "$LUCIDOS_INSTANCE" ]; then
-        printf '%s' "$LUCIDOS_GATEWAY_DATA"
-    else
-        service_instance_data_dir "$LUCIDOS_PREFIX" "$slug"
+# uninstall_command <env-assignment> <flags>: a line the user can paste.
+uninstall_command() {
+    printf 'curl -fsSL %s | %ssh -s -- %s' "$LUCIDOS_UNINSTALL_SELF_URL" "${1:+$1 }" "$2"
+}
+
+# purge_command <slug> <data>: the command that purges a folder outside the
+# prefix, which has to be named.
+purge_command() {
+    uninstall_command "LUCIDOS_GATEWAY_DATA=$(printf '%q' "$2")" \
+        "--name $1 --prefix $(printf '%q' "$LUCIDOS_PREFIX") --purge"
+}
+
+is_custom_folder() {   # <slug> <data>
+    ! service_same_dir "$2" "$(service_instance_data_dir "${LUCIDOS_PREFIX:?}" "$1")"
+}
+
+# locate_instance <slug>: where this run's instance <slug> is. Sets
+#   INST_DATA      its data folder, "" when that is unknown
+#   INST_PREFIX    the prefix whose runtime it uses
+#   INST_NO_UNIT   non-empty: its folder has no service here. The unit of that
+#                  name, if any, is another instance's and stays.
+#   INST_SHARED    another instance whose service uses the same folder
+#   INST_PROBLEM   why this run must not act on it, "" when it may
+# The unit is the record. LUCIDOS_GATEWAY_DATA with --name picks a folder, and
+# the unit goes with it only when it serves that folder.
+locate_instance() {
+    local slug="$1" xdg="${XDG_CONFIG_HOME:-}" home_data named="" has_unit=""
+    # `:?` because --prefix accepts an empty argument, and --purge deletes the
+    # folder derived from it.
+    home_data="$(service_instance_data_dir "${LUCIDOS_PREFIX:?}" "$slug")"
+    [ -z "$LUCIDOS_INSTANCE" ] || [ -n "$LUCIDOS_ALL" ] || named="$LUCIDOS_GATEWAY_DATA"
+    INST_DATA="${named:-$home_data}" INST_PREFIX="$LUCIDOS_PREFIX" INST_NO_UNIT="" INST_SHARED="" INST_PROBLEM=""
+
+    if service_read_instance_unit "$HOME" "$xdg" "$slug"; then
+        has_unit=1
+        if ! service_unit_belongs "$LUCIDOS_PREFIX" "$slug" && [ -n "$SERVICE_UNIT_DATA$SERVICE_UNIT_PREFIX" ]; then
+            if [ -n "$SERVICE_UNIT_PREFIX_BAD" ]; then
+                INST_PROBLEM="$SERVICE_UNIT_FILE $SERVICE_UNIT_PREFIX_BAD, so its install prefix is unknown.
+       Re-run the installer with --name $slug --prefix <its prefix>, then uninstall."
+            elif service_same_dir "$SERVICE_UNIT_DATA" "$INST_DATA" \
+                || { [ -z "$named" ] && [ ! -f "$(service_instance_port_file "$home_data")" ]; }; then
+                INST_PROBLEM="Instance '$slug' is installed under ${SERVICE_UNIT_PREFIX:-another prefix}, not $LUCIDOS_PREFIX. Run:
+         $(uninstall_command '' "--name $slug --prefix $(printf '%q' "$SERVICE_UNIT_PREFIX")")"
+            else
+                INST_NO_UNIT=1
+            fi
+        elif [ -n "$SERVICE_UNIT_DATA_BAD" ]; then
+            if [ -z "$named" ]; then
+                INST_DATA=""
+                INST_PROBLEM="$SERVICE_UNIT_FILE $SERVICE_UNIT_DATA_BAD.
+       Name the folder this instance's data is in, with --name $slug:
+         LUCIDOS_GATEWAY_DATA=<folder>"
+            fi
+        elif [ -z "$named" ]; then
+            INST_DATA="${SERVICE_UNIT_DATA:-$home_data}"
+        elif [ -n "$SERVICE_UNIT_DATA" ] && ! service_same_dir "$SERVICE_UNIT_DATA" "$named"; then
+            INST_NO_UNIT=1
+            # Without --purge there would be nothing to do, silently.
+            [ -n "$LUCIDOS_PURGE" ] || INST_PROBLEM="LUCIDOS_GATEWAY_DATA is $named, but instance '$slug' uses $SERVICE_UNIT_DATA.
+       Unset LUCIDOS_GATEWAY_DATA to uninstall that instance."
+        fi
+        [ -n "$INST_NO_UNIT" ] || INST_PREFIX="${SERVICE_UNIT_PREFIX:-$LUCIDOS_PREFIX}"
     fi
+    [ -z "$INST_PROBLEM" ] || return 0
+
+    INST_SHARED="$(service_folder_owner "$HOME" "$xdg" "$INST_DATA" "$slug")"
+    if [ -n "$INST_SHARED" ] && { [ -z "$has_unit" ] || [ -n "$INST_NO_UNIT" ]; }; then
+        INST_PROBLEM="The folder $INST_DATA belongs to instance '$INST_SHARED'. Use --name $INST_SHARED."
+    fi
+}
+
+# check_targets: refuse the whole run, before its first change, when any target
+# is one it must not act on.
+check_targets() {
+    local slug manager path custom="" removed=" "
+    for slug in "${TARGETS[@]}"; do
+        locate_instance "$slug"
+        [ -z "$INST_PROBLEM" ] || die "$INST_PROBLEM
+       Nothing was changed."
+        [ -n "$LUCIDOS_PURGE" ] || continue
+        [ -n "$INST_NO_UNIT" ] || removed="$removed$slug "
+        [ -z "$INST_SHARED" ] || die "The services of '$slug' and '$INST_SHARED' both use $INST_DATA. Nothing was changed.
+       Remove one of them without --purge first, then purge the other."
+        if is_custom_folder "$slug" "$INST_DATA" && ! service_same_dir "$LUCIDOS_GATEWAY_DATA" "$INST_DATA"; then
+            custom="$custom
+         $(purge_command "$slug" "$INST_DATA")"
+        fi
+    done
+    [ -z "$custom" ] || die "--purge deletes a data folder outside the prefix only when you name it.
+       Nothing was changed. Check what the folder holds, then run:$custom"
+
+    # The gateway refuses a purge while it cannot see a peer's folder. Say so
+    # before the service is gone.
+    [ -n "$LUCIDOS_PURGE" ] || return 0
+    while read -r manager slug path; do
+        [ -n "$path" ] || continue
+        case "$removed" in *" $slug "*) continue ;; esac
+        service_read_unit "$manager" "$path"
+        [ -n "$SERVICE_UNIT_DATA" ] || die "$path ${SERVICE_UNIT_DATA_BAD:-names no data folder}.
+       Its data could be in the folder to purge. Nothing was changed.
+       Repair that unit: re-run the installer with --name $slug and LUCIDOS_GATEWAY_DATA=<its folder>."
+    done <<EOF
+$(service_unit_files "$HOME" "${XDG_CONFIG_HOME:-}")
+EOF
 }
 
 # instance_status <slug> — a short "(launchd loaded)" / "(systemd active)" /
@@ -1217,18 +1492,18 @@ instance_status() {
 
 # ── list ─────────────────────────────────────────────────────────────────────
 do_list() {
-    local slug data port any=0
+    local slug port status any=0
     step "Installed Lucidos instances ($LUCIDOS_PREFIX)"
     while IFS= read -r slug; do
         [ -n "$slug" ] || continue
         any=1
-        # `:?` because --prefix accepts an empty argument, and --purge
-        # rm -rf's the targets derived from this dir.
-        data="$(service_instance_data_dir "${LUCIDOS_PREFIX:?}" "$slug")"
-        port="$(tr -d '[:space:]' < "$(service_instance_port_file "$data")" 2>/dev/null || true)"
-        info "$(printf '%-16s port %-6s %s' "$slug" "${port:-?}" "$(instance_status "$slug")")"
+        locate_instance "$slug"
+        port="$(tr -d '[:space:]' < "$(service_instance_port_file "$INST_DATA")" 2>/dev/null || true)"
+        if [ -n "$INST_NO_UNIT" ]; then status="(data only, no service)"; else status="$(instance_status "$slug")"; fi
+        info "$(printf '%-16s port %-6s %s  %s' "$slug" "${port:-?}" "$status" "${INST_DATA:-(data folder unknown)}")"
+        if [ -z "$INST_DATA" ]; then warn "$INST_PROBLEM"; fi
     done <<EOF
-$(service_list_instance_names "$LUCIDOS_PREFIX")
+$(service_list_instance_names "$LUCIDOS_PREFIX" "$HOME" "${XDG_CONFIG_HOME:-}")
 EOF
     [ "$any" = "1" ] || info "(none)"
     # A listing that names only this vehicle is what lets somebody conclude
@@ -1244,12 +1519,15 @@ remove_instance() {
     # below: we do not kill engines a live gateway would just respawn, and we do
     # not purge data it is still writing to.
     local slug="$1" data runtime_root removed=0 service_stopped=1
-    data="$(instance_data_dir "$slug")"
-    runtime_root="$(service_runtime_root "$LUCIDOS_PREFIX")"
+    locate_instance "$slug"
+    [ -z "$INST_PROBLEM" ] || die "$INST_PROBLEM"
+    data="$INST_DATA"
+    runtime_root="$(service_runtime_root "$INST_PREFIX")"
     step "Removing instance '$slug'"
+    if [ -n "$INST_NO_UNIT" ]; then info "The service of that name uses another folder, so it stays. This is only the data in $data."; fi
 
     # launchd (macOS) — bootout + remove its plist, if present.
-    if have launchctl; then
+    if [ -z "$INST_NO_UNIT" ] && have launchctl; then
         local label plist uid
         label="$(service_launchd_label "$slug")"
         plist="$(service_launchd_plist_path "$HOME" "$slug")"
@@ -1291,7 +1569,7 @@ remove_instance() {
     # service resurrects at the next boot. Only the stop/disable calls need the
     # bus; they stay best-effort behind the probe.
     local bus_ok=0
-    if have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
+    if [ -z "$INST_NO_UNIT" ] && have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
         bus_ok=1
     fi
     local unit_name unit_path
@@ -1314,20 +1592,22 @@ remove_instance() {
             fi
             removed=1
         fi
-    elif [ -f "$unit_path" ]; then
+    elif [ -z "$INST_NO_UNIT" ] && [ -f "$unit_path" ]; then
         # Can't reach the user manager, so a running gateway can't be stopped
         # from here — and killing its engines would only make it respawn them.
         warn "systemd --user session unreachable — cannot stop a running $unit_name from this shell."
         info "If it is running, stop it from a login session:  systemctl --user stop $unit_name"
         service_stopped=0
     fi
-    if [ -f "$unit_path" ]; then
+    if [ -z "$INST_NO_UNIT" ] && [ -f "$unit_path" ]; then
         if rm -f "$unit_path"; then ok "Removed $unit_path"; else warn "Could not remove $unit_path"; fi
         [ "$bus_ok" = "1" ] && { systemctl --user daemon-reload >/dev/null 2>&1 || true; }
         removed=1
     fi
 
-    if [ "$service_stopped" = "1" ] && { [ "$removed" = "1" ] || service_install_has_managed_workspaces "$data"; }; then
+    if [ -n "$INST_SHARED" ]; then
+        info "Left the engines and Postgres running: instance '$INST_SHARED' uses the same folder."
+    elif [ "$service_stopped" = "1" ] && { [ "$removed" = "1" ] || service_install_has_managed_workspaces "$data"; }; then
         if service_stop_embedded_runtime "$data" "$runtime_root"; then
             ok "Stopped instance '$slug' embedded runtime"
         else
@@ -1354,7 +1634,8 @@ remove_instance() {
     local purge="$LUCIDOS_PURGE"
     if [ -n "$purge" ] && [ "$service_stopped" != "1" ]; then
         warn "NOT deleting the data for '$slug': its service has not been confirmed stopped."
-        info "Stop it as described above, then re-run:  uninstall.sh --name $slug --purge"
+        info "Stop it as described above, then run:"
+        info "  $(purge_command "$slug" "$data")"
         purge=""
     fi
     if [ -n "$purge" ]; then
@@ -1367,6 +1648,10 @@ remove_instance() {
     fi
     KEPT_DATA="$KEPT_DATA$data
 "
+    if [ -z "$INST_SHARED" ] && is_custom_folder "$slug" "$data"; then
+        KEPT_CUSTOM="$KEPT_CUSTOM$(purge_command "$slug" "$data")
+"
+    fi
 }
 
 # ── resolve which instances to act on ────────────────────────────────────────
@@ -1379,7 +1664,7 @@ resolve_targets() {
     while IFS= read -r slug; do
         [ -n "$slug" ] && all+=("$slug")
     done <<EOF
-$(service_list_instance_names "$LUCIDOS_PREFIX")
+$(service_list_instance_names "$LUCIDOS_PREFIX" "$HOME" "${XDG_CONFIG_HOME:-}")
 EOF
 
     if [ -n "$LUCIDOS_ALL" ]; then
@@ -1406,6 +1691,7 @@ EOF
 
 # ── the uninstall flow ───────────────────────────────────────────────────────
 KEPT_DATA=""
+KEPT_CUSTOM=""   # purge commands for the kept folders outside the prefix
 PURGE_FAILED=""
 # Set by remove_instance when it could not stop a still-registered service. That
 # instance's gateway is alive, which makes two later steps unsafe or untrue: the
@@ -1424,9 +1710,11 @@ run_uninstall() {
         info "No Lucidos instances are installed under $LUCIDOS_PREFIX (nothing to remove)."
         # The case where the report matters most: nothing of OURS is here, and
         # a bundle may still be answering. Silence reads as "Lucidos is gone".
+        report_kept_runtime
         report_desktop_app
         return 0
     fi
+    check_targets
 
     local slug
     for slug in "${TARGETS[@]}"; do
@@ -1442,10 +1730,14 @@ run_uninstall() {
         local runtime="${LUCIDOS_PREFIX:?}/runtime"
         if [ -n "$LIVE_SERVICE_LEFT" ] || [ -n "$PURGE_FAILED" ]; then
             warn "NOT deleting the shared runtime $runtime: some data could not be purged."
+        elif runtime_has_a_service; then
+            warn "NOT deleting the shared runtime $runtime: instance '$RUNTIME_USER' may still run from it."
         elif [ -e "$runtime" ]; then
             forget_local_certificate "$runtime/current"
             if rm -rf "$runtime"; then
                 ok "Deleted the shared runtime $runtime"
+                lucidos_forget_install "$LUCIDOS_PREFIX" \
+                    || warn "Could not remove the install record of $LUCIDOS_PREFIX"
             else
                 warn "Could not delete $runtime"
                 PURGE_FAILED=1
@@ -1455,6 +1747,35 @@ run_uninstall() {
 
     print_summary
     [ -z "$PURGE_FAILED" ]
+}
+
+# runtime_has_a_service: true if a unit still runs from this prefix, or may.
+# Names it in RUNTIME_USER.
+runtime_has_a_service() {
+    local manager path
+    while read -r manager RUNTIME_USER path; do
+        [ -n "$path" ] || continue
+        service_read_unit "$manager" "$path"
+        if [ -n "$SERVICE_UNIT_PREFIX_BAD" ] || service_same_dir "$SERVICE_UNIT_PREFIX" "$LUCIDOS_PREFIX"; then
+            return 0
+        fi
+    done <<EOF
+$(service_unit_files "$HOME" "${XDG_CONFIG_HOME:-}")
+EOF
+    return 1
+}
+
+# report_kept_runtime: a full purge that found no instance keeps the runtime.
+# Nothing records a data folder kept outside the prefix once its unit is gone,
+# and purging that folder needs this runtime.
+report_kept_runtime() {
+    local runtime="${LUCIDOS_PREFIX:?}/runtime" cli
+    [ -n "$LUCIDOS_ALL" ] && [ -n "$LUCIDOS_PURGE" ] && [ -e "$runtime" ] || return 0
+    cli="$(service_runtime_cli "$runtime/current")"
+    warn "Kept the shared runtime $runtime. Purging a data folder outside the prefix needs it."
+    info "If you kept no such folder, remove the runtime and its local certificate:"
+    [ ! -x "$cli" ] || info "  $(printf '%q' "$cli") tls forget"
+    info "  rm -rf $(printf '%q' "$runtime")"
 }
 
 # forget_local_certificate <runtime-root>: remove the loopback CA and its trust,
@@ -1537,6 +1858,13 @@ print_summary() {
         done
         [ -n "$LUCIDOS_ALL" ] && info "  $LUCIDOS_PREFIX/runtime  (shared runtime)"
     fi
+    if [ -n "$KEPT_CUSTOM" ]; then
+        printf '\n'
+        warn "Nothing remembers a data folder outside the prefix now. To reinstall over it,"
+        warn "run the installer with the same LUCIDOS_GATEWAY_DATA=<folder>. To delete it,"
+        warn "run this before any '--all --purge', which removes the runtime it needs:"
+        printf '%s' "$KEPT_CUSTOM" | while IFS= read -r d; do info "  $d"; done
+    fi
     report_desktop_app
     printf '\n%s========================================%s\n' "$C_GREEN" "$C_RESET"
     if [ -n "$LUCIDOS_PURGE" ] && [ -z "$KEPT_DATA" ] && [ -z "$PURGE_FAILED" ]; then
@@ -1584,11 +1912,15 @@ legacy folders may still live under the instance's data directory. Purge does
 not delete adopted folders or another install's workspace files. Upgrade the
 installed runtime first if it cannot verify ownership. A bare run still stops
 and removes the service but keeps your data. Use --list to inspect without changes.
+A data folder outside the prefix is deleted only when LUCIDOS_GATEWAY_DATA names
+it. Without that, --purge changes nothing and prints the command to run.
 
 Environment variables:
   LUCIDOS_PREFIX         same as --prefix
   LUCIDOS_INSTANCE       same as --name
-  LUCIDOS_GATEWAY_DATA   override the (single) instance data dir
+  LUCIDOS_GATEWAY_DATA   with --name: the instance's data folder. Needed only to
+                         purge a folder outside the prefix, or one whose service
+                         is already gone
   LUCIDOS_ALL=1          same as --all
   LUCIDOS_PURGE=1        same as --purge
 EOF
@@ -1607,6 +1939,8 @@ parse_args() {
             *) die "unknown argument: $1  (run 'uninstall.sh --help' for usage)" ;;
         esac
     done
+    LUCIDOS_PREFIX="$(service_absolute_path "$LUCIDOS_PREFIX")"
+    LUCIDOS_GATEWAY_DATA="$(service_absolute_path "$LUCIDOS_GATEWAY_DATA")"
 }
 
 # ── main ────────────────────────────────────────────────────────────────────

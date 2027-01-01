@@ -607,6 +607,51 @@ async fn a_thread_that_never_wrote_a_cache_is_never_warm() {
     teardown_test_db(&db).await;
 }
 
+#[tokio::test]
+async fn cache_reads_with_no_reported_write_have_unknown_warmth() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread = seed_coding_thread(&bus, None).await;
+    let reads = serde_json::json!({
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 900,
+    });
+    call_with_split(&pool, thread, 900, reads).await;
+    let uncached = serde_json::json!({ "cache_creation_tokens": 0 });
+    call_with_split(&pool, thread, 600, uncached.clone()).await;
+    assert_eq!(
+        cache_remaining(&pool, thread).await.unwrap(),
+        CacheRemaining::Unknown
+    );
+    let got = switch_estimate(
+        &pool,
+        thread,
+        SwitchSubject::LucidosAgent,
+        (Some("claude-opus-5-5".to_string()), None),
+        &pick(Some("claude-fable-5-1"), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.rebuilds_cache, CacheRebuild::Unknown);
+
+    sqlx::query(
+        "INSERT INTO events (id, event_type, payload, thread_id, aggregate, aggregate_id) \
+         VALUES (gen_random_uuid(), 'SessionStarted', $1, $2, 'thread', $2::text)",
+    )
+    .bind(serde_json::json!({"continuity": {"kind": "handoff", "opening": "brief"}}))
+    .bind(thread)
+    .execute(&pool)
+    .await
+    .unwrap();
+    call_with_split(&pool, thread, 10, uncached).await;
+    assert_eq!(
+        cache_remaining(&pool, thread).await.unwrap(),
+        CacheRemaining::Cold,
+        "an earlier session's reads say nothing about this one"
+    );
+    teardown_test_db(&db).await;
+}
+
 async fn capture_at(
     pool: &sqlx::PgPool,
     thread_id: Uuid,

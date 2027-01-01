@@ -46,6 +46,8 @@ hmac = "0.12"
 rand = "0.8"
 tempfile = "3"
 glob = "0.3"
+# The `/data` mount answers with the content types `tower-http` would.
+mime_guess = "2"
 image = "0.25"
 urlencoding = "2.1.3"
 regex = "1"
@@ -78,6 +80,8 @@ lucidos-engine = { path = "../lucidos-engine", features = ["test-support"] }
 lucidos-local-token = { path = "../lucidos-local-token", features = ["test-support"] }
 # Enables `#[tokio::test(start_paused = true)]` for time-mocked tests.
 tokio = { version = "1", features = ["test-util"] }
+# A real client for the terminal socket tests.
+tokio-tungstenite = "0.24"
 # WAT (WebAssembly text format) compiler — used by proxy_wasm_signer tests
 # to build minimal WASM modules at test time without an external toolchain.
 wat = "1"

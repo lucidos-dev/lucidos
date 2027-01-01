@@ -241,8 +241,14 @@ pub fn classify_event(event_type: &str) -> Option<EventClass> {
         "ChangeApplyRequested" | "ChangeApplyAnswered" | "ApplyNowStarted" | "ApplyNowEnded" => {
             EventClass::Metadata
         }
-        "QueuedMessageRemoved" => EventClass::Metadata,
+        "ReactionAdded"
+        | "ReactionJoined"
+        | "ReactionRemoved"
+        | "ReactionWakeFolded"
+        | "ReactionContextAttached"
+        | "QueuedMessageRemoved" => EventClass::Metadata,
         "MessageHeld" | "HeldMessageReleased" => EventClass::Metadata,
+        "SupersededRunFailed" => EventClass::Metadata,
         // INVARIANT: A read acknowledges an input already recorded, so it opens no
         // exchange. One that started a turn after a Stop still sets running:
         // see its row in `status_transitions`.
@@ -262,6 +268,7 @@ pub fn classify_event(event_type: &str) -> Option<EventClass> {
         | "ChatTurnSettingsResolved"
         | "CodingAgentCompacted"
         | "CodingAgentModelSubstituted"
+        | "CodingAgentAutoCommitFailed"
         | "SuccessorThreadSpawned"
         | "SessionHandedOff"
         | "PlanProposed"
@@ -297,7 +304,6 @@ pub fn classify_event(event_type: &str) -> Option<EventClass> {
         }
         "OwnerApprovalRequested" | "OwnerApprovalSpent" => EventClass::Metadata,
         "MachineMadeWorkspaceChanged" => EventClass::Metadata,
-        "CommandCheckpointed" | "CommandCheckpointReverted" => EventClass::Metadata,
         "WidgetShown" | "WidgetPinned" | "WidgetUnpinned" | "InlineWidgetSized" => {
             EventClass::Metadata
         }
@@ -391,6 +397,11 @@ pub fn classify_event(event_type: &str) -> Option<EventClass> {
 pub fn all_persisted_event_types() -> Vec<&'static str> {
     vec![
         "MessageReceived",
+        "ReactionAdded",
+        "ReactionJoined",
+        "ReactionRemoved",
+        "ReactionWakeFolded",
+        "ReactionContextAttached",
         "QueuedMessageRemoved",
         "MessageHeld",
         "HeldMessageReleased",
@@ -407,6 +418,7 @@ pub fn all_persisted_event_types() -> Vec<&'static str> {
         "ResponseCanceled",
         "ResponseAborted",
         "ResponseFailed",
+        "SupersededRunFailed",
         "SessionStarted",
         "ContinuationStarted",
         "SessionEnded",
@@ -511,6 +523,7 @@ pub fn all_persisted_event_types() -> Vec<&'static str> {
         "ChatTurnSettingsResolved",
         "CodingAgentCompacted",
         "CodingAgentModelSubstituted",
+        "CodingAgentAutoCommitFailed",
         "SuccessorThreadSpawned",
         "SessionHandedOff",
         "PlanStarted",
@@ -548,8 +561,6 @@ pub fn all_persisted_event_types() -> Vec<&'static str> {
         // INVARIANT: The cached older-turn summary. Persisted because the event IS the
         // cache: there is no table, and a later turn rebuilds it from here.
         "ConversationSummarized",
-        "CommandCheckpointed",
-        "CommandCheckpointReverted",
         // INVARIANT: Event-wait lifecycle. Persisted because the wait IS the event: there
         // is no table, and the dispatcher's live set is rebuilt from these.
         "EventWaitStarted",
@@ -674,6 +685,7 @@ pub fn resolve_transition(
         | "ChildReportTakeOffered"
         | "ChildReportTaken"
         | "MissingHardeningDetected"
+        | "CodingAgentAutoCommitFailed"
         | "CodingAgentSettingsChanged"
         | "CodingAgentBillingObserved"
         | "CodingAgentCompacted"
@@ -686,6 +698,7 @@ pub fn resolve_transition(
         | "HandoffCheckpointReached"
         | "SuccessorOfferDeclined"
         | "SuccessorRequested"
+        | "SupersededRunFailed"
         | "ContextCeilingReached"
         | "SessionHandoffWithdrawn"
         | "ContinuationRequested" => match thread_type {
@@ -753,6 +766,11 @@ pub fn resolve_transition(
             ThreadType::CodingAgent => violation("Chat settings events are chat-only"),
         },
         "MessageReceived"
+        | "ReactionAdded"
+        | "ReactionJoined"
+        | "ReactionRemoved"
+        | "ReactionWakeFolded"
+        | "ReactionContextAttached"
         | "QueuedMessageRemoved"
         | "MessageHeld"
         | "HeldMessageReleased"
@@ -873,8 +891,6 @@ pub fn resolve_transition(
         | "MachineMadeWorkspaceChanged"
         | "ImageDescribed"
         | "ConversationSummarized"
-        | "CommandCheckpointed"
-        | "CommandCheckpointReverted"
         | "EventWaitStarted"
         | "EventWaitTimingUpdated"
         | "EventWaitDelivered"

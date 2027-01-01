@@ -249,7 +249,11 @@ impl OpenDecision {
             sequence: 0,
             id,
             kind,
-            prompt: question.trim().to_string(),
+            prompt: if request.batch {
+                read_batch_aloud(question.trim())
+            } else {
+                question.trim().to_string()
+            },
             choices,
         }
     }
@@ -383,6 +387,47 @@ impl OpenDecision {
             .find(|choice| matches!(choice.act, Act::TheirWords { .. }))
             .map(|choice| choice.id.as_str())
     }
+}
+
+/// What ends a batch prompt that lost text.
+pub(super) const BATCH_TEXT_IS_CUT: &str =
+    "Some of the text above is cut. The whole text is on the card on their screen. Say so.";
+
+/// A batch as the talker reads it: every item, with each long block and quote cut.
+fn read_batch_aloud(question: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut cut = false;
+    let mut lines = question.lines().peekable();
+    while let Some(line) = lines.next() {
+        let bare = line.trim_start();
+        let ticks = bare.len() - bare.trim_start_matches('`').len();
+        let mut body = Vec::new();
+        if ticks >= 3 {
+            let fence = &bare[..ticks];
+            for inner in lines.by_ref().take_while(|inner| inner.trim() != fence) {
+                body.push(inner.trim_start());
+            }
+        } else if bare.starts_with('>') {
+            body.push(bare);
+            while let Some(more) = lines.next_if(|next| next.trim_start().starts_with('>')) {
+                body.push(more.trim_start());
+            }
+        } else {
+            out.push(line.to_string());
+            continue;
+        }
+        let whole = body.join("\n");
+        if whole.chars().count() > READ_ALOUD_CHARS {
+            cut = true;
+            out.push(clip(&whole, READ_ALOUD_CHARS));
+        } else {
+            out.push(whole);
+        }
+    }
+    if cut {
+        out.push(BATCH_TEXT_IS_CUT.to_string());
+    }
+    out.join("\n")
 }
 
 /// A card's question as the talker reads it. The first line is the card's

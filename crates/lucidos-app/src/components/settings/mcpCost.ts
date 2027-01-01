@@ -74,7 +74,7 @@ export function sortToolsByCost(tools: McpToolStatus[]): McpToolStatus[] {
 export function patchToolDisabled(
   data: McpServersResponse,
   serverId: string,
-  wireName: string,
+  toolName: string,
   disabled: boolean,
 ): McpServersResponse {
   return {
@@ -85,7 +85,7 @@ export function patchToolDisabled(
         : {
             ...server,
             tools: server.tools.map((tool) =>
-              tool.wire_name === wireName ? { ...tool, disabled } : tool,
+              tool.name === toolName ? { ...tool, disabled } : tool,
             ),
           },
     ),

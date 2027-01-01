@@ -1,21 +1,22 @@
 use super::read_decision::{
     chat_turn_read, coding_agent_turn_read, decision_from, read_decision_chat_judge,
     read_decision_prompt, record_forced_decision, wake_settles_first, AnsweredQuestion,
-    ForcedReadDecision, InFlight, OpeningSource, PushedNotification, TurnRead,
-    PARENT_ACTS_READ_RULE, PARENT_MAY_ACT_READ_RULE, PUSH_MESSAGE_BYTES,
-    READ_DECISION_INSTRUCTIONS, READ_QUESTION_ID, READ_THRESHOLD,
+    ForcedReadDecision, InFlight, OpeningSource, ParentWords, PushedNotification, TurnRead,
+    BRIEF_NAMES_READER_READ_RULE, FILED_REPORT_NOTE, PARENT_ACTS_READ_RULE,
+    PARENT_MAY_ACT_READ_RULE, PUSH_MESSAGE_BYTES, READ_DECISION_INSTRUCTIONS, READ_QUESTION_ID,
+    READ_THRESHOLD,
 };
 use super::wake_decision::{record_wake_decision, OwedReport, WakeDecision};
 use super::*;
 use crate::engine::change_ops::PlanHold;
 use crate::engine::context_ceiling::{CeilingCrossing, ContextCeiling};
-use crate::engine::event_bus::{BusEvent, EventBus};
+use crate::engine::event_bus::{BusEvent, Delivery, EventBus};
 use crate::engine::model_call::AuxCapture;
 use crate::engine::read_request::ReadDecision;
 use crate::engine::successor::SessionReading;
 use crate::engine::thread_events::{
     ActorMode, AnswerKind, ChildCompletionStatus, EngineReason, EventChannel, EventMeta,
-    MessageOrigin, QuestionOption, ThreadEvent,
+    EventWaitOutcome, MessageOrigin, QuestionOption, ThreadEvent,
 };
 use crate::engine::ContextPurpose;
 use crate::llm::judgment::{
@@ -327,6 +328,7 @@ async fn emit(bus: &EventBus, thread_id: Uuid, channel: EventChannel, event: Thr
 fn message(text: &str) -> ThreadEvent {
     ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.into(),
@@ -353,6 +355,67 @@ fn reply(text: &str) -> ThreadEvent {
 
 fn idled_event() -> ThreadEvent {
     serde_json::from_value(serde_json::json!({ "type": "CodingAgentIdled", "data": {} })).unwrap()
+}
+
+#[tokio::test]
+async fn reaction_only_overrides_read_yes_without_a_judge() {
+    use super::read_decision::TurnEndDecisionExt;
+    use lucidos_core::engine::event_bus::reactions::ReactionAdd;
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+    let bus = &engine.event_bus;
+    for coding in [false, true] {
+        let thread = Uuid::new_v4();
+        let channel = if coding {
+            EventChannel::CodingAgent
+        } else {
+            EventChannel::Chat
+        };
+        let opener = emit(bus, thread, channel, message("Thanks")).await;
+        emit(
+            bus,
+            thread,
+            channel,
+            ThreadEvent::ThreadReadRequested {
+                parent_report: false,
+            },
+        )
+        .await;
+        for key in ["first", "join"] {
+            bus.add_reaction(
+                thread,
+                crate::engine::thread_events::agent_tool_actor(thread),
+                ReactionAdd {
+                    emoji: "👍".into(),
+                    request_id: key.into(),
+                    target: None,
+                    reply_event_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        if coding {
+            emit(bus, thread, channel, reply("")).await;
+            engine.gate_coding_agent_turn_end(thread, false, None).await;
+        } else {
+            engine
+                .gate_chat_turn_end(
+                    thread,
+                    opener,
+                    true,
+                    "",
+                    TurnFinish::Finished(ChildCompletionStatus::Success),
+                )
+                .await;
+        }
+        assert!(!read_requested(&pool, thread).await);
+        assert!(aux_captures(&pool, thread, "read_decision")
+            .await
+            .is_empty());
+    }
+    drop(engine);
+    teardown_test_db(&db).await;
 }
 
 const TEST_DEADLINE: Duration = Duration::from_secs(30);
@@ -803,6 +866,24 @@ async fn a_coding_agent_turn_reads_its_own_decision_message_and_reply() {
     .await;
     emit(&bus, thread_id, cc, reply("Fixed.")).await;
     emit(&bus, thread_id, cc, idled_event()).await;
+    emit(
+        &bus,
+        thread_id,
+        cc,
+        ThreadEvent::CodingAgentAutoCommitFailed {
+            reason: "cleanup failed".into(),
+        },
+    )
+    .await;
+    emit(
+        &bus,
+        thread_id,
+        cc,
+        ThreadEvent::ThreadReadRequested {
+            parent_report: false,
+        },
+    )
+    .await;
     let follow_up = ThreadEvent::PromptInjected {
         text: "now investigate the crash".into(),
         mode: ActorMode::Human,
@@ -822,7 +903,10 @@ async fn a_coding_agent_turn_reads_its_own_decision_message_and_reply() {
     let turn = coding_agent_turn_read(&pool, thread_id, None)
         .await
         .unwrap();
-    assert!(!turn.decided, "the earlier turn's no is not this turn's");
+    assert!(
+        !turn.decided,
+        "neither the earlier turn's decision nor cleanup is this turn's"
+    );
     assert_eq!(turn.message, "now investigate the crash");
     assert_eq!(turn.source, OpeningSource::UserMessage);
     assert_eq!(turn.reply, "The crash comes from the parser.");
@@ -1002,6 +1086,13 @@ fn a_turn_ending_in_flight_says_what_it_waits_on_and_the_end_does_not() {
         ..step
     };
     assert!(!read_decision_prompt(&end).contains("Closing note"));
+
+    assert!(READ_DECISION_INSTRUCTIONS.contains(
+        "When a closing note says the thread's work is still in flight, an intermediate update"
+    ));
+    assert!(READ_DECISION_INSTRUCTIONS.contains("what the agent found, revised, or handed"));
+    assert!(READ_DECISION_INSTRUCTIONS
+        .contains("answers the user's question, or holds a failure, risk, or decision"));
 }
 
 const PARENT_NOTE: &str =
@@ -1010,12 +1101,26 @@ const PARENT_NOTE: &str =
 fn archive_report() -> TurnRead {
     TurnRead {
         source: OpeningSource::AgentOrEngine,
-        report_wakes_parent: true,
+        report_delivery: Some(Delivery::Wake),
         ..turn(
             "Run the archive script, then report the summary line.",
             "Exit 0. 248 present, 0 missing, 0 unknown.",
         )
     }
+}
+
+#[test]
+fn the_measured_judge_text_is_unchanged() {
+    use sha2::Digest;
+    let digest = format!("{:x}", sha2::Sha256::digest(READ_DECISION_INSTRUCTIONS));
+    assert_eq!(
+        digest,
+        "3629c541836a2b004f6489a028cbf15d00b56663ceb4616860d6b76abf3bac0a"
+    );
+    assert!(read_decision_prompt(&archive_report()).ends_with(
+        "\n\nClosing note: this reply is the thread's report to the parent agent that started it. \
+         The parent agent acts on a waking report now and reads a filed repeat on its next turn."
+    ));
 }
 
 #[test]
@@ -1048,10 +1153,12 @@ fn the_judge_keeps_its_parent_paragraph_byte_for_byte() {
          payment, a sign-in or an approval. The parent agent seeing it does not make it the \
          parent's to settle.\n\n"
     ));
-    assert!(PARENT_ACTS_READ_RULE.contains(
-        "a failure, a gap the user must know about, or something only the user can do or \
-         decide, such as a payment, a sign-in or an approval"
-    ));
+    for rule in [PARENT_ACTS_READ_RULE, BRIEF_NAMES_READER_READ_RULE] {
+        assert!(rule.contains(
+            "a failure, a gap the user must know about, or something only the user can do or \
+             decide, such as a payment, a sign-in or an approval"
+        ));
+    }
 }
 
 #[test]
@@ -1061,29 +1168,150 @@ fn a_decision_an_open_card_already_asks_is_no_read() {
     assert!(READ_DECISION_INSTRUCTIONS.contains(rule), "judge");
     assert!(PARENT_ACTS_READ_RULE.contains(rule), "wake child");
     assert!(PARENT_MAY_ACT_READ_RULE.contains(rule), "decide child");
+    assert!(BRIEF_NAMES_READER_READ_RULE.contains(rule), "no-wake child");
 }
 
 #[test]
-fn only_an_agent_opened_turn_waking_its_parent_carries_the_note() {
-    let filed = TurnRead {
-        report_wakes_parent: false,
-        ..archive_report()
-    };
-    let users_own = TurnRead {
-        source: OpeningSource::UserMessage,
-        ..archive_report()
-    };
-    let resumed = TurnRead {
-        answered: Some(AnsweredQuestion {
-            question: "Archive the retakes too?".into(),
-            answer: "Yes".into(),
-        }),
-        ..archive_report()
-    };
-    for quiet in [filed, users_own, resumed] {
-        let prompt = read_decision_prompt(&quiet);
-        assert!(!prompt.contains(PARENT_NOTE), "{prompt}");
+fn only_an_agent_opened_turn_that_reports_carries_a_parent_note() {
+    for delivery in [Delivery::Wake, Delivery::File] {
+        let report = TurnRead {
+            report_delivery: Some(delivery),
+            ..archive_report()
+        };
+        assert!(read_decision_prompt(&report).contains("Closing note: this reply"));
+        let held = TurnRead {
+            report_delivery: None,
+            ..report.clone()
+        };
+        let users_own = TurnRead {
+            source: OpeningSource::UserMessage,
+            ..report.clone()
+        };
+        let resumed = TurnRead {
+            answered: Some(AnsweredQuestion {
+                question: "Archive the retakes too?".into(),
+                answer: "Yes".into(),
+            }),
+            ..report
+        };
+        for quiet in [held, users_own, resumed] {
+            let prompt = read_decision_prompt(&quiet);
+            assert!(
+                !prompt.contains("Closing note: this reply"),
+                "{delivery:?}: {prompt}"
+            );
+        }
     }
+}
+
+fn filed_report() -> TurnRead {
+    TurnRead {
+        report_delivery: Some(Delivery::File),
+        ..archive_report()
+    }
+}
+
+#[test]
+fn a_filed_report_is_judged_by_the_reader_its_brief_names() {
+    let prompt = read_decision_prompt(&filed_report());
+    assert!(prompt.ends_with(FILED_REPORT_NOTE), "{prompt}");
+    assert!(!prompt.contains(PARENT_NOTE), "{prompt}");
+    for clause in [
+        "It wakes nobody",
+        "a routine result is not worth the user's read",
+        "Nothing found is a routine result",
+        "When the user waits for this answer or reads this thread, or no reader is named, judge \
+         the reply as usual",
+        "a failure, a gap the user must know about, or something only the user can do or decide",
+        "A check that could not run is a failure",
+        "its latest message on that wins",
+    ] {
+        assert!(FILED_REPORT_NOTE.contains(clause), "missing {clause}");
+    }
+    let steered_by_the_user = TurnRead {
+        user_wrote_in_turn: true,
+        ..filed_report()
+    };
+    assert!(!read_decision_prompt(&steered_by_the_user).contains(FILED_REPORT_NOTE));
+}
+
+#[test]
+fn a_filed_report_shows_only_the_parent_words_the_opening_lacks() {
+    let words = |brief: &str, latest: &str| {
+        let turn = filed_report();
+        read_decision_prompt(&TurnRead {
+            parent_words: ParentWords {
+                brief: brief.into(),
+                latest: latest.into(),
+            },
+            ..turn
+        })
+    };
+    let opening = filed_report().message;
+    assert!(words(&opening, &opening).ends_with(FILED_REPORT_NOTE));
+
+    let woken = words("Report to me.", "Report to me.");
+    assert!(
+        woken.ends_with("The parent agent's brief:\nReport to me."),
+        "{woken}"
+    );
+
+    let corrected = words(&opening, "The user reads this thread.");
+    assert!(
+        corrected.ends_with("The parent agent's latest message:\nThe user reads this thread."),
+        "{corrected}"
+    );
+    assert!(
+        !corrected.contains("The parent agent's brief:"),
+        "{corrected}"
+    );
+}
+
+#[tokio::test]
+async fn the_judge_reads_the_brief_and_the_parents_latest_message() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (parent, child) = (Uuid::new_v4(), Uuid::new_v4());
+    let cc = EventChannel::CodingAgent;
+    emit(&bus, parent, cc, message("Coordinate the checks")).await;
+    assert_eq!(
+        ParentWords::read(&pool, child).await,
+        ParentWords::default()
+    );
+
+    emit(&bus, child, cc, child_message("Report to me.", parent)).await;
+    let briefed = ParentWords::read(&pool, child).await;
+    assert_eq!(briefed.brief, "Report to me.");
+    assert_eq!(briefed.latest, "Report to me.");
+
+    let injected = |text: &str, mode, origin| ThreadEvent::PromptInjected {
+        text: text.into(),
+        mode,
+        origin,
+        injected_message_id: None,
+        delivered_event_id: None,
+    };
+    let event_wait = MessageOrigin::engine(EngineReason::EventWait {
+        outcome: EventWaitOutcome::Delivered,
+        watched: vec!["BackgroundBashCompleted".into()],
+        wait_reason: "the checks to finish".into(),
+    });
+    let own_child = MessageOrigin::thread_link_child(Uuid::new_v4(), ActorMode::Agent);
+    for (text, mode, origin) in [
+        ("The user reads this thread.", ActorMode::Agent, None),
+        ("Go on", ActorMode::Human, None),
+        ("Woken", ActorMode::Engine, None),
+        ("An event arrived", ActorMode::Agent, Some(event_wait)),
+        ("My own child finished", ActorMode::Agent, Some(own_child)),
+    ] {
+        emit(&bus, child, cc, injected(text, mode, origin)).await;
+    }
+    let corrected = ParentWords::read(&pool, child).await;
+    assert_eq!(corrected.brief, "Report to me.");
+    assert_eq!(corrected.latest, "The user reads this thread.");
+
+    pool.close().await;
+    teardown_test_db(&db).await;
 }
 
 #[tokio::test]
@@ -1153,9 +1381,13 @@ async fn the_parent_note_matches_what_the_fan_in_delivers() {
     let chat = EventChannel::Chat;
     let clean = TurnFinish::Finished(ChildCompletionStatus::Success);
     let report = "Exit 0. 248 present, 0 missing, 0 unknown.";
-    for (decision, delivered) in [
-        (WakeDecision::NotRequested, "ChildReportFiled"),
-        (WakeDecision::Requested, "ChildThreadCompleted"),
+    for (decision, delivered, note) in [
+        (
+            WakeDecision::NotRequested,
+            "ChildReportFiled",
+            FILED_REPORT_NOTE,
+        ),
+        (WakeDecision::Requested, "ChildThreadCompleted", PARENT_NOTE),
     ] {
         let (parent, child, opener) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         emit(&bus, parent, chat, message("archive the take")).await;
@@ -1175,10 +1407,10 @@ async fn the_parent_note_matches_what_the_fan_in_delivers() {
             .await
             .unwrap();
         let turn = TurnRead {
-            report_wakes_parent: owed.wakes_parent(clean, Some(decision)),
+            report_delivery: owed.delivery(clean, Some(decision)),
             ..chat_turn_read(&pool, child, opener, report).await
         };
-        let noted = read_decision_prompt(&turn).ends_with(PARENT_NOTE);
+        assert!(read_decision_prompt(&turn).ends_with(note), "{decision:?}");
 
         emit(&bus, child, chat, reply(report)).await;
         let cards: i64 = sqlx::query_scalar(
@@ -1191,7 +1423,6 @@ async fn the_parent_note_matches_what_the_fan_in_delivers() {
         .await
         .unwrap();
         assert_eq!(cards, 1, "{decision:?} delivers a {delivered}");
-        assert_eq!(noted, decision == WakeDecision::Requested, "{decision:?}");
     }
 
     teardown_test_db(&db).await;
@@ -1394,6 +1625,7 @@ async fn a_coding_agent_turn_reads_the_answer_since_its_last_idle() {
 fn child_message(text: &str, parent: Uuid) -> ThreadEvent {
     ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.into(),

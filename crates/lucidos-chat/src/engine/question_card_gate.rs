@@ -546,7 +546,8 @@ async fn read_since_last_input(
              SELECT \
                EXISTS (SELECT 1 FROM events WHERE thread_id = $1 \
                  AND event_type = 'UserQuestionAsked' \
-                 AND starts_with(payload->>'tool_use_id', $2 || '#')), \
+                 AND (starts_with(payload->>'tool_use_id', $2 || '#') \
+                      OR payload->>'prepared_card' = $8)), \
                (SELECT event_type FROM last_input), \
                (SELECT answer FROM last_input), \
                (SELECT text FROM last_input), \

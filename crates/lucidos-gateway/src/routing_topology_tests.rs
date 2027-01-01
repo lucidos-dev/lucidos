@@ -33,7 +33,7 @@ async fn isolated_directional_gateway_routing() -> Result<(), BoxError> {
     let stem = format!("routing-e2e-{}", lucidos_local_token::mint_hex(8)?);
     std::fs::write(root.join("routing-fixture"), &stem)?;
     let backend = postgres::PgBackend::from_env()?;
-    let mut container = if matches!(backend, postgres::PgBackend::Docker) {
+    let mut container = if matches!(backend, postgres::PgBackend::Docker { .. }) {
         let password = lucidos_local_token::mint_hex(24)?;
         let destination = private.join(lucidos_local_token::SHARED_PG_PASSWORD_FILE);
         std::fs::write(&destination, &password)?;

@@ -29,6 +29,8 @@ does not prove that its ID resolves from the intended scope.
   List the candidates with `grep -rnE 'GOOGLE_|GEMINI_|VERTEX_|GCLOUD_PROJECT' knowhow apps/*/knowhow triggers/*/knowhow` from `data/`.
   Flag a recipe whose coding-agent step relies on one as **stale**: the step fails in a Pi thread.
   See `system-knowhow/best-practices/environment-variables.md` § Environment variables.
+- **A recipe that has an agent save a variable for Lucidos itself or the terminal**, such as `HTTPS_PROXY` or `CLOUDSDK_CONFIG` through `env_vars` or `lucidos env-vars set`.
+  A value an agent saves stays in agent commands. Flag it as **stale**: the user saves that name in Settings → System → Environment Variables.
 
 For each finding, capture: **location**, **what's wrong**, **which reference owns the rule** (link, don't quote), **suggested fix**.
 

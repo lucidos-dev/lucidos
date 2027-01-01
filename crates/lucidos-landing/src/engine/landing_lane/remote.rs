@@ -6,7 +6,22 @@ use uuid::Uuid;
 use super::LaneMember;
 use crate::engine::thread_events::landing_lane::RemoteLaneSource;
 
-use crate::engine::git_ops::{fetch_origin_object, list_origin_refs, push_origin_refs};
+use crate::engine::git_ops::{
+    fetch_origin_object, list_origin_refs, push_origin_refs, push_origin_refs_outcome, PushOutcome,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RemoteLandOutcome {
+    Landed,
+    /// Queue or result preflight check failed before any push ran.
+    PreflightFailed(String),
+    /// Origin moved ahead or `--force-with-lease` failed.
+    Rejected(String),
+    /// Definite hook or no-send refusal where origin did not accept the push.
+    Refused(String),
+    /// Transport drop or unclassified push failure where origin may hold the push.
+    PushAmbiguous(String),
+}
 
 pub(super) const QUEUE: &str = "refs/lucidos/queue";
 pub(super) const RESULT: &str = "refs/lucidos/result";
@@ -89,7 +104,7 @@ async fn finish(
     head: Option<&str>,
     members: &[&LaneMember],
     result: Option<(&str, bool)>,
-) -> Result<(), String> {
+) -> RemoteLandOutcome {
     let mut updates = Vec::new();
     if let Some(head) = head {
         updates.push(format!("{head}:refs/heads/main"));
@@ -100,23 +115,32 @@ async fn finish(
         };
         let id = member.change_id;
         let queue = format!("{QUEUE}/{id}");
-        match queue_oid(repo, id).await? {
-            Some(oid) if oid == source.oid => {}
+        match queue_oid(repo, id).await {
+            Ok(Some(oid)) if oid == source.oid => {}
             // INVARIANT: The old advertisement already left the queue. Never publish
             // its failure against a replacement, even for the same snapshot.
-            _ if result.is_some() => continue,
-            _ => {
-                return Err(format!(
+            Ok(_) if result.is_some() => continue,
+            Ok(_) => {
+                return RemoteLandOutcome::PreflightFailed(format!(
                     "Origin no longer advertises the expected queue ref for {id}"
                 ))
             }
+            Err(e) => return RemoteLandOutcome::PreflightFailed(e),
         }
-        if result.is_none() && read_result(repo, id).await?.is_some() {
-            return Err(format!("Origin already has a result for {id}"));
+        if result.is_none() {
+            match read_result(repo, id).await {
+                Ok(Some(_)) => {
+                    return RemoteLandOutcome::PreflightFailed(format!(
+                        "Origin already has a result for {id}"
+                    ))
+                }
+                Ok(None) => {}
+                Err(e) => return RemoteLandOutcome::PreflightFailed(e),
+            }
         }
         if let Some((reason, removed)) = result {
             let name = format!("{RESULT}/{id}");
-            let oid = write_tag(
+            let oid = match write_tag(
                 repo.to_path_buf(),
                 id,
                 member.snapshot_sha.clone(),
@@ -125,7 +149,11 @@ async fn finish(
                     removed,
                 },
             )
-            .await?;
+            .await
+            {
+                Ok(oid) => oid,
+                Err(e) => return RemoteLandOutcome::PreflightFailed(e),
+            };
             updates.push(format!("--force-with-lease={name}:"));
             updates.push(format!("{oid}:{name}"));
         }
@@ -133,14 +161,17 @@ async fn finish(
         updates.push(format!(":{queue}"));
     }
     if !updates.is_empty() {
-        push_origin_refs(
-            repo,
-            &updates.iter().map(String::as_str).collect::<Vec<_>>(),
-        )
-        .await?;
-        crate::landing_gateway::report_main_landed();
+        let refs: Vec<&str> = updates.iter().map(String::as_str).collect();
+        match push_origin_refs_outcome(repo, &refs).await {
+            PushOutcome::Pushed => {
+                crate::landing_gateway::report_main_landed();
+            }
+            PushOutcome::Rejected(e) => return RemoteLandOutcome::Rejected(e),
+            PushOutcome::Refused(e) => return RemoteLandOutcome::Refused(e),
+            PushOutcome::Failed(e) => return RemoteLandOutcome::PushAmbiguous(e),
+        }
     }
-    Ok(())
+    RemoteLandOutcome::Landed
 }
 
 pub(super) async fn queue_oid(repo: &Path, id: Uuid) -> Result<Option<String>, String> {
@@ -151,7 +182,7 @@ pub(super) async fn queue_oid(repo: &Path, id: Uuid) -> Result<Option<String>, S
         .find_map(|(found, oid)| (found == name).then_some(oid)))
 }
 
-pub(super) async fn land(repo: &Path, head: &str, members: &[&LaneMember]) -> Result<(), String> {
+pub(super) async fn land(repo: &Path, head: &str, members: &[&LaneMember]) -> RemoteLandOutcome {
     finish(repo, Some(head), members, None).await
 }
 
@@ -161,7 +192,13 @@ pub(super) async fn reject(
     reason: &str,
     removed: bool,
 ) -> Result<(), String> {
-    finish(repo, None, members, Some((reason, removed))).await
+    match finish(repo, None, members, Some((reason, removed))).await {
+        RemoteLandOutcome::Landed => Ok(()),
+        RemoteLandOutcome::PreflightFailed(e)
+        | RemoteLandOutcome::Rejected(e)
+        | RemoteLandOutcome::Refused(e)
+        | RemoteLandOutcome::PushAmbiguous(e) => Err(e),
+    }
 }
 
 pub(super) async fn read_result(
@@ -297,11 +334,17 @@ mod tests {
             .unwrap()
             .unwrap();
         fixture.refuse_pushes();
-        assert!(land(&fixture.other, &snapshot, &[&member]).await.is_err());
+        assert!(matches!(
+            land(&fixture.other, &snapshot, &[&member]).await,
+            RemoteLandOutcome::Refused(_)
+        ));
         assert_eq!(fixture.origin_main().await, base);
         assert!(queue_oid(&fixture.repo, id).await.unwrap().is_some());
         std::fs::remove_file(fixture.origin.join("hooks/pre-receive")).unwrap();
-        land(&fixture.other, &snapshot, &[&member]).await.unwrap();
+        assert_eq!(
+            land(&fixture.other, &snapshot, &[&member]).await,
+            RemoteLandOutcome::Landed
+        );
         assert_eq!(fixture.origin_main().await, snapshot);
         assert!(queue_oid(&fixture.repo, id).await.unwrap().is_none());
     }
@@ -350,13 +393,19 @@ mod tests {
             .pop()
             .unwrap()
             .unwrap();
-        land(&fixture.other, &snapshot, &[&old]).await.unwrap();
+        assert_eq!(
+            land(&fixture.other, &snapshot, &[&old]).await,
+            RemoteLandOutcome::Landed
+        );
         push_queue(&fixture.repo, id, &snapshot, note())
             .await
             .unwrap();
         let replacement = queue_oid(&fixture.repo, id).await.unwrap().unwrap();
         assert_ne!(old.remote.as_ref().unwrap().oid, replacement);
-        assert!(land(&fixture.other, &snapshot, &[&old]).await.is_err());
+        assert!(matches!(
+            land(&fixture.other, &snapshot, &[&old]).await,
+            RemoteLandOutcome::PreflightFailed(_)
+        ));
         reject(&fixture.other, &[&old], "Old batch canceled", false)
             .await
             .unwrap();

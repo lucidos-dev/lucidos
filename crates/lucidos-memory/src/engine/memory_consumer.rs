@@ -191,10 +191,7 @@ async fn index_artifact_event(runtime: &Arc<MemoryRuntime>, artifact_path: &str,
     if should_skip_artifact_for_memory(canonical) {
         return;
     }
-    let Ok(content) = runtime
-        .host
-        .read_artifact_at_commit_string(canonical, commit)
-    else {
+    let Ok(Some(content)) = runtime.host.read_artifact_text_at_commit(canonical, commit) else {
         return;
     };
     let ctx = runtime.extraction_context_base().await;
@@ -358,6 +355,7 @@ mod tests {
                     allowed: false,
                     reason: None,
                     persist_scope: None,
+                    unsaved_scope: None,
                     standing_deny: None,
                     covered_by: None,
                 }
@@ -367,6 +365,7 @@ mod tests {
                     allowed: false,
                     reason: None,
                     persist_scope: None,
+                    unsaved_scope: None,
                     standing_deny: None,
                     covered_by: None,
                 }

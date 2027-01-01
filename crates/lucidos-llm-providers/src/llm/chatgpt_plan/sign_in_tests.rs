@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use sqlx::PgPool;
 
 use super::*;
-use crate::core::oauth_callback::BrowserContext;
+use crate::core::oauth_callback::{BrowserContext, BrowserOrigin};
 use crate::llm::chatgpt_plan::account::SignOutOutcome;
 use crate::llm::chatgpt_plan::id_token::test_support::signed_id_token;
 use crate::llm::chatgpt_plan::mock_auth::MockAuth;
@@ -195,7 +195,7 @@ async fn a_first_sign_in_relayed_by_an_old_gateway_names_the_gateway() {
     let route = CallbackRoute::Gateway(BrowserContext {
         prefix: "/dev@cloud/".into(),
         local: true,
-        origin: None,
+        origin: BrowserOrigin::NotSeen,
     });
     let pending = f.begin_by(&route).await;
     assert!(pending.state().starts_with("/dev@cloud/~"));

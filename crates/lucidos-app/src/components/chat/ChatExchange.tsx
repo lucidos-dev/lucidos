@@ -1,3 +1,4 @@
+import { FAILED_BATCH_REFUSAL_PREFIX, LANDED_BATCH_REFUSAL } from '@lucidos/engine-constants';
 import { openCopilotSettings, openPiSettings } from '../../store/actions/menu';
 import { turnDeviceName } from '../../store/actions/devices';
 import { reportFailedReply } from '../../store/diagnostics';
@@ -6,14 +7,18 @@ import { providerLabel } from '../../store/modelProviders';
 import { Fragment, type ComponentChildren } from 'preact';
 import { InlineWidget } from '../widgets/InlineWidget';
 import { ReplyHtml } from '../widgets/useWidgetEmbedSlots';
+import { ReactionRow } from './ReactionRow';
+import { CopyTextButton } from './CopyTextButton';
+import { copyReply, shownReplyText } from './copyLastResponse';
+import { copyToClipboard } from '../../utils/clipboard';
 import type { ReadonlySignal, Signal } from '@preact/signals';
 import { memo } from 'preact/compat';
 import { useMemo, useState } from 'preact/hooks';
 import { loadedOr } from '../../store/types';
 import type { ResponseEvent, App } from '../../store/types';
 import type { CodingAgent } from '../../api/types';
-import type { Exchange, ReadMarker, StoredEvent, ThreadEvent, MessageOrigin, ResolvedPermission, TypedAnswer } from '../../store/thread-events';
-import { ENGINE_LABEL, SYSTEM_LABEL, API_CALLER_LABEL, unattestedCallerLabel, LUCIDOS_AGENT_LABEL, abortPromisesAutoResume, drawsInitiatorPanel, isResumeTurn, exchangeUserMessage, isUserBubbleEvent, exchangeUserImageHashes, exchangeTimestamp, exchangeResponseTimestamp, messageReadTimestamp, exchangeResponseText, exchangeEngineLimitDetail, exchangeSteps, drawnResponseEvents, exchangeStatus, exchangeAwaitsHeldReleasingCard, exchangeError, exchangeChangeId, exchangeStarterId, dividerBodyIsSuppressed, opensAwaitingAnswer, hasRenderableResponseContent, isEmptyContinuedExchange, questionDividerResolution, changePanelHasContinuation, findCommandPermissionResolution, findMcpPermissionResolution, findPermissionResolution, findQuestionAnswer, isChangeLifecycleEvent, isLivePartialRow, isLiveReplyRow, isLiveUtteranceRow, isSpeechOnlyTurn, turnBodyFolded, modeToInitiator, originMode, continuationStartedSummary, responseAbortedSummary, eventWaitStoppedSummary, isTurnlessBoundary, isUnsentExchange, agentMessageSender, waitReentryReason, RESPONSE_CANCELED_SUMMARY, triggerRunInterruption } from '../../store/thread-events';
+import type { Exchange, ReadMarker, StoredEvent, ThreadEvent, MessageOrigin, TypedAnswer } from '../../store/thread-events';
+import { ENGINE_LABEL, SYSTEM_LABEL, API_CALLER_LABEL, unattestedCallerLabel, LUCIDOS_AGENT_LABEL, abortPromisesAutoResume, drawsInitiatorPanel, isResumeTurn, exchangeUserMessage, isUserBubbleEvent, exchangeUserImageHashes, exchangeTimestamp, exchangeResponseTimestamp, messageReadTimestamp, exchangeReplyEventId, exchangeResponseText, exchangeEngineLimitDetail, exchangeSteps, drawnResponseEvents, exchangeStatus, exchangeAwaitsHeldReleasingCard, exchangeError, exchangeChangeId, exchangeStarterId, dividerBodyIsSuppressed, opensAwaitingAnswer, hasRenderableResponseContent, isEmptyContinuedExchange, questionDividerResolution, changePanelHasContinuation, findCommandPermissionResolution, findMcpPermissionResolution, findPermissionResolution, findQuestionAnswer, isChangeLifecycleEvent, isLivePartialRow, isLiveReplyRow, isLiveUtteranceRow, isSpeechOnlyTurn, turnBodyFolded, modeToInitiator, originMode, continuationStartedSummary, responseAbortedSummary, eventWaitStoppedSummary, isTurnlessBoundary, isUnsentExchange, agentMessageSender, waitReentryReason, RESPONSE_CANCELED_SUMMARY, triggerRunInterruption } from '../../store/thread-events';
 import { LucidosGlyph } from '../shared/LucidosMark';
 import { artifacts, appsList, stepsExpanded, detailsExpanded, collapsedExchanges, toggleExchangeCollapsed, expandExchange, collapsedInitiators, toggleInitiatorCollapsed, toggleMessageRoutePanel } from '../../store/store';
 import { discardUnsentMessage, editQueuedMessage, removeQueuedMessage, retryUnsentMessage } from '../../store/actions/chat';
@@ -21,14 +26,14 @@ import { currentCacheCards } from '../../store/actions/preferences';
 import { unsentMessages } from '../../store/unsentMessages';
 import { withScrollAnchor } from './CreateThreadView';
 import { QuestionBody } from './QuestionCard';
-import { exchangeIsWorking, isEngineRaisedCard, isTriggerGrantSelection, scriptRetryCopy } from '../../store/thread-events';
+import { awaitsAgentRead, exchangeIsWorking, isEngineRaisedCard, isTriggerGrantSelection, scriptRetryCopy } from '../../store/thread-events';
 import { agentExitCopy } from './agentExitCopy';
 import { providerBlockCopy, providerCodeLine } from './providerBlockCopy';
 import { ProviderBlockActions } from './ProviderBlockActions';
 import { teammateName } from '../../store/actions/gatewayUsers';
 import { originPopoverHasContent, resolveOrigin } from './messageOrigin';
 import { pendingAnswers, unsentPicks } from '../../store/pendingDecisions';
-import { CommandPermissionBody, EnginePermissionBody, McpPermissionBody, PermissionBody, engineResolutionNote, pendingVerdicts } from './PermissionCard';
+import { CommandPermissionBody, EnginePermissionBody, McpPermissionBody, PermissionBody, engineResolutionNote, pendingVerdicts, type PermissionVerdict } from './PermissionCard';
 import { ChildCompletionRow, ChildNoteRow } from './ChildCompletionRow';
 import { KeepAliveRow } from './CacheKeepAlive';
 import { drawsResponseRow, liveStepInBody, responseBody, type BodyRow } from '../../store/event-rendering';
@@ -44,7 +49,7 @@ import { TerminalSuggestionRow } from './TerminalSuggestionRow';
 import { FormRequestRow } from './FormRequestRow';
 import { NO_SIDE_QUESTIONS, SideQuestionGroup, placeInBody } from './SideQuestionCard';
 import type { SideQuestion } from '../../store/sideQuestions';
-import { ChangeEventRow, CheckpointCard, ContinueButton, RestartRow, FreshSessionRow, HandoffSessionRow, EventDeliveryBody, EventWaitRow, FileList, HeldMessageRow, GeneratedImage, InitiatorPanel, InlineStep, LivePartialBody, SubAgentStepGroup, LiveUtteranceBody, MarkdownBlock, ResponsePanel, ResumeCard, SpokenChip, SpokenReply, TriggerFiredBody, TriggerInterruptionNotice, UserMessageBody, changeAccent, describeExecutor, boundaryCard, turnControls } from './chat-exchange-parts';
+import { ChangeEventRow, ContinueButton, RestartRow, FreshSessionRow, HandoffSessionRow, EventDeliveryBody, EventWaitRow, FileList, HeldMessageRow, GeneratedImage, InitiatorPanel, InlineStep, LivePartialBody, SubAgentStepGroup, LiveUtteranceBody, MarkdownBlock, ResponsePanel, ResumeCard, SpokenChip, SpokenReply, TriggerFiredBody, TriggerInterruptionNotice, UserMessageBody, changeAccent, describeExecutor, boundaryCard, turnControls } from './chat-exchange-parts';
 import type { BoundaryTurn } from './chat-exchange-parts';
 import { EditIcon, TrashIcon, PowerIcon, UserIcon, ApiPlugIcon, TriggerFiredIcon, WarningIcon, ContinuedIcon } from '../shared/icons';
 import { useOnScreenInTranscript } from '../../hooks/useOnScreenInTranscript';
@@ -122,6 +127,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const timestamp = exchangeTimestamp(exchange);
   const readAt = readMarker === 'read' ? messageReadTimestamp(exchange) : undefined;
   const responseTextRaw = exchangeResponseText(exchange);
+  const replyEventId = exchangeReplyEventId(exchange);
   const steps = exchangeSteps(exchange, isLast, threadIdle);
   const allEvents = drawnResponseEvents(exchange, isLast, threadIdle, cacheCards);
   const keepAliveRuns = opensAwaitingAnswer(exchange) ? allEvents.filter((e) => e.type === 'cache_keep_alive') : NO_EVENTS;
@@ -173,9 +179,10 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const exchangeActive = isStatusActive(status);
   const isEmptyContinued = isEmptyContinuedExchange(status, hasResponse, events, isLast);
   const isCanceling = exchangeActive && threadCanceling;
+  const awaitingRead = awaitsAgentRead(threadIsCC, readMarker, status, events);
   const sl = isCanceling
     ? { label: 'Canceling', className: 'working' }
-    : getStatusLabel(status, exchangeIsWorking(exchange, steps, events));
+    : getStatusLabel(status, exchangeIsWorking(exchange, steps, events), awaitingRead);
   const statusLabelText = sl.label;
   const statusClass = sl.className;
   const showStatus = exchangeActive || hasResponse || hasEvents || status === 'queued' || status === 'interrupted' || status === 'canceled' || status === 'error' || status === 'aborted';
@@ -352,6 +359,15 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
     </div>
   );
 
+  const lastTextRow = bodyPieces
+    .flatMap(piece => (piece.kind === 'section' ? piece.rows : []))
+    .filter(row => row.kind === 'text' && row.open)
+    .pop();
+  const replyReactions = starterId && !isSpeechOnly && !isEngineLimit
+    ? <ReactionRow key="reactions" turnId={starterId} side="reply" replyEventId={replyEventId}
+        actions={lastTextRow && <CopyTextButton label="Copy response" onCopy={() => copyReply(shownReplyText(events, showDetails))} />} />
+    : null;
+
   function renderRow(row: BodyRow) {
     switch (row.kind) {
       case 'text':
@@ -375,7 +391,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
                 const rowRef = index === liveRowIndex ? setLiveStepRow : undefined;
                 return event.children?.length
                   ? <SubAgentStepGroup key={index} event={event} rowRef={rowRef} />
-                  : <InlineStep key={index} event={event} rowRef={rowRef} />;
+                  : <InlineStep key={index} event={event} rowRef={rowRef} awaitingRead={awaitingRead} />;
               })}
             </Disclosure>
             <Disclosure open={row.elided}>
@@ -390,7 +406,6 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
 
   function renderMarker(evt: ResponseEvent, k: number) {
     if (evt.type === 'image') return <GeneratedImage key={`img${k}`} event={evt} />;
-    if (evt.type === 'checkpoint') return <CheckpointCard key={`cp${k}`} event={evt} />;
     if (evt.type === 'widget') {
       return (
         <InlineWidget
@@ -454,7 +469,14 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
         collapsed={isInitiatorCollapsed}
         onToggle={canCollapseInitiator ? toggleInitiator : undefined}
         held={panelHeld}
-        footer={queuedActions}
+        footer={<>
+          {starterId && isUserMessageBubble && (exchange.userEvent.type === 'MessageReceived' || exchange.userEvent.type === 'UserOnlyMessagePosted') && (
+            <ReactionRow turnId={starterId} side="message" actions={<>
+              {queuedActions}
+              {userMessage.trim() && <CopyTextButton label="Copy message" onCopy={() => void copyToClipboard(userMessage, 'Message copied')} />}
+            </>} />
+          )}
+        </>}
       />
       )}
 
@@ -504,7 +526,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
               ? <SideQuestionGroup key={piece.key} items={piece.items} />
               : (
                 <div class="response-content markdown-content" key={`sec-${piece.key}`} onClick={handleLinkClick}>
-                  {piece.rows.map(renderRow)}
+                  {piece.rows.flatMap(row => (row === lastTextRow ? [renderRow(row), replyReactions] : [renderRow(row)]))}
                 </div>
               ))),
             ...(streamingBuffer && events.some(event => event.type === 'child_note') ? [streamedReply] : []),
@@ -515,6 +537,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
               <div class="authored-html" dangerouslySetInnerHTML={{ __html: linkifyPaths(renderMarkdown(engineLimitDetail), artifactPaths, apps) }} />
             </div>
           )}
+          {!lastTextRow && replyReactions}
         </ResponsePanel>
       )}
 
@@ -573,7 +596,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
                 <>
                   <p>{error.message}</p>
                   {providerCode && <p class="exchange-error-reason">{providerCode}</p>}
-                  <p>Send a message to try again.</p>
+                  {error.message !== LANDED_BATCH_REFUSAL && !error.message.startsWith(FAILED_BATCH_REFUSAL_PREFIX) && <p>Send a message to try again.</p>}
                   <div class="exchange-error-actions">{reportProblem}</div>
                 </>
               )}
@@ -852,13 +875,12 @@ export function AwaitingStatus({ picks, id, typed, unsent }: PendingPick) {
   return <span class="exchange-status-label exchange-status-awaiting">{'Needs your answer'}</span>;
 }
 
-type PermissionVerdict = Pick<ResolvedPermission, 'allowed' | 'reason' | 'persist_scope' | 'standing_deny'>;
-
 function permissionVerdict(step: PermissionVerdict | undefined): PermissionVerdict | undefined {
   return step && {
     allowed: step.allowed,
     reason: step.reason,
     persist_scope: step.persist_scope,
+    unsaved_scope: step.unsaved_scope,
     standing_deny: step.standing_deny,
   };
 }

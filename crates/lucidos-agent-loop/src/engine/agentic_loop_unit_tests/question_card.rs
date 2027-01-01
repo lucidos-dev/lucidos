@@ -36,14 +36,16 @@ mod question_card_tests {
         assert!(refused_branch.contains("continue;"));
     }
 
+    const TOOL_ROUND_REPLAY: &str = "\n            messages.push(round_assistant_message(";
+
     #[test]
     fn a_quiet_answer_ends_the_turn_before_the_next_model_call() {
         let run = include_str!("../agentic_loop/run.rs");
         assert!(run.contains("quiet_answer |= asked.quiet;"));
         let quiet = run
-            .find("if quiet_answer && injection_rx.is_empty() {")
+            .rfind("if quiet_answer && injection_rx.is_empty() {")
             .unwrap();
-        let next_round = run.find("let mut assistant_blocks = Vec::new();").unwrap();
+        let next_round = run.find(TOOL_ROUND_REPLAY).unwrap();
         assert!(quiet < next_round);
         let branch = &run[quiet..next_round];
         assert!(branch.contains("ResponseGenerated"));
@@ -56,7 +58,7 @@ mod question_card_tests {
         let quiet = run
             .find("if quiet_answer && injection_rx.is_empty() {\n                self.gate_chat_turn_end(")
             .unwrap();
-        let next_round = run.find("let mut assistant_blocks = Vec::new();").unwrap();
+        let next_round = run.find(TOOL_ROUND_REPLAY).unwrap();
         let branch = &run[quiet..next_round];
         assert!(branch.contains("&quiet_reply,"));
         assert!(branch.contains("text: quiet_reply.clone(),"));

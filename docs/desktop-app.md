@@ -146,7 +146,10 @@ short-circuit on `tauri::is_dev()` (the service role is only ever started by
 launchd in a packaged build). In dev the launcher hands the window to
 `dev_window.rs` instead, which follows a switch to a new version (ADR 0461).
 
-## Building locally (unsigned)
+## Building a local DMG
+
+The default DMG build requires `TAURI_SIGNING_PRIVATE_KEY_PATH` or `TAURI_SIGNING_PRIVATE_KEY` for updater artifacts, even with no Apple signing identity.
+For a signed app without updater artifacts, use the local QA build below.
 
 ```bash
 cargo install tauri-cli --locked   # one-time
@@ -156,14 +159,13 @@ cargo install tauri-cli --locked   # one-time
 This builds the frontend, the release gateway + engine, fetches the relocatable
 PostgreSQL 18 and compiles pgvector against it (the proven
 `scripts/prototype/desktop-pg-pgvector-spike.sh` recipe), stages everything into
-`crates/lucidos-app/bundle-resources/`, and runs `cargo tauri build --bundles
-app,dmg`. The staging directory is gitignored and survives between runs, so
+`crates/lucidos-app/bundle-resources/`, and runs `cargo tauri build --bundles app`.
+The script assembles the DMG around the final app with `hdiutil` (ADR 0714). The staging directory is gitignored and survives between runs, so
 `cargo tauri build` verifies the staged `system-knowhow/` and `system-widgets/`
 copies against their live trees before it packages anything (`scripts/check-staged-copies.sh`, wired into
 `beforeBuildCommand`). A build driven by hand rather than through this script
 therefore cannot silently ship a months-old copy; it stops and prints the diff.
-The result is an **unsigned** `.dmg` under `target/release/bundle/dmg/`
-— Gatekeeper blocks it on other Macs (right-click → Open to run locally).
+Without an Apple signing identity, the `.dmg` under `target/release/bundle/dmg/` is unsigned. Gatekeeper blocks it on other Macs.
 
 **The `.app` inside it is signed with the stable dev identity, when you have
 one.** With no `APPLE_SIGNING_IDENTITY`, `build-dmg.sh` falls back to the
@@ -196,13 +198,14 @@ The lightweight packaging contract check runs without a macOS bundle build:
 
 Run `scripts/e2e-packaged.sh` through a Lucidos background task from the coding-agent
 worktree. Set `APPLE_SIGNING_IDENTITY` to a usable Developer ID Application identity
-reported by `security find-identity -v -p codesigning`. The harness always rebuilds
-this checkout; a dev-signed fallback or an unrelated installed app cannot pass.
-The build script assembles the DMG directly, generating its Finder layout
-without Automation permission. Tauri builds the app and updater artifacts;
-`hdiutil` builds the image around the final app (ADR 0714).
-It preserves the bundle's hardened runtime and checks the engine's execution
-entitlement before exercising both authenticated proxy and Python round trips.
+reported by `security find-identity -v -p codesigning`. Use a clean checkout separate from release work.
+The harness runs `./scripts/build-dmg.sh --local-qa --check`, then `./scripts/build-dmg.sh --local-qa` (ADR 0943).
+The local QA build clears old app and updater outputs under `target/release/bundle/macos/`.
+It ignores inherited updater and notary credentials and makes no DMG or updater artifacts.
+
+Allow access to Apple's timestamp service. The build and the harness each verify the app and every bundled Mach-O file.
+They check Developer ID, team, secure timestamp, hardened runtime and exact entitlements.
+The bundled gateway must report the expected source commit before the smoke can start.
 
 The harness selects the explicit disposable service role (ADR 0702), never the
 persistent gateway. It creates fresh storage below a short temporary parent and

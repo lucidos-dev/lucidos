@@ -1,6 +1,6 @@
 # 0855: Tall widget size and local size suggestions
 
-- **Status**: Accepted. Amends [ADR 0633](0633-xl-widget-size.md).
+- **Status**: Accepted. Amends [ADR 0633](0633-xl-widget-size.md). [ADR 0936](0936-tall-video-first-render.md) changes Tall's dimensions, rank and initial sizing for video.
 
 ## Context
 

@@ -209,8 +209,9 @@ What install does (ADR 0019):
 - **Uninstall** auto-deletes exactly the triggers carrying this plugin's id
   (user-created triggers are never touched).
 - **Update** re-syncs by `(plugin_id, slug)`: a still-declared slug is updated in
-  place (preserving the user's paused state), a new slug is created, a dropped
-  slug is removed.
+  place, a new slug is created, a dropped slug is removed. The user's pause,
+  schedule, group and grants survive. An edited definition is saved aside first
+  (`system-knowhow/plugins/local-modifications-the-modified-badge.md` § "An update keeps your changes").
 - **Never grants anything.** A `coding_agent_grant` or `side_effect_grant` in a
   shipped file is ignored: install creates the trigger ungranted, and an update
   keeps the user's own answer. If the trigger needs a grant, the plugin's setup

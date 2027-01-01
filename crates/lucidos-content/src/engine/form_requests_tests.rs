@@ -19,6 +19,7 @@ async fn seed_thread(pool: &PgPool, bus: &dyn EventEmitter) -> Uuid {
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "connect my weather API".into(),

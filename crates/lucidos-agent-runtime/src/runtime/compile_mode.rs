@@ -1,5 +1,11 @@
 use std::path::{Path, PathBuf};
 
+use lucidos_store::core::subprocess_secrets::withheld_env;
+use lucidos_store::core::worktree_pin::pin_in_worktree;
+
+use super::agent_sandbox::{AgentSandbox, Sandbox};
+use crate::engine::thread_events::SandboxMode;
+
 const PIN_FILE: &str = ".lucidos-compile-mode";
 const PREBUILT_ROOT: &str = "openssl";
 const PREBUILT_COMPLETE: &str = ".complete";
@@ -83,7 +89,11 @@ fn lockfile_openssl_src_version(lockfile: &str) -> Option<String> {
     let mut lines = lockfile.lines();
     lines.find(|line| line.trim() == r#"name = "openssl-src""#)?;
     let version = lines.next()?.trim().strip_prefix("version = \"")?;
-    Some(version.strip_suffix('"')?.to_string())
+    let version = version.strip_suffix('"')?;
+    // INVARIANT: The version becomes a folder name in the shared cache, and an
+    // agent writes the lockfile. No semver holds a path separator.
+    semver::Version::parse(version).ok()?;
+    Some(version.to_string())
 }
 
 fn prebuilt_dir(cache_root: &Path, version: &str) -> PathBuf {
@@ -177,20 +187,34 @@ fn seed_ran_recently(log: &Path) -> bool {
         .is_some_and(|age| age < SEED_RETRY_AFTER)
 }
 
-fn start_seed(worktree: &Path, seed: &Seed) {
+/// Whether a seed may start in `sandbox`. A confined agent cannot write the
+/// cache, and the confinement run's sandbox is no sandbox at all.
+fn may_seed_in(sandbox: &Sandbox) -> bool {
+    sandbox.mode() != SandboxMode::PermittedOutside
+        && sandbox.compile_cache() != AgentSandbox::WritesConfined
+}
+
+/// INVARIANT: The script is the agent's to write, so it runs in the agent's own
+/// sandbox. The shell there makes the folder and the log too, so a planted link
+/// leads it nowhere the agent could not write.
+fn start_seed(worktree: &Path, seed: &Seed, sandbox: &Sandbox) {
     let log = with_suffix(&seed.dest, ".seed.log");
     if seed_ran_recently(&log) {
         return;
     }
-    if let Some(parent) = log.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            crate::log_legacy!("[CompileMode] cannot create {}: {e}", parent.display());
+    let mut shell = match sandbox.command("/bin/sh") {
+        Ok(shell) => shell,
+        Err(e) => {
+            crate::log_legacy!("[CompileMode] could not confine the OpenSSL seed: {e}");
             return;
         }
+    };
+    for name in withheld_env() {
+        shell.env_remove(name);
     }
-    let spawned = std::process::Command::new("/bin/sh")
+    let spawned = shell
         .arg("-c")
-        .arg(r#""$0" "$1" "$2" "$3" > "$4" 2>&1 &"#)
+        .arg(r#"mkdir -p "$(dirname "$4")" && { "$0" "$1" "$2" "$3" > "$4" 2>&1 & }"#)
         .arg(worktree.join(SEED_SCRIPT))
         .arg(&seed.version)
         .arg(PREBUILT_FEATURES)
@@ -201,8 +225,12 @@ fn start_seed(worktree: &Path, seed: &Seed) {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .blocking_status();
     match spawned {
+        Ok(status) if !status.success() => crate::log_legacy!(
+            "[CompileMode] the OpenSSL seed could not write {}",
+            log.display()
+        ),
         Ok(_) => crate::log_legacy!(
             "[CompileMode] seeding prebuilt OpenSSL {} (log: {})",
             seed.version,
@@ -212,9 +240,23 @@ fn start_seed(worktree: &Path, seed: &Seed) {
     }
 }
 
+/// INVARIANT: `target/` is the agent's, so a link planted there is refused, and
+/// the rename leaves a hard-linked file's other name alone.
+fn write_pin(workspace: &Path, worktree: &Path, pin: &str) -> std::io::Result<()> {
+    let folder = pin_in_worktree(workspace, worktree, Path::new(""))?;
+    folder
+        .descend(&Path::new("target").join(PIN_FILE))
+        .ok_or_else(|| std::io::Error::other("the pin is not a file name"))?
+        .write_atomic(pin.as_bytes())
+}
+
+/// The compile env of `worktree`, which also starts a missing prebuilt in
+/// `seed_in`. A strict review passes `None` and starts nothing.
 pub(crate) fn env_for_worktree(
+    workspace: &Path,
     worktree: &Path,
     cache_root: Option<&Path>,
+    seed_in: Option<&Sandbox>,
 ) -> Vec<(&'static str, String)> {
     let Some(cache_root) = cache_root else {
         return Vec::new();
@@ -224,15 +266,13 @@ pub(crate) fn env_for_worktree(
     }
     let resolution = resolve(worktree, cache_root);
     if let Some(pin) = &resolution.pin_to_write {
-        let target = worktree.join("target");
-        let written = std::fs::create_dir_all(&target)
-            .and_then(|()| std::fs::write(target.join(PIN_FILE), pin));
-        if let Err(e) = written {
-            crate::log_legacy!("[CompileMode] cannot pin {}: {e}", target.display());
+        if let Err(e) = write_pin(workspace, worktree, pin) {
+            crate::log_legacy!("[CompileMode] cannot pin {}: {e}", worktree.display());
         }
     }
-    if let Some(seed) = &resolution.seed {
-        start_seed(worktree, seed);
+    let seed_in = seed_in.filter(|sandbox| may_seed_in(sandbox));
+    if let (Some(seed), Some(sandbox)) = (&resolution.seed, seed_in) {
+        start_seed(worktree, seed, sandbox);
     }
     resolution.mode.env()
 }

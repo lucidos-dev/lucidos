@@ -134,6 +134,28 @@ fn http_request_resolves_through_the_shared_resolver() {
 }
 
 #[tokio::test]
+async fn a_type_that_is_never_sent_is_not_found_by_url() {
+    let (pool, db) = setup_test_db().await;
+    for (name, auth_type) in [
+        ("signing", AuthType::Secret),
+        ("mailbox", AuthType::EmailPassword),
+    ] {
+        let url = format!("https://{name}.example.test");
+        seed_credential(&pool, name, &url, auth_type, CANARY).await;
+
+        let http_pick = credential_for_url(&pool, &url, None).await.unwrap().stored;
+        assert!(http_pick.is_none(), "http_request would send {name}");
+        let err = resolve_url_target(&pool, &url, None)
+            .await
+            .expect_err("the proxy must not send it either");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        assert!(!err.1.contains(CANARY));
+    }
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn a_url_nothing_covers_is_refused() {
     let (pool, db) = setup_test_db().await;
     let err = resolve_url_target(&pool, "https://nobody.example.test/x", None)
@@ -174,6 +196,7 @@ async fn the_upstream_gets_the_secret_and_the_caller_never_sees_it() {
         Method::GET,
         HeaderMap::new(),
         Bytes::new(),
+        &crate::api::proxy::Attempt::Retrying,
     )
     .await
     .unwrap();
@@ -188,6 +211,36 @@ async fn the_upstream_gets_the_secret_and_the_caller_never_sees_it() {
         !body.contains(CANARY),
         "the reply leaked the secret: {body}"
     );
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_basic_credential_signs_in_by_url_and_stays_hidden() {
+    let (pool, db) = setup_test_db().await;
+    let (base, seen) = spawn_echo_upstream().await;
+    seed_credential(&pool, "echo", &base, AuthType::Basic, "Aladdin:open sesame").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let bus = offline_event_bus();
+
+    let resp = dispatch_url(
+        &ctx(&pool, tmp.path(), &bus),
+        &format!("{base}/whoami"),
+        None,
+        Method::GET,
+        HeaderMap::new(),
+        Bytes::new(),
+        &crate::api::proxy::Attempt::Retrying,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        seen.lock().unwrap().as_deref(),
+        Some("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
+    );
+    assert_eq!(body_text(resp).await, "you sent: [REDACTED]");
 
     pool.close().await;
     teardown_test_db(&db).await;
@@ -291,6 +344,7 @@ async fn absolute_url_records_only_billable_replies_and_preserves_the_bytes() {
             Method::POST,
             headers.clone(),
             Bytes::from_static(request),
+            &crate::api::proxy::Attempt::Retrying,
         )
         .await
         .unwrap();
@@ -352,6 +406,7 @@ async fn a_redirect_to_another_origin_is_refused() {
         Method::GET,
         HeaderMap::new(),
         Bytes::new(),
+        &crate::api::proxy::Attempt::Retrying,
     )
     .await
     .unwrap_err();

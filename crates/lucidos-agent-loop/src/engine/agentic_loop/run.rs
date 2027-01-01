@@ -1,3 +1,4 @@
+use crate::core::{credentials::stored_oauth_values, oauth_event_content::mask_text};
 use crate::engine::agentic_loop::helpers::FinalAnswerDecisionExt;
 use crate::engine::agentic_loop::helpers::HelpersExt;
 use crate::engine::agentic_loop::special_tool::SpecialToolDispatchExt;
@@ -22,6 +23,44 @@ use super::super::types::*;
 use super::super::LucidosEngine;
 use super::helpers::*;
 use crate::engine::context_curation::working_understanding as wu;
+
+fn public_round_text(text: &str, masks: &[String]) -> Option<String> {
+    match mask_text(text, masks) {
+        Ok(masked) => Some(masked.unwrap_or_else(|| text.to_string())),
+        // A match overlapping the redaction marker cannot safely be sent.
+        Err(_) => None,
+    }
+}
+
+fn round_assistant_message(
+    history_text: Option<&str>,
+    response: &LlmResponse,
+    masks: &[String],
+) -> Message {
+    // Keep model-only prose and the working-understanding span for the fold.
+    let mut blocks: Vec<_> = history_text
+        .into_iter()
+        .map(|text| ContentBlock::Text {
+            text: text.to_owned(),
+        })
+        .collect();
+    blocks.extend(response.tool_calls.iter().map(|tool_call| {
+        let mut input = tool_call.arguments.clone();
+        if crate::core::oauth_event_content::mask_json(&mut input, masks).is_err() {
+            input = serde_json::json!({});
+        }
+        ContentBlock::ToolUse {
+            id: tool_call.id.clone(),
+            name: tool_call.name.clone(),
+            input,
+            thought_signature: tool_call.thought_signature.clone(),
+        }
+    }));
+    Message {
+        role: "assistant".into(),
+        content: MessageContent::Blocks(blocks),
+    }
+}
 
 fn report_trigger_model_parking(
     outcome: Result<bool, Box<dyn std::error::Error + Send + Sync>>,
@@ -589,6 +628,25 @@ pub(crate) impl LucidosEngine {
                 None
             };
 
+            // Pin one set for this model round, including the synchronous
+            // live sender that bypasses EventBus persistence. A rotation
+            // during the round must not unmask its final frame.
+            let round_masks = match stored_oauth_values(&self.pool).await {
+                Ok(values) => std::sync::Arc::new(values),
+                Err(_) => {
+                    let reason = crate::core::oauth_event_content::MASK_LOOKUP_FAILURE;
+                    ensure_failure_terminator_emitted(
+                        &self.event_bus,
+                        thread_id,
+                        origin_id,
+                        response_channel,
+                        reason,
+                    )
+                    .await;
+                    *terminator_settled = true;
+                    return Err(reason.into());
+                }
+            };
             let raw_buffer = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
 
             let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<String>();
@@ -618,6 +676,7 @@ pub(crate) impl LucidosEngine {
                 let buf = raw_buffer.clone();
                 let persist = persist_tx.clone();
                 let persisted_len = last_persisted_len.clone();
+                let masks = round_masks.clone();
                 Some(Box::new(move |delta: &str| {
                     let mut text = buf.lock().unwrap();
                     text.push_str(delta);
@@ -631,6 +690,9 @@ pub(crate) impl LucidosEngine {
                         return;
                     }
                     if should_flush(&text) {
+                        let Some(public_text) = public_round_text(&text, &masks) else {
+                            return;
+                        };
                         let _ = sender.send(crate::engine::event_bus::EmittedEvent {
                             event_id: uuid::Uuid::new_v4(),
                             seq: None,
@@ -638,7 +700,7 @@ pub(crate) impl LucidosEngine {
                             typed: crate::engine::event_bus::BusEvent::Thread {
                                 thread_id,
                                 event: crate::engine::thread_events::ThreadEvent::CumulativeTextUpdated {
-                                    text: text.clone(),
+                                    text: public_text,
                                 },
                                 meta: crate::engine::thread_events::EventMeta::NONE,
                             },
@@ -648,8 +710,10 @@ pub(crate) impl LucidosEngine {
                         });
                         let mut last = persisted_len.lock().unwrap();
                         if text.len() > *last {
-                            let new_text = text[*last..].to_string();
-                            let _ = persist.send(new_text);
+                            let delta = &text[*last..];
+                            if let Some(public_delta) = public_round_text(delta, &masks) {
+                                let _ = persist.send(public_delta);
+                            }
                             *last = text.len();
                         }
                     }
@@ -668,7 +732,6 @@ pub(crate) impl LucidosEngine {
                 Err(e) => {
                     ensure_failure_terminator_emitted(
                         &self.event_bus,
-                        &self.pool,
                         thread_id,
                         origin_id,
                         response_channel,
@@ -755,6 +818,8 @@ pub(crate) impl LucidosEngine {
                 }
                 _ = cancel_future => {
                     let raw_partial = raw_buffer.lock().unwrap().clone();
+                    let safe_partial = public_round_text(&raw_partial, &round_masks).unwrap_or_default();
+                    let can_use_raw_stream_offset = safe_partial == raw_partial;
                     // INVARIANT: A stopped round still wrote what it wrote. Persisting it
                     // here is what keeps the document, and the parse it returns
                     // is what lets the flush below carry prose rather than
@@ -766,25 +831,28 @@ pub(crate) impl LucidosEngine {
                         let (parsed, _) = read_working_understanding(
                             &self.event_bus,
                             thread_id,
-                            &raw_partial,
+                            &safe_partial,
                             wu::ReplyEnd::Truncated,
                             &mut live_document,
                             &mut live_todo,
                             &live_todo_notes,
                         )
                         .await;
-                        wu::strip_faulted_markup(&wu::splice_spans_out(&raw_partial, &parsed.spans))
+                        wu::strip_faulted_markup(&wu::splice_spans_out(&safe_partial, &parsed.spans))
                     } else {
-                        raw_partial
+                        safe_partial
                     };
-                    if !holding_back {
+                    if !holding_back && can_use_raw_stream_offset {
                         let last = *last_persisted_len.lock().unwrap();
-                        if let Some(remaining) = partial.get(last..).filter(|r| !r.is_empty()) {
+                        if let Some(remaining) = partial.get(last..)
+                            .filter(|r| !r.is_empty())
+                            .and_then(|text| public_round_text(text, &round_masks))
+                        {
                             self.event_bus.emit_or_log(
                                 crate::engine::event_bus::BusEvent::Thread {
                                     thread_id,
                                     event: crate::engine::thread_events::ThreadEvent::TextStreamed {
-                                        text: remaining.to_string(),
+                                        text: remaining,
                                     },
                                     meta: meta.clone(),
                                 },
@@ -793,7 +861,7 @@ pub(crate) impl LucidosEngine {
                         }
                     }
                     drop(persist_tx);
-                    let partial = prose_nudge_draft.take().unwrap_or(partial);
+                    let partial = prose_nudge_draft.take().or_else(|| public_round_text(&partial, &round_masks)).unwrap_or_default();
                     crate::engine::thread_events::emit_response_canceled(
                         &self.event_bus,
                         &self.pool,
@@ -937,6 +1005,15 @@ pub(crate) impl LucidosEngine {
                     d.name,
                     synth_id,
                 );
+            }
+
+            // The final reply and working-understanding prose leave this round
+            // through other paths too. Keep synthesized tool contracts intact;
+            // only mask prose after extracting the inline tool calls.
+            for prose in [&mut response.content, &mut response.model_only_text] {
+                *prose = prose
+                    .take()
+                    .and_then(|text| public_round_text(&text, &round_masks));
             }
 
             if let Some(summary) = deferred_summary.filter(|_| !response.tool_calls.is_empty()) {
@@ -1107,16 +1184,15 @@ pub(crate) impl LucidosEngine {
                     raw.as_str(),
                     response.content.as_deref(),
                 );
-                let cloned = if effective.is_empty() {
-                    None
-                } else {
-                    Some(effective.to_string())
-                };
+                let public_text = |text: &str| public_round_text(text, &round_masks);
+                let cloned = (!effective.is_empty())
+                    .then(|| public_text(effective))
+                    .flatten();
                 let last = *last_persisted_len.lock().unwrap();
                 let remaining = effective
                     .get(last..)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+                    .and_then(public_text);
                 (cloned, remaining)
             };
             // INVARIANT: Known here rather than read back: the background persist task
@@ -1531,28 +1607,11 @@ pub(crate) impl LucidosEngine {
 
             let push_circuit_breaker =
                 |messages: &mut Vec<Message>, response: &LlmResponse, result_text: &str| {
-                    let mut assistant_blocks: Vec<ContentBlock> = Vec::new();
-                    // INVARIANT: The RAW reply, span included. `history_text` reads
-                    // `content`, which the splice above has already cleaned for
-                    // the user, and the array is where the fold collapses a
-                    // superseded document.
-                    if let Some(content_text) = raw_history_text.as_deref() {
-                        assistant_blocks.push(ContentBlock::Text {
-                            text: content_text.to_string(),
-                        });
-                    }
-                    for tc in &response.tool_calls {
-                        assistant_blocks.push(ContentBlock::ToolUse {
-                            id: tc.id.clone(),
-                            name: tc.name.clone(),
-                            input: tc.arguments.clone(),
-                            thought_signature: tc.thought_signature.clone(),
-                        });
-                    }
-                    messages.push(Message {
-                        role: "assistant".to_string(),
-                        content: MessageContent::Blocks(assistant_blocks),
-                    });
+                    messages.push(round_assistant_message(
+                        raw_history_text.as_deref(),
+                        response,
+                        &round_masks,
+                    ));
 
                     let mut result_blocks: Vec<ContentBlock> = response
                         .tool_calls
@@ -1764,8 +1823,7 @@ pub(crate) impl LucidosEngine {
                 last_call_was_error = false;
             }
 
-            let mut parallel_reads: std::collections::HashMap<usize, ParallelRead> =
-                std::collections::HashMap::new();
+            let mut parallel_reads = std::collections::HashMap::new();
             for (call_index, tool_call) in response.tool_calls.iter().enumerate() {
                 tool_calls_made += 1;
                 // INVARIANT: Every intervening call consumes the predecessor, including
@@ -1786,24 +1844,25 @@ pub(crate) impl LucidosEngine {
                                 request_id,
                                 device_id,
                                 cancel_token,
+                                &round_masks,
                             )
                             .await;
                         parallel_reads.extend((call_index..run_end).zip(reads));
                     }
                 }
                 if let Some(read) = parallel_reads.remove(&call_index) {
-                    if !read.output.outcome.is_success() {
+                    if !read.outcome.is_success() {
                         had_errors = true;
-                        note_failure(&mut failed, read.output.event_id, curated.mode);
+                        note_failure(&mut failed, read.event_id, curated.mode);
                         log_legacy!(
                             "[AgentLoop] Step {}/{}: Error, will retry: {}",
                             tool_calls_made,
                             max_tool_calls,
-                            read.result
+                            read.text
                         );
                     } else {
                         if tool_call.name == tn::LIST_FILES {
-                            cached_list_files = Some(read.result);
+                            cached_list_files = Some(read.text.clone());
                         }
                         log_legacy!(
                             "[AgentLoop] Step {}/{}: Success",
@@ -1811,12 +1870,19 @@ pub(crate) impl LucidosEngine {
                             max_tool_calls
                         );
                     }
-                    tool_outputs.push(read.output);
+                    tool_outputs.push(read);
                     continue;
                 }
 
                 let tool_called_event_id = self
-                    .emit_tool_called(thread_id, &meta, tool_call, tool_calls_made, max_tool_calls)
+                    .emit_tool_called(
+                        thread_id,
+                        &meta,
+                        tool_call,
+                        tool_calls_made,
+                        max_tool_calls,
+                        &round_masks,
+                    )
                     .await;
 
                 use crate::engine::permission::prepare::{prepared_ask, PreparedAsk};
@@ -1825,7 +1891,7 @@ pub(crate) impl LucidosEngine {
                     .get("questions")
                     .unwrap_or(&serde_json::Value::Null);
                 let prepared = if tool_call.name == tn::ASK_USER_QUESTION {
-                    prepared_ask(&self.pool, thread_id, original_questions).await
+                    prepared_ask(&self.pool, thread_id, &tool_call.id, original_questions).await
                 } else {
                     Ok(PreparedAsk::Ordinary)
                 };
@@ -1864,6 +1930,7 @@ pub(crate) impl LucidosEngine {
                             tool_call,
                             outcome,
                             tool_called_event_id,
+                            &round_masks,
                         )
                         .await,
                     );
@@ -1893,6 +1960,7 @@ pub(crate) impl LucidosEngine {
                             tool_call,
                             outcome,
                             tool_called_event_id,
+                            &round_masks,
                         )
                         .await,
                     );
@@ -1930,6 +1998,7 @@ pub(crate) impl LucidosEngine {
                             tool_call,
                             outcome,
                             tool_called_event_id,
+                            &round_masks,
                         )
                         .await,
                     );
@@ -1993,15 +2062,14 @@ pub(crate) impl LucidosEngine {
                             tool_call,
                             ToolExecutionOutcome::from_text_result(result),
                             tool_called_event_id,
+                            &round_masks,
                         )
                         .await,
                     );
                     continue;
                 }
 
-                let mut pending_checkpoint: Option<
-                    crate::engine::command_guard::PendingCheckpoint,
-                > = None;
+                let mut checkpoint_note: Option<String> = None;
                 let execution_sandbox = self.resolve_tool_sandbox(&tool_call.name).await;
                 let sandbox_ref = execution_sandbox.as_ref().ok().and_then(|s| s.as_ref());
                 let open_question = if tool_call.name == tn::ASK_USER_QUESTION {
@@ -2059,12 +2127,12 @@ pub(crate) impl LucidosEngine {
                         ToolExecutionOutcome::error(reason)
                     }
                     decision @ (crate::engine::command_guard::GuardDecision::Proceed
-                    | crate::engine::command_guard::GuardDecision::ProceedCheckpointed(_)) => {
-                        if let crate::engine::command_guard::GuardDecision::ProceedCheckpointed(
-                            pending,
-                        ) = decision
+                    | crate::engine::command_guard::GuardDecision::ProceedCheckpointed { .. }) => {
+                        if let crate::engine::command_guard::GuardDecision::ProceedCheckpointed {
+                            note,
+                        } = decision
                         {
-                            pending_checkpoint = Some(pending);
+                            checkpoint_note = Some(note);
                         }
                         if tool_call.name == tn::ASK_USER_QUESTION {
                             let asked = self
@@ -2081,6 +2149,28 @@ pub(crate) impl LucidosEngine {
                                 quiet_reply = reply;
                             }
                             asked.result
+                        } else if tool_call.name == tn::REACT {
+                            if !crate::core::prefs::REACTIONS_ENABLED.read(&self.pool).await {
+                                ToolExecutionOutcome::error(
+                                    "Emoji reactions are off. Turn them on in Settings, under Appearance & Behavior.",
+                                )
+                            } else {
+                                let add = lucidos_core::engine::event_bus::reactions::ReactionAdd {
+                                    emoji: tool_call.arguments["emoji"].as_str().unwrap_or_default().to_owned(),
+                                    request_id: tool_call.id.clone(),
+                                    target: None,
+                                    reply_event_id: None,
+                                };
+                                let actor = crate::engine::thread_events::agent_tool_actor(thread_id);
+                                match self.event_bus.add_reaction(thread_id, actor, add).await {
+                                    Ok(_) => {
+                                        quiet_answer |= response.tool_calls.len() == 1
+                                            && response.content.as_deref().is_none_or(|s| s.trim().is_empty());
+                                        ToolExecutionOutcome::success("Reaction recorded.")
+                                    }
+                                    Err(e) => ToolExecutionOutcome::error(e.to_string()),
+                                }
+                            }
                         } else if tool_call.name == tn::REQUEST_READ {
                             run_tool_with_cancel(
                                 async {
@@ -2107,6 +2197,7 @@ pub(crate) impl LucidosEngine {
                                 &meta,
                                 cancel_token,
                                 &caller_route,
+                                &round_masks,
                             )
                             .await
                         {
@@ -2219,13 +2310,12 @@ pub(crate) impl LucidosEngine {
                     result.push_str(crate::engine::command_guard::SECRET_READ_STEER);
                 }
 
-                // INVARIANT: Close the checkpoint bracket. Deliberately outside the
-                // success test: a command that failed or was cancelled midway
-                // is exactly the one whose partial destruction the user wants
-                // back, and the post image is what says how far it got.
-                if let Some(pending) = pending_checkpoint.take() {
-                    self.finalize_command_checkpoint(pending, thread_id, &meta)
-                        .await;
+                // INVARIANT: Outside the success test. A command that failed or was
+                // canceled midway may already have deleted files, so the agent
+                // needs the note on its safety copy then too.
+                if let Some(note) = checkpoint_note.take() {
+                    result.push_str("\n\n");
+                    result.push_str(&note);
                 }
 
                 if response.tool_calls.len() == 1 {
@@ -2260,10 +2350,6 @@ pub(crate) impl LucidosEngine {
                     {
                         modified_app_uis.remove(app_id);
                     }
-                }
-
-                if tool_call.name == tn::LIST_FILES && !is_error {
-                    cached_list_files = Some(result.clone());
                 }
 
                 if tool_call.name == tn::BROWSER_SCREENSHOT && !is_error {
@@ -2312,8 +2398,12 @@ pub(crate) impl LucidosEngine {
                             call_id: tool_called_event_id,
                             retry_of,
                         },
+                        &round_masks,
                     )
                     .await;
+                if tool_call.name == tn::LIST_FILES && !is_error {
+                    cached_list_files = Some(split.llm_text.clone());
+                }
                 failed_lookup = FailedLookup::record(tool_call, outcome, tool_called_event_id);
 
                 if let Some((label, event)) = sentinel_event {
@@ -2334,7 +2424,7 @@ pub(crate) impl LucidosEngine {
                         "[AgentLoop] Step {}/{}: Error, will retry: {}",
                         tool_calls_made,
                         max_tool_calls,
-                        result
+                        split.event_text()
                     );
                 } else {
                     log_legacy!(
@@ -2555,29 +2645,11 @@ pub(crate) impl LucidosEngine {
                 ));
             }
 
-            let mut assistant_blocks = Vec::new();
-            // INVARIANT: The RAW reply, span included. Gemini's plan narration is barred
-            // from the screen but belongs in its own turn. The working
-            // understanding belongs in the array so the sweep can fold it.
-            // Without either, the next round starts having forgotten what it
-            // decided to do.
-            if let Some(text) = raw_history_text.as_deref() {
-                assistant_blocks.push(ContentBlock::Text {
-                    text: text.to_string(),
-                });
-            }
-            for tc in &response.tool_calls {
-                assistant_blocks.push(ContentBlock::ToolUse {
-                    id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    input: tc.arguments.clone(),
-                    thought_signature: tc.thought_signature.clone(),
-                });
-            }
-            messages.push(Message {
-                role: "assistant".to_string(),
-                content: MessageContent::Blocks(assistant_blocks),
-            });
+            messages.push(round_assistant_message(
+                raw_history_text.as_deref(),
+                &response,
+                &round_masks,
+            ));
 
             let instruction = if had_errors {
                 self.event_bus
@@ -2688,6 +2760,44 @@ pub(crate) impl LucidosEngine {
 mod tests {
     use super::*;
     use lucidos_diagnostic_log::Destination;
+
+    #[test]
+    fn oauth_public_round_text_masks_complete_values_in_cumulative_frames() {
+        let masks = vec!["fixture-stream-refresh".into()];
+        let mut cumulative = "reply fixture-stream-".to_string();
+        cumulative.push_str("refresh and more");
+        assert_eq!(
+            public_round_text(&cumulative, &masks).as_deref(),
+            Some("reply [REDACTED] and more")
+        );
+        assert_eq!(
+            public_round_text("ordinary text", &masks).as_deref(),
+            Some("ordinary text")
+        );
+        assert!(public_round_text("ambiguous [REDACTED]", &["[REDACTED]".into()]).is_none());
+    }
+
+    #[test]
+    fn oauth_replay_masks_tool_arguments_without_changing_execution_input() {
+        let retired = "fixture-retired-refresh-value";
+        let response = LlmResponse {
+            tool_calls: vec![crate::llm::provider::ToolCall {
+                id: "fixture-call".into(),
+                name: "example".into(),
+                arguments: serde_json::json!({"text": retired}),
+                thought_signature: None,
+            }],
+            ..LlmResponse::default()
+        };
+        let message = round_assistant_message(Some("model notes"), &response, &[retired.into()]);
+        let MessageContent::Blocks(blocks) = message.content else {
+            panic!("expected assistant blocks");
+        };
+        assert!(matches!(&blocks[0], ContentBlock::Text { text } if text == "model notes"));
+        assert!(matches!(&blocks[1], ContentBlock::ToolUse { id, input, .. }
+            if id == "fixture-call" && input["text"] == "[REDACTED]"));
+        assert_eq!(response.tool_calls[0].arguments["text"], retired);
+    }
 
     #[test]
     fn trigger_model_failure_logs_only_successful_parking() {

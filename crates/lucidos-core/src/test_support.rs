@@ -1,9 +1,9 @@
 #![cfg(any(test, feature = "test-support"))]
 
 pub use lucidos_store::test_support::{
-    aux_captures, delete_credential, event_wait_started, every_side_question_event,
-    in_engine_child, install_agent_database_url, make_repo_and_worktree, message_received,
-    offline_pool, read_change_state, read_change_state_kind, refuse_event_type,
+    aux_captures, commit_count, delete_credential, event_wait_started, every_side_question_event,
+    git_history, in_engine_child, install_agent_database_url, make_repo_and_worktree,
+    message_received, offline_pool, read_change_state, read_change_state_kind, refuse_event_type,
     run_on_engine_runtime, seed_change_state, seed_credential, seed_device, seed_open_card,
     seed_pre_gate_card, seed_preference, seed_preference_for_device, seed_thread_event,
     seed_trigger_event, self_signed_pem, server_error, source_scan, teardown_test_db, test_db_url,

@@ -433,6 +433,7 @@ async fn only_spoken_words_reach_a_tool_permission_card() {
                 narrow: Some("Bash(git:*)".into()),
                 broad: Some("Bash".into()),
                 withheld: None,
+                floor_concern: None,
             }),
         },
     )

@@ -1,5 +1,5 @@
 use crate::llm::chatgpt_plan::{ChatGptPlanError, ChatGptPlanFailure, TOOL_NAMESPACE};
-use crate::llm::openai_wire::MAX_EXPLICIT_BREAKPOINTS;
+use crate::llm::openai_wire::{self, MAX_EXPLICIT_BREAKPOINTS};
 use crate::llm::prefill::{pair_of, BeatShape, PrefillPair, StableEnd, TurnRoute};
 use crate::llm::provider::{
     ContentBlock, LlmResponse, Message, MessageContent, TokenCallback, ToolDefinition,
@@ -149,7 +149,7 @@ impl OpenAiProvider {
         system_prompt: Option<&str>,
         selection: &ModelSelection<'_>,
     ) -> serde_json::Value {
-        let plan = self.plan_tokens().is_some();
+        let plan = self.is_chatgpt_plan();
         let namespaced = plan && selection.forced_tool.is_none();
         let breakpoints = (!plan && super::takes_cache_breakpoints(model)).then_some(
             match selection.cache_mode {
@@ -162,6 +162,13 @@ impl OpenAiProvider {
             for item in input.iter_mut().filter(|i| i["type"] == "function_call") {
                 item["namespace"] = TOOL_NAMESPACE.into();
             }
+        }
+
+        if let Some(prompt) = system_prompt.filter(|_| plan) {
+            input.insert(
+                0,
+                serde_json::json!({"role": "developer", "content": prompt}),
+            );
         }
 
         let mut body = serde_json::json!({
@@ -185,8 +192,14 @@ impl OpenAiProvider {
             body["max_output_tokens"] = DEFAULT_MAX_COMPLETION_TOKENS.into();
         }
 
-        if let Some(instructions) = system_prompt {
+        if let Some(instructions) = system_prompt.filter(|_| !plan) {
             body["instructions"] = serde_json::Value::String(instructions.to_string());
+        }
+        if let Some(key) = selection
+            .cache_affinity
+            .filter(|_| self.uses_responses_affinity())
+        {
+            openai_wire::apply_responses_affinity_body(&mut body, key);
         }
 
         if let Some(tool_defs) = Self::convert_tools_responses(tools) {
@@ -512,19 +525,21 @@ impl OpenAiProvider {
             Some(plan) => Some(plan),
             None => self.bearer().await?,
         };
+        let affinity = openai_wire::prompt_cache_key_of(&body);
         let mut refreshed = false;
         let mut attempt = 0u32;
         loop {
             attempt += 1;
 
-            let builder = self
-                .apply_headers(
-                    self.streaming_client.post(&self.responses_url),
-                    bearer.as_deref(),
-                )
-                .json(&body);
+            let mut builder = self.apply_headers(
+                self.streaming_client.post(&self.responses_url),
+                bearer.as_deref(),
+            );
+            if let Some(key) = affinity {
+                builder = openai_wire::apply_responses_affinity_headers(builder, key);
+            }
             let resp = match crate::llm::send_streaming_request(
-                builder,
+                builder.json(&body),
                 model,
                 attempt,
                 selection.attempt_timeout,
@@ -803,6 +818,11 @@ impl PendingMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::openai_wire::{
+        prompt_cache_key_of, thread_affinity_key, CLIENT_REQUEST_ID_HEADER, SESSION_ID_HEADER,
+    };
+    use reqwest::header::{HeaderMap, AUTHORIZATION};
+    use uuid::Uuid;
 
     fn user(blocks: Vec<ContentBlock>) -> Message {
         Message {
@@ -1635,9 +1655,17 @@ mod tests {
 
     const PREFILL_REPLY: &str = r#"{"model":"gpt-6.1-sol","status":"incomplete","usage":{"input_tokens":900,"output_tokens":16,"input_tokens_details":{"cached_tokens":880}}}"#;
 
+    fn assert_affinity(headers: &HeaderMap, body: &serde_json::Value, key: Option<&str>) {
+        for name in [SESSION_ID_HEADER, CLIENT_REQUEST_ID_HEADER] {
+            assert_eq!(headers.get(name).map(|value| value.to_str().unwrap()), key);
+        }
+        assert_eq!(prompt_cache_key_of(body), key);
+    }
+
     #[tokio::test]
-    async fn a_turn_returns_a_pair_whose_beat_reads_the_turn() {
-        let (base, bodies) =
+    async fn an_openai_turn_and_its_prefill_beats_share_affinity() {
+        let key = thread_affinity_key(Uuid::new_v4());
+        let (base, requests) =
             super::super::serve_recording("/v1/responses", COMPLETED_TURN, PREFILL_REPLY).await;
         let provider = OpenAiProvider::new_with_base_url(
             crate::llm::ProviderKind::OpenAi,
@@ -1652,7 +1680,7 @@ mod tests {
             .chat_responses(
                 &tree_turn(),
                 &[],
-                ModelSelection::model(SOL),
+                ModelSelection::model(SOL).with_cache_affinity(Some(&key)),
                 Some("system"),
                 None,
             )
@@ -1662,21 +1690,58 @@ mod tests {
             .prefill
             .expect("a marked GPT-6.1 turn can be prefilled");
 
-        let beat = crate::llm::LlmProvider::prefill(
-            &provider,
-            &pair.stable,
-            crate::llm::metered::CallToken::for_test(),
-        )
-        .await
-        .expect("the beat answers");
-        assert_eq!(beat.usage.map(|u| u.cache_read_tokens), Some(880));
-        assert_eq!(beat.usage.map(|u| u.output_tokens), Some(16));
+        for body in [&pair.stable, &pair.whole] {
+            let beat = crate::llm::LlmProvider::prefill(
+                &provider,
+                body,
+                crate::llm::metered::CallToken::for_test(),
+            )
+            .await
+            .expect("the beat answers");
+            assert_eq!(beat.usage.map(|u| u.cache_read_tokens), Some(880));
+            assert_eq!(beat.usage.map(|u| u.output_tokens), Some(16));
+        }
 
-        let sent = bodies.lock().unwrap().clone();
-        let [_, beat_body] = sent.as_slice() else {
-            panic!("expected a turn and a beat, saw {}", sent.len());
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        for (headers, body) in sent.iter() {
+            assert_affinity(headers, body, Some(&key));
+            assert_eq!(body["instructions"], "system");
+        }
+        assert_eq!(sent[1].1, json(&pair.stable.body));
+        assert_eq!(sent[2].1, json(&pair.whole.body));
+    }
+
+    #[tokio::test]
+    async fn copilot_responses_do_not_receive_openai_affinity() {
+        let (base, requests) =
+            super::super::serve_recording("/v1/responses", COMPLETED_TURN, PREFILL_REPLY).await;
+        let provider = OpenAiProvider::new_with_base_url(
+            crate::llm::ProviderKind::GitHubCopilot,
+            "k".into(),
+            SOL.into(),
+            &base,
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        let key = thread_affinity_key(Uuid::new_v4());
+        provider
+            .chat_responses(
+                &tree_turn(),
+                &[],
+                ModelSelection::model(SOL).with_cache_affinity(Some(&key)),
+                Some("system"),
+                None,
+            )
+            .await
+            .unwrap();
+        let sent = requests.lock().unwrap();
+        let [(headers, body)] = sent.as_slice() else {
+            panic!("expected one Copilot request");
         };
-        assert_eq!(beat_body, &json(&pair.stable.body));
+        assert_affinity(headers, body, None);
+        assert_eq!(body["instructions"], "system");
     }
 
     fn every_item_kind() -> Vec<Message> {
@@ -1836,7 +1901,11 @@ mod tests {
         );
         assert_eq!(plan_refusal(&body), None, "{body:#}");
         assert_eq!(body["reasoning"]["effort"], "high");
-        assert_eq!(body["instructions"], "system");
+        assert!(body.get("instructions").is_none());
+        assert_eq!(
+            body["input"][0],
+            serde_json::json!({"role":"developer", "content":"system"})
+        );
         let tools = body["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["type"], "namespace");
@@ -1887,7 +1956,47 @@ mod tests {
         assert!(response.prefill.is_none(), "a plan turn offers no beat");
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].0, "Bearer plan-token-1");
+        assert_eq!(requests[0].0[AUTHORIZATION], "Bearer plan-token-1");
+    }
+
+    #[tokio::test]
+    async fn plan_turns_send_opaque_affinity_without_rewriting_conversation_content() {
+        let (base, requests) = serve_plan(|_| (200, COMPLETED_TURN)).await;
+        let provider = plan_provider(&base, Default::default());
+        let thread = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let text = thread.to_string();
+        let messages = [Message {
+            role: "user".into(),
+            content: MessageContent::Text(text.clone()),
+        }];
+        let threads = [thread, thread, other];
+        for id in threads {
+            let key = thread_affinity_key(id);
+            provider
+                .chat_responses(
+                    &messages,
+                    &[],
+                    everything_selected().with_cache_affinity(Some(&key)),
+                    Some("system"),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), threads.len());
+        for ((headers, body), id) in requests.iter().zip(threads) {
+            assert_affinity(headers, body, Some(&thread_affinity_key(id)));
+            let key = prompt_cache_key_of(body).unwrap();
+            assert!(!key.contains(&id.to_string()));
+            assert!(!key.contains(&id.simple().to_string()));
+            assert_eq!(body["input"][1]["content"], text);
+        }
+        assert_ne!(
+            prompt_cache_key_of(&requests[0].1),
+            prompt_cache_key_of(&requests[2].1)
+        );
     }
 
     const LIMIT_BODY: &str = r#"{"error":{"message":"You have hit your usage limit.","type":"usage_limit","param":null,"code":"subscription_sharing_usage_limit_exceeded"}}"#;
@@ -1998,7 +2107,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|(auth, _)| auth.clone())
+            .map(|(headers, _)| headers[AUTHORIZATION].to_str().unwrap().to_owned())
             .collect();
         assert_eq!(auths, ["Bearer plan-token-1", "Bearer plan-token-2"]);
         assert_eq!(*tokens.rejections.lock().unwrap(), ["plan-token-1"]);
@@ -2120,12 +2229,12 @@ mod tests {
             let body = provider.build_plan_search_body(SOL, query);
             assert_eq!(
                 body["input"],
-                serde_json::json!([{"role":"user","content":query}])
+                serde_json::json!([
+                    {"role":"developer", "content":crate::llm::web_search::SEARCH_SYSTEM_PROMPT},
+                    {"role":"user", "content":query},
+                ])
             );
-            assert_eq!(
-                body["instructions"],
-                crate::llm::web_search::SEARCH_SYSTEM_PROMPT
-            );
+            assert!(body.get("instructions").is_none());
             assert_eq!(body["store"], false);
             assert_eq!(body["stream"], true);
             assert!(body.get("include").is_none());
@@ -2172,18 +2281,14 @@ mod tests {
             Some(crate::engine::thread_events::billing_provider::BillingProvider::ChatgptPlan)
         );
         let requests = requests.lock().unwrap();
-        assert_eq!(requests[0].0, "Bearer plan-token-1");
-        let body = &requests[0].1;
+        let (headers, body) = &requests[0];
+        assert_eq!(headers[AUTHORIZATION], "Bearer plan-token-1");
         assert_eq!(plan_refusal(body), None);
         assert_eq!(
-            body["input"],
-            serde_json::json!([{"role":"user","content":"release news"}])
+            body,
+            &plan_provider(&base, Default::default()).build_plan_search_body(SOL, "release news")
         );
-        assert_eq!(body["tools"], serde_json::json!([{"type":"web_search"}]));
-        assert_eq!(
-            body["instructions"],
-            crate::llm::web_search::SEARCH_SYSTEM_PROMPT
-        );
+        assert_affinity(headers, body, None);
     }
 
     #[tokio::test]
@@ -2219,7 +2324,7 @@ mod tests {
             .unwrap();
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].0, "Bearer plan-token-2");
+        assert_eq!(requests[1].0[AUTHORIZATION], "Bearer plan-token-2");
     }
 
     #[tokio::test]

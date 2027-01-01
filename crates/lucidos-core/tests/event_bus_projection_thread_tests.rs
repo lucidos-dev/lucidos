@@ -102,6 +102,7 @@ pub mod engine {
                 thread_id,
                 event: ThreadEvent::MessageReceived {
                     provider: None,
+                    reaction_event_id: None,
                     voice_session_id: None,
                     wake_mode: None,
                     text: "one prompt-wording change in the engine".into(),
@@ -288,6 +289,7 @@ pub mod engine {
                         reasoning_effort: None,
                         provider: None,
                         origin: None,
+                        reaction_event_id: None,
                         voice_session_id: None,
                     },
                     meta: EventMeta {
@@ -640,6 +642,7 @@ pub mod engine {
                 thread_id: thread,
                 event: ThreadEvent::MessageReceived {
                     provider: None,
+                    reaction_event_id: None,
                     voice_session_id: None,
                     wake_mode: None,
                     text: "harden it".into(),
@@ -694,6 +697,7 @@ pub mod engine {
                 thread_id: thread,
                 event: ThreadEvent::MessageReceived {
                     provider: None,
+                    reaction_event_id: None,
                     voice_session_id: None,
                     wake_mode: None,
                     text: "queued".into(),

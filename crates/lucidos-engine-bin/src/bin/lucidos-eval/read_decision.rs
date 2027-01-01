@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use lucidos_chat::engine::turn_end::{AnsweredQuestion, InFlight, PushedNotification, TurnRead};
+use lucidos_engine::engine::event_bus::Delivery;
 use lucidos_engine::llm::judgment::JudgmentProvider;
 use serde::Deserialize;
 
@@ -31,6 +32,8 @@ struct LabelledTurn {
     #[serde(default)]
     report_wakes_parent: bool,
     #[serde(default)]
+    report_filed: bool,
+    #[serde(default)]
     pushed: Vec<PushedNotification>,
     read: bool,
     kind: String,
@@ -51,6 +54,12 @@ impl LabelledTurn {
             (None, None) => None,
             _ => return Err("a turn needs both a question and an answer, or neither".into()),
         };
+        let report_delivery = match (self.report_wakes_parent, self.report_filed) {
+            (true, true) => return Err("a report either wakes the parent or is filed".into()),
+            (true, false) => Some(Delivery::Wake),
+            (false, true) => Some(Delivery::File),
+            (false, false) => None,
+        };
         Ok(TurnRead {
             message: self.message.clone(),
             source: opening_source(&self.source)?,
@@ -61,7 +70,7 @@ impl LabelledTurn {
                 event_waits: self.event_waits,
                 successor_session: self.successor_session,
             },
-            report_wakes_parent: self.report_wakes_parent,
+            report_delivery,
             pushed: self.pushed.clone(),
             ..TurnRead::default()
         })
@@ -133,6 +142,22 @@ kind = "done-as-asked"
         )
         .unwrap();
         assert!(!turn.turn().unwrap().in_flight.successor_session);
+    }
+
+    #[test]
+    fn a_filed_report_reaches_the_judge_as_filed() {
+        let turn = |flags: &str| -> LabelledTurn {
+            toml::from_str(&format!(
+                "source = \"agent\"\nmessage = \"Report to me.\"\nreply = \"Nothing found.\"\n\
+                 read = false\nkind = \"filed\"\n{flags}"
+            ))
+            .unwrap()
+        };
+        let filed = turn("report_filed = true").turn().unwrap();
+        assert_eq!(filed.report_delivery, Some(Delivery::File));
+        assert!(turn("report_filed = true\nreport_wakes_parent = true")
+            .turn()
+            .is_err());
     }
 
     #[test]

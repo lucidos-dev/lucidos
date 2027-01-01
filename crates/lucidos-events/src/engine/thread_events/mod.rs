@@ -37,6 +37,8 @@ mod plan;
 mod provider_error;
 mod question;
 pub mod queue;
+mod reaction;
+pub use reaction::{valid_reaction, ReactionSide, ReactionTarget, Reactor};
 mod session;
 mod todo;
 mod tool_grant;
@@ -56,7 +58,10 @@ pub use context_ceiling::{
 };
 pub use handoff_request::HandoffRequest;
 pub use tool_grant::{
-    AllowScope, CoveringGrant, GrantOffer, OfferWithheld, UNPROVEN_WORKSPACE_DESTRUCTION_NOTE,
+    AllowScope, CardGrant, CoveringGrant, GrantOffer, OfferWithheld, JUDGE_FAILURE_NOTICE_TITLE,
+    SECRET_READ_NOTE, STANDING_DENY_UNAVAILABLE_NOTE, STANDING_DENY_UNAVAILABLE_SECRET_READ_NOTE,
+    UNPROVEN_WORKSPACE_DESTRUCTION_CONCERN_NOTE, UNPROVEN_WORKSPACE_DESTRUCTION_NOTE,
+    UNSAVED_GRANT_NOTE,
 };
 pub use {turn_origin::CC_ORIGINATING_EVENT_TYPES, turn_origin::CHAT_ORIGINATING_EVENT_TYPES};
 
@@ -93,10 +98,10 @@ pub use keep_alive_status::{
 };
 pub use mcp::{McpEnablementSource, McpTool};
 pub use memory::{
-    CorrectedMemory, EmbeddingModelLoadState, EmbeddingModelStatus, MemoryEntry, MemorySource,
-    RecalledMemory,
+    CorrectedMemory, EmbeddingModelLoadState, EmbeddingModelStatus, MemoryEntry,
+    MemoryRebuildOutcome, MemorySource, RecalledMemory,
 };
-pub use meta::{EventMeta, START_HOOK_KNOWHOW_KEY};
+pub use meta::{EventMeta, COVERS_THROUGH_SEQUENCE_KEY, START_HOOK_KNOWHOW_KEY};
 pub use plan::{ChangeContent, PlanApprovalKind, PlanKind, PlanScope};
 pub use provider_error::{ProviderError, ProviderErrorCode};
 pub use question::composer_submission;

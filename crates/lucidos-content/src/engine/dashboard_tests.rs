@@ -348,7 +348,7 @@ async fn add(
     bus: &dyn EventEmitter,
     which: Dashboard,
     app_id: &str,
-) -> bool {
+) -> Option<NotKept> {
     let plan = check_dashboard_change(
         pool,
         manager,
@@ -474,19 +474,15 @@ async fn an_arrangement_refuses_an_undeclared_size_another_dashboards_tile_and_a
     teardown_test_db(&db).await;
 }
 
-#[tokio::test]
-async fn adding_a_threads_widget_makes_it_reusable_and_guards_stop_reusing() {
-    let (pool, db) = setup_test_db().await;
-    let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
-    let tmp = tempfile::tempdir().unwrap();
-    let manager = AppManager::new(tmp.path()).unwrap();
+async fn seed_origin_thread(pool: &PgPool, bus: &dyn EventEmitter) -> Uuid {
     let origin = Uuid::new_v4();
-    seed_thread_summary(&pool, origin, false).await;
+    seed_thread_summary(pool, origin, false).await;
     crate::test_support::seed_thread_event(
-        &bus,
+        bus,
         origin,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "compare the fares".into(),
@@ -502,6 +498,39 @@ async fn adding_a_threads_widget_makes_it_reusable_and_guards_stop_reusing() {
         },
     )
     .await;
+    origin
+}
+
+#[tokio::test]
+async fn adding_a_widget_tells_that_its_old_manifest_was_not_kept() {
+    let (pool, db) = setup_test_db().await;
+    let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = AppManager::new(tmp.path()).unwrap();
+    let origin = seed_origin_thread(&pool, &bus).await;
+    std::fs::write(tmp.path().join("data/.gitignore"), "manifest.json\n").unwrap();
+    write_widget(
+        tmp.path(),
+        "fares",
+        json!({"name": "Fares", "kind": "widget", "origin_thread_id": origin.to_string()}),
+    );
+
+    let not_kept = add(&pool, &manager, &bus, Phone, "fares")
+        .await
+        .expect("made reusable");
+
+    let note = not_kept.note().expect("the loss is told");
+    assert!(note.contains("manifest.json"), "{note}");
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn adding_a_threads_widget_makes_it_reusable_and_guards_stop_reusing() {
+    let (pool, db) = setup_test_db().await;
+    let bus = crate::test_support::MockEventEmitter::with_pool(pool.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = AppManager::new(tmp.path()).unwrap();
+    let origin = seed_origin_thread(&pool, &bus).await;
     write_widget(
         tmp.path(),
         "fares",
@@ -509,7 +538,7 @@ async fn adding_a_threads_widget_makes_it_reusable_and_guards_stop_reusing() {
     );
 
     assert!(
-        add(&pool, &manager, &bus, Phone, "fares").await,
+        add(&pool, &manager, &bus, Phone, "fares").await.is_some(),
         "made reusable"
     );
     assert!(manager.get_app("fares").unwrap().reusable);
@@ -667,7 +696,7 @@ async fn an_app_is_a_quarter_shortcut_and_its_kind_comes_from_the_manifest() {
     let manager = AppManager::new(tmp.path()).unwrap();
     write_app(tmp.path(), "notes");
     assert!(
-        !add(&pool, &manager, &bus, Desktop, "notes").await,
+        add(&pool, &manager, &bus, Desktop, "notes").await.is_none(),
         "an app is never made reusable"
     );
 

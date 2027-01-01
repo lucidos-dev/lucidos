@@ -32,6 +32,7 @@ fn live(watches: &[&str]) -> LiveWait {
 fn message(text: &str, parent: Option<Uuid>) -> ThreadEvent {
     ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.into(),

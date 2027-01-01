@@ -28,6 +28,7 @@ const EMBEDDED_FILES: &[&str] = &[
     "RELEASE",
     "CHANGELOG.md",
     "release-notices.toml",
+    "system-knowhow/git-hosts.json",
     ".agents/skills/lucidos-cli/SKILL.md",
     "crates/lucidos-app/VERSION",
     "crates/lucidos-app/index.html",

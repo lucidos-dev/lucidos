@@ -4,6 +4,9 @@
 //! INVARIANT: While the switch is off, nothing here starts a shell, hands out
 //! a socket ticket or types a suggestion. Ending a shell is never refused.
 
+use std::ffi::OsString;
+use std::path::PathBuf;
+
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, post};
@@ -32,7 +35,8 @@ const NEEDS_A_DEVICE: &str = "A terminal opens from a paired device, in the Luci
 const GONE: &str = "That terminal has ended. Open a new shell.";
 const AGENTS_ONLY: &str = "A terminal suggestion is posted by an agent inside its own thread, \
      through `lucidos terminal suggest`. It lands on that thread.";
-const BUSY: &str = "A program is running in the terminal, so the command was not typed. \
+const STOPPING: &str = "Lucidos is restarting. Open the terminal again in a moment.";
+const BUSY: &str = "A program is running in the terminal, or typed input still waits, so the command was not typed. \
      Copy it instead, or wait for the prompt.";
 
 const FIRST_PROMPT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -149,6 +153,7 @@ fn folder_refusal(error: FolderError) -> ApiError {
 fn open_refusal(error: OpenError) -> ApiError {
     match error {
         OpenError::Disabled => disabled(),
+        OpenError::EngineStopping => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, STOPPING),
         OpenError::CapReached => ApiError::new(
             StatusCode::CONFLICT,
             format!(
@@ -167,6 +172,26 @@ fn open_refusal(error: OpenError) -> ApiError {
     }
 }
 
+/// The folder and the environment a thread's shell starts with.
+///
+/// INVARIANT: The folder comes from the variables the agent runs with, so both
+/// use one profile. The shell runs outside the sandbox and gets the narrower set.
+async fn shell_start(
+    state: &AppState,
+    thread_id: Uuid,
+) -> Result<(PathBuf, Vec<(OsString, OsString)>), ApiError> {
+    use crate::core::EnvironmentVariableStore;
+
+    let agent_env = EnvironmentVariableStore::spawn_pairs(&state.pool, "Terminal").await;
+    let folder = terminal_folder::resolve(&state.engine, thread_id, &agent_env)
+        .await
+        .map_err(folder_refusal)?;
+    let shell_env = EnvironmentVariableStore::engine_spawn_pairs(&state.pool, "Terminal").await;
+    let workspace = state.engine.workspace_path();
+    let env = environment::for_thread(workspace, thread_id, &shell_env, &folder.profile);
+    Ok((folder.cwd, env))
+}
+
 async fn open(
     State(state): State<AppState>,
     Path(thread_id): Path<Uuid>,
@@ -180,16 +205,12 @@ async fn open(
     let terminal = match state.engine.terminals.get(thread_id).await {
         Some(existing) => existing,
         None => {
-            let user_env =
-                crate::core::EnvironmentVariableStore::spawn_pairs(&state.pool, "Terminal").await;
-            let folder = terminal_folder::resolve(&state.engine, thread_id, &user_env)
-                .await
-                .map_err(folder_refusal)?;
+            let (cwd, env) = shell_start(&state, thread_id).await?;
             let workspace = state.engine.workspace_path();
             let spec = OpenSpec {
                 thread_id,
-                env: environment::for_thread(workspace, thread_id, &user_env, &folder.profile),
-                cwd: folder.cwd,
+                env,
+                cwd,
                 size: Size::clamped(request.cols, request.rows),
                 actor: Some(MessageOrigin::Device {
                     device_id: device_id.clone(),
@@ -199,9 +220,12 @@ async fn open(
             state
                 .engine
                 .terminals
-                .open(&state.engine.event_bus, workspace, spec, || {
-                    lifecycle::switch_is_on(&pool)
-                })
+                .open(
+                    &state.engine.event_bus,
+                    workspace,
+                    spec,
+                    move || async move { lifecycle::switch_is_on(&pool).await },
+                )
                 .await
                 .map_err(open_refusal)?
         }
@@ -355,13 +379,6 @@ async fn type_command(
                 ApiError::new(StatusCode::CONFLICT, BUSY).with_reason(suggestion::BUSY_REASON)
             }
             TypeError::Refused(refusal) => suggestion_refusal(refusal),
-            TypeError::Write(message) => {
-                crate::log!(
-                    "[Terminal] Could not type into the terminal: {}",
-                    lucidos_diagnostic_log::private(message)
-                );
-                ApiError::internal("Could not type into the terminal.")
-            }
         })?;
     if state
         .engine

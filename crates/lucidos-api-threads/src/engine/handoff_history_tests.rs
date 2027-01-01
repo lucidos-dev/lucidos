@@ -1,7 +1,11 @@
 use super::*;
 use crate::engine::event_bus::EventBus;
 use crate::engine::handoff_estimate::{handoff_verdict, CheckpointRun, HandoffEstimate};
-use crate::test_support::{seed_coding_thread, seed_handoff, setup_test_db, teardown_test_db};
+use crate::engine::thread_events::WakeMode;
+use crate::test_support::{
+    seed_coding_thread, seed_coding_thread_as, seed_handoff, setup_test_db, teardown_test_db,
+};
+use lucidos_engine::engine::todo_state::CHILD_RESOLUTION_EVENT_TYPES;
 
 const OPUS: &str = "claude-opus-5-5";
 
@@ -200,6 +204,213 @@ async fn a_sample_runs_on_across_a_successor_session() {
     idle(&pool, thread).await;
     assert_eq!(sample_calls(&pool, thread, start).await.unwrap(), Some(7));
 
+    teardown_test_db(&db).await;
+}
+
+async fn spawn_child(pool: &PgPool, bus: &EventBus, parent: Uuid, wake_mode: WakeMode) -> Uuid {
+    let child = seed_coding_thread(bus, Some(parent)).await;
+    sqlx::query(
+        "UPDATE thread_summaries SET wake_mode = $2, awaited_by_parent = $3 WHERE thread_id = $1",
+    )
+    .bind(child)
+    .bind(wake_mode.as_str())
+    .bind(wake_mode != WakeMode::NoWake)
+    .execute(pool)
+    .await
+    .unwrap();
+    child
+}
+
+async fn resolve_child(pool: &PgPool, parent: Uuid, child: Uuid, event_type: &str) {
+    let card = serde_json::json!({"child_thread_id": child});
+    insert(pool, parent, event_type, card).await;
+    sqlx::query(
+        "UPDATE thread_summaries SET awaited_by_parent = FALSE, \
+                parent_thread_id = CASE WHEN $2 THEN NULL ELSE parent_thread_id END \
+          WHERE thread_id = $1",
+    )
+    .bind(child)
+    .bind(event_type == "ChildThreadDetached")
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_sample_runs_on_through_a_wait_on_a_sub_thread() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    for resolution in CHILD_RESOLUTION_EVENT_TYPES {
+        let thread = seed_coding_thread(&bus, None).await;
+        let start = checkpoint(&pool, thread, "plan-approval", 300_000, None, None).await;
+        calls(&pool, thread, 3).await;
+        let child = spawn_child(&pool, &bus, thread, WakeMode::Wake).await;
+        idle(&pool, thread).await;
+        assert_eq!(
+            sample_calls(&pool, thread, start).await.unwrap(),
+            None,
+            "{resolution}: the child is still awaited"
+        );
+        resolve_child(&pool, thread, child, resolution).await;
+        assert_eq!(
+            sample_calls(&pool, thread, start).await.unwrap(),
+            None,
+            "{resolution}: the idle came before the child's result"
+        );
+        calls(&pool, thread, 4).await;
+        idle(&pool, thread).await;
+        calls(&pool, thread, 9).await;
+        assert_eq!(
+            sample_calls(&pool, thread, start).await.unwrap(),
+            Some(7),
+            "{resolution}"
+        );
+    }
+    teardown_test_db(&db).await;
+}
+
+async fn queue_child(pool: &PgPool, parent: Uuid, wake_mode: WakeMode) -> Uuid {
+    let (child, entry) = (Uuid::new_v4(), Uuid::new_v4());
+    let request = serde_json::json!({
+        "type": "agent-chat", "parent_thread_id": parent, "wake_mode": wake_mode.as_str(),
+    });
+    sqlx::query(
+        "INSERT INTO thread_queue (id, kind, thread_id, request) \
+         VALUES ($1, 'coding-agent', $2, $3)",
+    )
+    .bind(entry)
+    .bind(child)
+    .bind(&request)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, event_type, payload, aggregate, aggregate_id) \
+         VALUES (gen_random_uuid(), 'ThreadQueued', $1, 'thread_queue', $2::text)",
+    )
+    .bind(serde_json::json!({"type": "ThreadQueued", "data": {
+        "entry_id": entry, "thread_id": child, "request": request,
+    }}))
+    .bind(entry)
+    .execute(pool)
+    .await
+    .unwrap();
+    child
+}
+
+#[tokio::test]
+async fn a_sample_runs_on_through_a_wait_on_a_queued_sub_thread() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread = seed_coding_thread(&bus, None).await;
+    let start = checkpoint(&pool, thread, "plan-approval", 300_000, None, None).await;
+    calls(&pool, thread, 3).await;
+    let child = queue_child(&pool, thread, WakeMode::Wake).await;
+    idle(&pool, thread).await;
+    assert_eq!(
+        sample_calls(&pool, thread, start).await.unwrap(),
+        None,
+        "the child is still queued"
+    );
+
+    seed_coding_thread_as(&bus, child, Some(thread)).await;
+    sqlx::query("DELETE FROM thread_queue WHERE thread_id = $1")
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+    resolve_child(&pool, thread, child, "ChildThreadCompleted").await;
+    assert_eq!(
+        sample_calls(&pool, thread, start).await.unwrap(),
+        None,
+        "the child started after the idle that waited on it"
+    );
+    calls(&pool, thread, 4).await;
+    idle(&pool, thread).await;
+    assert_eq!(sample_calls(&pool, thread, start).await.unwrap(), Some(7));
+
+    let quiet = seed_coding_thread(&bus, None).await;
+    let start = checkpoint(&pool, quiet, "plan-approval", 300_000, None, None).await;
+    calls(&pool, quiet, 2).await;
+    queue_child(&pool, quiet, WakeMode::NoWake).await;
+    idle(&pool, quiet).await;
+    assert_eq!(
+        sample_calls(&pool, quiet, start).await.unwrap(),
+        Some(2),
+        "a queued no-wake child"
+    );
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_sample_runs_on_through_a_wait_on_a_sub_thread_dropped_from_the_queue() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    for (wake_mode, expected) in [(WakeMode::Wake, 7), (WakeMode::NoWake, 3)] {
+        let thread = seed_coding_thread(&bus, None).await;
+        let start = checkpoint(&pool, thread, "plan-approval", 300_000, None, None).await;
+        calls(&pool, thread, 3).await;
+        let child = queue_child(&pool, thread, wake_mode).await;
+        idle(&pool, thread).await;
+        sqlx::query("DELETE FROM thread_queue WHERE thread_id = $1")
+            .bind(child)
+            .execute(&pool)
+            .await
+            .unwrap();
+        resolve_child(&pool, thread, child, "ChildThreadCompleted").await;
+        calls(&pool, thread, 4).await;
+        idle(&pool, thread).await;
+        assert_eq!(
+            sample_calls(&pool, thread, start).await.unwrap(),
+            Some(expected),
+            "{wake_mode:?}"
+        );
+    }
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_sub_thread_nobody_waited_on_holds_no_sample_open() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+
+    let thread = seed_coding_thread(&bus, None).await;
+    let start = checkpoint(&pool, thread, "plan-approval", 300_000, None, None).await;
+    calls(&pool, thread, 3).await;
+    let quiet = spawn_child(&pool, &bus, thread, WakeMode::NoWake).await;
+    idle(&pool, thread).await;
+    calls(&pool, thread, 4).await;
+    assert_eq!(sample_calls(&pool, thread, start).await.unwrap(), Some(3));
+    resolve_child(&pool, thread, quiet, "ChildReportFiled").await;
+    assert_eq!(
+        sample_calls(&pool, thread, start).await.unwrap(),
+        Some(3),
+        "a no-wake report after the idle"
+    );
+
+    let late = spawn_child(&pool, &bus, thread, WakeMode::Wake).await;
+    assert_eq!(
+        sample_calls(&pool, thread, start).await.unwrap(),
+        Some(3),
+        "a child spawned after the idle"
+    );
+    resolve_child(&pool, thread, late, "ChildThreadCompleted").await;
+    assert_eq!(sample_calls(&pool, thread, start).await.unwrap(), Some(3));
+
+    for resolution in CHILD_RESOLUTION_EVENT_TYPES {
+        let thread = seed_coding_thread(&bus, None).await;
+        let start = checkpoint(&pool, thread, "plan-approval", 300_000, None, None).await;
+        let child = spawn_child(&pool, &bus, thread, WakeMode::Wake).await;
+        calls(&pool, thread, 2).await;
+        resolve_child(&pool, thread, child, resolution).await;
+        idle(&pool, thread).await;
+        calls(&pool, thread, 4).await;
+        assert_eq!(
+            sample_calls(&pool, thread, start).await.unwrap(),
+            Some(2),
+            "{resolution} before the idle"
+        );
+    }
     teardown_test_db(&db).await;
 }
 

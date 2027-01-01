@@ -75,6 +75,7 @@ async fn install_without_source_succeeds_and_omits_from_in_summary() {
 
     let bus = MockEventBus::new();
     let write = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &scratch,
         &bus,
         &unpacked,
@@ -134,7 +135,7 @@ fn prepare_install_request_returns_sentinel_and_registers_pending() {
         &pending,
         archive.to_str().unwrap(),
         &Ok(Default::default()),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &running(),
         None,
     );
@@ -188,7 +189,7 @@ fn stage_with_engine(
         pending,
         archive.to_str().unwrap(),
         &Ok(Default::default()),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         running,
         None,
     )
@@ -265,7 +266,7 @@ fn a_plugin_with_no_engine_stages_with_a_null_engine_requirement() {
         &pending,
         archive.to_str().unwrap(),
         &Ok(Default::default()),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &Ok(semver::Version::new(0, 1, 0)),
         None,
     )
@@ -298,7 +299,7 @@ fn an_unreadable_release_refuses_only_a_plugin_that_declares_engine() {
         &pending,
         archive.to_str().unwrap(),
         &Ok(Default::default()),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &unreadable,
         None,
     )
@@ -324,7 +325,7 @@ fn prepare_install_request_lists_overwrites_when_files_already_exist() {
         &pending,
         archive.to_str().unwrap(),
         &Ok(Default::default()),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &running(),
         None,
     );
@@ -356,7 +357,7 @@ fn a_collision_with_unrelated_files_stages_a_fresh_install() {
         &fresh_pending_map(),
         archive.to_str().unwrap(),
         &Ok(Default::default()),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &running(),
         None,
     );
@@ -372,7 +373,7 @@ fn an_installed_plugin_stages_an_update_even_with_its_files_gone() {
     std::fs::create_dir_all(&archive_dir).unwrap();
     let archive = build_fixture_archive(&archive_dir, "v1");
     let installed = InstalledPlugins {
-        files: [("fixture-plugin".to_string(), Vec::new())].into(),
+        baselines: recorded_only(&[("fixture-plugin", &[])]),
         ..Default::default()
     };
 
@@ -381,7 +382,7 @@ fn an_installed_plugin_stages_an_update_even_with_its_files_gone() {
         &fresh_pending_map(),
         archive.to_str().unwrap(),
         &Ok(installed),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &running(),
         None,
     );
@@ -405,7 +406,7 @@ fn stage_with_setup(scratch: &Path, extra: &str, installed: InstalledPlugins) ->
         &fresh_pending_map(),
         archive.to_str().unwrap(),
         &Ok(installed),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &running(),
         None,
     );
@@ -414,7 +415,7 @@ fn stage_with_setup(scratch: &Path, extra: &str, installed: InstalledPlugins) ->
 
 fn installed_with_setup(prior: PriorSetup) -> InstalledPlugins {
     InstalledPlugins {
-        files: [("fixture-plugin".to_string(), Vec::new())].into(),
+        baselines: recorded_only(&[("fixture-plugin", &[])]),
         setups: [("fixture-plugin".to_string(), prior)].into(),
         ..Default::default()
     }
@@ -479,12 +480,8 @@ fn staging_an_update_lists_the_files_it_will_remove() {
     std::fs::create_dir_all(scratch.join("data/knowhow")).unwrap();
     std::fs::write(scratch.join("data/knowhow/fixture.md"), "v1").unwrap();
     std::fs::write(scratch.join("data/knowhow/old.md"), "dropped in v2").unwrap();
-    let recorded = vec![
-        "knowhow/fixture.md".to_string(),
-        "knowhow/old.md".to_string(),
-    ];
     let installed = InstalledPlugins {
-        files: [("fixture-plugin".to_string(), recorded)].into(),
+        baselines: recorded_only(&[("fixture-plugin", &["knowhow/fixture.md", "knowhow/old.md"])]),
         ..Default::default()
     };
 
@@ -493,7 +490,7 @@ fn staging_an_update_lists_the_files_it_will_remove() {
         &fresh_pending_map(),
         archive.to_str().unwrap(),
         &Ok(installed),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &running(),
         None,
     );
@@ -501,7 +498,10 @@ fn staging_an_update_lists_the_files_it_will_remove() {
     assert_eq!(payload["removes"], serde_json::json!(["knowhow/old.md"]));
     assert_eq!(
         payload["local_changes"],
-        serde_json::json!([{ "path": "knowhow/old.md", "outcome": "removed" }])
+        serde_json::json!([
+            { "path": "knowhow/fixture.md", "outcome": "replaced" },
+            { "path": "knowhow/old.md", "outcome": "removed" },
+        ])
     );
     assert!(
         scratch.join("data/knowhow/old.md").exists(),
@@ -518,16 +518,14 @@ fn staging_never_removes_a_path_another_plugin_records() {
     std::fs::create_dir_all(scratch.join("data/knowhow")).unwrap();
     std::fs::write(scratch.join("data/knowhow/fixture.md"), "v1").unwrap();
     std::fs::write(scratch.join("data/knowhow/shared.md"), "both ship this").unwrap();
-    let shared = "knowhow/shared.md".to_string();
     let installed = InstalledPlugins {
-        files: [
+        baselines: recorded_only(&[
             (
-                "fixture-plugin".to_string(),
-                vec!["knowhow/fixture.md".to_string(), shared.clone()],
+                "fixture-plugin",
+                &["knowhow/fixture.md", "knowhow/shared.md"],
             ),
-            ("other-plugin".to_string(), vec![shared]),
-        ]
-        .into(),
+            ("other-plugin", &["knowhow/shared.md"]),
+        ]),
         ..Default::default()
     };
 
@@ -536,33 +534,28 @@ fn staging_never_removes_a_path_another_plugin_records() {
         &fresh_pending_map(),
         archive.to_str().unwrap(),
         &Ok(installed),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &running(),
         None,
     );
     let payload = parse_sentinel_payload(&result.expect("update staged"));
     assert_eq!(payload["removes"], serde_json::json!([]));
-    assert_eq!(payload["local_changes"], serde_json::json!([]));
+    assert_eq!(
+        payload["local_changes"],
+        serde_json::json!([{ "path": "knowhow/fixture.md", "outcome": "replaced" }])
+    );
 }
 
 fn records(entries: &[(&str, &[&str])]) -> InstalledPlugins {
     InstalledPlugins {
-        files: entries
-            .iter()
-            .map(|(id, files)| {
-                (
-                    id.to_string(),
-                    files.iter().map(|f| f.to_string()).collect(),
-                )
-            })
-            .collect(),
+        baselines: recorded_only(entries),
         ..Default::default()
     }
 }
 
 #[test]
 fn a_confirm_refuses_when_the_records_no_longer_support_its_plan() {
-    let staged = records(&[("demo", &["knowhow/a.md", "knowhow/old.md"])]).files;
+    let staged = records(&[("demo", &["knowhow/a.md", "knowhow/old.md"])]).recorded_files();
     let removals = vec!["knowhow/old.md".to_string()];
     let check = |now: InstalledPluginsRead, removals: &[String]| {
         check_records_still_match("demo", Some(&staged), &now, removals)
@@ -629,7 +622,7 @@ fn unreadable_baselines_refuse_a_staging_that_would_overwrite_files() {
         &pending,
         archive.to_str().unwrap(),
         &Err("connection refused".to_string()),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &running(),
         None,
     );
@@ -660,7 +653,7 @@ fn unreadable_baselines_still_stage_a_fresh_install() {
         &pending,
         archive.to_str().unwrap(),
         &Err("connection refused".to_string()),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &running(),
         None,
     );
@@ -684,7 +677,7 @@ fn prepare_install_request_returns_error_string_on_invalid_source() {
         &pending,
         "not-a-real-source",
         &Ok(Default::default()),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &running(),
         None,
     );
@@ -715,7 +708,7 @@ async fn cancel_pending_install_emits_event_and_drops_staging() {
         &pending,
         archive.to_str().unwrap(),
         &Ok(Default::default()),
-        &GitCredentials::none(),
+        &CloneAccess::unconfined(),
         &running(),
         None,
     );
@@ -800,6 +793,7 @@ setup = "Create a daily trigger that loads `knowhow/with-setup/run.md`. Suggeste
 
     let bus = MockEventBus::new();
     let write = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &scratch,
         &bus,
         &unpacked,
@@ -1325,7 +1319,7 @@ fn a_git_subpath_that_escapes_the_clone_is_refused() {
             branch: None,
             subpath: Some(subpath.to_string()),
         };
-        let refused = match fetch_source(&scratch, &source, &GitCredentials::none()) {
+        let refused = match fetch_source(&scratch, &source, &CloneAccess::unconfined()) {
             Ok(_) => panic!("subpath {subpath:?} must be refused"),
             Err(e) => e,
         };
@@ -1334,6 +1328,40 @@ fn a_git_subpath_that_escapes_the_clone_is_refused() {
             "{subpath:?}: {refused}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_install_refuses_a_repository_that_reaches_into_a_private_folder() {
+    use crate::core::git::test_support::PrivateRepos;
+    let (_tmp, workspace) = fresh_workspace();
+    let repos = PrivateRepos::new(&workspace).await;
+    let fetch = |repo: &std::path::Path| {
+        let source = super::source::detect_source(&format!("file://{}", repo.display())).unwrap();
+        fetch_source(&workspace, &source, &CloneAccess::unconfined())
+    };
+    for (shape, repo) in &repos.reaching {
+        let Err(refused) = fetch(repo) else {
+            panic!("{shape} handed over the private files");
+        };
+        assert!(
+            refused.contains("in a private folder"),
+            "{shape}: {refused}"
+        );
+    }
+    let (_scratch, root, _) = fetch(&repos.open).unwrap();
+    assert!(root.join("manifest.toml").is_file());
+}
+
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn confined_clone_serves_a_plugin_install() {
+    use crate::core::git::test_support::{enforced_for, PrivateRepos};
+    let (_tmp, workspace) = fresh_workspace();
+    let repos = PrivateRepos::new(&workspace).await;
+    let source = super::source::detect_source(&repos.open.display().to_string()).unwrap();
+    let access = CloneAccess::under(enforced_for(&workspace));
+    let (_scratch, root, _) = fetch_source(&workspace, &source, &access).unwrap();
+    assert!(root.join("manifest.toml").is_file());
 }
 
 #[tokio::test]
@@ -1348,6 +1376,7 @@ async fn latest_install_round_trips_id_version_source_and_files() {
     let unpacked = extract_to(&archive_dir, &archive);
 
     install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &scratch,
         &bus,
         &unpacked,
@@ -1742,6 +1771,7 @@ async fn install_commits_written_files_so_working_tree_is_clean() {
 
     let bus = MockEventBus::new();
     let write = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &scratch,
         &bus,
         &unpacked,

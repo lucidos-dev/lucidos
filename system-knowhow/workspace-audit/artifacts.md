@@ -19,6 +19,7 @@ so it adds no row to the receipts.
 
 - **Raw credentials saved as evidence.** Check generated reports against `system-knowhow/best-practices/workspace-layout.md` § Credentials in subprocesses.
   An app/provider token approval never permits publishing the token in an artifact. Report a stored value as **broken**.
+  Report only its location. OAuth history repair does not rewrite artifacts.
 
 Verify routed exports in the target workspace. Version-build status describes
 the source version. Use the artifact checks below to verify delivery.
@@ -117,6 +118,8 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
   Flag instructions to move archives into `data/artifacts/` as **broken**; the external snapshot store owns them.
 
 - **Hand-up evidence counted as review or landing.** Check saved reports against the [integration CLI reference](../lucidos-cli/subcommands-10.md). Flag reports that count readiness as a hardening certificate or infer landing from it as **stale**.
+- **Review reports claiming coverage of later edits.** Flag reports that extend a verdict to unreviewed changes as **stale**.
+  Check the reported commit against `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos hardened coverage`.
 - **Hardening reports assuming `main` for integrated sub-threads.** When checking a legacy fast-tier report, flag exported diffs that ignore its recorded fork base as **stale**.
 
 **Frontend preview links are live routes, not exported artifacts.** Check saved instructions against `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos frontend-preview`.

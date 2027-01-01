@@ -30,8 +30,10 @@ the user will see, including any artifact the card links.
 ## Consequences
 
 Claude Code, Codex, Copilot, Pi and chat keep their native wait and late-answer
-behavior. The Claude Code hook projects only native fields back to the tool;
-option events stay in the engine. A standalone script cannot ask on its own.
+behavior. The Claude Code hook returns the tool's own input, with the answer
+keyed by the card id. The stored card and its option events stay in the engine.
+Claude Code validates a hook's input after the user answers. Returning the
+stored card there discarded the answer when its text was too long. A standalone script cannot ask on its own.
 The CLI spelling that used to do both steps refuses with migration guidance
 for one release.
 

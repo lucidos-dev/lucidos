@@ -1,8 +1,10 @@
+import { signal } from '@preact/signals';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   RESTORE_GUARD_KEY,
   RESTORE_GUARD_SURVIVAL_MS,
   armRestoreGuard,
+  disarmAllRestoreGuards,
   disarmRestoreGuard,
   installRestoreGuard,
   readGuardedFocus,
@@ -133,6 +135,41 @@ describe('arming', () => {
     expect(localStorage.getItem(RESTORE_GUARD_KEY)?.split(' ')[0]).toBe('t1');
   });
 
+  it('clears markers across every window when disarming for a process-wide restart', () => {
+    writeWindowItem(FOCUS_KEY, 't1');
+    armRestoreGuard('t1');
+    const firstWindow = windowId();
+
+    becomeAnotherWindow();
+    writeWindowItem(FOCUS_KEY, 't2');
+    armRestoreGuard('t2');
+
+    disarmAllRestoreGuards();
+    expect(markerThread()).toBeNull();
+    expect(localStorage.getItem(RESTORE_GUARD_KEY)).toBeNull();
+    expect(readGuardedFocus(FOCUS_KEY)).toBe('t2');
+
+    sessionStorage.setItem(TAB_WINDOW_ID_KEY, firstWindow);
+    _resetWindowStorageForTests();
+    expect(markerThread()).toBeNull();
+    expect(readGuardedFocus(FOCUS_KEY)).toBe('t1');
+    expect(takeWithheldThread()).toBeNull();
+  });
+
+  it('clears markers stored under other workspace and peer scopes', () => {
+    localStorage.setItem('ws:other:lucidos-restore-guard', JSON.stringify({ threadId: 't-other', armedAt: Date.now() }));
+    localStorage.setItem('ws:other:lucidos-restore-guard@window:win-2', JSON.stringify({ threadId: 't-other', armedAt: Date.now() }));
+    localStorage.setItem('peer:cloud:ws:remote:lucidos-restore-guard@window:win-3', JSON.stringify({ threadId: 't-remote', armedAt: Date.now() }));
+    localStorage.setItem('ws:other:lucidos-focused-thread@window:win-2', 't-other');
+
+    disarmAllRestoreGuards();
+
+    expect(localStorage.getItem('ws:other:lucidos-restore-guard')).toBeNull();
+    expect(localStorage.getItem('ws:other:lucidos-restore-guard@window:win-2')).toBeNull();
+    expect(localStorage.getItem('peer:cloud:ws:remote:lucidos-restore-guard@window:win-3')).toBeNull();
+    expect(localStorage.getItem('ws:other:lucidos-focused-thread@window:win-2')).toBe('t-other');
+  });
+
   it('clears the marker when the focus goes', () => {
     armRestoreGuard('t1');
     armRestoreGuard(null);
@@ -207,5 +244,49 @@ describe('installRestoreGuard', () => {
     stop = null;
     window.dispatchEvent(new Event('pagehide'));
     expect(markerThread()).toBe('t1');
+  });
+
+  it('disarms and stays disarmed while suspended for a planned restart', () => {
+    stop?.();
+    const suspended = signal(false);
+    stop = installRestoreGuard(() => focus, suspended);
+    writeWindowItem(FOCUS_KEY, 't1');
+    expect(markerThread()).toBe('t1');
+
+    suspended.value = true;
+    expect(markerThread()).toBeNull();
+
+    focus = 't2';
+    writeWindowItem(FOCUS_KEY, focus);
+    armRestoreGuard(focus);
+    expect(markerThread()).toBeNull();
+
+    setVisibility('hidden');
+    setVisibility('visible');
+    expect(markerThread()).toBeNull();
+
+    expect(readGuardedFocus(FOCUS_KEY)).toBe('t2');
+    expect(takeWithheldThread()).toBeNull();
+
+    suspended.value = false;
+    expect(markerThread()).toBe('t2');
+  });
+
+  it('keeps the marker disarmed when suspension lifts while hidden', () => {
+    stop?.();
+    const suspended = signal(false);
+    stop = installRestoreGuard(() => focus, suspended);
+    suspended.value = true;
+    setVisibility('hidden');
+    suspended.value = false;
+    expect(markerThread()).toBeNull();
+  });
+
+  it('does not arm on install when already suspended', () => {
+    stop?.();
+    localStorage.clear();
+    const suspended = signal(true);
+    stop = installRestoreGuard(() => focus, suspended);
+    expect(markerThread()).toBeNull();
   });
 });

@@ -16,11 +16,11 @@ vi.mock('../../store/store', () => ({
 
 const archive: api.TrashEntry = {
   id: 'archive', name: 'Archived workspace', status: 'restoring',
-  bytes: 4096, restore_available: true, finish_available: false, database_backup: true, warning: 'Restore interrupted',
+  bytes: 4096, restore_available: true, finish_available: false, database_backup: true, possibly_incomplete: false, warning: 'Restore interrupted',
 };
 const interrupted: api.TrashEntry = {
   id: 'workspace-personal', name: 'personal', status: 'prepared',
-  bytes: 4096, restore_available: true, finish_available: true, database_backup: true, warning: null,
+  bytes: 4096, restore_available: true, finish_available: true, database_backup: true, possibly_incomplete: false, warning: null,
 };
 const changed = vi.fn().mockResolvedValue(undefined);
 let host: HTMLDivElement;
@@ -77,6 +77,22 @@ it('restores or resets the selected journal only after confirmation', async () =
   expect(api.restoreTrash).toHaveBeenCalledWith('archive');
   await click('Reset staging');
   expect(api.abandonTrashStaging).toHaveBeenCalledWith('archive');
+});
+
+it('warns before and after restoring an entry that may be half-emptied', async () => {
+  const missing = /[Ss]ome files may be missing/;
+  vi.mocked(api.listTrash).mockResolvedValue([{ ...archive, possibly_incomplete: true }]);
+  await mount();
+  await click('Restore');
+  expect(vi.mocked(showConfirm).mock.lastCall?.[0]).toMatch(missing);
+  await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith(expect.stringMatching(missing), 'warning'));
+
+  vi.mocked(showToast).mockClear();
+  vi.mocked(api.listTrash).mockResolvedValue([archive]);
+  await mount(1);
+  await click('Restore');
+  expect(vi.mocked(showConfirm).mock.lastCall?.[0]).not.toMatch(missing);
+  await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith('Restored "Archived workspace".', 'success'));
 });
 
 it('sends the frozen Empty Trash phrase and reports skipped entries', async () => {

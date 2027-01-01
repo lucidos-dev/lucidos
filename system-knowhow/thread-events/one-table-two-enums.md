@@ -5,7 +5,7 @@ description: Part of ThreadEvent Reference. Its index lists the sections it cove
 
 <!-- domain-event: HabitCompleted: Example domain event emitted by a habit-tracker app. -->
 <!-- domain-event: OuraDataImported: Example domain event emitted by a wearable-data integration. -->
-<!-- domain-event: LucidosReleased: Release automation announces a published version. Optional `commits` lists source main-line merges since the previous release. -->
+<!-- domain-event: LucidosReleased: Release automation announces a published version. Optional `commits` lists all source merges since the nearest earlier ancestor release tag. -->
 
 One part of `system-knowhow/thread-events`, which lists every part.
 

@@ -5,6 +5,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::core::apps::{App, TileSize, WidgetSize};
+use crate::core::keep_before_change::NotKept;
 use crate::core::{AppManager, AppReveal};
 use crate::engine::event_bus::{BusEvent, EventEmitter, SystemEvent};
 use crate::engine::thread_events::{
@@ -463,6 +464,8 @@ pub async fn check_dashboard_change(
     }
 }
 
+/// `Some` when the change made the widget reusable. It holds what that
+/// manifest rewrite could not keep, for the caller to tell.
 pub async fn apply_dashboard_change(
     app_manager: &AppManager,
     event_bus: &dyn EventEmitter,
@@ -471,13 +474,15 @@ pub async fn apply_dashboard_change(
     dashboard: Dashboard,
     instance: WidgetInstance,
     actor: Option<MessageOrigin>,
-) -> Result<bool, BoxError> {
-    let make_reusable = plan.make_reusable && !app_manager.get_app(&instance.app_id)?.reusable;
-    if make_reusable {
-        app_manager
+) -> Result<Option<NotKept>, BoxError> {
+    let made_reusable = if plan.make_reusable && !app_manager.get_app(&instance.app_id)?.reusable {
+        let saved = app_manager
             .set_widget_reusable(event_bus, &instance.app_id, true, actor.clone())
             .await?;
-    }
+        Some(saved.not_kept)
+    } else {
+        None
+    };
     let WidgetInstance {
         app_id,
         params,
@@ -504,7 +509,7 @@ pub async fn apply_dashboard_change(
         .emit(BusEvent::System(event))
         .await
         .map_err(|e| format!("recording the dashboard change: {e}"))?;
-    Ok(make_reusable)
+    Ok(made_reusable)
 }
 
 pub async fn check_arrangement(

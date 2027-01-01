@@ -1,5 +1,5 @@
 import type { marked as Marked } from 'marked';
-import type { Tokens } from 'marked';
+import type { Token, Tokens, TokensList } from 'marked';
 import { widgetEmbedAtStart, type EmbedMatch } from './widgetEmbed';
 import { escapeHtmlAttr } from './escapeHtmlAttr';
 import {
@@ -19,7 +19,9 @@ function splitInfoString(info: string, raw: string): { lang: string; firstLine: 
     : { lang: '', firstLine: raw.split('\n', 1)[0].replace(OPENING_FENCE, '').trim() };
 }
 
-export function configureMarked(marked: typeof Marked): void {
+export type TokenPass = <T extends Token[] | TokensList>(tokens: T) => T;
+
+export function configureMarked(marked: typeof Marked, settleTokens: TokenPass): void {
   const renderer = new marked.Renderer();
   renderer.code = ({ text, lang: info = '', escaped, raw }: Tokens.Code) => {
     const { lang, firstLine } = splitInfoString(info, raw);
@@ -43,6 +45,7 @@ export function configureMarked(marked: typeof Marked): void {
   });
 
   marked.use({
+    hooks: { processAllTokens: settleTokens },
     extensions: [{
       name: 'widgetEmbed',
       level: 'inline',

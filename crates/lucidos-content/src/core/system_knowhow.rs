@@ -7,11 +7,15 @@ pub struct SystemKnowhowStore;
 
 impl SystemKnowhowStore {
     pub fn load_summaries(dir: &Path) -> Vec<KnowhowSummary> {
-        KnowhowStore::load_summaries(dir, KnowhowListDepth::FilesOnly)
+        KnowhowStore::summaries_read_by(
+            &|path| read_shipped(dir, path),
+            dir,
+            KnowhowListDepth::FilesOnly,
+        )
     }
 
     pub fn load(dir: &Path, id: &str) -> Option<Knowhow> {
-        KnowhowStore::load(dir, id)
+        KnowhowStore::load_read_by(&|path| read_shipped(dir, path), dir, id)
     }
 
     pub fn format_section(doc: &Knowhow) -> String {
@@ -20,6 +24,16 @@ impl SystemKnowhowStore {
             doc.name, doc.content
         )
     }
+}
+
+/// INVARIANT: A shipped doc never links out of its folder. In a source install an
+/// agent can write there, so a planted link must not hand it a hidden file.
+fn read_shipped(dir: &Path, path: &Path) -> std::io::Result<String> {
+    path.strip_prefix(dir)
+        .ok()
+        .and_then(|rel| crate::core::contained_path::pin_contained(dir, rel.to_str()?))
+        .ok_or_else(|| std::io::Error::other("it resolves outside its folder through a symlink"))?
+        .read_to_string()
 }
 
 pub fn is_system_knowhow_path(data_path: &str) -> bool {

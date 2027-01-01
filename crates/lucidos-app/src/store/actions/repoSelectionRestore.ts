@@ -25,7 +25,7 @@ export async function restoreRepoSelectionFromStorage(): Promise<void> {
     if (e instanceof ApiError && e.httpCode === 404) {
       removeWindowItem(SELECTED_CHANGE_KEY);
     } else showToast(`Could not restore the selected change: ${errorDetail(e)}`, 'error', {
-      key: 'repo-selection-restore', action: { label: 'Retry', onClick: () => { void restoreRepoSelectionFromStorage(); } },
+      key: 'repo-selection-restore', action: { label: 'Retry', pending: 'Restoring selection…', onClick: restoreRepoSelectionFromStorage },
     });
   }
 }

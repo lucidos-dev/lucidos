@@ -88,6 +88,32 @@ service_is_port_number() {
 
 # ── paths ────────────────────────────────────────────────────────────────────
 
+# service_absolute_path <path>: <path> from the root, with no `.` or `..` left.
+# A unit runs in another folder, and systemd wants a normalized
+# WorkingDirectory. A `..` climbs from the real folder, so a symlinked parent
+# works; behind a missing folder it climbs by name. An empty path stays empty,
+# for the callers' `:?` guards.
+service_absolute_path() {
+    local rest="$1" out="" part real
+    [ -n "$rest" ] || return 0
+    service_is_absolute_path "$rest" || rest="$PWD/$rest"
+    while [ -n "$rest" ]; do
+        part="${rest%%/*}"
+        case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+        case "$part" in
+            '' | .) ;;
+            ..)
+                real="$(cd -P "${out:-/}" 2>/dev/null && pwd -P)" || real="$out"
+                out="${real%/*}"
+                ;;
+            *) out="$out/$part" ;;
+        esac
+    done
+    printf '%s' "${out:-/}"
+}
+
+service_is_absolute_path() { case "$1" in /*) return 0 ;; *) return 1 ;; esac; }
+
 # service_instance_data_dir <prefix> <slug> — the per-instance data dir
 # `<prefix>/<slug>` (registry + embedded PG + fastembed + logs + `port` marker).
 # Keyed by slug so two gateways never share a data dir, and (since `gateway` is a
@@ -404,28 +430,33 @@ service_systemd_escape_env() {
 }
 
 # service_unit_env_value <manager> <unit-contents> <NAME>: the value the unit
-# sets for NAME ("" when it sets none). Reads back what service_launchd_plist or
-# service_systemd_unit wrote, undoing their escapes, so a value round-trips
-# byte-identical. Decoding runs in awk because bash 5.2 reads `&` in a
-# ${s//pattern/replacement} as the match.
+# sets for NAME, "" when it sets none or in a form no renderer here writes.
+# Reads back what service_launchd_plist or service_systemd_unit wrote, undoing
+# their escapes, so a value round-trips byte-identical. Decoding runs in awk
+# because bash 5.2 reads `&` in a ${s//pattern/replacement} as the match. The
+# Rust twin is unit_env_value in crates/lucidos-installs, tested against this.
 service_unit_env_value() {
     local manager="$1" contents="$2" name="$3"
     case "$manager" in
         launchd)
             printf '%s\n' "$contents" | awk -v k="<key>$name</key>" '
+                { line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line) }
                 found {
-                    sub(/^[[:space:]]*<string>/, ""); sub(/<\/string>[[:space:]]*$/, "")
-                    gsub(/&lt;/, "<"); gsub(/&gt;/, ">"); gsub(/&amp;/, "\\&")
-                    print; exit
+                    if (line !~ /^<string>.*<\/string>$/) exit
+                    sub(/^<string>/, "", line); sub(/<\/string>$/, "", line)
+                    gsub(/&lt;/, "<", line); gsub(/&gt;/, ">", line); gsub(/&amp;/, "\\&", line)
+                    print line; exit
                 }
-                { line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line); if (line == k) found = 1 }'
+                line == k { found = 1 }'
             ;;
         systemd-user)
             printf '%s\n' "$contents" | awk -v p="Environment=\"$name=" '
                 index($0, p) == 1 {
-                    s = substr($0, length(p) + 1); sub(/"$/, "", s); out = ""
+                    s = substr($0, length(p) + 1); out = ""
+                    if (!sub(/"$/, "", s)) exit
                     for (i = 1; i <= length(s); i++) {
                         c = substr(s, i, 1)
+                        if (c == "\"") exit
                         if ((c == "\\" || c == "%") && i < length(s)) { i++; c = substr(s, i, 1) }
                         out = out c
                     }
@@ -675,18 +706,133 @@ service_port_in_use() {
     ( exec 3<>"/dev/tcp/127.0.0.1/$port" ) >/dev/null 2>&1
 }
 
-# service_list_instance_names <prefix> — print the slug of every registered
-# instance (the subdirs of <prefix> that carry a `port` marker; `runtime` and
-# other dirs are skipped), one per line.
-service_list_instance_names() {
-    local prefix="${1%/}" entry base
-    [ -d "$prefix" ] || return 0
-    for entry in "$prefix"/*/; do
-        [ -d "$entry" ] || continue
-        [ -f "${entry}port" ] || continue
-        base="$(basename "$entry")"
-        printf '%s\n' "$base"
+# ── the unit as the record of an instance's folders (ADR 0959) ──────────────
+#
+# An instance's data folder and prefix are wherever its unit says. The folder is
+# often <prefix>/<slug>, but LUCIDOS_GATEWAY_DATA puts it anywhere, and only the
+# unit remembers. Units are per user, so they can belong to several prefixes.
+
+# service_same_dir <a> <b>: true if both name one folder, through links too.
+service_same_dir() {
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    [ "${1%/}" = "${2%/}" ] || [ "$1" -ef "$2" ]
+}
+
+# service_unit_files <home> [xdg-config-home]: every installer unit of this
+# user, one "<manager> <slug> <path>" per line.
+service_unit_files() {
+    local file slug
+    for file in "${1%/}/Library/LaunchAgents/com.lucidos.gateway."*.plist; do
+        slug="${file##*/com.lucidos.gateway.}"; slug="${slug%.plist}"
+        if [ -f "$file" ] && service_is_instance_name "$slug"; then printf 'launchd %s %s\n' "$slug" "$file"; fi
     done
+    for file in "$(dirname "$(service_systemd_unit_path "$1" x "${2:-}")")/lucidos-gateway-"*.service; do
+        slug="${file##*/lucidos-gateway-}"; slug="${slug%.service}"
+        if [ -f "$file" ] && service_is_instance_name "$slug"; then printf 'systemd-user %s %s\n' "$slug" "$file"; fi
+    done
+}
+
+# service_read_unit <manager> <path>: read a unit's folders into
+#   SERVICE_UNIT_DATA, SERVICE_UNIT_PREFIX   "" when the unit names none
+#   SERVICE_UNIT_DATA_BAD, SERVICE_UNIT_PREFIX_BAD   why a named one is unusable
+# Each BAD is a phrase that follows the unit's path in a message.
+# shellcheck disable=SC2034 # out-params, read by install.sh and uninstall.sh
+service_read_unit() {
+    local manager="$1" path="$2" contents engine tail=/runtime/current/lucidos-engine
+    SERVICE_UNIT_FILE="$path"
+    SERVICE_UNIT_DATA="" SERVICE_UNIT_PREFIX="" SERVICE_UNIT_DATA_BAD="" SERVICE_UNIT_PREFIX_BAD=""
+    if ! contents="$(cat "$path" 2>/dev/null)"; then
+        SERVICE_UNIT_DATA_BAD="cannot be read"; SERVICE_UNIT_PREFIX_BAD="cannot be read"
+        return 0
+    fi
+    SERVICE_UNIT_DATA="$(service_unit_env_value "$manager" "$contents" LUCIDOS_GATEWAY_DATA)"
+    engine="$(service_unit_env_value "$manager" "$contents" LUCIDOS_ENGINE_BIN)"
+    case "$SERVICE_UNIT_DATA" in
+        /*) SERVICE_UNIT_DATA="$(service_absolute_path "$SERVICE_UNIT_DATA")" ;;
+        '') case "$contents" in *LUCIDOS_GATEWAY_DATA*)
+            SERVICE_UNIT_DATA_BAD="sets LUCIDOS_GATEWAY_DATA in a form this script cannot read" ;; esac ;;
+        *)
+            SERVICE_UNIT_DATA_BAD="names its data folder by a relative path ($SERVICE_UNIT_DATA)"
+            SERVICE_UNIT_DATA="" ;;
+    esac
+    case "$engine" in
+        /*"$tail") SERVICE_UNIT_PREFIX="$(service_absolute_path "${engine%"$tail"}")" ;;
+        '') case "$contents" in *LUCIDOS_ENGINE_BIN*)
+            SERVICE_UNIT_PREFIX_BAD="sets LUCIDOS_ENGINE_BIN in a form this script cannot read" ;; esac ;;
+        /*) SERVICE_UNIT_PREFIX_BAD="sets LUCIDOS_ENGINE_BIN to a path that is not in an install's runtime ($engine)" ;;
+        *) SERVICE_UNIT_PREFIX_BAD="names its runtime by a relative path in LUCIDOS_ENGINE_BIN ($engine)" ;;
+    esac
+}
+
+# service_read_instance_unit <home> <xdg-config-home> <slug>: service_read_unit
+# for the instance's unit. False when it has none.
+service_read_instance_unit() {
+    local manager slug path
+    while read -r manager slug path; do
+        if [ "$slug" = "$3" ] && [ -n "$path" ]; then
+            service_read_unit "$manager" "$path"
+            return 0
+        fi
+    done <<EOF
+$(service_unit_files "$1" "$2")
+EOF
+    return 1
+}
+
+# service_unit_belongs <prefix> <slug>: true if the unit last read belongs to
+# <prefix>. It runs from that prefix's runtime, or its data folder is the
+# prefix's own <slug>.
+service_unit_belongs() {
+    service_same_dir "$SERVICE_UNIT_PREFIX" "$1" \
+        || service_same_dir "$SERVICE_UNIT_DATA" "$(service_instance_data_dir "$1" "$2")"
+}
+
+# service_folder_owner <home> <xdg-config-home> <data> <slug>: the first instance
+# other than <slug> whose service uses <data>, "" when none does. A unit whose
+# folder is unreadable counts when its text holds the path.
+service_folder_owner() {
+    local manager slug path
+    while read -r manager slug path; do
+        [ -n "$path" ] && [ "$slug" != "$4" ] || continue
+        service_read_unit "$manager" "$path"
+        if service_same_dir "$SERVICE_UNIT_DATA" "$3" \
+            || { [ -n "$SERVICE_UNIT_DATA_BAD" ] && grep -qF -- "$3" "$path" 2>/dev/null; }; then
+            printf '%s' "$slug"
+            return 0
+        fi
+    done <<EOF
+$(service_unit_files "$1" "$2")
+EOF
+}
+
+# service_list_instance_names <prefix> [<home> [<xdg-config-home>]]: the slug of
+# every instance of <prefix>, one per line. An instance is a subfolder with a
+# `port` marker. With <home>, it is also a unit that belongs to the prefix, and
+# a subfolder that is another instance's data folder is left out.
+service_list_instance_names() {
+    local prefix="${1%/}" home="${2:-}" xdg="${3:-}" entry base seen=" " manager slug path
+    if [ -d "$prefix" ]; then
+        for entry in "$prefix"/*/; do
+            [ -d "$entry" ] || continue
+            [ -f "${entry}port" ] || continue
+            base="$(basename "$entry")"
+            [ -z "$home" ] || [ -z "$(service_folder_owner "$home" "$xdg" "${entry%/}" "$base")" ] || continue
+            seen="$seen$base "
+            printf '%s\n' "$base"
+        done
+    fi
+    [ -n "$home" ] || return 0
+    while read -r manager slug path; do
+        [ -n "$path" ] || continue
+        case "$seen" in *" $slug "*) continue ;; esac
+        service_read_unit "$manager" "$path"
+        if service_unit_belongs "$prefix" "$slug"; then
+            seen="$seen$slug "
+            printf '%s\n' "$slug"
+        fi
+    done <<EOF
+$(service_unit_files "$home" "$xdg")
+EOF
 }
 
 # service_write_file <path> <content> [mode]: create the parent dir and write

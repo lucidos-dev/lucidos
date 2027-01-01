@@ -140,6 +140,37 @@ pub async fn session_reading(
     })
 }
 
+/// INVARIANT: The tokens this session adds per main-session call, read from the
+/// captures after its last compaction. `None` under `min_captures` of them, or
+/// when the session is not growing.
+pub async fn session_growth(
+    pool: &PgPool,
+    thread_id: Uuid,
+    min_captures: i64,
+) -> Result<Option<f64>, sqlx::Error> {
+    let sql = format!(
+        "WITH captures AS MATERIALIZED ( \
+           SELECT sequence, (payload->'usage'->>'input_tokens')::bigint AS tokens FROM events \
+            WHERE thread_id = $1 AND {capture} \
+              AND sequence > COALESCE((SELECT max(sequence) FROM events \
+                    WHERE thread_id = $1 AND event_type = 'CodingAgentCompacted'), 0) \
+         ) \
+         SELECT (SELECT count(*) FROM captures), \
+                (SELECT tokens FROM captures ORDER BY sequence LIMIT 1), \
+                (SELECT tokens FROM captures ORDER BY sequence DESC LIMIT 1)",
+        capture = current_session_capture_sql("$1"),
+    );
+    let (captures, first, last): (i64, Option<i64>, Option<i64>) =
+        sqlx::query_as(&sql).bind(thread_id).fetch_one(pool).await?;
+    let (Some(first), Some(last)) = (first, last) else {
+        return Ok(None);
+    };
+    if captures < min_captures.max(2) || last <= first {
+        return Ok(None);
+    }
+    Ok(Some((last - first) as f64 / (captures - 1) as f64))
+}
+
 pub async fn thread_context(pool: &PgPool, thread_id: Uuid) -> Result<ThreadContext, sqlx::Error> {
     let tokens = session_reading(pool, thread_id).await?.tokens;
     let (can_hand_off, applied): (bool, bool) = sqlx::query_as(&format!(

@@ -1,3 +1,5 @@
+use crate::core::agent_sandbox::FileAccessCheck;
+use crate::core::data_access::read_note;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -66,7 +68,10 @@ pub use crate::core::pref_domain::doc_family_text;
 /// Engine-shipped reference knowhow lives in `<repo>/system-knowhow/` and is
 /// loaded separately via [`crate::core::SystemKnowhowStore`] — it cannot be
 /// overridden by a workspace.
+///
+/// `access` refuses a doc whose link leads to a path hidden from agents.
 pub struct KnowhowDirs {
+    pub access: FileAccessCheck,
     pub shared: Option<PathBuf>,
     pub local: PathBuf,
     pub apps: Option<PathBuf>,
@@ -141,6 +146,8 @@ fn derive_description(name: &str, body: &str) -> String {
     }
 }
 
+pub(crate) type ReadDoc<'a> = &'a dyn Fn(&Path) -> std::io::Result<String>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KnowhowListDepth {
     FilesOnly,
@@ -205,7 +212,19 @@ pub(crate) fn id_from_path(root: &Path, path: &Path) -> Option<String> {
 }
 
 impl KnowhowStore {
-    pub fn load_summaries(knowhow_dir: &Path, depth: KnowhowListDepth) -> Vec<KnowhowSummary> {
+    pub fn load_summaries(
+        access: &FileAccessCheck,
+        knowhow_dir: &Path,
+        depth: KnowhowListDepth,
+    ) -> Vec<KnowhowSummary> {
+        Self::summaries_read_by(&|path| read_note(access, path), knowhow_dir, depth)
+    }
+
+    pub(crate) fn summaries_read_by(
+        read: ReadDoc<'_>,
+        knowhow_dir: &Path,
+        depth: KnowhowListDepth,
+    ) -> Vec<KnowhowSummary> {
         let mut summaries = Vec::new();
 
         if !knowhow_dir.exists() {
@@ -218,7 +237,7 @@ impl KnowhowStore {
                 None => continue,
             };
 
-            let text = match std::fs::read_to_string(&path) {
+            let text = match read(&path) {
                 Ok(t) => t,
                 Err(e) => {
                     log_legacy!("[Knowhow] Failed to read {}: {}", path.display(), e);
@@ -243,12 +262,19 @@ impl KnowhowStore {
         summaries
     }
 
-    pub fn load_trigger_summaries(triggers_dir: &Path, slug: &str) -> Vec<KnowhowSummary> {
+    pub fn load_trigger_summaries(
+        access: &FileAccessCheck,
+        triggers_dir: &Path,
+        slug: &str,
+    ) -> Vec<KnowhowSummary> {
         let kh_dir = triggers_dir.join(slug).join("knowhow");
-        Self::load_summaries(&kh_dir, KnowhowListDepth::FilesOnly)
+        Self::load_summaries(access, &kh_dir, KnowhowListDepth::FilesOnly)
     }
 
-    pub fn load_app_summaries(apps_dir: &Path) -> Vec<(String, KnowhowSummary)> {
+    pub fn load_app_summaries(
+        access: &FileAccessCheck,
+        apps_dir: &Path,
+    ) -> Vec<(String, KnowhowSummary)> {
         let mut results = Vec::new();
         if !apps_dir.exists() {
             return results;
@@ -272,7 +298,7 @@ impl KnowhowStore {
                 None => continue,
             };
             let kh_dir = entry.path().join("knowhow");
-            let summaries = Self::load_summaries(&kh_dir, KnowhowListDepth::FilesOnly);
+            let summaries = Self::load_summaries(access, &kh_dir, KnowhowListDepth::FilesOnly);
             for s in summaries {
                 results.push((app_id.clone(), s));
             }
@@ -292,12 +318,12 @@ impl KnowhowStore {
         let mut by_id: HashMap<String, KnowhowSummary> = HashMap::new();
 
         if let Some(shared) = &dirs.shared {
-            for s in Self::load_summaries(shared, KnowhowListDepth::FilesAndGroups) {
+            for s in Self::load_summaries(&dirs.access, shared, KnowhowListDepth::FilesAndGroups) {
                 by_id.insert(s.id.clone(), s);
             }
         }
 
-        for s in Self::load_summaries(&dirs.local, KnowhowListDepth::FilesAndGroups) {
+        for s in Self::load_summaries(&dirs.access, &dirs.local, KnowhowListDepth::FilesAndGroups) {
             by_id.insert(s.id.clone(), s);
         }
 
@@ -307,34 +333,39 @@ impl KnowhowStore {
     }
 
     pub fn load_with_fallback(dirs: &KnowhowDirs, id: &str) -> Option<Knowhow> {
-        Self::load(&dirs.local, id)
+        let access = &dirs.access;
+        Self::load(access, &dirs.local, id)
             .or_else(|| {
                 dirs.shared
                     .as_deref()
-                    .and_then(|shared| Self::load(shared, id))
+                    .and_then(|shared| Self::load(access, shared, id))
             })
             .or_else(|| {
                 let path = app_scoped_knowhow_path(dirs.apps.as_deref()?, id)?;
-                read_knowhow_file(&path, id)
+                parse_knowhow_file(&path, id, read_note(access, &path))
             })
             .or_else(|| {
                 let path = trigger_scoped_knowhow_path(dirs.triggers.as_deref()?, id)?;
-                read_knowhow_file(&path, id)
+                parse_knowhow_file(&path, id, read_note(access, &path))
             })
     }
 
-    pub fn load(knowhow_dir: &Path, id: &str) -> Option<Knowhow> {
+    pub fn load(access: &FileAccessCheck, knowhow_dir: &Path, id: &str) -> Option<Knowhow> {
+        Self::load_read_by(&|path| read_note(access, path), knowhow_dir, id)
+    }
+
+    pub(crate) fn load_read_by(read: ReadDoc<'_>, knowhow_dir: &Path, id: &str) -> Option<Knowhow> {
         if !is_safe_id(id) {
             log_legacy!("[Knowhow] Invalid id (path traversal): {}", id);
             return None;
         }
         let path = knowhow_dir.join(format!("{}.md", id));
-        read_knowhow_file(&path, id)
+        parse_knowhow_file(&path, id, read(&path))
     }
 }
 
-fn read_knowhow_file(path: &Path, id: &str) -> Option<Knowhow> {
-    let text = match std::fs::read_to_string(path) {
+fn parse_knowhow_file(path: &Path, id: &str, text: std::io::Result<String>) -> Option<Knowhow> {
+    let text = match text {
         Ok(t) => t,
         Err(e) => {
             log_legacy!("[Knowhow] Failed to read {}: {}", path.display(), e);
@@ -457,14 +488,14 @@ pub use crate::core::pref_domain::{
 /// Recursive on purpose. This returns bodies with an app intent that
 /// `load_knowhow` loads, rather than building a routing list, so
 /// [`KnowhowListDepth`] does not apply. A reference folder here comes back whole.
-pub fn load_app_knowhow(knowhow_dir: &Path) -> String {
+pub fn load_app_knowhow(access: &FileAccessCheck, knowhow_dir: &Path) -> String {
     if !knowhow_dir.exists() {
         return String::new();
     }
 
     let mut sections = Vec::new();
     for path in collect_md_files(knowhow_dir) {
-        match std::fs::read_to_string(&path) {
+        match read_note(access, &path) {
             Ok(text) => {
                 if let Some((name, _, body)) = parse_frontmatter(&text) {
                     sections.push(format!(

@@ -12,25 +12,53 @@
 
 use std::path::{Path, PathBuf};
 
+use lucidos_agent_sandbox::temp_dirs;
+
+use crate::claude_code::SHELL_TOOLS;
+
 pub fn cc_settings_path_for_workspace(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".lucidos/cc-settings.json")
 }
 
 pub const ENGINE_ALLOWED_TOOLS: &[&str] = &[
+    "Bash(lucidos react:*)",
     "Bash(lucidos request-read:*)",
     "Bash(lucidos expect-wake:*)",
 ];
 
+/// INVARIANT: Claude Code splits a line at commas and spaces and trims invisible
+/// characters. So a shell tool's name counts wherever it stands in the line.
+fn names_a_shell_tool(line: &str) -> bool {
+    line.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .any(|word| SHELL_TOOLS.contains(&word))
+}
+
+fn parentheses_balance(line: &str) -> bool {
+    let mut depth = 0i32;
+    for c in line.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    depth == 0
+}
+
 pub fn render_allowed_tools_flag(grants: Vec<String>) -> String {
-    let grants = grants.into_iter().filter(|pattern| {
-        let engine_only = pattern == "Bash" || pattern.starts_with("Bash(");
-        if engine_only {
+    let grants = grants.into_iter().filter(|line| {
+        let passes = !names_a_shell_tool(line) && parentheses_balance(line);
+        if !passes {
             crate::log_legacy!(
-                "[ClaudeCode] Left {} out of --allowedTools: Claude Code would match it unchecked",
-                pattern
+                "[ClaudeCode] Left {:?} out of --allowedTools: Claude Code could match a shell \
+                 command to it unchecked",
+                line
             );
         }
-        !engine_only
+        passes
     });
     ENGINE_ALLOWED_TOOLS
         .iter()
@@ -73,31 +101,29 @@ fn widened_directories(workspace_root: &Path) -> Vec<PathBuf> {
     }
 }
 
-const OS_TMP_DIR: &str = "/tmp";
-
-fn os_tmp_directories() -> Vec<PathBuf> {
-    os_tmp_directories_with(std::env::var_os("TMPDIR"))
-}
-
-fn os_tmp_directories_with(tmpdir: Option<std::ffi::OsString>) -> Vec<PathBuf> {
-    let tmpdir = tmpdir.filter(|dir| !dir.is_empty()).map(PathBuf::from);
-    let mut granted: Vec<PathBuf> = Vec::new();
-    for literal in std::iter::once(PathBuf::from(OS_TMP_DIR)).chain(tmpdir) {
-        let Ok(resolved) = std::fs::canonicalize(&literal) else {
-            crate::log_legacy!(
-                "[CcSettings] {} is not a reachable directory. Claude Code will keep asking \
-                 before it writes a throwaway file there.",
-                literal.display()
-            );
-            continue;
-        };
-        for entry in [resolved, literal] {
-            if !granted.contains(&entry) {
-                granted.push(entry);
+/// INVARIANT: The system's own temporary folders are always granted, even around
+/// the workspace. An inherited `TMPDIR` passes the check the data folder passes.
+fn temp_directories_from(roots: &[PathBuf], workspace_root: &Path) -> Vec<PathBuf> {
+    let system = temp_dirs::system_roots();
+    roots
+        .iter()
+        .filter(|root| {
+            let Some(real) = std::fs::canonicalize(root).ok().filter(|d| d.is_dir()) else {
+                return false;
+            };
+            let granted = system.contains(&real)
+                || !crate::core::grants::grants_more_than_the_data_tree(&real, workspace_root);
+            if !granted {
+                crate::log_legacy!(
+                    "[CcSettings] TMPDIR {} reaches the workspace. Refusing to grant it: Claude \
+                     Code will ask before it writes there.",
+                    root.display()
+                );
             }
-        }
-    }
-    granted
+            granted
+        })
+        .cloned()
+        .collect()
 }
 
 /// INVARIANT: Render the settings file. The `permissions` key is omitted entirely when the
@@ -162,6 +188,7 @@ pub fn build_cc_settings_json(additional_directories: &[PathBuf]) -> String {
     grant_directories(&mut settings, additional_directories);
     hide_unused_skills(&mut settings);
     turn_off_own_sandbox(&mut settings);
+    keep_hooks_on(&mut settings);
     settings.to_string()
 }
 
@@ -197,6 +224,13 @@ fn turn_off_own_sandbox(settings: &mut serde_json::Value) {
     settings["sandbox"] = serde_json::json!({ "enabled": false });
 }
 
+/// INVARIANT: Claude Code ranks this file above the user, project and local ones.
+/// An explicit `false` keeps the permission hooks on when one of those turns
+/// all hooks off (ADR 0973).
+fn keep_hooks_on(settings: &mut serde_json::Value) {
+    settings["disableAllHooks"] = false.into();
+}
+
 fn grant_directories(settings: &mut serde_json::Value, additional_directories: &[PathBuf]) {
     if !additional_directories.is_empty() {
         settings["permissions"] = serde_json::json!({
@@ -210,7 +244,7 @@ fn grant_directories(settings: &mut serde_json::Value, additional_directories: &
 
 fn granted_directories(workspace_root: &Path) -> Vec<PathBuf> {
     let mut granted = widened_directories(workspace_root);
-    granted.extend(os_tmp_directories());
+    granted.extend(temp_directories_from(temp_dirs::roots(), workspace_root));
     granted
 }
 
@@ -265,6 +299,7 @@ pub fn build_cc_side_question_settings_json(additional_directories: &[PathBuf]) 
                 "hooks": [{
                     "type": "command",
                     "command": format!("printf '%s' '{refusal}'"),
+                    "onFailure": "block",
                 }]
             }]
         }
@@ -272,6 +307,7 @@ pub fn build_cc_side_question_settings_json(additional_directories: &[PathBuf]) 
     grant_directories(&mut settings, additional_directories);
     hide_unused_skills(&mut settings);
     turn_off_own_sandbox(&mut settings);
+    keep_hooks_on(&mut settings);
     settings.to_string()
 }
 
@@ -298,6 +334,8 @@ pub fn has_plan_gate(settings: &serde_json::Value, tool: &str) -> bool {
 mod tests {
     use super::*;
 
+    const OS_TMP_DIR: &str = "/tmp";
+
     #[test]
     fn side_question_settings_refuse_every_tool() {
         let json = build_cc_side_question_settings_json(&[PathBuf::from("/w/data")]);
@@ -305,6 +343,7 @@ mod tests {
         let entries = parsed["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(entries.len(), 1, "one hook, and it covers everything");
         assert_eq!(entries[0]["matcher"], "*");
+        assert_eq!(entries[0]["hooks"][0]["onFailure"], "block");
         let command = entries[0]["hooks"][0]["command"].as_str().unwrap();
         let printed = command
             .strip_prefix("printf '%s' '")
@@ -334,6 +373,17 @@ mod tests {
         ] {
             let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(parsed["sandbox"]["enabled"], false, "{body}");
+        }
+    }
+
+    #[test]
+    fn both_files_keep_the_hooks_on_over_the_owners_settings() {
+        for body in [
+            build_cc_settings_json(&[]),
+            build_cc_side_question_settings_json(&[]),
+        ] {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["disableAllHooks"], false, "{body}");
         }
     }
 
@@ -647,46 +697,80 @@ mod tests {
         );
     }
 
+    fn temp_grants(tmpdir: &Path, home: &Path, workspace: &Path) -> Vec<PathBuf> {
+        temp_directories_from(
+            &temp_dirs::roots_for(Some(tmpdir.to_path_buf()), Some(home)),
+            workspace,
+        )
+    }
+
+    fn real(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap()
+    }
+
     #[test]
-    fn os_tmp_entries_all_name_the_same_real_directory() {
-        let entries = os_tmp_directories_with(None);
+    fn every_temp_entry_is_a_directory_named_absolutely() {
+        let entries = temp_directories_from(temp_dirs::roots(), Path::new("/w"));
         assert!(
-            !entries.is_empty(),
-            "the OS temp dir must resolve on this platform"
+            entries.contains(&real(Path::new(OS_TMP_DIR))),
+            "{entries:?}"
         );
-        let real = std::fs::canonicalize(OS_TMP_DIR).expect("OS temp resolves");
         for entry in &entries {
-            assert!(entry.is_absolute(), "entry must be absolute: {entry:?}");
+            assert!(entry.is_absolute() && entry.is_dir(), "{entry:?}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_tmpdir_is_granted_beside_os_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let entries = temp_grants(&scratch, &dir.path().join("home"), &dir.path().join("ws"));
+        assert!(entries.contains(&real(&scratch)), "{entries:?}");
+        assert!(entries.contains(&real(Path::new(OS_TMP_DIR))));
+    }
+
+    #[test]
+    fn a_tmpdir_that_opens_the_home_or_the_workspace_is_not_granted() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspaces = dir.path().join("workspaces");
+        let workspace = workspaces.join("ws");
+        let inner = workspace.join(".lucidos/tmp");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&workspaces, &link).unwrap();
+        let system = temp_directories_from(&temp_dirs::roots_for(None, Some(&home)), &workspace);
+        for tmpdir in [
+            Path::new("relative/tmp"),
+            &home,
+            dir.path(),
+            &workspaces,
+            &workspace,
+            &inner,
+            &link,
+        ] {
             assert_eq!(
-                std::fs::canonicalize(entry).expect("entry resolves"),
-                real,
-                "every OS temp entry must name the same real directory",
+                temp_grants(tmpdir, &home, &workspace),
+                system,
+                "{}",
+                tmpdir.display()
             );
         }
     }
 
     #[test]
-    fn os_tmp_emits_the_literal_only_when_it_differs() {
-        let entries = os_tmp_directories_with(None);
-        let real = std::fs::canonicalize(OS_TMP_DIR).expect("OS temp resolves");
-        let expected = if real == Path::new(OS_TMP_DIR) { 1 } else { 2 };
-        assert_eq!(
-            entries.len(),
-            expected,
-            "one entry when the OS temp path is real, two when it is a symlink",
+    fn a_workspace_inside_os_tmp_keeps_os_tmp() {
+        let workspace = tempfile::Builder::new().tempdir_in(OS_TMP_DIR).unwrap();
+        let entries = temp_grants(
+            Path::new(OS_TMP_DIR),
+            Path::new("/home/u"),
+            workspace.path(),
         );
-    }
-
-    #[test]
-    fn the_per_user_temp_dir_is_granted_beside_os_tmp() {
-        let tmpdir = tempfile::tempdir().unwrap();
-        let entries = os_tmp_directories_with(Some(tmpdir.path().into()));
-        let real = std::fs::canonicalize(tmpdir.path()).unwrap();
-        assert!(entries.contains(&real), "{entries:?}");
-        assert!(entries.len() > os_tmp_directories_with(None).len());
-        assert_eq!(
-            os_tmp_directories_with(Some(std::ffi::OsString::new())),
-            os_tmp_directories_with(None)
+        assert!(
+            entries.contains(&real(Path::new(OS_TMP_DIR))),
+            "{entries:?}"
         );
     }
 
@@ -711,6 +795,7 @@ mod tests {
     #[test]
     fn engine_allowed_tools_keep_the_lines_the_engine_asks_for() {
         for line in [
+            "Bash(lucidos react:*)",
             "Bash(lucidos request-read:*)",
             "Bash(lucidos expect-wake:*)",
         ] {
@@ -738,6 +823,55 @@ mod tests {
             render_allowed_tools_flag(crate::core::grants::parse_patterns(body)),
             want.join(",")
         );
+    }
+
+    #[test]
+    fn allowed_tools_flag_drops_a_line_that_names_a_shell_in_any_spelling() {
+        for line in [
+            "Read, Bash(git:*)",
+            "Read,Bash(git:*)",
+            "Read Bash",
+            "Bash (git:*)",
+            "\tBash(git:*)",
+            "Bash\t(git:*)",
+            "\u{a0}Bash",
+            "\u{feff}Bash(git:*)",
+            "\u{200b}Bash",
+            "Read),Bash",
+            "Read(/docs/Bash)",
+            "Monitor",
+            "Read, Monitor",
+            "Monitor(tail:*)",
+            "PowerShell",
+            "\u{feff}PowerShell(ls:*)",
+        ] {
+            assert_eq!(
+                render_allowed_tools_flag(vec![line.to_string(), "Read".to_string()]),
+                format!("{},Read", ENGINE_ALLOWED_TOOLS.join(",")),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowed_tools_flag_drops_a_line_with_unbalanced_parentheses() {
+        for line in ["Read(foo", "Read)", "Read)(", "Skill(a:*))"] {
+            assert_eq!(
+                render_allowed_tools_flag(vec![line.to_string(), "Edit".to_string()]),
+                format!("{},Edit", ENGINE_ALLOWED_TOOLS.join(",")),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowed_tools_flag_keeps_a_tool_whose_name_only_contains_a_shell_name() {
+        for line in ["BashOutput", "mcp__ops__Monitor-all", "Skill(my-Bash:*)"] {
+            assert_eq!(
+                render_allowed_tools_flag(vec![line.to_string()]),
+                format!("{},{line}", ENGINE_ALLOWED_TOOLS.join(",")),
+            );
+        }
     }
 
     #[test]

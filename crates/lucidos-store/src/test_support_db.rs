@@ -286,6 +286,14 @@ impl MockEventEmitter {
         self.pool.as_ref()
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn record(&self, event: BusEvent) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event);
+    }
+
     pub fn emitted(&self) -> Vec<BusEvent> {
         self.events
             .lock()
@@ -324,20 +332,8 @@ impl MockEventEmitter {
 
         match event {
             BusEvent::System(se) if se.is_persisted() => {
-                let seq: i64 = sqlx::query_scalar(
-                    r#"INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, created, thread_id,
-                                           trigger_chain_depth, emitting_trigger_id)
-                       VALUES ($1, $2, $3, $4, $5, clock_timestamp(), NULL, NULL, $6)
-                       RETURNING sequence"#,
-                )
-                .bind(event_id)
-                .bind(se.aggregate())
-                .bind(se.aggregate_id())
-                .bind(se.stored_event_type())
-                .bind(se.to_payload())
-                .bind(emitting_trigger_id)
-                .fetch_one(pool)
-                .await?;
+                let mut conn = pool.acquire().await?;
+                let seq = insert_system_event(&mut conn, event_id, se, emitting_trigger_id).await?;
                 Ok(Some(EmitResult {
                     event_id,
                     seq,
@@ -377,6 +373,28 @@ impl MockEventEmitter {
             _ => Ok(None),
         }
     }
+}
+
+pub(crate) async fn insert_system_event(
+    conn: &mut sqlx::PgConnection,
+    event_id: Uuid,
+    event: &SystemEvent,
+    emitting_trigger_id: Option<&str>,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, created, thread_id,
+                               trigger_chain_depth, emitting_trigger_id)
+           VALUES ($1, $2, $3, $4, $5, clock_timestamp(), NULL, NULL, $6)
+           RETURNING sequence"#,
+    )
+    .bind(event_id)
+    .bind(event.aggregate())
+    .bind(event.aggregate_id())
+    .bind(event.stored_event_type())
+    .bind(event.to_payload())
+    .bind(emitting_trigger_id)
+    .fetch_one(conn)
+    .await
 }
 
 #[async_trait::async_trait]

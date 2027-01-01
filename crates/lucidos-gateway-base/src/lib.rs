@@ -37,6 +37,7 @@ pub mod gateway_identity;
 pub mod gateway_sources;
 pub mod installs;
 pub mod next_boot;
+pub mod offline_git;
 pub mod operation_lock;
 pub mod registry;
 pub mod update_channels;

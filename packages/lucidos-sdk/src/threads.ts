@@ -1,6 +1,6 @@
 import { request } from './_fetch';
 import { LIVENESS_STATES } from './generated/engine-constants';
-import { people, users } from './threadUsers';
+import { users } from './threadUsers';
 import type { EventSubscription } from './triggers';
 
 export type LivenessState = (typeof LIVENESS_STATES)[number];
@@ -117,8 +117,4 @@ export const threads = {
   },
 
   users,
-
-  /** @deprecated Use `threads.users`. Kept for apps written before the user
-   *  rename (docs/temporary-measures.md, "SDK threadPeople alias"). */
-  people,
 };

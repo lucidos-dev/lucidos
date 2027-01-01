@@ -171,6 +171,7 @@ calling a category clean.
 | `auth-header` | an auth header built in app UI code | `cross-cutting` |
 | `retired-tools` | LLM tools that were retired | `cross-cutting` |
 | `retired-work-items` | the retired work-item SDK namespace and routes | `cross-cutting` |
+| `retired-thread-people` | the retired thread `people` SDK namespace | `cross-cutting` |
 | `machine-path` | a hardcoded home or machine path | `scripts` |
 | `db-defaults` | database access that may lean on libpq defaults the engine no longer sets | `scripts` |
 | `plugin-manifests` | authored plugin-root `manifest.toml` files and whether each declares `engine` | `plugins` |

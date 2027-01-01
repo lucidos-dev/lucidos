@@ -87,7 +87,7 @@ The JSON object a *widget* receives for one place it is shown, read with `lucido
 One *widget* with one set of *widget params*. A card size and a *dashboard* tile key on it, so two instances of one widget can each have their own. Its label is not part of the key. The same names and values in a different order are one instance (ADR 0415).
 
 ### Widget size
-One of five grid sizes a *widget box* takes, in a thread card or on a *dashboard*. The sizes are `small` (1×1), `medium` (2×1), `tall` (1×2), `large` (2×2) and `xl` (4×2), in cells. An *app shortcut* takes `quarter`, a size no widget takes.
+One of five grid sizes a *widget box* takes, in a thread card or on a *dashboard*. The sizes are `small` (1×1), `medium` (2×1), `large` (2×2), `tall` (2×3) and `xl` (4×2), in cells. An *app shortcut* takes `quarter`, a size no widget takes.
 
 Cells are square and scale with the UI scale. A cell keeps its size at every dashboard width: the dashboard has as many columns as fit, centred, and only one too narrow for two draws them smaller. An `xl` tile or card can be wider than its host. The host then clamps it to the room and scrolls the box sideways at its true size.
 
@@ -193,6 +193,18 @@ picker lists deleted workspaces in Trash and asks for named confirmation before
 moving them there. Restore checks for collisions and recovers the saved state
 without starting an engine. Entries stay until a restore or until a paired
 device empties Trash.
+
+If emptying Trash is interrupted, the entry stays as "Needs attention". It
+can't be restored, and emptying Trash again removes it.
+
+An older version may have stopped partway through an entry without marking it.
+If so, the row says that some files may be missing. Restore still works and
+repeats the warning. An entry that lost its database copy or saved Git records
+can't be restored. Its row names the folder that holds the remaining files.
+
+A *worktree* whose Git repository is gone is kept as plain files. Restore puts
+them in `.lucidos/recovered-worktrees`. Deleting never copies a git-crypt key from
+a repository outside the workspace.
 
 ### Workspace address
 The path a *workspace* is served at (`/personal/`). It derives from the name at creation (lower-cased, anything not a letter or digit turned into `-`). Then it is **fixed forever**: renaming or moving a workspace does not change its address. The picker shows the address after a rename or when two workspaces share a label.

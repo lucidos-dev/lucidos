@@ -10,6 +10,8 @@
 #   Defaults to false.
 # - report_wakes_parent: true when the turn's report wakes the parent agent,
 #   which then acts on it (ADR 0446). Defaults to false.
+# - report_filed: true when the turn's report is filed for the parent agent,
+#   which reads it on its next turn (ADR 0942). Defaults to false.
 # - read: true when the user should read the reply, false when not.
 # - kind: the turn's shape, for the per-kind breakdown.
 #
@@ -992,3 +994,32 @@ successor_session = true
 message = "Continue validating the export migration."
 reply = "The restore lost labels on every archived item. The successor can investigate, but don't use this export as a backup until the labels restore correctly."
 read = true
+
+[[turn]]
+kind = "progress"
+source = "agent"
+sub_threads = 2
+message = "Diagnose why archived invoices disappear from the quarterly export and write a fix plan."
+reply = """
+I traced the cause and drafted a plan. Two reviewers are checking it now, and you get the approval card when they finish.
+
+- **Cause:** the export query filters out rows whose status changed after quarter close.
+- **Scale:** 114 historical invoices are missing from the exported tables.
+- **Plan:** query by close timestamp instead, add a backfill script, and pin both with fixture tests.
+"""
+read = false
+
+[[turn]]
+kind = "progress"
+source = "child-report"
+sub_threads = 1
+message = "Review finished: 3 blocking findings on timezone handling, backfill idempotency, and the verification cutoff."
+reply = """
+The review round found three gaps, and I revised the plan for all of them:
+- **Timezone handling:** convert close timestamps to UTC before comparing.
+- **Idempotency:** skip invoices already present in the export snapshot.
+- **Verification:** check the missing set against a fixed cutoff before and after the run.
+
+Another reviewer is checking the revision now. You get the approval card when it finishes.
+"""
+read = false

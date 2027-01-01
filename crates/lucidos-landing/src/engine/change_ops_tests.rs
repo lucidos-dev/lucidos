@@ -683,19 +683,25 @@ fn a_live_session_harden_re_enters_the_apply() {
         .unwrap()..];
     let follow_up = &follow_up[..follow_up.find("\n    }\n").unwrap()];
     let turn = follow_up.find("wait_for_prompt_turn(").unwrap();
-    let settle = follow_up.find("wait_until_settled(").unwrap();
+    let settle = follow_up.find(".hardening_settle(").unwrap();
     let apply_again = follow_up.find(".apply_after_hardening(").unwrap();
     assert!(
         turn < settle && settle < apply_again,
         "the follow-up waits for the turn, then its settle, then applies"
     );
+    let settle = &production[production.find("async fn hardening_settle(").unwrap()..];
+    let settle = &settle[..settle.find("\n    }\n").unwrap()];
     assert!(
-        follow_up.contains("HardeningRun::Unsettled"),
+        settle.contains("wait_until_settled(") && settle.contains("HardeningRun::Unsettled"),
         "a turn that never settles must not apply: its proposal may still write the branch"
     );
 
     let after = &production[production.find("async fn apply_after_hardening(").unwrap()..];
     let after = &after[..after.find("\n    }\n").unwrap()];
+    let resolve = after
+        .find(".change_to_apply(")
+        .expect("a hardening turn can withdraw the asked change and propose the branch again");
+    assert!(resolve < after.find(".apply_change(").unwrap());
     assert!(
         !after.contains("ThreadEvent::ChangeApplyFailed"),
         "every post-hardening failure goes through an emitter that notifies Apply All"
@@ -1140,6 +1146,47 @@ async fn a_refusing_hook_stops_an_apply_before_its_request_is_recorded() {
     teardown_test_db(&db).await;
 }
 
+#[tokio::test]
+async fn apply_after_hardening_follows_the_proposal_that_replaced_its_change() {
+    use crate::engine::event_bus::BusEvent;
+    use crate::engine::thread_events::{EventMeta, ThreadEvent};
+    use crate::test_support::{setup_test_db, start_cc_session, teardown_test_db};
+    use apply_outcome_tracking::seed_proposed;
+    let (_pool, db) = setup_test_db().await;
+    let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+    let repo = std::path::Path::new("/tmp/replaced-change-repo");
+    let branch = "claude-code/replaced-change";
+    let thread_id = Uuid::new_v4();
+    start_cc_session(&engine.event_bus, thread_id, branch, None).await;
+    let other = "claude-code/other-change";
+    let other_thread = Uuid::new_v4();
+    start_cc_session(&engine.event_bus, other_thread, other, None).await;
+    let requested = seed_proposed(&engine.event_bus, thread_id, branch, repo, vec![], None).await;
+    assert_eq!(
+        engine.changes().change_to_apply(requested).await.unwrap(),
+        requested
+    );
+    engine
+        .event_bus
+        .emit(BusEvent::Thread {
+            thread_id,
+            event: ThreadEvent::ChangeWithdrawn {
+                change_id: requested.to_string(),
+            },
+            meta: EventMeta::NONE,
+        })
+        .await
+        .unwrap();
+    seed_proposed(&engine.event_bus, other_thread, other, repo, vec![], None).await;
+    let replacement = seed_proposed(&engine.event_bus, thread_id, branch, repo, vec![], None).await;
+    assert_eq!(
+        engine.changes().change_to_apply(requested).await.unwrap(),
+        replacement,
+        "a hardening turn withdrew the change Apply asked for and proposed its branch again"
+    );
+    teardown_test_db(&db).await;
+}
+
 mod apply_outcome_tracking {
     use super::*;
     use crate::engine::event_bus::BusEvent;
@@ -1548,5 +1595,77 @@ mod apply_outcome_tracking {
         assert_eq!(answers[0]["status"], "error");
 
         teardown_test_db(&db).await;
+    }
+}
+
+/// Reverts a change that touches a file directly in the workspace folder, where
+/// sandboxed git may add or remove no entry on Linux.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn confined_revert_undoes_a_change_at_the_workspace_root() {
+    use crate::core::git::test_support::{enforced_for, PlantedRepo};
+    use crate::core::git::with_git_sandbox;
+
+    for merged in [false, true] {
+        let planted = PlantedRepo::new().await;
+        let sandbox = enforced_for(&planted.workspace);
+        let root = planted.workspace.as_path();
+        let git = |args: &'static [&'static str]| async move {
+            crate::core::git::git_ran_ok(args, root).await.unwrap();
+        };
+        git(&["init", "-b", "main"]).await;
+        git(&["config", "user.name", "Test"]).await;
+        git(&["config", "user.email", "test@example.com"]).await;
+        std::fs::write(root.join(".gitignore"), "/.lucidos/\n").unwrap();
+        std::fs::write(root.join("edited.txt"), "old\n").unwrap();
+        git(&["add", "."]).await;
+        git(&["commit", "-m", "init"]).await;
+        let pre = rev_parse(root, "main").await;
+        git(&["checkout", "-b", "work"]).await;
+        std::fs::write(root.join("edited.txt"), "new\n").unwrap();
+        std::fs::write(root.join("added.txt"), "new\n").unwrap();
+        git(&["add", "."]).await;
+        git(&["commit", "-m", "work"]).await;
+        git(&["checkout", "main"]).await;
+        if merged {
+            git(&["merge", "--no-ff", "-m", "Land: work", "work"]).await;
+        } else {
+            git(&["merge", "--ff-only", "work"]).await;
+        }
+        let post = rev_parse(root, "main").await;
+        let target = if merged {
+            RevertTarget::LandingMerge(&post)
+        } else {
+            RevertTarget::Range {
+                pre_sha: &pre,
+                post_sha: &post,
+                branch_name: "work",
+            }
+        };
+        let artifacts = crate::core::ArtifactManager::new(root.to_path_buf()).unwrap();
+        let before = rev_parse(root, "main").await;
+        with_git_sandbox(
+            move |_| Ok(sandbox.clone()),
+            revert_on_main(
+                crate::engine::git_ops::MainLocks::private_for_test(),
+                &artifacts,
+                root,
+                target,
+            ),
+        )
+        .await
+        .unwrap();
+        let text = std::fs::read_to_string(root.join("edited.txt")).unwrap();
+        assert_eq!(text, "old\n");
+        assert!(!root.join("added.txt").exists());
+        assert_eq!(rev_parse(root, "main~1").await, before);
+        let status = git_cmd(&["status", "--porcelain"], root).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+        let worktrees = git_cmd(&["worktree", "list"], root).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&worktrees.stdout).lines().count(),
+            1
+        );
     }
 }

@@ -195,6 +195,7 @@ async fn gated_relocation_boot_starts_a_stopped_embedded_cluster() {
     postgres::ensure(
         &state.storage().pg_backend,
         &workspace.id,
+        &source,
         &app_data,
         postgres::DatabaseStartup::Open { legacy_url: None },
     )
@@ -949,6 +950,45 @@ async fn relocation_trash_keeps_original_folder_when_native_proof_fails_after_du
     assert!(!state.snapshot_restore_blocks(&workspace.id));
 }
 
+/// A restore from the old layout writes engine lock files into the entry
+/// before it is recorded.
+#[tokio::test]
+async fn relocation_trash_restore_beside_an_unconfirmed_batch_never_warns() {
+    use lucidos_gateway_storage::trash::{Entry, Phase};
+    let (_temp, state, workspace, source) = legacy_fixture();
+    let (mut entry, root) = Entry::prepare(
+        &state.app_data().join("deleted"),
+        &workspace,
+        source.clone(),
+        |dump| Ok(fs::write(dump, "test database")?),
+    )
+    .unwrap();
+    entry.move_folder(&root).unwrap();
+    entry.phase = Phase::Completed;
+    entry.save(&root).unwrap();
+    state
+        .registry_mutex()
+        .lock()
+        .unwrap()
+        .workspaces
+        .retain(|ws| ws.id != workspace.id);
+    lucidos_gateway_storage::trash_actions::freeze(state.app_data()).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    let suspected = || {
+        let rows = lucidos_gateway_storage::trash::list(state.app_data()).unwrap();
+        (rows[0].status.clone(), rows[0].possibly_incomplete)
+    };
+    let name = root.file_name().unwrap().to_str().unwrap();
+    set_native_query(&state, |_, _| Ok("[]".into()));
+    fs::create_dir(&source).unwrap();
+    assert!(state.restore_trash_with(name, |_, _| Ok(())).await.is_err());
+    assert!(root.join("workspace/.lucidos/engine.lock").exists());
+    assert_eq!(suspected(), ("completed".into(), false));
+    fs::remove_dir(&source).unwrap();
+    state.restore_trash_with(name, |_, _| Ok(())).await.unwrap();
+    assert_eq!(suspected(), ("restored".into(), false));
+}
+
 fn set_native_query(
     state: &GatewayState,
     query: impl Fn(&str, &str) -> Result<String, BoxError> + Send + Sync + 'static,
@@ -963,6 +1003,9 @@ async fn relocation_trash_recovers_to_shared_root_after_interruption() {
     let external = temp.path().join("external-repo");
     let worktree = source.join(".lucidos/worktrees/notes");
     linked_worktree(&external, &worktree, "notes");
+    let profile = temp.path().canonicalize().unwrap().join("account-one");
+    let (transcript, bytes, rows) =
+        native_fixture(&profile, &source.join(".lucidos/worktrees/thread-411c621a"));
     let (mut entry, root) = Entry::prepare(
         &state.app_data().join("deleted"),
         &workspace,
@@ -978,15 +1021,25 @@ async fn relocation_trash_recovers_to_shared_root_after_interruption() {
     entry.save(&root).unwrap();
     entry.prune_worktrees(&root).unwrap();
     let name = root.file_name().unwrap().to_str().unwrap();
-    let crash_root = root.clone();
-    assert!(state
-        .restore_trash_with(name, move |entry, _| {
-            entry.recover_folder(&crash_root)?;
-            Err("crash after folder restore".into())
+    set_native_query(&state, move |_, _| Ok(rows.clone()));
+    let registry = state.storage().registry_path.clone();
+    let saved = fs::read(&registry).unwrap();
+    let blocked = registry.clone();
+    state
+        .restore_trash_with(name, move |_, _| {
+            fs::remove_file(&blocked)?;
+            Ok(fs::create_dir(&blocked)?)
         })
         .await
-        .is_err());
+        .unwrap_err();
+    fs::remove_dir(&registry).unwrap();
+    fs::write(&registry, saved).unwrap();
     assert!(!source.exists());
+    assert_eq!(
+        fs::read_to_string(relocated_transcript(&state, &workspace, &profile)).unwrap(),
+        bytes
+    );
+    fs::remove_file(transcript).unwrap();
     assert!(state.snapshot_restore_blocks(&workspace.id));
     assert!(require_no_pending_moves(state.app_data()).is_err());
     let target = state
@@ -1004,10 +1057,6 @@ async fn relocation_trash_recovers_to_shared_root_after_interruption() {
     state.boot_all().await;
     assert!(state.snapshot_restore_blocks(&workspace.id));
     set_native_query(&state, |_, _| Err("fixture database offline".into()));
-    assert!(state.restore_trash_with(name, |_, _| Ok(())).await.is_err());
-    assert!(target.join("notes.txt").exists() && !source.exists());
-    assert!(state.snapshot_restore_blocks(&workspace.id));
-    set_native_query(&state, |_, _| Ok("[]".into()));
     state
         .restore_trash_with(name, |_, dump| {
             assert_eq!(fs::read_to_string(dump)?, "test database");
@@ -1037,6 +1086,72 @@ async fn relocation_trash_recovers_to_shared_root_after_interruption() {
         ),
         "MM tracked.txt\n"
     );
+}
+
+/// The repository goes away before the delete, or while the workspace is in
+/// Trash. The second case also resumes a restore that already failed once.
+#[tokio::test]
+async fn relocation_trash_restores_a_worktree_whose_repository_is_gone() {
+    use lucidos_gateway_storage::trash::{Entry, Phase};
+    for gone_before_delete in [true, false] {
+        let (temp, state, workspace, source) = legacy_fixture();
+        let external = temp.path().join("external-repo");
+        linked_worktree(
+            &external,
+            &source.join(".lucidos/worktrees/thread-notes"),
+            "notes",
+        );
+        if gone_before_delete {
+            fs::remove_dir_all(&external).unwrap();
+        }
+        let (mut entry, root) = Entry::prepare(
+            &state.app_data().join("deleted"),
+            &workspace,
+            source.clone(),
+            |dump| Ok(fs::write(dump, "test database")?),
+        )
+        .unwrap();
+        entry.move_folder(&root).unwrap();
+        entry.phase = Phase::DatabaseDropped;
+        entry.save(&root).unwrap();
+        entry.prune_worktrees(&root).unwrap();
+        let name = root.file_name().unwrap().to_str().unwrap();
+        if gone_before_delete {
+            let rows = lucidos_gateway_storage::trash::list(state.app_data()).unwrap();
+            let warning = rows[0].warning.as_deref().unwrap();
+            assert!(warning.contains(external.to_str().unwrap()), "{warning}");
+        } else {
+            assert!(state
+                .restore_trash_with(name, |_, _| Err("interrupted".into()))
+                .await
+                .is_err());
+            fs::remove_dir_all(&external).unwrap();
+        }
+        set_native_query(&state, |_, _| Ok("[]".into()));
+        state.restore_trash_with(name, |_, _| Ok(())).await.unwrap();
+        let target = state
+            .storage()
+            .workspaces_root
+            .canonicalize()
+            .unwrap()
+            .join(&workspace.id);
+        let recovered = target.join(".lucidos/recovered-worktrees/thread-notes");
+        assert_eq!(
+            fs::read_to_string(recovered.join("tracked.txt")).unwrap(),
+            "dirty edit"
+        );
+        assert_eq!(
+            recovered
+                .join("lucidos-git-record/index-objects.pack")
+                .is_file(),
+            !gone_before_delete
+        );
+        assert!(!target.join(".lucidos/worktrees/thread-notes").exists());
+        assert!(!state.snapshot_restore_blocks(&workspace.id));
+        let rows = lucidos_gateway_storage::trash::list(state.app_data()).unwrap();
+        let warning = rows[0].warning.as_deref().unwrap();
+        assert!(warning.contains(recovered.to_str().unwrap()), "{warning}");
+    }
 }
 
 async fn relocation_row(state: &GatewayState, id: &str) -> crate::stack::WorkspaceStatus {

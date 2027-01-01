@@ -25,6 +25,7 @@ use crate::engine::permission::legacy::LegacyCard;
 use crate::engine::spoken_tags::{has_spoken_words, TagReader};
 use crate::engine::thread_events::{
     AgentParticipant, EventMeta, MessageOrigin, ThreadEvent, VoiceSessionEndReason,
+    UNSAVED_GRANT_NOTE,
 };
 use crate::engine::{ApiUsage, AuxCapture, ContextPurpose, LucidosEngine};
 use crate::llm::tool_names;
@@ -66,15 +67,22 @@ That one was dropped: the caller's own words never came through for it. Ask \
 them again if it still matters.";
 
 const CUT_BEFORE_IT_WENT_THROUGH: &str = "\
-Your reply was cut short before the request went through. You heard the \
-caller's words. Hand the request over again unless what the caller has said \
-since replaces it. For the same request, set retry_cut_request to true.";
+Your reply was cut short. If recovery finishes without new caller words, \
+the engine handles the saved request automatically. Do not repeat it. \
+If the caller speaks, follow their correction or replacement. To retry the \
+same request after new words, set retry_cut_request to true.";
 
 const CUT_WITHOUT_RETRY_ARGUMENT: &str = "\
 Your reply was cut short before the request went through. You heard the caller. \
 Tell them the request did not start. Only the caller's fresh words can carry \
 a request now. Hand over a complete new request or replacement. If you only \
 heard a fragment, say what you heard and ask for the full request.";
+
+const CUT_WITH_SAVED_REQUEST: &str = "\
+Your reply was cut short. If recovery finishes without new caller words, \
+the engine handles the saved request automatically. Do not repeat it or \
+report failure. If the caller speaks, hand over only a complete new request \
+or replacement. Ask for the full request if you only heard a fragment.";
 
 const ASK_LOST_ITS_WORDS: &str = "\
 [NOT STARTED] The caller's words settled what was waiting, so the request you \
@@ -759,8 +767,8 @@ struct Call<'a> {
     last_turn_transcript: String,
     talker_answered_them: bool,
     undelivered_words: Option<String>,
-    /// Only a fresh talker delegation can take these words. They cannot arm the watchdog or answer a card.
-    refused_request: Option<String>,
+    /// Only a retry or wordless recovery can take this request. It cannot arm the watchdog or answer a card.
+    refused_request: Option<RefusedRequest>,
     /// INVARIANT: The last ask the doer took.
     ///
     /// The rest of that ask's sentence is offered to its turn, and never put
@@ -934,11 +942,26 @@ struct OnsetEvidence {
     began_at_device: bool,
     device_onset_during_reply: Option<u64>,
     reopened_without_words: bool,
+    predates_handoff: bool,
 }
 
 enum NextOnset {
     OverOlderWords(OnsetEvidence),
     AfterOlderWords(OnsetEvidence),
+}
+
+struct RefusedRequest {
+    words: String,
+    reason: String,
+    state: RefusedState,
+}
+
+#[derive(PartialEq, Eq)]
+enum RefusedState {
+    Cut(u64),
+    Recovering,
+    Recovered,
+    RetryOnly,
 }
 
 struct PendingDelegation {
@@ -1067,12 +1090,19 @@ impl Call<'_> {
                     }
                 }
                 Step::RecoverCut => {
-                    self.recovery = None;
+                    let cut = self.recovery.take();
                     if !self.the_talker_is_mid_turn() && self.waiting_to_be_said.is_empty() {
                         self.trace("wordless_cut");
-                        self.refused_request = None;
                         self.say(session, FINISH_THE_CUT_POINT.into()).await;
                         self.recovering = self.relaying;
+                        if let (Some(cut), Some(request)) = (cut, &mut self.refused_request) {
+                            if self.recovering && request.state == RefusedState::Cut(cut.reply) {
+                                request.state = RefusedState::Recovering;
+                                if let Some(onset) = &mut self.onset {
+                                    onset.predates_handoff = true;
+                                }
+                            }
+                        }
                     }
                 }
                 Step::CallerStartedSpeaking(over_reply) => {
@@ -1186,8 +1216,10 @@ impl Call<'_> {
             && self.onset.is_none()
             && self.evidence.is_some()
             && self.undelivered_words.is_some();
+        let delegates_held_words = matches!(event, VoiceEvent::DelegationRequested { .. })
+            && self.undelivered_words.is_some();
         let veto = self.recovering
-            || self.floor == Floor::Held
+            || (self.floor == Floor::Held && !delegates_held_words)
             || (!self.committed.is_empty() && self.evidence.is_none());
         let cut = self.interrupted.is_some() && !fresh_live_delegation;
         if veto || cut {
@@ -1195,21 +1227,32 @@ impl Call<'_> {
                 VoiceEvent::DelegationRequested {
                     tool_call_id,
                     retry_cut_request,
+                    reason,
                     ..
                 } if cut && !veto => {
-                    if *retry_cut_request != Some(true) {
-                        self.refused_request = None;
-                    }
                     if self.evidence.is_none() {
                         if let Some(words) = self.undelivered_words.take() {
-                            self.refused_request = Some(join_spoken(
-                                self.refused_request.as_deref().unwrap_or_default(),
-                                &words,
-                            ));
+                            if *retry_cut_request != Some(true) {
+                                self.refused_request = None;
+                            }
+                            let words = match self.refused_request.take() {
+                                Some(earlier) => join_spoken(&earlier.words, &words),
+                                None => words,
+                            };
+                            self.refused_request = Some(RefusedRequest {
+                                words,
+                                reason: reason.clone(),
+                                state: RefusedState::Cut(self.reply_number),
+                            });
                         }
                     }
                     let note = if retry_cut_request.is_some() {
                         CUT_BEFORE_IT_WENT_THROUGH
+                    } else if self.refused_request.as_ref().is_some_and(|request| {
+                        request.state == RefusedState::Cut(self.reply_number)
+                    }) && self.recovery.is_some()
+                    {
+                        CUT_WITH_SAVED_REQUEST
                     } else {
                         CUT_WITHOUT_RETRY_ARGUMENT
                     };
@@ -1222,7 +1265,18 @@ impl Call<'_> {
                     self.acknowledge(session, tool_call_id, NEVER_HEARD).await;
                     return None;
                 }
-                VoiceEvent::TalkerTurnEnded { .. } => self.recovering = false,
+                VoiceEvent::TalkerTurnEnded { .. } => {
+                    self.recovering = false;
+                    if let Some(request) = &mut self.refused_request {
+                        if request.state == RefusedState::Recovering {
+                            request.state = if self.interrupted.is_none() {
+                                RefusedState::Recovered
+                            } else {
+                                RefusedState::RetryOnly
+                            };
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1267,6 +1321,7 @@ impl Call<'_> {
                 self.heard_through.0 += 1;
                 let delta = self.heard_so_far.reader().read(&text);
                 if delta.words > 0 {
+                    self.require_explicit_retry();
                     self.spoken_deltas += 1;
                     self.open_the_floor(Opener::CallerWords);
                 }
@@ -1300,6 +1355,7 @@ impl Call<'_> {
             }
             VoiceEvent::Preview { text } => ServerFrame::UserTranscript { text },
             VoiceEvent::InputFailed => {
+                self.require_explicit_retry();
                 self.committed.pop_front();
                 self.evidence = None;
                 self.take_the_ask();
@@ -1318,6 +1374,7 @@ impl Call<'_> {
                 return None;
             }
             VoiceEvent::UserTurnUnfinished { transcript } => {
+                self.require_explicit_retry();
                 self.evidence = None;
                 self.take_the_ask();
                 self.answer_is_no_longer_owed();
@@ -1330,6 +1387,9 @@ impl Call<'_> {
                 transcript,
                 has_later_words,
             } if self.interrupted.is_some() || self.recovering => {
+                if has_later_words || has_spoken_words(&transcript) {
+                    self.require_explicit_retry();
+                }
                 // Later buffered words or an onset during this reply may
                 // belong to the interruption, even before transcription.
                 if !has_later_words
@@ -1547,6 +1607,7 @@ impl Call<'_> {
                     return Some(VoiceSessionEndReason::AgentHangup);
                 }
                 if disconnected.is_none() {
+                    self.handover_after_recovery(session).await;
                     self.say_what_is_waiting(session).await;
                 }
                 return disconnected;
@@ -1705,6 +1766,14 @@ impl Call<'_> {
                         .await;
                 }
             }
+            ThreadEvent::CommandPermissionResolved { unsaved_scope, .. }
+            | ThreadEvent::McpPermissionResolved { unsaved_scope, .. }
+            | ThreadEvent::CodingAgentPermissionResolved { unsaved_scope, .. }
+                if unsaved_scope.is_some() =>
+            {
+                let settled = format!("{DECISION_SETTLED} {UNSAVED_GRANT_NOTE}");
+                self.append(session, &settled).await;
+            }
             ThreadEvent::UserQuestionAnswered { .. }
             | ThreadEvent::CommandPermissionResolved { .. }
             | ThreadEvent::McpPermissionResolved { .. }
@@ -1781,6 +1850,10 @@ impl Call<'_> {
             return;
         };
         if let Some(parked) = open.into_iter().find(|card| card.kind.parks_the_doer()) {
+            if self.floor == Floor::Held {
+                self.acknowledge(session, tool_call_id, NEVER_HEARD).await;
+                return;
+            }
             self.settle_or_refuse(session, tool_call_id, parked).await;
             return;
         }
@@ -1790,6 +1863,10 @@ impl Call<'_> {
             self.trace("duplicate_ask");
             return;
         }
+        if self.continuing.is_some() && self.no_new_input() && self.refused_request.is_none() {
+            self.trace("duplicate_ask_while_running");
+            return;
+        }
         // INVARIANT: Disarmed only where the ask was TAKEN, matching [`Call::answer`]. An
         // ignored duplicate starts nothing, so nobody is answering the caller
         // and the bound is still theirs. Disarming above this line left their
@@ -1797,7 +1874,7 @@ impl Call<'_> {
         self.answer_is_no_longer_owed();
         self.trace("delegate");
         self.delegated_this_turn = true;
-        let earlier_words = self.refused_request.take();
+        let earlier_words = self.refused_request.take().map(|request| request.words);
         self.hold_the_ask(PendingDelegation {
             reason,
             earlier_words,
@@ -1835,6 +1912,40 @@ impl Call<'_> {
         // dropped with a note on the retry that still had no words.
         self.answer(session, tool_call_id.to_string(), choice.to_string(), false)
             .await;
+    }
+
+    fn no_new_input(&self) -> bool {
+        self.undelivered_words.is_none()
+            && self.heard_so_far.words() == 0
+            && self.committed.is_empty()
+            && self
+                .onset
+                .as_ref()
+                .is_none_or(|onset| onset.predates_handoff)
+            && self.next_onset.is_none()
+    }
+
+    fn require_explicit_retry(&mut self) {
+        if let Some(request) = &mut self.refused_request {
+            request.state = RefusedState::RetryOnly;
+        }
+    }
+
+    async fn handover_after_recovery(&mut self, session: &mut Relay<'_>) {
+        if self.hanging_up || !self.no_new_input() {
+            return;
+        }
+        if let Some(request) = self
+            .refused_request
+            .take_if(|r| r.state == RefusedState::Recovered)
+        {
+            self.undelivered_words = Some(request.words);
+            self.hold_the_ask(PendingDelegation {
+                reason: request.reason,
+                earlier_words: None,
+            });
+            self.settle_the_delegation(session).await;
+        }
     }
 
     fn hold_the_ask(&mut self, ask: PendingDelegation) {
@@ -2056,6 +2167,11 @@ impl Call<'_> {
             self.say(session, NOT_TAKEN.to_string()).await;
             return Some(Handover::NotTaken);
         }
+        if self.floor == Floor::Held {
+            if let Some(onset) = &mut self.onset {
+                onset.predates_handoff = true;
+            }
+        }
         self.handed_over_in = Some(self.reply_number);
         Some(Handover::Taken)
     }
@@ -2192,6 +2308,7 @@ impl Call<'_> {
     ) -> ServerFrame {
         let spoken = has_spoken_words(&transcript);
         if spoken {
+            self.require_explicit_retry();
             if self.talker_answered_them && self.undelivered_words.is_some() {
                 self.refused_request = None;
             }
@@ -2334,6 +2451,9 @@ impl Call<'_> {
         // with a sentence about something else.
         self.settle_the_pending_answer(session).await;
         self.settle_the_delegation(session).await;
+        if !spoken {
+            self.handover_after_recovery(session).await;
+        }
         ServerFrame::UserTurnEnded { transcript }
     }
 
@@ -2457,6 +2577,9 @@ impl Call<'_> {
     /// The device is the authority on what it plays. While that reply runs,
     /// the talker is audibly mid-turn, whatever its words say so far.
     fn the_device_heard_them(&mut self) {
+        if let Some(onset) = &mut self.onset {
+            onset.predates_handoff = false;
+        }
         let over_this_reply = self.spoken_over_reply == Some(self.reply_number);
         if !over_this_reply && !self.the_talker_is_mid_turn() && !self.obligation.is_owed() {
             self.trace("device_hold");

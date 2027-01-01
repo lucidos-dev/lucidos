@@ -3,10 +3,10 @@ import { modelRequest } from './modelRequest';
 import { request } from './request';
 import type { RegistryModel, ModelProxyProtocol } from './_modelRegistry';
 vi.mock('./request', () => ({ request: vi.fn() }));
-function registry(protocol: ModelProxyProtocol, provider: string, defaults = {}) {
+function registry(protocol: ModelProxyProtocol, provider: string, defaults = {}, wireId = 'wire-model') {
   const row: RegistryModel = { id: 'alias', label: 'Alias', preferred_provider: null,
     successor: null, on_chat_ladder: true, default_effort: null, routes: [{
-      provider, id: 'wire-model', configured: true, reasoning_efforts: ['low', 'high'],
+      provider, id: wireId, configured: true, reasoning_efforts: ['low', 'high'],
       proxy: { name: provider, protocol, request_defaults: {
         '': { body: defaults, headers: {} }, high: { body: defaults, headers: { 'test-header': 'from-engine' } },
       } },
@@ -37,6 +37,13 @@ describe('modelRequest wire contracts', () => {
       expect(result.body.reasoning_effort).toBeUndefined();
       expect(result.body.reasoning).toBeUndefined();
     }
+  });
+  it.each([
+    ['vertex-anthropic', '/publishers/anthropic/models/model@20260101%2Fx:rawPredict'],
+    ['vertex-google', '/publishers/google/models/model@20260101%2Fx:generateContent'],
+  ] as const)('sends @ literally and encodes a slash for %s', async (protocol, path) => {
+    registry(protocol, 'vertex', {}, 'model@20260101/x');
+    expect((await modelRequest(value, options)).path).toBe(path);
   });
   it('preserves engine-owned thinking settings and headers', async () => {
     registry('anthropic-messages', 'anthropic', { thinking: { type: 'adaptive' }, output_config: { effort: 'high' }, max_tokens: 9000 });

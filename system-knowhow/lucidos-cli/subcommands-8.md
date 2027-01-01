@@ -167,11 +167,15 @@ actions.
 
 ### `lucidos env-vars list | set --name <NAME> --value <V> | delete --name <NAME>`
 
-Manage **non-secret** environment variables injected into every subprocess
-Lucidos spawns (run_bash, run_python, scheduled scripts, coding agents). A
-subprocess sees a change on its next spawn, with no restart. The engine loads
-its own process environment from the same store only at startup. So a variable
-the engine itself reads needs an engine restart.
+Manage **non-secret** environment variables for agent commands (run_bash,
+run_python, scheduled scripts, coding agents). A command sees a change on its
+next start, with no engine restart.
+
+A value an agent saves stays in agent commands. Lucidos itself and the thread
+terminal load only what the user saved in Settings, plus a few names an agent
+may set for them. So does an MCP server that holds a credential.
+`system-knowhow/best-practices/environment-variables.md` lists
+those names.
 
 ```bash
 $ lucidos env-vars list
@@ -180,7 +184,9 @@ $ lucidos env-vars delete --name GITHUB_TOKEN_NOTE
 ```
 
 Names must match `[A-Z_][A-Z0-9_]*` and not be engine-reserved (`CRED_*`,
-`OAUTH_*`, `PATH`, internal `LUCIDOS_*`). **For secrets (API keys,
+`OAUTH_*`, `PATH`, internal `LUCIDOS_*`). An agent, or a script that proves no
+owner, is refused `set` and `delete` for a name only the user may change, such
+as `GIT_SSH_COMMAND`. **For secrets (API keys,
 tokens, passwords) use a credential, never this**: env var values appear in
 logs and events. `set` is an upsert (create-or-replace).
 

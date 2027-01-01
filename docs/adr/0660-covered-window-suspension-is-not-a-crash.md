@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-11-11
+- **Amended by**: [ADR 0967](0967-page-probe-distinguishes-hangs-from-suspension.md), which adds hang detection for parked pages.
 
 ## Context
 

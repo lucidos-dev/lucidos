@@ -142,12 +142,12 @@ impl crate::mcp::McpManagerHandle for TestMcpStoreHandle {
     async fn set_tool_disabled(
         &self,
         id: &str,
-        wire_name: &str,
+        tool_name: &str,
         disabled: bool,
         actor: Option<MessageOrigin>,
-    ) -> Result<Option<Vec<String>>, BoxError> {
+    ) -> Result<Option<crate::core::McpToolSwitches>, BoxError> {
         Ok(crate::core::McpServerStore::set_tool_disabled(
-            &self.pool, &self.bus, id, wire_name, disabled, actor,
+            &self.pool, &self.bus, id, tool_name, disabled, actor,
         )
         .await?)
     }
@@ -301,13 +301,19 @@ impl Bench {
         assert_eq!(notice.tap, Tap::UndoConfigChange { event_id: id });
         assert_eq!(notice.audience, Some(vec!["kim-phone".to_string()]));
         let undo = change.undo.clone().expect("undoable");
+        let need = undo.need_in(self.targets().triggers.trigger_configs);
+        assert!(apply_undo(
+            &self.targets(),
+            id,
+            undo.clone(),
+            device("kim-phone"),
+            &need
+        )
+        .await
+        .unwrap());
+        let need = undo.need_in(self.targets().triggers.trigger_configs);
         assert!(
-            apply_undo(&self.targets(), id, undo.clone(), device("kim-phone"))
-                .await
-                .unwrap()
-        );
-        assert!(
-            !apply_undo(&self.targets(), id, undo, device("kim-phone"))
+            !apply_undo(&self.targets(), id, undo, device("kim-phone"), &need)
                 .await
                 .unwrap(),
             "a second undo finds the config moved on"
@@ -332,6 +338,31 @@ fn a_tool_change_inverts_only_when_one_tool_moved() {
     assert_eq!(one_toggled(&[a(), b()], &[b()]), Some((a(), false)));
     assert_eq!(one_toggled(&[a()], &[b()]), None);
     assert_eq!(one_toggled(&[a()], &[a()]), None);
+
+    assert_eq!(
+        tool_switch_toggled(&[], &[], &[a()], &[]),
+        Some((a(), true)),
+        "leaving the re-enabled list is a switch-off"
+    );
+    assert_eq!(
+        tool_switch_toggled(&[], &[], &[], &[a()]),
+        Some((a(), false))
+    );
+    assert_eq!(tool_switch_toggled(&[], &[a()], &[], &[b()]), None);
+}
+
+#[test]
+fn an_event_keyed_on_wire_names_offers_no_undo() {
+    let old_row = serde_json::json!({
+        "type": "McpServerDisabledToolsChanged",
+        "data": {
+            "server_id": "srv",
+            "disabled_tools": [],
+            "previous": ["mcp__srv__alpha"],
+        },
+    });
+    let change = change_of("McpServerDisabledToolsChanged", &old_row).expect("still a change");
+    assert_eq!(change.undo, None);
 }
 
 #[test]
@@ -352,18 +383,21 @@ fn an_undo_that_restores_a_coding_agent_grant_is_named() {
     let revoked = config(false);
     let granted = config(true);
 
-    assert!(undo(TriggerWrite::Updated, true).needs_the_owner(Some(&revoked)));
-    assert!(undo(TriggerWrite::Created, true).needs_the_owner(None));
-    assert!(!undo(TriggerWrite::Updated, true).needs_the_owner(Some(&granted)));
-    assert!(!undo(TriggerWrite::Updated, false).needs_the_owner(Some(&granted)));
-    assert!(!undo(TriggerWrite::Deleted, true).needs_the_owner(Some(&revoked)));
+    assert!(grants(&undo(TriggerWrite::Updated, true), Some(&revoked)));
+    assert!(grants(&undo(TriggerWrite::Created, true), None));
+    assert!(!grants(&undo(TriggerWrite::Updated, true), Some(&granted)));
+    assert!(!grants(&undo(TriggerWrite::Updated, false), Some(&granted)));
+    assert!(!grants(&undo(TriggerWrite::Deleted, true), Some(&revoked)));
     let mut rewritten = granted.clone();
     rewritten.apply_update(&serde_json::json!({ "mcp_servers": ["slack"] }));
-    assert!(undo(TriggerWrite::Updated, true).needs_the_owner(Some(&rewritten)));
-    assert!(!ConfigUndo::RemoveMcpServer {
-        server_id: "s".to_string()
-    }
-    .needs_the_owner(None));
+    assert!(grants(&undo(TriggerWrite::Updated, true), Some(&rewritten)));
+    assert_eq!(
+        ConfigUndo::RemoveMcpServer {
+            server_id: "s".to_string()
+        }
+        .need(None),
+        ConfigUndoNeed::Caller
+    );
 }
 
 #[test]
@@ -383,7 +417,131 @@ fn undo_requires_the_owner_to_restore_or_revoke_a_folder_grant() {
         trigger_id: "t1".into(),
         payload: revoked.to_created_payload(),
     };
-    assert!(revoke.needs_the_owner(Some(&granted)));
+    assert!(grants(&revoke, Some(&granted)));
+}
+
+fn grants(undo: &ConfigUndo, current: Option<&TriggerConfig>) -> bool {
+    matches!(undo.need(current), ConfigUndoNeed::Trigger(need) if need.owner_grant)
+}
+
+#[test]
+fn a_trigger_undo_names_only_the_limits_it_moves() {
+    let config = |extra: serde_json::Value| {
+        let mut payload = serde_json::json!({
+            "trigger_id": "t1", "name": "T", "schedule": ["0 0 8 * * *"],
+            "run": { "type": "intent", "intent": "x" },
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        TriggerConfig::from_created_payload(&payload).unwrap()
+    };
+    let need = |write, to: &TriggerConfig, current: Option<&TriggerConfig>| {
+        let undo = ConfigUndo::WriteTrigger {
+            write,
+            trigger_id: "t1".into(),
+            payload: to.to_created_payload(),
+        };
+        match undo.need(current) {
+            ConfigUndoNeed::Trigger(need) => need,
+            other => panic!("{other:?}"),
+        }
+    };
+    let plain = config(serde_json::json!({}));
+    let limited = config(serde_json::json!({
+        "context_ceiling": "off", "model": "m", "reasoning_effort": "high",
+    }));
+
+    let raised = need(TriggerWrite::Updated, &limited, Some(&plain));
+    assert_eq!(raised.ceiling, limited.context_ceiling);
+    assert_eq!(raised.chat_pick, Some(chat_pick(&limited)));
+    assert_eq!(need(TriggerWrite::Created, &limited, None), raised);
+    assert_eq!(
+        need(TriggerWrite::Deleted, &limited, Some(&plain)),
+        TriggerUndoNeed::default()
+    );
+
+    let mut renamed = limited.clone();
+    renamed.name = "Renamed".into();
+    assert_eq!(
+        need(TriggerWrite::Updated, &limited, Some(&renamed)),
+        TriggerUndoNeed::default(),
+        "a full snapshot asks only about what it changes"
+    );
+}
+
+#[test]
+fn a_credential_undo_names_what_its_direct_change_needs() {
+    let restore = |auth_type, env_var_name: Option<&str>| {
+        ConfigUndo::RestoreCredential {
+            service_name: "s".into(),
+            metadata: CredentialMetadata {
+                auth_type,
+                base_urls: vec![],
+                auth_header: "Authorization".into(),
+                env_var_name: env_var_name.map(str::to_string),
+            },
+        }
+        .need(None)
+    };
+    let account = AuthType::OnepasswordServiceAccount;
+    assert_eq!(restore(account, None), ConfigUndoNeed::ServiceAccount);
+    assert_eq!(restore(AuthType::Bearer, None), ConfigUndoNeed::Caller);
+    assert_eq!(
+        restore(AuthType::Bearer, Some("CHROME")),
+        ConfigUndoNeed::CredentialEnvName("CHROME".into())
+    );
+    let delete = |auth_type| {
+        ConfigUndo::DeleteCredential {
+            service_name: "s".into(),
+            auth_type,
+        }
+        .need(None)
+    };
+    assert_eq!(delete(account), ConfigUndoNeed::ServiceAccount);
+    assert_eq!(delete(AuthType::Bearer), ConfigUndoNeed::Caller);
+}
+
+#[tokio::test]
+async fn an_undo_whose_need_moved_since_the_check_writes_nothing() {
+    let bench = Bench::new().await;
+    let writer = bench.targets().triggers;
+    let sam = || Some(device("sam-phone"));
+    for (write, payload) in [
+        (
+            TriggerWrite::Created,
+            serde_json::json!({
+                "trigger_id": "t-1", "name": "Inbox", "schedule": ["0 0 8 * * *"],
+                "timezone": "UTC", "run": { "type": "intent", "intent": "x" },
+                "context_ceiling": "off",
+            }),
+        ),
+        (
+            TriggerWrite::Updated,
+            serde_json::json!({ "trigger_id": "t-1", "context_ceiling": null }),
+        ),
+    ] {
+        writer.write(write, "t-1", payload, sam()).await.unwrap();
+    }
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM events WHERE event_type = 'TriggerUpdated'")
+        .fetch_one(&bench.pool)
+        .await
+        .unwrap();
+    let undo = stored_change(&bench.pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .undo
+        .unwrap();
+    let stale = ConfigUndoNeed::Trigger(TriggerUndoNeed::default());
+    assert!(
+        !apply_undo(&bench.targets(), id, undo, device("kim-phone"), &stale)
+            .await
+            .unwrap()
+    );
+    assert_eq!(bench.configs.read().unwrap()["t-1"].context_ceiling, None);
+    bench.done().await;
 }
 
 fn assert_undo_restoring_needs_the_owner(
@@ -407,9 +565,9 @@ fn assert_undo_restoring_needs_the_owner(
         payload: config.to_created_payload(),
     };
 
-    assert!(update.needs_the_owner(Some(&revoked)));
-    assert!(create.needs_the_owner(None));
-    assert!(!update.needs_the_owner(Some(&config)));
+    assert!(grants(&update, Some(&revoked)));
+    assert!(grants(&create, None));
+    assert!(!grants(&update, Some(&config)));
     (config, revoked)
 }
 
@@ -459,6 +617,34 @@ async fn a_repository_add_and_remove_each_undo() {
         (back.name.as_str(), back.description.as_deref()),
         ("Example", Some("notes"))
     );
+    bench.done().await;
+}
+
+#[tokio::test]
+async fn undo_never_restores_a_repository_that_reaches_into_a_private_folder() {
+    let bench = Bench::new().await;
+    let repos = crate::core::git::test_support::PrivateRepos::new(bench.workspace.path()).await;
+    for (shape, repo) in &repos.reaching {
+        let path = repo.display().to_string();
+        let sam = || Some(device("sam-phone"));
+        let repo =
+            RepositoryStore::register(&bench.pool, &bench.bus, shape, &path, None, None, None)
+                .await
+                .unwrap();
+        RepositoryStore::unregister(&bench.pool, &bench.bus, repo.id, sam())
+            .await
+            .unwrap();
+        let (id, change) = bench.last_change("RepositoryRemoved").await;
+        let undo = change.undo.expect("undoable");
+        let need = undo.need_in(bench.targets().triggers.trigger_configs);
+        let told = apply_undo(&bench.targets(), id, undo, device("kim-phone"), &need).await;
+        let refused = told.expect_err(shape).to_string();
+        assert!(
+            refused.contains("in a private folder"),
+            "{shape}: {refused}"
+        );
+        assert!(RepositoryStore::list(&bench.pool).await.unwrap().is_empty());
+    }
     bench.done().await;
 }
 
@@ -581,17 +767,57 @@ async fn an_mcp_server_add_auto_approve_and_tool_change_each_undo() {
         .unwrap();
     assert!(!server.auto_approve);
 
-    bench
-        .mcp
-        .set_tool_disabled("srv", "mcp__srv__alpha", true, sam())
-        .await
-        .unwrap();
+    let switches = || async {
+        McpServerStore::get(&bench.pool, "srv")
+            .await
+            .unwrap()
+            .unwrap()
+            .switches
+    };
+    let toggle = |tool: &'static str, disabled: bool| {
+        let mcp = bench.mcp.clone();
+        async move {
+            mcp.set_tool_disabled("srv", tool, disabled, sam())
+                .await
+                .unwrap()
+                .expect("the server exists")
+        }
+    };
+
+    toggle("alpha", true).await;
     bench.undo_last("McpServerDisabledToolsChanged").await;
-    let server = McpServerStore::get(&bench.pool, "srv")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(server.disabled_tools.is_empty());
+    assert!(!switches().await.tool_disabled("srv", "alpha"));
+
+    toggle("alpha", true).await;
+    toggle("alpha", false).await;
+    bench.undo_last("McpServerDisabledToolsChanged").await;
+    assert!(
+        switches().await.tool_disabled("srv", "alpha"),
+        "undoing an ordinary switch-on switches it off again"
+    );
+
+    sqlx::query(
+        "UPDATE mcp_servers SET legacy_disabled_wire_names = ARRAY['mcp__srv__a_b'] \
+         WHERE id = 'srv'",
+    )
+    .execute(&bench.pool)
+    .await
+    .unwrap();
+    toggle("a.b", false).await;
+    bench.undo_last("McpServerDisabledToolsChanged").await;
+    assert!(
+        switches().await.tool_disabled("srv", "a.b"),
+        "undoing a switch-on over a legacy entry refuses the tool again"
+    );
+
+    toggle("a.b", false).await;
+    toggle("a.b", true).await;
+    bench.undo_last("McpServerDisabledToolsChanged").await;
+    assert!(
+        !switches().await.tool_disabled("srv", "a.b"),
+        "undoing a switch-off of a re-enabled tool offers it again"
+    );
+    assert!(switches().await.tool_disabled("srv", "a_b"));
 
     McpServerStore::register(
         &bench.pool,
@@ -710,14 +936,11 @@ async fn an_added_credential_undoes_by_deleting_it() {
 
 async fn undo_as_kim(bench: &Bench, event_id: Uuid) -> bool {
     let change = stored_change(&bench.pool, event_id).await.unwrap().unwrap();
-    apply_undo(
-        &bench.targets(),
-        event_id,
-        change.undo.expect("undoable"),
-        device("kim-phone"),
-    )
-    .await
-    .unwrap()
+    let undo = change.undo.expect("undoable");
+    let need = undo.need_in(bench.targets().triggers.trigger_configs);
+    apply_undo(&bench.targets(), event_id, undo, device("kim-phone"), &need)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]

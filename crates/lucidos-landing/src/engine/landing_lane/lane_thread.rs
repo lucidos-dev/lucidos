@@ -1,7 +1,12 @@
 use super::integration::LaneWorktree;
+use crate::engine::event_bus::late_failure::forwarded_to_a_session_sql;
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 pub use crate::engine::ports::landing::{LaneDuty, LaneThreadEnd, LANE_THREAD_CLOSED};
-use crate::engine::thread_events::{EngineReason, MessageOrigin, ThreadEvent};
+use crate::engine::switch_recovery_sql::THREAD_START_EVENTS_SQL;
+use crate::engine::thread_events::{
+    EngineReason, MessageOrigin, ThreadEvent, CC_ORIGINATING_EVENT_TYPES,
+};
+use crate::engine::worktree_provision::setup_sandbox;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -9,9 +14,17 @@ pub async fn ensure_lane_worktree(
     duty: &LaneDuty,
     repo_root: &Path,
     workspace: &Path,
+    pool: &sqlx::PgPool,
 ) -> Result<(), String> {
-    super::integration::ensure_lane_worktree(repo_root, workspace, &duty.worktree, &duty.base_sha)
-        .await
+    let sandbox = setup_sandbox(pool, workspace).await;
+    super::integration::ensure_lane_worktree(
+        repo_root,
+        workspace,
+        &duty.worktree,
+        &duty.base_sha,
+        sandbox.as_ref(),
+    )
+    .await
 }
 
 /// INVARIANT: A turn end does not settle a lane thread that still owes work or an answer.
@@ -79,10 +92,56 @@ enum LaneThreadRole {
     },
 }
 
-pub(crate) const LANE_THREAD_ENDED: &str = "This landing batch has ended. \
-    Apply any pending source changes again to start a new landing batch.";
+use crate::engine::thread_events::landing_lane::{lane_batch_of_thread, LaneMember};
 
-use crate::engine::thread_events::landing_lane::lane_batch_of_thread;
+async fn closed_batch_message(pool: &sqlx::PgPool, batch_id: Uuid) -> Result<String, sqlx::Error> {
+    let (reason, members): (Option<String>, sqlx::types::Json<Vec<LaneMember>>) = sqlx::query_as(
+        "SELECT CASE WHEN e.event_type = 'LaneBatchFailed' THEN \
+                    COALESCE(NULLIF(trim(e.payload->'data'->>'reason'), ''), 'No reason was recorded.') END, \
+                s.payload->'data'->'members' \
+         FROM events s JOIN events e ON e.aggregate = s.aggregate AND e.aggregate_id = s.aggregate_id \
+         WHERE s.aggregate = 'landing_lane' AND s.aggregate_id = $1 AND s.event_type = 'LaneBatchStarted' \
+           AND e.event_type IN ('LaneBatchLanded', 'LaneBatchFailed') \
+         ORDER BY e.sequence DESC LIMIT 1",
+    ).bind(batch_id.to_string()).fetch_one(pool).await?;
+    Ok(closed_batch_refusal(reason.as_deref(), &members))
+}
+
+pub(super) fn closed_batch_refusal(reason: Option<&str>, members: &[LaneMember]) -> String {
+    use crate::engine::ports::landing::{FAILED_BATCH_REFUSAL_PREFIX, LANDED_BATCH_REFUSAL};
+    let Some(reason) = reason.map(str::trim) else {
+        return LANDED_BATCH_REFUSAL.into();
+    };
+    let mut places = Vec::new();
+    for member in members {
+        let place = match &member.remote {
+            None => "in this workspace".into(),
+            Some(remote) => match remote
+                .gateway
+                .as_deref()
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+            {
+                Some(name) => format!("on Lucidos on {name}"),
+                None => "in the workspace that applied it".into(),
+            },
+        };
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    }
+    let places = if places.is_empty() {
+        "where they were applied".into()
+    } else {
+        places.join(", ")
+    };
+    let period = if reason.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{FAILED_BATCH_REFUSAL_PREFIX}{reason}{period} Apply its changes again {places} to start a new landing batch.")
+}
 
 async fn lane_thread_role(
     pool: &sqlx::PgPool,
@@ -148,7 +207,7 @@ pub async fn lane_duty_for_run(
     match lane_thread_role(pool, workspace, thread_id).await? {
         LaneThreadRole::NotLane => Ok(None),
         LaneThreadRole::Resolving(duty) => Ok(Some(duty)),
-        LaneThreadRole::Ended { worktree, .. } => {
+        LaneThreadRole::Ended { batch_id, worktree } => {
             if is_lane_turn(pool, request_event_id).await? {
                 return Err(LANE_TURN_OUTLIVED_BATCH.into());
             }
@@ -162,7 +221,7 @@ pub async fn lane_duty_for_run(
             if still_there {
                 super::integration::retire_lane_worktree(pool, repo_root, &worktree).await;
             }
-            Err(LANE_THREAD_ENDED.into())
+            Err(closed_batch_message(pool, batch_id).await?.into())
         }
     }
 }
@@ -187,14 +246,63 @@ pub(super) async fn lane_thread_state(
     }
     let in_flight =
         crate::engine::branch_recovery_queries::branch_turn_in_flight(pool, lane_branch).await?;
+    if in_flight == Some(false)
+        && crate::engine::coding_turn_end::last_turn_ended_cleanly(pool, thread_id).await
+    {
+        return Ok(LaneThreadState::Finished);
+    }
+    Ok(match unreachable_model_error(pool, thread_id).await? {
+        Some(error) => LaneThreadState::ModelUnreachable(error),
+        None => LaneThreadState::Unfinished,
+    })
+}
+
+/// INVARIANT: The error of the thread's newest run, when that run failed because the AI
+/// model was unreachable. `None` when anything started or asked to continue since.
+///
+/// A continued run is anchored on its `ContinuationRequested`, and the
+/// `ContinuationStarted` that follows belongs to the same run. So does a follow-up the
+/// live session took. A run a finished child woke is anchored on its
+/// `ChildThreadCompleted`, as every Claude Code turn origin is.
+async fn unreachable_model_error(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    let latest: Option<serde_json::Value> = sqlx::query_scalar(&format!(
+        "SELECT f.payload FROM ( \
+             SELECT event_type, payload FROM events \
+              WHERE thread_id = $1 AND event_type = ANY($2::text[]) \
+              ORDER BY sequence DESC LIMIT 1 \
+         ) f \
+         JOIN events run ON run.thread_id = $1 \
+          AND run.id::text = f.payload->>'request_event_id' \
+          AND (run.event_type IN ('ContinuationRequested', {THREAD_START_EVENTS_SQL}) \
+               OR run.event_type = ANY($3::text[])) \
+         WHERE f.event_type = 'ResponseFailed' \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM events later \
+                WHERE later.thread_id = $1 AND later.sequence > run.sequence \
+                  AND later.event_type IN ('ContinuationRequested', {THREAD_START_EVENTS_SQL}) \
+                  AND NOT (run.event_type = 'ContinuationRequested' \
+                           AND later.event_type = 'ContinuationStarted') \
+                  AND NOT {forwarded})",
+        forwarded = forwarded_to_a_session_sql("later")
+    ))
+    .bind(thread_id)
+    .bind(ThreadEvent::TERMINATOR_EVENT_TYPES)
+    .bind(CC_ORIGINATING_EVENT_TYPES)
+    .fetch_optional(pool)
+    .await?;
+    let Some(payload) = latest else {
+        return Ok(None);
+    };
+    let error = payload["error"].as_str().unwrap_or_default();
+    let provider_error = payload
+        .get("provider_error")
+        .and_then(|typed| serde_json::from_value(typed.clone()).ok());
     Ok(
-        if in_flight == Some(false)
-            && crate::engine::coding_turn_end::last_turn_ended_cleanly(pool, thread_id).await
-        {
-            LaneThreadState::Finished
-        } else {
-            LaneThreadState::Unfinished
-        },
+        crate::engine::model_reachability::model_is_unreachable(error, provider_error.as_ref())
+            .then(|| error.to_string()),
     )
 }
 

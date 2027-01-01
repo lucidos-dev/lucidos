@@ -68,6 +68,7 @@ async fn resume_prompt_is_prefixed_with_applied_change_note() {
 
     let message_received = |text: &str| ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.into(),
@@ -206,6 +207,7 @@ async fn resume_prompt_is_prefixed_with_discarded_change_note() {
 
     let message_received = |text: &str| ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.into(),
@@ -406,6 +408,7 @@ async fn a_switch_resume_is_told_the_restart_stopped_the_call() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "build the preview gateway".into(),
@@ -522,6 +525,7 @@ async fn a_report_filed_mid_turn_reaches_the_kept_alive_follow_up_once() {
     };
     let message_received = |text: &str| ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.into(),
@@ -729,21 +733,25 @@ fn a_forwarded_input_owes_its_read_to_its_origin_or_its_delivery() {
 }
 
 use super::run::HeldBlocks;
-use crate::engine::agent_context::SentDeviceContexts;
+use crate::engine::agent_context::{DeviceContextFormat, SentDeviceContexts};
 
 fn held(sent: &SentDeviceContexts) -> HeldBlocks<'_> {
-    HeldBlocks {
-        sent,
-        conversation: None,
-        unread: &[],
-    }
+    HeldBlocks::for_agent(sent, false, None, &[], DeviceContextFormat::Compact)
 }
 
 #[test]
 fn only_a_claude_code_conversation_is_trusted_to_hold_the_block() {
     let sent = SentDeviceContexts::default();
-    let held_by =
-        |supports| HeldBlocks::for_agent(&sent, supports, Some("session-1"), &[]).conversation;
+    let held_by = |supports| {
+        HeldBlocks::for_agent(
+            &sent,
+            supports,
+            Some("session-1"),
+            &[],
+            DeviceContextFormat::Compact,
+        )
+        .conversation
+    };
     assert_eq!(held_by(true), Some("session-1"));
     assert_eq!(held_by(false), None);
 }
@@ -800,6 +808,7 @@ async fn thread_with_context_to_prepend(
 fn user_message(text: &str) -> crate::engine::thread_events::ThreadEvent {
     crate::engine::thread_events::ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.into(),
@@ -832,6 +841,356 @@ async fn emit_on(
     .unwrap()
     .expect("emit produced no EmitResult")
     .event_id
+}
+
+mod turn_trailers {
+    use super::super::run::{
+        record_inline_read, reply_parts, result_prose, sub_agent_prose, TurnCommit,
+    };
+    use super::emit_on;
+    use crate::engine::agent_session::{
+        commit_message::commit_turn, lifecycle::TerminalKind, text_buffer::CodingAgentTextBuffer,
+    };
+    use crate::engine::git_ops::{git_ran_ok, AutoCommitOutcome};
+    use crate::engine::ports::chat::ReadCarry;
+    use crate::engine::read_request::{record_agent_read_decision, ReadDecision};
+    use crate::engine::thread_events::{EventMeta, ThreadEvent, UnproposedReason};
+    use crate::engine::turn_requirements::ReentryLedger;
+    use crate::test_support::{
+        boot_mock_engine, make_repo_and_worktree, seed_coding_thread, setup_test_db,
+        teardown_test_db,
+    };
+    use lucidos_turn_markers::{ReadMarker, TurnMarkers};
+
+    #[test]
+    fn result_only_streamed_and_nested_prose_are_distinct() {
+        let mut buf = CodingAgentTextBuffer::default();
+        assert_eq!(
+            sub_agent_prose("nested\n<!-- read:yes -->\n<!-- commit: nested -->"),
+            Some("nested")
+        );
+        assert_eq!(sub_agent_prose("<!-- read:yes -->"), None);
+        assert_eq!(reply_parts(&buf, "outer").1, TurnMarkers::default());
+        let (result, markers) = reply_parts(&buf, "slash command\n<!-- read:no -->");
+        assert_eq!(
+            result_prose(buf.as_str(), result, None),
+            Some("slash command")
+        );
+        assert_eq!(
+            result_prose(buf.as_str(), result, Some("slash command")),
+            None
+        );
+        assert_eq!(markers.read, Some(ReadMarker::No));
+        buf.push("done\n<!-- commit: fix: first -->\n<!-- read:yes -->");
+        let (result, markers) = reply_parts(&buf, "done\n<!-- read:no -->");
+        assert_eq!(result, "done");
+        assert_eq!(result_prose(buf.as_str(), result, None), None);
+        assert_eq!(markers.read, Some(ReadMarker::No));
+        assert_eq!(markers.commit, Some("fix: first"));
+        assert_eq!(reply_parts(&buf, "").1.read, Some(ReadMarker::Yes));
+        let example = "done\n<!-- commit: fix: first -->\n<!-- read:yes -->\nThose were examples.";
+        assert_eq!(
+            reply_parts(&buf, example),
+            (example, TurnMarkers::default())
+        );
+        assert_eq!(result_prose("done", "done\nmore", None), Some("more"));
+    }
+
+    #[tokio::test]
+    async fn inline_read_carries_to_parent_but_never_overrides_an_explicit_decision() {
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let bus = &engine.event_bus;
+        for (marker, expected, flag) in [
+            (ReadMarker::Yes, "ThreadReadRequested", "parent_report"),
+            (
+                ReadMarker::No,
+                "ThreadReadNotRequested",
+                "supersedes_request",
+            ),
+        ] {
+            let thread = seed_coding_thread(bus, None).await;
+            record_inline_read(&engine, thread, None, async |_| panic!("omitted marker")).await;
+            record_inline_read(&engine, thread, Some(marker), async |_| {
+                ReadCarry::Integrated
+            })
+            .await;
+            let rows: Vec<(String, bool)> = sqlx::query_as("SELECT event_type, (payload->>$2)::bool FROM events WHERE thread_id=$1 AND event_type IN ('ThreadReadRequested', 'ThreadReadNotRequested')")
+                .bind(thread).bind(flag).fetch_all(&pool).await.unwrap();
+            assert_eq!(rows, [(expected.into(), true)]);
+        }
+        let thread = seed_coding_thread(bus, None).await;
+        record_agent_read_decision(bus, thread, ReadDecision::Requested, false)
+            .await
+            .unwrap();
+        record_inline_read(&engine, thread, Some(ReadMarker::No), async |_| {
+            panic!("explicit read wins")
+        })
+        .await;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE thread_id=$1 AND event_type='ThreadReadNotRequested'").bind(thread).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 0);
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    fn idle() -> ThreadEvent {
+        ThreadEvent::CodingAgentIdled {
+            has_changes: false,
+            is_external_repo: false,
+            requires_restart: false,
+            cc_session_id: None,
+            coding_agent: crate::runtime::CodingAgent::Pi,
+            reason: None,
+            worktree_path: None,
+            worktree_head_sha: None,
+            bg_bash_pending: false,
+            turn_end: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_read_request_does_not_spend_the_next_turns_decision() {
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let bus = &engine.event_bus;
+        let thread = seed_coding_thread(bus, None).await;
+        emit_on(bus, thread, idle()).await;
+        TurnCommit::Failed("commit failed".into())
+            .report(&engine, thread, &EventMeta::NONE)
+            .await;
+        emit_on(
+            bus,
+            thread,
+            ThreadEvent::CodingAgentUserMessageSent {
+                text: "Fix the commit".into(),
+                coding_agent: crate::runtime::CodingAgent::Pi,
+            },
+        )
+        .await;
+        record_inline_read(&engine, thread, Some(ReadMarker::No), async |_| {
+            ReadCarry::Integrated
+        })
+        .await;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE thread_id=$1 AND event_type='ThreadReadNotRequested'").bind(thread).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 1);
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_child_reports_commit_failure_instead_of_claiming_no_changes() {
+        use crate::engine::event_bus_test_support::{
+            emit_cc_session_started, spawn_parent_child_with_mode,
+        };
+        use crate::engine::thread_events::{EventChannel, WakeMode};
+        use crate::test_support::end_coding_turn;
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let bus = &engine.event_bus;
+        let (parent, child) = spawn_parent_child_with_mode(
+            bus,
+            EventChannel::CODING_AGENT,
+            Some(WakeMode::WakeWhenAllDone),
+        )
+        .await;
+        emit_cc_session_started(bus, child).await;
+        emit_on(
+            bus,
+            child,
+            ThreadEvent::ResponseGenerated {
+                text: "Fixed it.".into(),
+                images: vec![],
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .await;
+        let reports = || {
+            sqlx::query_scalar::<_, String>("SELECT payload->>'status' FROM events WHERE thread_id=$1 AND event_type='ChildThreadCompleted' ORDER BY sequence").bind(parent).fetch_all(&pool)
+        };
+        assert!(reports().await.unwrap().is_empty());
+        TurnCommit::Failed("commit failed".into())
+            .report(
+                &engine,
+                child,
+                &EventMeta {
+                    channel: Some(EventChannel::CODING_AGENT),
+                    ..EventMeta::NONE
+                },
+            )
+            .await;
+        assert_eq!(reports().await.unwrap(), ["failure"]);
+        end_coding_turn(bus, child).await;
+        assert_eq!(reports().await.unwrap(), ["failure"]);
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_commit_with_prior_work_open_proposal_or_harden_hold_stays_unread() {
+        use std::os::unix::fs::PermissionsExt;
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let bus = &engine.event_bus;
+        for state in ["prior", "open", "held", "repair"] {
+            let branch = format!("claude-code/{state}");
+            let (_repo, root, wt) = make_repo_and_worktree(&branch).await;
+            let thread = seed_coding_thread(bus, None).await;
+            let commit = |subject| {
+                commit_turn(
+                    &engine,
+                    thread,
+                    &wt,
+                    &root,
+                    &branch,
+                    &TerminalKind::Generated,
+                    ("reply", subject),
+                )
+            };
+            assert_eq!(commit(None).await, AutoCommitOutcome::Clean);
+            std::fs::write(wt.join("a"), "first").unwrap();
+            assert_eq!(
+                commit(Some("feat: first")).await,
+                AutoCommitOutcome::Committed
+            );
+            if state == "open" {
+                emit_on(
+                    bus,
+                    thread,
+                    ThreadEvent::ChangeProposed {
+                        content: Default::default(),
+                        change_id: uuid::Uuid::new_v4().to_string(),
+                        description: Some("first".into()),
+                        files: vec!["a".into()],
+                        requires_restart: false,
+                        origin: None,
+                        commit_sha: None,
+                        branch_name: branch.clone(),
+                        repo_root: root.display().to_string(),
+                        hardened: true,
+                        incomplete: false,
+                        set_aside: false,
+                        path: String::new(),
+                        diff: String::new(),
+                    },
+                )
+                .await;
+                let other = seed_coding_thread(bus, None).await;
+                let (_other_repo, other_root, _) = make_repo_and_worktree(&branch).await;
+                for (caller, repo) in [(other, &root), (thread, &other_root)] {
+                    TurnCommit::withhold_handed_off_work(&engine, caller, repo, &branch).await;
+                    assert!(bus
+                        .changes_projection()
+                        .get_open_by_branch(&branch)
+                        .await
+                        .unwrap()
+                        .is_some());
+                }
+            } else if state == "held" {
+                emit_on(
+                    bus,
+                    thread,
+                    ThreadEvent::ProposalWithheld {
+                        head_sha: None,
+                        hook_refusal: None,
+                        agent_returns: false,
+                        branch_name: branch.clone(),
+                        files: vec!["a".into()],
+                        reason: UnproposedReason::HardeningMissing,
+                    },
+                )
+                .await;
+            }
+            let hooks = root.join("hooks");
+            std::fs::create_dir(&hooks).unwrap();
+            git_ran_ok(&["config", "core.hooksPath", hooks.to_str().unwrap()], &wt)
+                .await
+                .unwrap();
+            let hook = hooks.join("pre-commit");
+            std::fs::write(&hook, "#!/bin/sh\ngit diff --cached --quiet -- a && exit 0\ngrep -q corrected a && exit 0\necho 'error: fixture lint failed' >&2\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(wt.join("a"), "second").unwrap();
+            emit_on(
+                bus,
+                thread,
+                ThreadEvent::ResponseGenerated {
+                    text: "done".into(),
+                    images: vec![],
+                    model: None,
+                    reasoning_effort: None,
+                },
+            )
+            .await;
+            let outcome = commit(Some("fix: second")).await;
+            let mut ledger = ReentryLedger::default();
+            let mut failure = TurnCommit::from_outcome(outcome);
+            assert!(!failure.ready());
+            let retry = failure.repair(&mut ledger).unwrap();
+            assert!(retry.contains("error: fixture lint failed"));
+            assert!(failure.repair(&mut ledger).is_none());
+            if state == "repair" {
+                std::fs::write(wt.join("a"), "corrected").unwrap();
+                assert_eq!(
+                    commit(Some("fix: correct the edit")).await,
+                    AutoCommitOutcome::Committed
+                );
+                assert_eq!(commit(None).await, AutoCommitOutcome::Clean);
+                continue;
+            }
+            if state == "open" {
+                failure = TurnCommit::Ready;
+                failure
+                    .cleanup(&engine, thread, &EventMeta::NONE, &wt, &root, &branch)
+                    .await;
+            } else {
+                TurnCommit::withhold_handed_off_work(&engine, thread, &root, &branch).await;
+                failure.report(&engine, thread, &EventMeta::NONE).await;
+            }
+            failure
+                .cleanup(&engine, thread, &EventMeta::NONE, &wt, &root, &branch)
+                .await;
+            assert!(!failure.ready());
+            assert_eq!(std::fs::read_to_string(wt.join("a")).unwrap(), "second");
+            let row: (bool, Option<String>) = sqlx::query_as("SELECT read_requested, coding_agent_unproposed_reason FROM thread_summaries WHERE thread_id=$1").bind(thread).fetch_one(&pool).await.unwrap();
+            assert_eq!(row, (true, None), "{state}");
+            assert!(bus
+                .changes_projection()
+                .get_open_by_branch(&branch)
+                .await
+                .unwrap()
+                .is_none());
+            let events: Vec<String> = sqlx::query_scalar("SELECT event_type FROM events WHERE thread_id=$1 AND event_type IN ('ResponseGenerated','CodingAgentAutoCommitFailed','ThreadReadRequested') ORDER BY sequence").bind(thread).fetch_all(&pool).await.unwrap();
+            assert_eq!(
+                events,
+                [
+                    "ResponseGenerated",
+                    "CodingAgentAutoCommitFailed",
+                    "ThreadReadRequested"
+                ]
+            );
+            for outcome in [
+                AutoCommitOutcome::SkippedConflicts(vec!["a".into()]),
+                AutoCommitOutcome::Failed("git status failed".into()),
+                AutoCommitOutcome::Failed(
+                    "1 path(s) still uncommitted ( M a). git commit: fatal: unable to lock index"
+                        .into(),
+                ),
+            ] {
+                let mut ledger = ReentryLedger::default();
+                assert!(TurnCommit::from_outcome(outcome)
+                    .repair(&mut ledger)
+                    .is_none());
+            }
+        }
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
 }
 
 #[tokio::test]
@@ -968,6 +1327,7 @@ fn message_from(
 ) -> crate::engine::thread_events::ThreadEvent {
     crate::engine::thread_events::ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: text.into(),
@@ -1186,7 +1546,7 @@ async fn a_resume_skips_the_device_block_its_conversation_already_holds() {
     let (pool, db_name, bus, thread_id) = thread_with_context_to_prepend(branch).await;
     let event_store = crate::core::EventStore::new(pool.clone());
     let sent = SentDeviceContexts::default();
-    let prompt = |conversation| {
+    let prompt = |conversation, format| {
         let (pool, event_store, bus, sent) = (&pool, &event_store, &bus, &sent);
         async move {
             let origin = emit_on(bus, thread_id, user_message("go on")).await;
@@ -1202,17 +1562,15 @@ async fn a_resume_skips_the_device_block_its_conversation_already_holds() {
                     branch_note: None,
                     session_branch: Some(branch),
                 },
-                HeldBlocks {
-                    sent,
-                    conversation,
-                    unread: &[],
-                },
+                HeldBlocks::for_agent(sent, true, conversation, &[], format),
             )
             .await
         }
     };
 
-    let spawned = prompt(None).await;
+    let spawned = prompt(None, DeviceContextFormat::Compact).await;
+    assert!(spawned.text.contains("timezone=Europe/Oslo"));
+    assert!(!spawned.text.contains("Apps should respect"));
     assert!(spawned.text.starts_with(DEVICE_BLOCK), "{}", spawned.text);
     sent.record(
         thread_id,
@@ -1220,12 +1578,16 @@ async fn a_resume_skips_the_device_block_its_conversation_already_holds() {
         spawned.device_block.expect("the block is in flight"),
     );
 
-    let resumed = prompt(Some("session-1")).await;
+    let app = prompt(Some("session-1"), DeviceContextFormat::Full).await;
+    assert!(app.text.contains("Apps should respect"));
+    assert!(app.text.contains("- timezone: Europe/Oslo"));
+
+    let resumed = prompt(Some("session-1"), DeviceContextFormat::Compact).await;
     assert!(!resumed.text.contains(DEVICE_BLOCK), "{}", resumed.text);
     assert!(resumed.text.ends_with("go on"), "{}", resumed.text);
     assert!(resumed.device_block.is_none());
 
-    let other = prompt(Some("session-2")).await;
+    let other = prompt(Some("session-2"), DeviceContextFormat::Compact).await;
     assert!(other.text.starts_with(DEVICE_BLOCK), "{}", other.text);
 
     pool.close().await;
@@ -1258,11 +1620,13 @@ async fn a_follow_up_repeats_the_device_block_only_when_it_changed() {
                 &follow_up(text, origin),
                 None,
                 Some(branch),
-                HeldBlocks {
+                HeldBlocks::for_agent(
                     sent,
-                    conversation: Some("session-1"),
-                    unread: &[],
-                },
+                    true,
+                    Some("session-1"),
+                    &[],
+                    DeviceContextFormat::Compact,
+                ),
             )
             .await
         }
@@ -1289,7 +1653,7 @@ async fn a_follow_up_repeats_the_device_block_only_when_it_changed() {
         .unwrap();
     let changed = send("three").await;
     assert!(
-        changed.text.starts_with(DEVICE_BLOCK) && changed.text.contains("- theme-mode: light"),
+        changed.text.starts_with(DEVICE_BLOCK) && changed.text.contains("theme-mode=light"),
         "{}",
         changed.text
     );
@@ -1334,12 +1698,50 @@ mod run_loop_rule_tests {
         &RUN_SRC[start..after(start, to)]
     }
 
+    #[test]
+    fn a_slash_command_carries_no_note_about_earlier_edits() {
+        use crate::core::EditsBeforeCommand::MaybeNotInHistory;
+        let sent = |text: &str| super::super::run::turn_text(text.to_string(), MaybeNotInHistory);
+        assert_eq!(sent("/compact"), "/compact");
+        assert!(sent("Fix the report").contains("may not be in history"));
+    }
+
+    #[test]
+    fn every_turn_the_agent_is_sent_keeps_uncommitted_edits_first() {
+        let production = &RUN_SRC[..at("mod context_ceiling_delivery_tests")];
+        let sends = production.matches("AgentInput {\n").count();
+        let ceilings = production.matches("= forward_ceiling_input(").count();
+        let kept = production.matches("self.keep_edits_before_turn(").count();
+        let skips_reviews = production.matches(", is_review).await").count();
+        assert_eq!(kept, skips_reviews, "a read-only review keeps nothing");
+        assert_eq!(ceilings, 3);
+        assert_eq!(
+            sends, 3,
+            "first turn, follow-up, and the shared ceiling send"
+        );
+        assert_eq!(kept, sends - 1 + ceilings);
+    }
+
     fn squashed(text: &str) -> String {
         text.split_whitespace().collect()
     }
 
     fn has(text: &str, needle: &str) -> bool {
         squashed(text).contains(&squashed(needle))
+    }
+
+    #[test]
+    fn the_idle_records_inline_read_before_the_fallback_and_only_after_commit_success() {
+        let gate = slice(
+            "if ended_cleanly && !is_review && turn_commit.ready()",
+            "self.emit_coding_agent_idled(",
+        );
+        let inline = gate.find("record_inline_read(").unwrap();
+        let carry = gate.find("parent_carries_read_for_coding_agent(").unwrap();
+        let fallback = gate.find("self.gate_coding_agent_turn_end(").unwrap();
+        assert!(inline < carry && carry < fallback);
+        assert!(at("event: terminal_event,") < at("turn_commit = TurnCommit::from_outcome("));
+        assert!(at("turn_commit = TurnCommit::from_outcome(") < at("self.propose_turn_work("));
     }
 
     #[test]
@@ -1710,13 +2112,15 @@ mod run_loop_rule_tests {
 
     #[test]
     fn the_idle_arm_emits_releases_and_re_enters_in_order() {
-        let idle = at("if emit_idle {");
+        let repair = at("send_hook_reentry(self, thread_id, MessageOrigin::system()");
+        let failure = at("turn_commit.report(self, thread_id, &meta).await;");
+        let idle = at("if emit_idle && !repair_sent {");
         let emit = at("self.emit_coding_agent_idled(");
         let mark = at("self.event_bus.mark_keep_alive_turn(thread_id, false).await;");
         let release = at("auto_resume_holds().release(thread_id)");
-        let ceiling = at("crate::engine::context_ceiling::ceiling_crossing(");
+        let ceiling = at("None => load_ceiling().await,");
         let exit = at("IdleAction::ExitSubprocess =>");
-        assert!(idle < emit, "no idle is emitted outside `emit_idle`");
+        assert!(repair < failure && failure < idle && idle < emit);
         assert!(emit < mark, "the keep-alive mark clears after the idle");
         assert!(emit < release, "the hold is released after both emits");
         assert!(release < ceiling && mark < ceiling);
@@ -1832,12 +2236,52 @@ mod run_loop_rule_tests {
             arm[withdraw..owes].contains("agent_cancel.cancel();"),
             "a refused withdrawal must still cancel"
         );
-        assert!(arm.contains("meta.actor = Some(cancel_actor);"));
+        assert!(arm.contains("interrupt_cancel_actor = Some(cancel_actor);"));
+        assert!(
+            !arm.contains("meta.actor ="),
+            "interrupt arm must keep the cancel actor out of shared turn meta"
+        );
         assert!(
             arm.find("ControlRequest::Interrupt") < arm.find("INTERRUPT_ESCALATE_AFTER"),
             "the escalation timer is armed once the interrupt is forwarded"
         );
         assert!(arm.matches("INTERRUPT_ESCALATE_AFTER").count() == 1);
+    }
+
+    #[test]
+    fn the_chat_cancel_arm_drains_the_cancel_actor_and_cause() {
+        let arm = slice(
+            "_ = chat_cancel.cancelled() => {",
+            "_ = tokio::time::sleep(std::time::Duration::from_secs(WATCHDOG_TICK_INTERVAL_SECS)) => {",
+        );
+        assert!(
+            arm.contains("let cancel_actor = self.take_cancel_actor(thread_id);"),
+            "chat_cancel arm must drain ThreadHandle.cancel_actor so agent/API cancels are not misattributed to the user"
+        );
+        assert!(
+            !arm.contains("meta.actor ="),
+            "chat_cancel arm must pass cancel_actor to emit_stop_terminal without overwriting shared turn meta"
+        );
+        assert!(
+            arm.contains("take_cancel_cause(thread_id)"),
+            "chat_cancel arm must drain ThreadHandle.cancel_cause (e.g. CancelCause::Hold)"
+        );
+    }
+
+    #[test]
+    fn the_stop_arm_drains_the_session_cancel_actor() {
+        let arm = slice("_ = stop.notified() => {", "escalate_deadline");
+        assert!(
+            has(
+                arm,
+                "let cancel_actor = self.take_session_cancel_actor(thread_id).await.or_else(|| interrupt_cancel_actor.take());"
+            ),
+            "stop arm must drain session.cancel_actor (falling back to interrupt_cancel_actor) before emit_stop_terminal"
+        );
+        assert!(
+            !arm.contains("meta.actor ="),
+            "stop arm must pass cancel_actor to emit_stop_terminal without overwriting shared turn meta"
+        );
     }
 
     #[test]
@@ -1937,6 +2381,14 @@ mod run_loop_rule_tests {
             "if let Some(batch_id) = lane_batch.filter(|_| !lane_answered) {"
         ));
         assert!(RUN_SRC.contains("self.report_lane_thread_end(batch_id, thread_id, end);"));
+    }
+
+    #[test]
+    fn a_lane_run_reports_its_start_before_it_can_end() {
+        let started = "self.report_lane_run_started(batch_id, thread_id);";
+        assert_eq!(RUN_SRC.matches(started).count(), 1);
+        let run = RUN_SRC.find(".run_agent_session(").expect("the run");
+        assert!(RUN_SRC.find(started).expect("the report") < run);
     }
 
     #[test]

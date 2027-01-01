@@ -70,8 +70,8 @@ describe('the rung control keeps one face per face set', () => {
     expect(css).toContain('margin-block: calc((var(--send-round-size) - var(--rung-height)) / 2);');
   });
 
-  it('is two rem on a phone, and only there', () => {
-    expect(rule(phone, '.rung-control')).toContain('--rung-height: 2rem;');
+  it('is as tall as the round Send on a phone, and only there', () => {
+    expect(rule(phone, '.rung-control')).toContain('--rung-height: 2.25rem;');
     expect(compact).not.toContain('--rung-height');
   });
 

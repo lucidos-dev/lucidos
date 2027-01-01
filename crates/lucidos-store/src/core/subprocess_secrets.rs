@@ -61,6 +61,18 @@ impl InheritedSecretEnv {
         self.0.iter().map(|(name, _)| name.as_str())
     }
 
+    /// The names whose inherited value is still the one in `current`. A saved
+    /// variable that replaced the value is the user's own, so it is not listed.
+    pub(crate) fn unreplaced_in<'a>(
+        &'a self,
+        current: impl Fn(&str) -> Option<String> + 'a,
+    ) -> impl Iterator<Item = &'a str> {
+        self.0
+            .iter()
+            .filter(move |(name, value)| current(name).as_ref() == Some(value))
+            .map(|(name, _)| name.as_str())
+    }
+
     fn values(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(|(_, value)| value.as_str())
     }
@@ -78,6 +90,17 @@ pub fn inherited_secret_env() -> &'static InheritedSecretEnv {
             Some((name.into_string().ok()?, value.into_string().ok()?))
         }))
     })
+}
+
+const DATABASE_URLS: [&str; 2] = ["DATABASE_URL", LUCIDOS_DATABASE_URL];
+
+/// What the engine's own steps keep from a program an agent can choose: each
+/// inherited secret, and the database URLs. A saved variable that replaced an
+/// inherited value stays, because agents get it too.
+pub fn withheld_env() -> impl Iterator<Item = &'static str> {
+    inherited_secret_env()
+        .unreplaced_in(|name| std::env::var(name).ok())
+        .chain(DATABASE_URLS)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -137,8 +160,25 @@ pub fn redact_subprocess_output(text: &str, secrets: &[String]) -> String {
     )))
 }
 
+/// The forms in which output can carry a value known to be secret: the whole,
+/// and each of its lines, because a log is masked line by line.
+pub fn known_secret_forms(value: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(value)
+        .chain(value.lines().map(str::trim))
+        .filter(|form| form.len() >= MIN_GUESSED_SECRET_LEN)
+        .map(str::to_string)
+}
+
+/// Each argument with its secrets masked, still one argument each.
+pub fn redact_args(args: &[String]) -> Vec<String> {
+    let secrets = argv_secret_values(args);
+    args.iter()
+        .map(|arg| redact_subprocess_output(arg, &secrets))
+        .collect()
+}
+
 pub fn redact_argv(args: &[String]) -> String {
-    redact_subprocess_output(&args.join(" "), &argv_secret_values(args))
+    redact_args(args).join(" ")
 }
 
 pub fn redact_subprocess_output_in_json(value: &mut serde_json::Value, secrets: &[String]) {

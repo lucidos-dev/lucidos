@@ -170,6 +170,8 @@
 /~/api/v1/diagnostic-bundles/options GET,HEAD
 /~/api/v1/diagnostic-bundles/send POST
 /~/api/v1/health GET,HEAD
+/~/api/v1/internal/client-log POST
+/~/api/v1/internal/client-logs POST
 /~/api/v1/remote-gateways GET,HEAD,POST
 /~/api/v1/remote-gateways/:name DELETE,PUT
 /~/api/v1/remote-gateways/:name/admin/*rest *

@@ -248,4 +248,8 @@ describe('startClient cold-start Home gate', () => {
     expect(body).toContain('windowHadStoredFocus(');
     expect(body).toContain('hasOwnWindowItem(FOCUSED_THREAD_KEY)');
   });
+
+  it('suspends the restore guard during a committed app update on Tauri only', () => {
+    expect(body).toContain('isTauri() ? appUpdateCommitted : undefined');
+  });
 });

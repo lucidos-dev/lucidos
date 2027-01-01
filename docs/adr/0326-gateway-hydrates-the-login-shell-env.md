@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-09-29
+- **Amended by**: [0968: Agents stay out of the owner's start-up machinery](0968-agents-stay-out-of-start-up-machinery.md). The gateway starts the engine binary, which runs the shell inside the agent sandbox.
 
 ## Context
 

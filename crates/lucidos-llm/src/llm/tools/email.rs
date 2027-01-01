@@ -181,7 +181,7 @@ pub(super) fn mailbox_tools() -> Vec<ToolDefinition> {
                     },
                     "destination": {
                         "type": "string",
-                        "description": "Destination artifacts/ path (default 'artifacts/imported/email/<filename>')."
+                        "description": "artifacts/ path; replaces a file there (default: a free name in artifacts/imported/email/)."
                     },
                     "account": {
                         "type": "string",

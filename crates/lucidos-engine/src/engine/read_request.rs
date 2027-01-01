@@ -10,6 +10,39 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub use crate::llm::tools::READ_ARG;
 
+pub fn coding_agent_turn_openers() -> Vec<&'static str> {
+    crate::engine::thread_events::CC_ORIGINATING_EVENT_TYPES
+        .iter()
+        .copied()
+        .chain(["PromptInjected", "CodingAgentPromptSent"])
+        .collect()
+}
+
+// INVARIANT: The prior turn can request a read after idle during worktree cleanup.
+pub const CODING_AGENT_READ_DECIDED_SQL: &str = "EXISTS (SELECT 1 FROM events decision \
+    WHERE decision.thread_id = $1::uuid \
+      AND decision.event_type IN ('ThreadReadRequested', 'ThreadReadNotRequested') \
+      AND decision.sequence > COALESCE(opener.sequence, turn_start.seq))";
+
+pub async fn coding_agent_read_decided(
+    pool: &PgPool,
+    thread_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "WITH turn_start AS ( \
+           SELECT COALESCE(MAX(sequence), -1) AS seq FROM events \
+            WHERE thread_id = $1 AND event_type = 'CodingAgentIdled'), \
+         opener AS ( \
+           SELECT MIN(sequence) AS sequence FROM events, turn_start \
+            WHERE thread_id = $1 AND event_type = ANY($2) AND sequence > turn_start.seq) \
+         SELECT {CODING_AGENT_READ_DECIDED_SQL} FROM turn_start, opener"
+    ))
+    .bind(thread_id)
+    .bind(coding_agent_turn_openers())
+    .fetch_one(pool)
+    .await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadDecision {
     Requested,
@@ -106,11 +139,19 @@ pub enum ReplySeen {
     UnknownThread,
 }
 
+/// The request a client saw. A client too old to know the generation names it
+/// by the summary version alone.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplySighting {
+    pub seen_version: i64,
+    pub read_request_generation: Option<i64>,
+}
+
 pub async fn record_reply_seen(
     pool: &PgPool,
     bus: &EventBus,
     thread_id: Uuid,
-    seen_version: i64,
+    sighting: ReplySighting,
     actor: MessageOrigin,
     reader: &Reader,
 ) -> Result<ReplySeen, BoxError> {
@@ -130,8 +171,13 @@ pub async fn record_reply_seen(
                 .emit(BusEvent::Thread {
                     thread_id,
                     event: ThreadEvent::ThreadReplySeen {
-                        seen_version,
+                        seen_version: sighting.seen_version,
+                        read_request_generation: sighting.read_request_generation,
                         personal: matches!(reader, Reader::User { .. }),
+                        reader_devices: reader
+                            .devices()
+                            .map(<[String]>::to_vec)
+                            .unwrap_or_default(),
                     },
                     meta: EventMeta::with_actor(Some(actor)),
                 })

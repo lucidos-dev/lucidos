@@ -3,7 +3,8 @@ pub mod device_flow;
 pub mod discovery;
 pub mod gateway_managed_settings;
 pub mod machine_managed_settings;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub mod mock_gateway;
 pub mod revocation;
 pub mod served_models;

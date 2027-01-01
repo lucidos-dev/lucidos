@@ -38,7 +38,7 @@ So the toast stays up while the reader stays put, since its row stays unread. Wi
 
 **A *read request* rides the same watch, with the same dwell** (ADR 0409). It points at no event, so its target is the end of the thread's newest reply: the bottom edge of the last turn in the visible band. It counts only once the turn has ended, and only on the thread the reader has open. A thread still waiting on an event or its sub-threads counts too.
 
-Seeing it posts `POST /api/v1/threads/:thread_id/read-request/seen` with the summary version the page holds. The engine's `ThreadReplySeen` then clears the request on every device. If the thread changed since, the post answers 409 and the next sample reports again. It has no notification row and touches none.
+Seeing it posts `POST /api/v1/threads/:thread_id/read-request/seen` with the read request generation and the summary version the page holds. The engine's `ThreadReplySeen` then clears the request on every device. Other changes to the thread do not matter. If a newer request arrived since, the post answers 409 and the next sample reports again (ADR 0933). It has no notification row and touches none.
 
 One set of constructors (`store/actions/visitKeys.ts`) spells both the place a tap names and the place the shell is showing, so the two cannot drift apart. Four navigate targets name no revisitable place and are excluded: `url`, `new-chat`, `new-app` and `new-trigger`. A test walks the generated `NAVIGATE_TARGETS` so a new one has to say which it is.
 

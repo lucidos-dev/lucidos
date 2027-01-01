@@ -116,3 +116,99 @@ fn disposable_scope_never_reuses_existing_storage() {
     std::fs::write(scope.app_data().join("workspaces.json"), "{}").unwrap();
     assert!(scope.claim_gateway().is_err());
 }
+
+fn released_scope(parent: &std::path::Path, name: &str) -> Scope {
+    let scope = Scope::create(&parent.join(name)).unwrap();
+    scope.claim_supervisor().unwrap();
+    scope.claim_gateway().unwrap();
+    std::fs::write(scope.app_data().join("workspaces.json"), "{}").unwrap();
+    scope.release().unwrap();
+    scope
+}
+
+#[test]
+fn a_released_scope_resumes_once_and_cycles_again_after_the_next_release() {
+    let parent = tempfile::tempdir().unwrap();
+    let scope = released_scope(parent.path(), "run");
+    assert!(
+        scope.claim_resumed_gateway().is_err(),
+        "release not consumed"
+    );
+    scope.resume_supervisor().unwrap();
+    assert!(scope.resume_supervisor().is_err(), "release consumed twice");
+    assert!(
+        scope.claim_gateway().is_err(),
+        "populated scope claimed fresh"
+    );
+    scope.claim_resumed_gateway().unwrap();
+    assert!(scope.claim_resumed_gateway().is_err(), "second gateway");
+    scope.release().unwrap();
+    assert!(scope.release().is_err(), "released twice");
+    assert!(
+        scope.claim_resumed_gateway().is_err(),
+        "resume after release"
+    );
+    scope.resume_supervisor().unwrap();
+    scope.claim_resumed_gateway().unwrap();
+}
+
+#[test]
+fn only_one_concurrent_resumer_wins() {
+    let parent = tempfile::tempdir().unwrap();
+    let scope = released_scope(parent.path(), "run");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let winners = (0..8)
+        .map(|_| {
+            let (scope, barrier) = (scope.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                scope.resume_supervisor().is_ok()
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .filter(|won| *won)
+        .count();
+    assert_eq!(winners, 1);
+}
+
+#[test]
+fn a_scope_without_a_valid_release_is_never_resumed() {
+    let parent = tempfile::tempdir().unwrap();
+    let live = Scope::create(&parent.path().join("live")).unwrap();
+    live.claim_supervisor().unwrap();
+    live.claim_gateway().unwrap();
+    assert!(live.resume_supervisor().is_err(), "live or crashed scope");
+
+    let foreign = released_scope(parent.path(), "foreign");
+    std::fs::write(foreign.root().join("released"), "1").unwrap();
+    assert!(foreign.resume_supervisor().is_err(), "another supervisor");
+
+    let unmarked = released_scope(parent.path(), "unmarked");
+    std::fs::remove_file(unmarked.root().join("scope")).unwrap();
+    assert!(
+        Scope::open(unmarked.root()).is_err(),
+        "missing scope marker"
+    );
+
+    let linked = released_scope(parent.path(), "linked");
+    std::fs::remove_dir(linked.private_dir()).unwrap();
+    std::os::unix::fs::symlink(parent.path(), linked.private_dir()).unwrap();
+    assert!(linked.resume_supervisor().is_err(), "symlinked storage");
+
+    let marker = released_scope(parent.path(), "marker");
+    let release = marker.root().join("released");
+    std::fs::rename(&release, marker.root().join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(marker.root().join("elsewhere"), &release).unwrap();
+    assert!(marker.resume_supervisor().is_err(), "symlinked release");
+}
+
+#[test]
+fn only_the_owning_supervisor_releases() {
+    let parent = tempfile::tempdir().unwrap();
+    let scope = Scope::create(&parent.path().join("run")).unwrap();
+    assert!(scope.release().is_err(), "no supervisor");
+    std::fs::write(scope.root().join("supervisor.pid"), "1").unwrap();
+    assert!(scope.release().is_err(), "another supervisor");
+}

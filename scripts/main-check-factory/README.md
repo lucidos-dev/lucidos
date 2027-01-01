@@ -24,7 +24,12 @@ per snapshot.
 
 A start reserves the GitHub branch before pushing. If dispatch loses its
 response, the next fire looks for that branch's run.
-An unlinked Factory reservation expires after 15 minutes. Abandoning it
+A confirmed pre-push refusal immediately records an unavailable check with a
+safe reason. No remote branch needs cleanup. Factory keeps the unchecked range
+queued until main advances after a private-data refusal. For other local setup
+errors it can retry the same tip after 15 minutes.
+
+An unresolved Factory reservation expires after 15 minutes. Abandoning it
 returns its unchecked range to the queue, where it joins any newer landing.
 Settlement still reconciles branches and starts any repair. A later fire
 dispatches the queued range.
@@ -34,9 +39,21 @@ quietly. The third and later failures alert. The state directory stores the
 count for the active check and operation. A successful request clears it.
 A request error at the link or settlement deadline alerts on that fire.
 
-`status.py --json` reads the check range, findings, and repair owner. From a
-host shell, set `LUCIDOS_WORKSPACE` to the workspace running Software Factory.
-Both status and the controller read only events after the last snapshot restore.
+A failed phase makes the main check red even when other shards lack verdicts.
+A check with only missing verdicts is abandoned and opens no repair thread.
+See [ADR 0926](../../docs/adr/0926-main-check-per-phase-verdicts.md).
+
+`status.py --json` reads the check range, findings, and repair owner. On red,
+`failed_phases` and `no_verdict` describe the latest failed check. `failures`
+keeps the findings accumulated for that repair. A failed phase without a
+named test still has a finding.
+
+Shards under `no_verdict` did not deliver a verdict and are not failures to
+fix. Plain status lists them separately. Older events may not record either
+field.
+
+From a host shell, set `LUCIDOS_WORKSPACE` to the workspace running Software
+Factory. Both status and the controller read only events after the last snapshot restore.
 They stop if the engine cannot read the restore boundary.
 
 `coverage.py` reports `here` only when an owner-authorized trigger is scheduled

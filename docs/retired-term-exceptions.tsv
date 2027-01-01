@@ -11,8 +11,6 @@ system-knowhow/glossary*	literal	^(?:description: Part of |\| `system-knowhow/gl
 crates/lucidos-app/src/generated/thread-event-wire.ts	literal	^\s*\| 'spawn-successor';$	The retired owner-approval verb must still parse from stored cards; codegen owns this union.
 crates/lucidos-gateway-base/src/gateway_event_log.rs	literal	operator_id	The one-time log rewrite names the stored key it renames (ADR 0655).
 crates/lucidos-gateway-base/src/gateway_event_log_tests.rs	literal	^\{"at":"2026-08-17T00:00:\d\dZ","event":\{"type".*	The fixture is a log as an older gateway wrote it, to test the rewrite (ADR 0655).
-packages/lucidos-sdk/src/threads.ts	literal	temporary-measures\.md, "SDK threadPeople alias"	The deprecated SDK alias points at its registry row.
-packages/lucidos-sdk/src/threadUsers.ts	literal	temporary-measures\.md, "SDK threadPeople alias"	The deprecated SDK alias points at its registry row.
 docs/temporary-measures.md	literal	^### SDK threadPeople alias$	The registry row names the alias it tracks.
 crates/lucidos-store/tests/migration_tests.rs	literal	"(PeopleMessagePosted|mentioned_operator_ids|operator_id|people_messages)"	The migration test seeds rows as an older engine stored them, to test the rename (ADR 0655).
 crates/lucidos-core/src/gateway_users.rs	literal	operator_id|/auth/operators	Wire adapters and fixtures preserve identity from older gateways; tracked by User rename wire aliases.
@@ -27,10 +25,6 @@ crates/lucidos-app/src/api/client/gatewayUsersCompat.ts	literal	operator_id	Lazy
 docs/glossary.md	literal	^### Owner approval$	The retired glossary heading keeps the searchable spelling; its body explains the retirement (ADR 0688).
 system-knowhow/glossary.md	literal	^- Owner approval$	The index points to the retained glossary heading explaining the retirement (ADR 0688).
 system-knowhow/glossary.md	literal	^- (Successor thread|Build chain|Handoff consent)$	The index points to the retained glossary headings documenting historical usage (ADR 0560).
-crates/lucidos-cli/src/main.rs	literal	alias = "ask-owner-approval"	The hidden alias keeps the retired spelling working for one release (docs/temporary-measures.md).
-docs/generated/agent-surface.json	literal	^\s*"ask-owner-approval"$	The generated CLI surface lists the hidden alias of the retired spelling (docs/temporary-measures.md).
-crates/lucidos-cli/src/main.rs	literal	name = "ask-user-question"|let command = "ask-user-question";	The retired command and its refusal test last one release (ADR 0902).
-docs/generated/agent-surface.json	literal	^\s*"name": "ask-user-question"$	The generated CLI surface lists the retired command as hidden for one release (ADR 0902).
 crates/lucidos-chat/src/engine/chat/process/workspace_prompt_footprint.rs	literal	!section\.contains\("execute_intent"\)	The prompt test asserts the retired tool name is absent.
 crates/lucidos-app/src/components/chat/__tests__/an-engine-resolved-card-says-so.test.tsx	literal	within its permission wait'	The fixture is the notice an older engine stored on a card.
 crates/lucidos-app/src/store/thread-events/__tests__/retired-tool-labels.test.ts	literal	(describeEngineTool|fullCommandForEngineTool)\('execute_intent'	Stored steps of the retired tool keep their labels (ADR 0534).
@@ -43,4 +37,6 @@ crates/lucidos-llm/src/llm/tools/tests.rs	literal	contains\(&tn::EXECUTE_INTENT	
 crates/lucidos-events/src/engine/tool_arguments.rs	literal	tn::EXECUTE_INTENT => Err	The retired tool is refused by name (ADR 0534).
 crates/lucidos-store/tests/migration_tests.rs	literal	let old = "command_guard_coding_agents";	The migration test names the stored key it renames (ADR 0644).
 crates/lucidos-app/src/store/store.ts	literal	\['appearance:agent-brand-colours',	An old Settings deep link still reaches the renamed row through RETIRED_SETTINGS_ANCHORS.
-crates/lucidos-gateway-stamp/workspace-client-surface.txt	literal	^route /threads/:thread_id/automation-pause delete,post$	The workspace-client record preserves the legacy route until its removal under ADR 0805.
+crates/lucidos-app/src/store/thread-events/__tests__/retired-checkpoint-events.test.ts	literal	^.*type: 'CommandCheckpoint(ed|Reverted)'.*$	The fixture is a thread an older engine stored, to test that it still renders (ADR 0948).
+crates/lucidos-engine-bin/tests/api_threads_integration.rs	literal	"CommandCheckpoint(ed|Reverted)"	The fixture seeds rows an older engine stored, to test that the thread still opens (ADR 0948).
+crates/lucidos-app/src/store/thread-events/thread-event-types.ts	literal	^export const LEGACY_CHECKPOINT_TYPES = .*$	Stored threads keep these events, and the transcript skips them (ADR 0948).

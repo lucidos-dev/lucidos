@@ -2,6 +2,7 @@ import { PREF_CODING_AGENT_DEFAULT, PREF_NOTIFICATIONS_FILTER } from '@lucidos/p
 import { readWindowItem, removeWindowItem, writeWindowItem } from '../utils/windowStorage';
 import { signal, computed, effect, batch, type ReadonlySignal, type Signal } from '@preact/signals';
 import type { WidgetParams } from '../utils/widgetParams';
+import type { AgentSandboxAppArmor } from '../api/client/chat';
 import { hydratePinnedAppsFromStorage } from './actions/pinnedApps';
 import { gapClearedProgress, gapRefreshedVersion } from './eventGap';
 import { enginePackaged, restartRestartsGateway } from './enginePackaging';
@@ -10,6 +11,7 @@ import { minDrawerWidth } from './paneMinimums';
 import { armRestoreGuard, readGuardedFocus } from './restoreGuard';
 import { DRAWER_GROUPING_KEY, SELECTED_ONGOING_GROUP_KEY, THREAD_DRAWER_WIDTH_KEY } from './drawerKeys';
 import { rowIntents } from './rowIntents';
+import { activeChangeApplyIds, singleApplyRequests } from './changeApplyState';
 import { viewportIsMobile } from '../utils/viewport';
 import type {
   ThreadQueueResponse,
@@ -35,7 +37,7 @@ import type {
   ContextCapture,
   PromptState,
   ResponseEvent,
-  ToastAction, ToastItem, ToastType,
+  ToastAction, ToastItem, ToastOutcome, ToastType,
   CredentialRequest,
   EmailConfirmRequest,
   PluginInstallRequest,
@@ -77,8 +79,10 @@ import { withoutPendingReads, withPendingReadsShown, type PendingReads } from '.
 
 export const FOCUSED_THREAD_KEY = 'lucidos-focused-thread';
 
+export type OriginSetup = { guide: import('../api/client').OriginGuide; total: number };
+
 export type InlineForm =
-  | { type: 'credential'; editing?: string; request?: CredentialRequest }
+  | { type: 'credential'; editing?: string; request?: CredentialRequest; origin?: OriginSetup }
   | { type: 'app-edit'; appId: string }
   | { type: 'new-app' }
   | { type: 'trigger'; triggerId?: string }
@@ -358,6 +362,10 @@ export const agentSandboxUnavailable = signal<string | null>(null);
 export const agentSandboxTruncationUnguarded = signal<boolean>(false);
 
 export const agentSandboxMetadataUnguarded = signal<boolean>(false);
+
+export const agentSandboxAppArmor = signal<AgentSandboxAppArmor | null>(null);
+
+export const agentSandboxDockerReachable = signal<boolean>(false);
 
 export const configuredProviders = signal<string[] | null>(null);
 
@@ -1174,6 +1182,8 @@ export const actionableChangeCount = computed<number | null>(() => {
 });
 export const busyChangeIds = computed(() => {
   const ids = new Set(applyingChangeIds.value);
+  for (const id of activeChangeApplyIds.value.keys()) ids.add(id);
+  for (const id of singleApplyRequests.value) ids.add(id);
   const batch = applyAllBatch.value;
   if (batch) {
     const resolved = new Set(batch.resolvedChangeIds);
@@ -1196,10 +1206,19 @@ export const inFlightChangeIds = computed(() => {
 });
 export const applyingChangeThreadIds = computed(() => {
   const result = new Set<string>();
+  const active = activeChangeApplyIds.value;
+  for (const threadId of active.values()) {
+    if (threadId) result.add(threadId);
+  }
   const ids = applyingChangeIds.value;
-  if (ids.size === 0 || changes.value.status !== 'loaded') return result;
+  const local = singleApplyRequests.value;
+  if ((ids.size === 0 && active.size === 0 && local.size === 0) || changes.value.status !== 'loaded') {
+    return result;
+  }
   for (const c of changes.value.data) {
-    if (c.thread_id && ids.has(c.id)) result.add(c.thread_id);
+    if (c.thread_id && (ids.has(c.id) || active.has(c.id) || local.has(c.id))) {
+      result.add(c.thread_id);
+    }
   }
   return result;
 });
@@ -1504,8 +1523,61 @@ export function workspaceUnavailable(): boolean {
   return engineRestarting.value || appUpdateCommitted.value || !databaseReachable.value;
 }
 
-export function showToast(rawMessage: string, type: ToastType = 'info', opts?: { title?: string; key?: string; action?: ToastAction; secondaryAction?: ToastAction; onClick?: () => void; spinning?: boolean; progress?: number | null; autoDismissMs?: number; dismissable?: boolean; showWhileUnavailable?: boolean }) {
-  const { key, action, secondaryAction, onClick, spinning, progress, autoDismissMs, dismissable, showWhileUnavailable } = opts ?? {};
+const toastRequests = new Map<string | number, ToastItem>();
+const hiddenRequestRevisions = new Map<string, string>();
+
+function timeToast(t: ToastItem, ms?: number) {
+  if (t.key) scheduleAutoDismiss(t.key, ms);
+  else scheduleUnkeyedDismiss(t.id, ms);
+}
+
+export async function activateToast(t: ToastItem, action: ToastAction): Promise<void> {
+  const key = t.key ?? t.id;
+  if (!toasts.peek().includes(t)) return;
+  if (toastRequests.has(key) && !action.availableWhilePending) return;
+  let pending = t;
+  let outcome: void | ToastOutcome = undefined;
+  try {
+    const result = action.onClick();
+    if (!result || typeof result.then !== 'function') return;
+    if (!toasts.peek().includes(t) || toastRequests.has(key)) {
+      await result;
+      return;
+    }
+    toastRequests.set(key, t);
+    timeToast(t);
+    if (action.pending !== 'dialog') {
+      pending = {
+        id: t.id, key: t.key, type: t.type, spinning: true, persistent: t.persistent,
+        title: action.pending ?? `${action.label}…`, message: '', dismissable: t.dismissable,
+        secondaryAction: t.secondaryAction?.availableWhilePending ? t.secondaryAction : undefined,
+        tertiaryAction: t.tertiaryAction?.availableWhilePending ? t.tertiaryAction : undefined,
+      };
+      toasts.value = toasts.peek().map(item => item === t ? pending : item);
+    }
+    outcome = await result;
+  } catch (error) {
+    outcome = 'failed';
+    showToast(`${action.label} failed: ${errorDetail(error)}`, 'error');
+  } finally {
+    if (toastRequests.get(key) === t) {
+      toastRequests.delete(key);
+      if (toasts.peek().includes(pending)) {
+        if (outcome === 'accepted') {
+          toasts.value = toasts.peek().filter(item => item !== pending);
+        } else {
+          toasts.value = toasts.peek().map(item => item === pending ? t : item);
+          timeToast(t, t.autoDismissMs);
+        }
+      } else if (outcome === 'failed' && t.key && t.revision) {
+        hiddenRequestRevisions.set(t.key, t.revision);
+      }
+    }
+  }
+}
+
+export function showToast(rawMessage: string | readonly string[], type: ToastType = 'info', opts?: { title?: string; key?: string; revision?: string; action?: ToastAction; secondaryAction?: ToastAction; tertiaryAction?: ToastAction; onClick?: () => void; spinning?: boolean; progress?: number | null; autoDismissMs?: number; dismissable?: boolean; showWhileUnavailable?: boolean }) {
+  const { key, action, secondaryAction, tertiaryAction, onClick, spinning, progress, autoDismissMs, dismissable, showWhileUnavailable } = opts ?? {};
   const message = clampToastText(rawMessage, type);
   const title = opts?.title?.trim() ? clampToastText(opts.title, type) : undefined;
   if (workspaceUnavailable() && !showWhileUnavailable) return;
@@ -1513,17 +1585,29 @@ export function showToast(rawMessage: string, type: ToastType = 'info', opts?: {
     ? autoDismissMs
     : autoDismissMs ?? defaultToastDurationMs(type, Boolean(action || onClick));
   const persistent = autoMs === undefined;
+  const revision = opts?.revision;
+  const fields = { title, message, type, key, revision, autoDismissMs: autoMs, action, secondaryAction, tertiaryAction, onClick, spinning, progress, dismissable, persistent };
   if (key) {
+    if (revision && hiddenRequestRevisions.get(key) === revision) return;
+    hiddenRequestRevisions.delete(key);
+    const request = toastRequests.get(key);
+    if (request && (revision ? request.revision === revision : (
+      !request.revision && request.message === message && request.title === title
+      && request.action?.onClick === action?.onClick && request.onClick === onClick
+      && request.secondaryAction?.onClick === secondaryAction?.onClick
+      && request.tertiaryAction?.onClick === tertiaryAction?.onClick
+    ))) return;
+    toastRequests.delete(key);
     const existing = toasts.value.find((t) => t.key === key);
     if (existing) {
-      toasts.value = toasts.value.map((t) => t.key === key ? { ...t, title, message, type, action, secondaryAction, onClick, spinning, progress, dismissable, persistent } : t);
+      toasts.value = toasts.value.map((t) => t.key === key ? { ...t, ...fields } : t);
       scheduleAutoDismiss(key, autoMs);
       return;
     }
   }
-  const plain = !key && !action && !secondaryAction && !onClick && !spinning && progress == null;
+  const plain = !key && !action && !secondaryAction && !tertiaryAction && !onClick && !spinning && progress == null;
   const twin = plain
-    ? toasts.value.find((t) => !t.key && !t.action && !t.secondaryAction && !t.onClick && !t.spinning
+    ? toasts.value.find((t) => !t.key && !t.action && !t.secondaryAction && !t.tertiaryAction && !t.onClick && !t.spinning
         && t.progress == null && t.type === type && t.title === title && t.message === message)
     : undefined;
   if (twin) {
@@ -1532,7 +1616,7 @@ export function showToast(rawMessage: string, type: ToastType = 'info', opts?: {
     return;
   }
   const id = ++toastIdCounter;
-  toasts.value = [{ id, title, message, type, key, action, secondaryAction, onClick, spinning, progress, dismissable, persistent }, ...toasts.value];
+  toasts.value = [{ id, ...fields }, ...toasts.value];
   if (key) {
     scheduleAutoDismiss(key, autoMs);
     return;
@@ -1560,6 +1644,8 @@ function scheduleAutoDismiss(key: string, autoDismissMs: number | undefined): vo
 }
 
 export function removeToast(key: string): void {
+  toastRequests.delete(key);
+  hiddenRequestRevisions.delete(key);
   if (toasts.value.some((t) => t.key === key)) {
     toasts.value = toasts.value.filter((t) => t.key !== key);
   }
@@ -1574,6 +1660,11 @@ export function dismissToast(idOrKey: number | string) {
   if (typeof idOrKey !== 'string') {
     toasts.value = toasts.value.filter((t) => t.id !== idOrKey);
     scheduleUnkeyedDismiss(idOrKey, undefined);
+    return;
+  }
+  if (toastRequests.has(idOrKey)) {
+    toasts.value = toasts.peek().filter(t => t.key !== idOrKey);
+    scheduleAutoDismiss(idOrKey, undefined);
     return;
   }
   removeToast(idOrKey);
@@ -1694,9 +1785,6 @@ export function toggleSubAgentGroup(toolUseId: string): void {
   if (!next.delete(toolUseId)) next.add(toolUseId);
   openSubAgentGroups.value = next;
 }
-
-export type CheckpointDiffModalState = Extract<ResponseEvent, { type: 'checkpoint' }> | null;
-export const checkpointDiffModal = signal<CheckpointDiffModalState>(null);
 
 export interface ContextViewerState {
   snapshot: ContextCapture;

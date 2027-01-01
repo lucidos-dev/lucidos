@@ -2,7 +2,7 @@ use crate::engine::pending_plugins::SourceType;
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 
-use crate::core::git_auth::GitCredentials;
+use crate::core::git_auth::CloneAccess;
 use crate::core::plugins::{
     is_git_url, validate_archive_entry_path, ValidationError, PLUGIN_ARCHIVE_EXT,
 };
@@ -71,17 +71,18 @@ fn parse_github_tree(rest: &str) -> Option<Source> {
     })
 }
 
-pub(crate) async fn credentials_for_source(pool: &PgPool, source_str: &str) -> GitCredentials {
-    match detect_source(source_str) {
-        Ok(Source::Git { url, .. }) => GitCredentials::resolve_one(pool, &url).await,
-        _ => GitCredentials::none(),
-    }
+pub(crate) async fn access_for_source(pool: &PgPool, source_str: &str) -> CloneAccess {
+    let urls = match detect_source(source_str) {
+        Ok(Source::Git { url, .. }) => vec![url],
+        _ => Vec::new(),
+    };
+    CloneAccess::resolve(pool, &urls).await
 }
 
 pub(crate) fn fetch_source(
     workspace: &Path,
     source: &Source,
-    credentials: &GitCredentials,
+    access: &CloneAccess,
 ) -> Result<(tempfile::TempDir, PathBuf, SourceType), String> {
     let parent = workspace.join(crate::core::TMP_DIR).join("plugins");
     std::fs::create_dir_all(&parent).map_err(|e| format!("create scratch dir: {}", e))?;
@@ -96,10 +97,11 @@ pub(crate) fn fetch_source(
         } => {
             let clone_target = scratch.path().join("repo");
             crate::core::git_auth::shallow_clone(
+                workspace,
                 url,
                 branch.as_deref(),
                 &clone_target,
-                credentials,
+                access,
             )?;
             let _ = std::fs::remove_dir_all(clone_target.join(".git"));
 

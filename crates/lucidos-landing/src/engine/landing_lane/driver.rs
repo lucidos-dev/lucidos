@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::oneshot;
@@ -19,7 +19,8 @@ use uuid::Uuid;
 use super::integration::{
     closed_lanes_opened_here, create_lane_branch, ensure_lane_worktree, land_integration,
     lane_worktrees, main_before_last_move, retire_lane_worktree, verify_integration,
-    IntegrationLanding, LaneLandingContext, LaneWorktree,
+    IntegrationLanding, LaneLandingContext, LaneWorktree, MissingMemberMerge,
+    VerifyIntegrationError,
 };
 use super::lander_lock::{LanderLock, LanderLockAttempt, ANOTHER_LANDER};
 use super::landing::{
@@ -30,6 +31,7 @@ use super::lane_thread::{
     lane_thread_closures, lane_thread_state, lane_thread_still_works, lane_thread_title,
     lane_turn_reason, LaneThreadEnd, LANE_THREAD_CLOSED, LANE_THREAD_CLOSING_EVENT_TYPES,
 };
+use super::model_outage::ModelOutage;
 use super::recovery::{batch_recovery, BatchFailure, BatchRecovery, LaneRecord, LaneRestore};
 use super::remote::{self, QueueNote};
 use super::settle_restored_lane;
@@ -39,22 +41,33 @@ use super::{handoff_started, LaneHoldRelease, LaneMember};
 use crate::core::changes::{Change, ChangeStatus};
 use crate::core::event_hooks::{PendingEvent, LANE_LANDING_REQUESTED_EVENT};
 use crate::core::prefs::LANDING_SETTING;
+use crate::core::store::thread_hold::{turn_hold, TurnHold};
 use crate::engine::apply_all_driver::ApplyAllDriveMsg;
 use crate::engine::change_ops::apply_claim::ApplyClaim;
+use crate::engine::continuation_reason::LANE_MODEL_RETRY_REASON;
 use crate::engine::event_bus::{
     AskedLaneLanding, BusEvent, EmittedEvent, LagReplay, ReplayScope, SystemEvent,
 };
 use crate::engine::git_ops::{
-    branch_changed_files_checked, branch_head_sha, commits_in_range, files_have_client_update,
-    find_worktree_for_branch, lane_branch, push_main_in_background, HardenCertificate, HardenTier,
-    LandingOrder, PlanMarkerKind, WorktreeLookup, MAIN_LOCKS,
+    branch_changed_files_checked, branch_head_sha, commits_in_range, fetch_origin_main,
+    files_have_client_update, find_worktree_for_branch, git_answer, lane_branch,
+    push_main_in_background, GitAnswer, HardenCertificate, HardenTier, LandingOrder,
+    PlanMarkerKind, WorktreeLookup, MAIN_LOCKS,
 };
-use crate::engine::merge_prompts::{build_lane_catch_up_prompt, build_lane_thread_prompt};
+use crate::engine::merge_prompts::{
+    build_lane_catch_up_prompt, build_lane_missing_merges_prompt, build_lane_thread_prompt,
+    MissingMergeBrief,
+};
 use crate::engine::session_claim::SpawnClaim;
+use crate::engine::source_trust::settle_source_main_in_background;
 use crate::engine::thread_events::landing_lane::LandingSetting;
-use crate::engine::thread_events::{EventMeta, MessageOrigin, ThreadEvent, UnqueueReason};
+use crate::engine::thread_events::{
+    emit_continuation_requested_or_log, EventMeta, MessageOrigin, ThreadEvent, UnqueueReason,
+};
 use crate::engine::until_restored::UntilRestored;
+use crate::engine::worktree_provision::setup_sandbox;
 use crate::engine::{ApplyResult, ApplyStatus, LandingServiceImpl};
+use crate::scheduler::notifications::{NavigateTarget, NavigateUi, Tap};
 
 pub(crate) struct Submission {
     pub(crate) change: Change,
@@ -79,6 +92,20 @@ pub(crate) enum LaneMsg {
         thread_id: Uuid,
         end: LaneThreadEnd,
     },
+    /// INVARIANT: A run on the lane thread sends this before it can send its own
+    /// `ThreadEnded`. It never comes from the event bus, which can lag.
+    RunStarted {
+        batch_id: Uuid,
+    },
+    /// INVARIANT: A turn the lane sent reported an error. `runs_before` counts the runs
+    /// started when it was sent: a run that started since answers for itself.
+    TurnFailed {
+        batch_id: Uuid,
+        thread_id: Uuid,
+        runs_before: u64,
+        error: String,
+    },
+    ModelRetryDue(Uuid),
     /// INVARIANT: The lane thread is free after a clean finish. The hold keeps a new run
     /// off it while the batch lands.
     Land {
@@ -98,7 +125,10 @@ pub(crate) enum LaneMsg {
     Withdrawn(Uuid, UnqueueReason),
     ClaimReleased(Uuid),
     OriginAnswered,
-    MainFollowed(String),
+    MainFollowed {
+        repo: String,
+        to_sha: String,
+    },
     Remove {
         change_id: Uuid,
         actor: Option<MessageOrigin>,
@@ -126,6 +156,9 @@ impl LaneMsg {
             Self::Submit(..) => "Submit",
             Self::RetryQueued(..) => "RetryQueued",
             Self::ThreadEnded { .. } => "ThreadEnded",
+            Self::RunStarted { .. } => "RunStarted",
+            Self::TurnFailed { .. } => "TurnFailed",
+            Self::ModelRetryDue(_) => "ModelRetryDue",
             Self::Land { .. } => "Land",
             Self::Cancel { .. } => "Cancel",
             Self::ThreadClosed { .. } => "ThreadClosed",
@@ -133,7 +166,7 @@ impl LaneMsg {
             Self::Withdrawn(..) => "Withdrawn",
             Self::ClaimReleased(_) => "ClaimReleased",
             Self::OriginAnswered => "OriginAnswered",
-            Self::MainFollowed(_) => "MainFollowed",
+            Self::MainFollowed { .. } => "MainFollowed",
             Self::Remove { .. } => "Remove",
             Self::CancelMembers { .. } => "CancelMembers",
             Self::PressOpened(_) => "PressOpened",
@@ -158,10 +191,12 @@ const WAITING_FOR_ORIGIN: &str = "Queued in the landing lane. origin did not tak
      it lands on the lane's next try.";
 const LANDING_FAILED: &str = "The landing lane could not land this change";
 const CANCELED: &str = "Canceled from the landing lane.";
+const MODEL_WAIT_TITLE: &str = "Landing is waiting for the AI model";
 const REMOVED: &str = "Removed from the landing lane.";
 const BATCH_FAILED_BEFORE_RESTART: &str = "Its lane batch failed before the engine restarted.";
 const LANE_PLAN_REASON: &str = "Lane batch: integrates changes whose own plans were \
      cleared at Apply.";
+const E2E_ORIGIN_ISOLATED: &str = "E2E workspaces do not hand off changes to origin.";
 
 struct PassMember {
     member: LaneMember,
@@ -198,6 +233,37 @@ impl AnnouncedUnhardened {
     }
 }
 
+pub(super) const MULTIPLE_LANDERS_TTL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Default)]
+pub(super) struct MultipleLandersState {
+    last_observed: Option<Instant>,
+}
+
+impl MultipleLandersState {
+    pub(super) fn is_active(&self) -> bool {
+        self.last_observed.is_some()
+    }
+
+    pub(super) fn observe(&mut self, now: Instant) {
+        self.last_observed = Some(now);
+    }
+
+    pub(super) fn clear(&mut self) -> bool {
+        self.last_observed.take().is_some()
+    }
+
+    pub(super) fn expire_if_quiet(&mut self, now: Instant) -> bool {
+        if let Some(last) = self.last_observed {
+            if now.saturating_duration_since(last) >= MULTIPLE_LANDERS_TTL {
+                self.last_observed = None;
+                return true;
+            }
+        }
+        false
+    }
+}
+
 struct Driver {
     setting: LandingSetting,
     engine: Arc<LandingServiceImpl>,
@@ -218,12 +284,18 @@ struct Driver {
     deferred_landing: Option<(Uuid, Uuid)>,
     announced_unhardened: AnnouncedUnhardened,
     hook_reentered: AnnouncedUnhardened,
+    missing_merges_retried: HashSet<Uuid>,
+    integration_pauses: HashMap<(Uuid, String), Uuid>,
     waiting_for_origin: Option<String>,
+    model_outage: ModelOutage,
     /// INVARIANT: Taken on the first intake from origin and kept while the engine lives.
     lander_lock: Option<LanderLock>,
     another_lander: bool,
     lander_eligible: bool,
-    multiple_landers: bool,
+    origin_isolated: bool,
+    multiple_landers: MultipleLandersState,
+    attempted_batch_tips: HashMap<Uuid, Vec<String>>,
+    attempted_pass_pushes: Vec<(String, Vec<Uuid>)>,
     batch_waiting_for_origin: Option<(Uuid, Uuid)>,
     remote_batch_failure: Option<BatchFailure>,
     /// INVARIANT: Waiting members a pass returned because `origin` refused it. They pass
@@ -313,6 +385,15 @@ impl LandingServiceImpl {
             thread_id,
             end,
         });
+    }
+
+    pub fn report_lane_run_started(&self, batch_id: Uuid, thread_id: Uuid) {
+        log_legacy!(
+            "[LandingLane] a run started on lane thread {} of batch {}",
+            thread_id,
+            batch_id
+        );
+        self.notify_landing_lane(LaneMsg::RunStarted { batch_id });
     }
 
     pub async fn cancel_lane_batch(
@@ -414,11 +495,17 @@ impl LandingServiceImpl {
             deferred_landing: None,
             announced_unhardened: AnnouncedUnhardened::default(),
             hook_reentered: AnnouncedUnhardened::default(),
+            missing_merges_retried: HashSet::new(),
+            integration_pauses: HashMap::new(),
             waiting_for_origin: None,
+            model_outage: ModelOutage::default(),
             lander_lock: None,
             another_lander: false,
             lander_eligible: crate::paths::has_lucidos_source() && !self.machine_made_workspace,
-            multiple_landers: false,
+            origin_isolated: self.origin_isolated,
+            multiple_landers: MultipleLandersState::default(),
+            attempted_batch_tips: HashMap::new(),
+            attempted_pass_pushes: Vec::new(),
             batch_waiting_for_origin: None,
             remote_batch_failure: None,
             origin_waiters: HashSet::new(),
@@ -528,6 +615,19 @@ impl Driver {
                 thread_id,
                 end,
             } => Box::pin(self.thread_ended(batch_id, thread_id, end)).await,
+            LaneMsg::RunStarted { batch_id } => self.lane_run_started(batch_id).await,
+            LaneMsg::TurnFailed {
+                batch_id,
+                thread_id,
+                runs_before,
+                error,
+            } => {
+                if self.model_outage.runs_started() == runs_before {
+                    let end = LaneThreadEnd::of_unstarted_turn(&error);
+                    Box::pin(self.thread_ended(batch_id, thread_id, end)).await;
+                }
+            }
+            LaneMsg::ModelRetryDue(wait) => Box::pin(self.model_retry_due(wait)).await,
             LaneMsg::Land { batch_id, hold } => Box::pin(self.land_batch(batch_id, *hold)).await,
             LaneMsg::Cancel {
                 batch_id,
@@ -561,17 +661,21 @@ impl Driver {
                 }
                 Box::pin(self.run_waiting()).await;
             }
-            LaneMsg::MainFollowed(repo) => {
+            LaneMsg::MainFollowed { repo, to_sha } => {
                 if self.setting == LandingSetting::Here
                     && self.repo_root == Path::new(&repo)
                     && self.lane.resolving().is_some()
+                    && !self.is_own_attempted_main_move(&to_sha)
                 {
-                    self.multiple_landers = true;
+                    self.multiple_landers.observe(Instant::now());
                     self.announce().await;
                 }
             }
             LaneMsg::OriginAnswered => {
                 self.engine.state.take_origin_answer();
+                if self.origin_isolated {
+                    return;
+                }
                 if self.setting == LandingSetting::AnotherHost {
                     Box::pin(self.heal_landed_waiting()).await;
                     Box::pin(self.run_waiting()).await;
@@ -620,7 +724,9 @@ impl Driver {
                 if self.setting == LandingSetting::AnotherHost {
                     self.lander_lock = None;
                     self.another_lander = false;
-                    self.multiple_landers = false;
+                    self.multiple_landers.clear();
+                    self.attempted_batch_tips.clear();
+                    self.attempted_pass_pushes.clear();
                     Box::pin(self.retry_remote_failure()).await;
                 }
                 self.engine.engine().nudge_follow_main();
@@ -633,8 +739,71 @@ impl Driver {
         self.publish();
     }
 
+    fn is_own_attempted_main_move(&self, to_sha: &str) -> bool {
+        self.attempted_batch_tips
+            .values()
+            .any(|tips| tips.iter().any(|tip| tip == to_sha))
+            || self
+                .attempted_pass_pushes
+                .iter()
+                .any(|(tip, _)| tip == to_sha)
+    }
+
+    async fn own_attempted_pass_consumed(&self, consumed: &[LaneMember]) -> bool {
+        if self.attempted_pass_pushes.is_empty() || consumed.is_empty() {
+            return false;
+        }
+        let Some(origin_main) = fetch_origin_main(&self.repo_root).await.ok().flatten() else {
+            return false;
+        };
+        let mut landed_ids = HashSet::new();
+        for (tip, ids) in &self.attempted_pass_pushes {
+            if matches!(
+                git_answer(
+                    &["merge-base", "--is-ancestor", tip, &origin_main],
+                    &self.repo_root,
+                )
+                .await,
+                GitAnswer::Yes
+            ) {
+                landed_ids.extend(ids.iter().copied());
+            }
+        }
+        consumed.iter().all(|m| landed_ids.contains(&m.change_id))
+    }
+
+    async fn own_attempted_batch_landed(&self, batch_id: Uuid) -> bool {
+        let Some(tips) = self.attempted_batch_tips.get(&batch_id) else {
+            return false;
+        };
+        if tips.is_empty() {
+            return false;
+        }
+        let main_tip = match fetch_origin_main(&self.repo_root).await.ok().flatten() {
+            Some(tip) => tip,
+            None => match branch_head_sha(&self.repo_root, "main").await {
+                Some(tip) => tip,
+                None => return false,
+            },
+        };
+        for tip in tips {
+            if matches!(
+                git_answer(
+                    &["merge-base", "--is-ancestor", tip, &main_tip],
+                    &self.repo_root,
+                )
+                .await,
+                GitAnswer::Yes
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
     async fn intake_origin(&mut self) {
-        if self.setting == LandingSetting::AnotherHost
+        if self.origin_isolated
+            || self.setting == LandingSetting::AnotherHost
             || crate::runtime::is_packaged()
             || !matches!(
                 crate::engine::git_ops::origin_remote(&self.repo_root).await,
@@ -664,6 +833,7 @@ impl Driver {
             })
         };
         if known {
+            let mut observed_interference = false;
             let consumed: Vec<_> = self
                 .lane
                 .waiting()
@@ -671,8 +841,9 @@ impl Driver {
                 .filter(|m| advertisement_gone(m))
                 .cloned()
                 .collect();
-            if !consumed.is_empty() {
-                self.multiple_landers = true;
+            if !consumed.is_empty() && !self.own_attempted_pass_consumed(&consumed).await {
+                observed_interference = true;
+                self.multiple_landers.observe(Instant::now());
             }
             for member in consumed {
                 self.lane.unqueue(member.change_id);
@@ -684,13 +855,25 @@ impl Driver {
                 .cloned()
                 .filter(|batch| batch.unlanded().any(advertisement_gone))
             {
-                self.multiple_landers = true;
-                let healed = self.heal_landed_members(&batch).await;
-                if self
+                if self.attempted_batch_tips.contains_key(&batch.batch_id) {
+                    if let Err(error) = fetch_origin_main(&self.repo_root).await {
+                        self.wait_for_origin(error);
+                        return;
+                    }
+                }
+                let healed = self
+                    .heal_landed_members_with(&batch, Some(&advertised))
+                    .await;
+                let all_landed = self
                     .lane
                     .resolving()
-                    .is_some_and(ResolvingBatch::all_landed)
-                {
+                    .is_some_and(ResolvingBatch::all_landed);
+                let own_push_landed =
+                    all_landed && self.own_attempted_batch_landed(batch.batch_id).await;
+                if !own_push_landed {
+                    self.multiple_landers.observe(Instant::now());
+                }
+                if all_landed {
                     let post = branch_head_sha(&self.repo_root, "main")
                         .await
                         .unwrap_or_default();
@@ -707,6 +890,9 @@ impl Driver {
                     self.engine.engine().nudge_follow_main();
                 }
                 return;
+            }
+            if !observed_interference && self.multiple_landers.expire_if_quiet(Instant::now()) {
+                self.announce().await;
             }
         }
         if !self.hold_lander_lock().await {
@@ -810,11 +996,16 @@ impl Driver {
         let mut snapshot = super::snapshot::snapshot_of(&self.lane, self.landing);
         snapshot.setting = self.setting;
         snapshot.lander_eligible = self.lander_eligible;
-        snapshot.multiple_landers = self.multiple_landers;
+        snapshot.multiple_landers = self.multiple_landers.is_active();
         snapshot.waiting_for_origin = self
             .waiting_for_origin
             .clone()
             .or_else(|| self.another_lander.then(|| ANOTHER_LANDER.to_string()));
+        snapshot.waiting_for_model = self
+            .lane
+            .resolving()
+            .and_then(|batch| self.model_outage.reason(batch.batch_id))
+            .map(str::to_string);
         match self.engine.state.landing_lane_snapshot.write() {
             Ok(mut published) => *published = snapshot,
             Err(poisoned) => *poisoned.into_inner() = snapshot,
@@ -1111,6 +1302,26 @@ impl Driver {
     async fn handoff(&mut self, member: PassMember) -> LaneAnswer {
         let id = member.member.change_id;
         let thread = member.change_thread();
+        if self.origin_isolated {
+            self.unverified_restored_handoffs.remove(&id);
+            self.restored_asked.remove(&id);
+            self.emit_unqueued(member.thread(), id, UnqueueReason::LandingFailed, None)
+                .await;
+            let batch_id = member.apply_all_batch_id();
+            self.engine
+                .emit_apply_failed(
+                    member.thread(),
+                    id,
+                    E2E_ORIGIN_ISOLATED,
+                    member.actor,
+                    batch_id,
+                )
+                .await;
+            if let Some(local) = member.local {
+                self.spawn_settle_source(local.change, member.member.snapshot_sha, false);
+            }
+            return Err(E2E_ORIGIN_ISOLATED.into());
+        }
         let outcome = self.publish_handoff(&member).await;
         let message = match outcome {
             Ok(HandoffOutcome::AlreadyLandedOnOrigin) => {
@@ -1518,13 +1729,18 @@ impl Driver {
         } else {
             LandingOrder::OriginFirst
         };
-        let published = publish_clean_pass(
+        let publish = publish_clean_pass(
             &remote,
             &MAIN_LOCKS,
             &self.repo_root,
             &self.landing_check,
             &order,
             &inputs,
+        );
+        let published = lucidos_core::ports::git::with_git_workspace(
+            &self.repo_root,
+            self.engine.pool(),
+            publish,
         )
         .await;
         if published
@@ -1532,11 +1748,18 @@ impl Driver {
             .is_ok_and(|pass| matches!(pass, CleanPass::Published(p) if p.moved_main()))
         {
             self.push_after(&order);
+            if !self.origin_isolated {
+                settle_source_main_in_background(&self.repo_root, self.engine.pool());
+            }
         }
         drop(gate);
         let publication = match published {
             Ok(CleanPass::Published(publication)) => publication,
-            Ok(CleanPass::WaitingForOrigin(why)) => {
+            Ok(CleanPass::WaitingForOrigin {
+                reason: why,
+                attempted_pushes,
+            }) => {
+                self.attempted_pass_pushes.extend(attempted_pushes);
                 self.wait_for_origin(why);
                 for m in members {
                     let id = m.member.change_id;
@@ -1559,6 +1782,10 @@ impl Driver {
             }
         };
         self.waiting_for_origin = None;
+        if publication.moved_main() {
+            self.multiple_landers.clear();
+            self.attempted_pass_pushes.clear();
+        }
         if publication.moved_main()
             && publication.chain.steps.iter().any(|(id, step)| {
                 matches!(step, LandingStep::Landed(_))
@@ -1677,9 +1904,13 @@ impl Driver {
         let batch_id = batch.batch_id;
         let thread_id = batch.lane_thread_id;
         let base = batch.base_sha.clone();
+        let runs_before = self.model_outage.runs_started();
         tokio::spawn(async move {
             let lane = LaneWorktree::of(&workspace, batch_id);
-            if let Err(e) = ensure_lane_worktree(&repo_root, &workspace, &lane, &base).await {
+            let sandbox = setup_sandbox(engine.pool(), &workspace).await;
+            if let Err(e) =
+                ensure_lane_worktree(&repo_root, &workspace, &lane, &base, sandbox.as_ref()).await
+            {
                 engine.report_lane_thread_end(
                     batch_id,
                     thread_id,
@@ -1704,7 +1935,14 @@ impl Driver {
             }
             let briefs: Vec<_> = briefs.iter().map(OwnedBrief::as_brief).collect();
             let prompt = build_lane_thread_prompt(&briefs);
-            spawn_lane_turn(&engine, batch_id, thread_id, prompt, Some(title));
+            spawn_lane_turn(
+                &engine,
+                batch_id,
+                thread_id,
+                runs_before,
+                prompt,
+                Some(title),
+            );
         });
     }
 
@@ -1720,7 +1958,16 @@ impl Driver {
         {
             return;
         }
+        let end = match end {
+            LaneThreadEnd::ModelUnreachable(reason) => {
+                self.wait_for_model(batch_id, thread_id, reason, true).await;
+                return;
+            }
+            end => end,
+        };
+        self.model_outage.end();
         match end {
+            LaneThreadEnd::ModelUnreachable(_) => {}
             LaneThreadEnd::Completed => self.land_settled_thread(batch_id, thread_id).await,
             LaneThreadEnd::Stopped => {
                 log_legacy!(
@@ -1728,22 +1975,159 @@ impl Driver {
                     thread_id,
                     batch_id
                 );
-                if self
-                    .batch_waiting_for_origin
-                    .is_some_and(|(id, _)| id == batch_id)
-                {
-                    self.batch_waiting_for_origin = None;
-                }
-                if self.deferred_landing.is_some_and(|(id, _)| id == batch_id) {
-                    self.deferred_landing = None;
-                }
-                if self.landing == Some(batch_id) {
-                    self.landing = None;
-                }
+                self.drop_landing_decisions(batch_id);
                 self.announce().await;
             }
             LaneThreadEnd::Failed(reason) => self.fail_batch(batch_id, reason, None, None).await,
         }
+    }
+
+    fn drop_landing_decisions(&mut self, batch_id: Uuid) {
+        if self
+            .batch_waiting_for_origin
+            .is_some_and(|(id, _)| id == batch_id)
+        {
+            self.batch_waiting_for_origin = None;
+        }
+        if self.deferred_landing.is_some_and(|(id, _)| id == batch_id) {
+            self.deferred_landing = None;
+        }
+        if self.landing == Some(batch_id) {
+            self.landing = None;
+        }
+    }
+
+    /// INVARIANT: Keep the batch open and try again after a pause (ADR 0463). `notify` is
+    /// off for a wait a restart restores, since its outage was announced before.
+    async fn wait_for_model(
+        &mut self,
+        batch_id: Uuid,
+        thread_id: Uuid,
+        reason: String,
+        notify: bool,
+    ) {
+        self.drop_landing_decisions(batch_id);
+        let wait = self
+            .model_outage
+            .begin_wait(batch_id, thread_id, reason.clone());
+        log_legacy!(
+            "[LandingLane] batch {} waits {:?} for the AI model: {}",
+            batch_id,
+            wait.pause,
+            reason
+        );
+        self.arm_model_retry(wait.id, wait.pause);
+        self.announce().await;
+        if !(notify && wait.opens_outage) {
+            return;
+        }
+        let message = format!(
+            "Lucidos could not reach the AI model. It retries by itself until the model \
+             answers. The error: {reason}"
+        );
+        if let Err(e) = self
+            .engine
+            .engine()
+            .create_notification(
+                MODEL_WAIT_TITLE,
+                &message,
+                None,
+                Some(thread_id),
+                None,
+                Tap::Navigate {
+                    to: Box::new(NavigateUi {
+                        target: NavigateTarget::Thread,
+                        id: Some(thread_id.to_string()),
+                        ..Default::default()
+                    }),
+                },
+                None,
+            )
+            .await
+        {
+            log_legacy!(
+                "[LandingLane] could not announce the wait for the model: {}",
+                e
+            );
+        }
+    }
+
+    fn arm_model_retry(&self, wait: Uuid, after: Duration) {
+        let engine = self.engine.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            engine.notify_landing_lane(LaneMsg::ModelRetryDue(wait));
+        });
+    }
+
+    async fn lane_run_started(&mut self, batch_id: Uuid) {
+        if self.lane.resolving_batch(batch_id).is_none() {
+            return;
+        }
+        let was_waiting = self.model_outage.reason(batch_id).is_some();
+        self.model_outage.run_started();
+        if was_waiting {
+            self.announce().await;
+        }
+    }
+
+    /// INVARIANT: A stale wait does nothing. Only a run that starts ends the wait, so the
+    /// timer is armed again whether the retry is sent or blocked. A retry that never
+    /// becomes a run is thus asked for again.
+    async fn model_retry_due(&mut self, wait: Uuid) {
+        let Some((batch_id, thread_id, pause)) = self.model_outage.waiting_on(wait) else {
+            return;
+        };
+        if self.lane.resolving_batch(batch_id).is_none() {
+            self.model_outage.end();
+            return;
+        }
+        match self.lane_thread_may_retry(thread_id).await {
+            Ok(RetryGate::Open) => {
+                emit_continuation_requested_or_log(
+                    &self.engine.event_bus,
+                    thread_id,
+                    LANE_MODEL_RETRY_REASON,
+                    None,
+                    "[LandingLane] ContinuationRequested (retry after an unreachable model)",
+                )
+                .await;
+            }
+            Ok(RetryGate::Stopped) => {
+                self.model_outage.end();
+                self.announce().await;
+                return;
+            }
+            Ok(RetryGate::Blocked) => {}
+            Err(e) => log_legacy!(
+                "[LandingLane] could not read lane thread {} before a retry: {}",
+                thread_id,
+                e
+            ),
+        }
+        self.arm_model_retry(wait, pause);
+    }
+
+    async fn lane_thread_may_retry(&self, thread_id: Uuid) -> Result<RetryGate, sqlx::Error> {
+        if self.engine.engine().is_agent_running_for(thread_id).await {
+            return Ok(RetryGate::Blocked);
+        }
+        Ok(match turn_hold(self.engine.pool(), thread_id).await? {
+            Some(TurnHold::Stop) => RetryGate::Stopped,
+            Some(TurnHold::OpenCard { .. } | TurnHold::Hold(_)) => RetryGate::Blocked,
+            None => RetryGate::Open,
+        })
+    }
+
+    fn send_lane_turn(&self, batch_id: Uuid, thread_id: Uuid, prompt: String) {
+        spawn_lane_turn(
+            &self.engine,
+            batch_id,
+            thread_id,
+            self.model_outage.runs_started(),
+            prompt,
+            None,
+        );
     }
 
     async fn recheck_deferred_landing(&mut self, target_lane_thread: Option<Uuid>) {
@@ -1849,10 +2233,10 @@ impl Driver {
         let unlanded: Vec<LaneMember> = batch.unlanded().cloned().collect();
         let merges = match verify_integration(&lane.path, &batch.base_sha, &unlanded).await {
             Ok(merges) => merges,
-            Err(e) => {
-                let reason = format!("The lane thread finished, but {e}.");
+            Err(err) => {
                 drop(gate);
-                self.fail_batch(batch_id, reason, None, Some(hold)).await;
+                self.handle_verify_integration_failure(&batch, &lane, &unlanded, err, hold)
+                    .await;
                 return;
             }
         };
@@ -1875,7 +2259,7 @@ impl Driver {
             && self.engine.main_check_covers_landing();
         let member_snapshots: Vec<String> =
             unlanded.iter().map(|m| m.snapshot_sha.clone()).collect();
-        let outcome = land_integration(
+        let land = land_integration(
             &remote,
             &MAIN_LOCKS,
             &self.repo_root,
@@ -1892,10 +2276,15 @@ impl Driver {
                 covered,
                 landing_check: &self.landing_check,
             }),
-        )
-        .await;
+        );
+        let outcome =
+            lucidos_core::ports::git::with_git_workspace(&self.repo_root, self.engine.pool(), land)
+                .await;
         if matches!(&outcome, Ok(IntegrationLanding::Landed { pre, post, .. }) if pre != post) {
             self.push_after(&order);
+            if !self.origin_isolated {
+                settle_source_main_in_background(&self.repo_root, self.engine.pool());
+            }
         }
         drop(gate);
         match outcome {
@@ -1906,10 +2295,9 @@ impl Driver {
                 self.announce().await;
                 if caught_up {
                     self.hold_arrivals(batch_id).await;
-                    spawn_lane_turn(
-                        &self.engine, batch_id, batch.lane_thread_id,
+                    self.send_lane_turn(
+                        batch_id, batch.lane_thread_id,
                         "Main advanced and merged cleanly into this integration branch. Run /harden on the updated head before finishing this landing.".into(),
-                        None,
                     );
                 } else if !self.announced_unhardened.contains(batch_id, &head) {
                     match self.engine.engine().create_notification(
@@ -1949,13 +2337,7 @@ impl Driver {
                         .await
                     {
                         self.hook_reentered.record(batch_id, head);
-                        spawn_lane_turn(
-                            &self.engine,
-                            batch_id,
-                            batch.lane_thread_id,
-                            prompt.to_string(),
-                            None,
-                        );
+                        self.send_lane_turn(batch_id, batch.lane_thread_id, prompt.to_string());
                         return;
                     }
                 }
@@ -1985,8 +2367,11 @@ impl Driver {
                 }
             }
             Ok(IntegrationLanding::Landed { pre, post, asked }) => {
-                if pre != post && !remote.is_empty() {
-                    self.report_remote_landing(&pre, &post).await;
+                if pre != post {
+                    self.multiple_landers.clear();
+                    if !remote.is_empty() {
+                        self.report_remote_landing(&pre, &post).await;
+                    }
                 }
                 let mut landed = Vec::new();
                 for (change_id, merge) in merges {
@@ -1995,12 +2380,22 @@ impl Driver {
                     }
                 }
                 self.waiting_for_origin = None;
+                self.attempted_batch_tips.remove(&batch_id);
                 self.close_landed(&batch, pre, post, Some(hold), landed, asked)
                     .await;
             }
-            Ok(IntegrationLanding::WaitingForOrigin(why)) => {
+            Ok(IntegrationLanding::WaitingForOrigin {
+                reason: why,
+                attempted_tips,
+            }) => {
                 drop(hold);
                 self.landing = None;
+                if !attempted_tips.is_empty() {
+                    self.attempted_batch_tips
+                        .entry(batch_id)
+                        .or_default()
+                        .extend(attempted_tips);
+                }
                 self.batch_waiting_for_origin = Some((batch_id, batch.lane_thread_id));
                 self.wait_for_origin(why);
                 self.announce().await;
@@ -2014,12 +2409,224 @@ impl Driver {
                 self.landing = None;
                 self.announce().await;
                 let prompt = build_lane_catch_up_prompt(&main_sha, &commits);
-                spawn_lane_turn(&self.engine, batch_id, batch.lane_thread_id, prompt, None);
+                self.send_lane_turn(batch_id, batch.lane_thread_id, prompt);
             }
             Err(e) => {
                 let reason = format!("The lane could not land the batch: {e}");
                 self.fail_batch(batch_id, reason, None, Some(hold)).await;
             }
+        }
+    }
+
+    fn missing_merges_prompt(
+        &self,
+        unlanded: &[LaneMember],
+        missing: &[MissingMemberMerge],
+    ) -> String {
+        let mut owned: Vec<(Uuid, String, String, String)> = Vec::with_capacity(missing.len());
+        for item in missing {
+            let (title, branch) = unlanded
+                .iter()
+                .find(|m| m.change_id == item.change_id)
+                .and_then(|m| {
+                    if let Some(remote) = &m.remote {
+                        Some((remote.title.clone(), remote.branch.clone()))
+                    } else {
+                        self.held
+                            .get(&m.change_id)
+                            .and_then(|held| held.local.as_ref())
+                            .map(|local| {
+                                (
+                                    member_title(&local.change),
+                                    local.change.branch_name.clone(),
+                                )
+                            })
+                    }
+                })
+                .unwrap_or_else(|| (item.change_id.to_string(), "unknown".to_string()));
+            owned.push((item.change_id, title, branch, item.snapshot_sha.clone()));
+        }
+        let briefs: Vec<MissingMergeBrief<'_>> = owned
+            .iter()
+            .map(
+                |(change_id, title, branch, snapshot_sha)| MissingMergeBrief {
+                    change_id: *change_id,
+                    title,
+                    branch,
+                    snapshot_sha,
+                },
+            )
+            .collect();
+        build_lane_missing_merges_prompt(&briefs)
+    }
+
+    async fn handle_verify_integration_failure(
+        &mut self,
+        batch: &ResolvingBatch,
+        lane: &LaneWorktree,
+        unlanded: &[LaneMember],
+        err: VerifyIntegrationError,
+        hold: SpawnClaim,
+    ) {
+        drop(hold);
+        self.landing = None;
+        self.batch_waiting_for_origin = None;
+        self.announce().await;
+
+        if let Some(missing) = err.retryable_missing() {
+            if !self.missing_merges_retried.contains(&batch.batch_id)
+                && crate::core::store::thread_hold::may_start_turn(
+                    self.engine.pool(),
+                    batch.lane_thread_id,
+                )
+                .await
+            {
+                let missing_change_ids = missing.iter().map(|m| m.change_id).collect();
+                match self
+                    .engine
+                    .event_bus
+                    .emit(BusEvent::System(SystemEvent::LaneMissingMergesRetried {
+                        batch_id: batch.batch_id,
+                        missing_change_ids,
+                    }))
+                    .await
+                {
+                    Ok(_) => {
+                        self.missing_merges_retried.insert(batch.batch_id);
+                        let prompt = self.missing_merges_prompt(unlanded, missing);
+                        self.send_lane_turn(batch.batch_id, batch.lane_thread_id, prompt);
+                        return;
+                    }
+                    Err(e) => {
+                        log_legacy!(
+                            "[LandingLane] could not record LaneMissingMergesRetried for batch {}: {}",
+                            batch.batch_id,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+
+        let head_sha = branch_head_sha(&self.repo_root, &lane.branch)
+            .await
+            .unwrap_or_else(|| batch.base_sha.clone());
+        let title = match &err {
+            VerifyIntegrationError::IncompleteMerges { missing, .. } if !missing.is_empty() => {
+                "Landing paused: missing merges"
+            }
+            _ => "Landing paused",
+        };
+        let reason = format!("The lane thread finished, but {err}.");
+        let key = (batch.batch_id, head_sha.clone());
+        let (notification_id, already_recorded_for_head) =
+            match self.integration_pauses.get(&key).copied() {
+                Some(existing) => (existing, true),
+                None => (pause_notification_id(batch.batch_id, &head_sha), false),
+            };
+        let needs_pause_event = if !already_recorded_for_head {
+            true
+        } else {
+            match latest_unresumed_pause(self.engine.pool(), batch.batch_id, batch.lane_thread_id)
+                .await
+            {
+                Ok(None) => true,
+                Ok(Some(_)) => false,
+                Err(e) => {
+                    log_legacy!(
+                        "[LandingLane] could not check prior integration pause for batch {}: {}; recording pause",
+                        batch.batch_id,
+                        e
+                    );
+                    true
+                }
+            }
+        };
+        if needs_pause_event {
+            match self
+                .engine
+                .event_bus
+                .emit(BusEvent::System(SystemEvent::LaneIntegrationPaused {
+                    batch_id: batch.batch_id,
+                    head_sha: head_sha.clone(),
+                    reason: reason.clone(),
+                    notification_id,
+                }))
+                .await
+            {
+                Ok(_) => {
+                    self.integration_pauses.insert(key, notification_id);
+                }
+                Err(e) => {
+                    log_legacy!(
+                        "[LandingLane] could not record LaneIntegrationPaused for batch {}: {}",
+                        batch.batch_id,
+                        e
+                    );
+                    return;
+                }
+            }
+        }
+        self.ensure_pause_notification(
+            batch.batch_id,
+            batch.lane_thread_id,
+            notification_id,
+            title,
+            &reason,
+        )
+        .await;
+    }
+
+    async fn ensure_pause_notification(
+        &self,
+        batch_id: Uuid,
+        lane_thread_id: Uuid,
+        notification_id: Uuid,
+        title: &str,
+        reason: &str,
+    ) {
+        match notification_already_created(self.engine.pool(), notification_id).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                log_legacy!(
+                    "[LandingLane] could not check pause notification {} for batch {}: {}",
+                    notification_id,
+                    batch_id,
+                    e
+                );
+                return;
+            }
+        }
+        let message =
+            format!("{reason} Open the landing thread to finish merging or cancel the batch.");
+        let tap = Tap::Navigate {
+            to: Box::new(NavigateUi {
+                target: NavigateTarget::Thread,
+                id: Some(lane_thread_id.to_string()),
+                ..Default::default()
+            }),
+        };
+        if let Err(e) = self
+            .engine
+            .engine()
+            .create_notification_with_id(
+                notification_id,
+                title,
+                &message,
+                None,
+                Some(lane_thread_id),
+                None,
+                tap,
+                None,
+            )
+            .await
+        {
+            log_legacy!(
+                "[LandingLane] could not announce paused landing batch {}: {}",
+                batch_id,
+                e
+            );
         }
     }
 
@@ -2133,6 +2740,10 @@ impl Driver {
             }
         }
         self.lane.end_batch(batch.batch_id);
+        self.missing_merges_retried.remove(&batch.batch_id);
+        self.integration_pauses
+            .retain(|(id, _), _| *id != batch.batch_id);
+        self.attempted_batch_tips.remove(&batch.batch_id);
         self.cleanup_lane_worktree(batch.batch_id, batch.lane_thread_id, hold);
         self.announce().await;
         for (change, snapshot) in landed {
@@ -2182,7 +2793,8 @@ impl Driver {
         let _gate = self.engine.state.landing_setting_gate.lock().await;
         // INVARIANT: Only the lander lock holder publishes results on origin's queue.
         // Any other engine leaves each advertisement for the holder to land.
-        if self.lander_lock.is_none()
+        if self.origin_isolated
+            || self.lander_lock.is_none()
             || self.engine.landing_setting().await? == LandingSetting::AnotherHost
         {
             if removed {
@@ -2210,6 +2822,7 @@ impl Driver {
         let Some(batch) = self.lane.resolving_batch(batch_id).cloned() else {
             return;
         };
+        self.model_outage.end();
         let remote: Vec<_> = batch.unlanded().filter(|m| m.remote.is_some()).collect();
         if !remote.is_empty() {
             if self.remote_batch_failure.is_none() {
@@ -2244,6 +2857,9 @@ impl Driver {
         let Some(batch) = self.lane.end_batch(batch_id) else {
             return;
         };
+        self.missing_merges_retried.remove(&batch_id);
+        self.integration_pauses.retain(|(id, _), _| *id != batch_id);
+        self.attempted_batch_tips.remove(&batch_id);
         self.landing = None;
         self.deferred_landing = None;
         log_legacy!("[LandingLane] batch {} failed: {}", batch_id, reason);
@@ -2457,6 +3073,7 @@ impl Driver {
             .await?;
         engine
             .emit_entity_events_for_change_apply(
+                &self.repo_root,
                 &change.files,
                 Some(&merge.first_parent),
                 Some(&merge.merge_sha),
@@ -2697,6 +3314,9 @@ impl Driver {
     /// claim it holds is dropped and no submission met an empty lane. A member
     /// a crash left queued after its batch failed leaves now.
     async fn restore(&mut self, restore: LaneRestore) {
+        if !self.origin_isolated {
+            settle_source_main_in_background(&self.repo_root, self.engine.pool());
+        }
         self.lane = restore.lane;
         self.held.clear();
         {
@@ -2719,6 +3339,8 @@ impl Driver {
         self.unverified_restored_handoffs.clear();
         self.restored_asked.clear();
         self.origin_landed_handoffs.clear();
+        self.missing_merges_retried = restore.missing_merges_retried;
+        self.integration_pauses = restore.integration_pauses;
         self.remove_closed_lane_worktrees(&restore.opened_here)
             .await;
         self.landing_check.sweep(&self.repo_root).await;
@@ -2803,14 +3425,55 @@ impl Driver {
             Ok(state) => match batch_recovery(state) {
                 BatchRecovery::OpenLaneThread => self.open_lane_thread(&batch),
                 BatchRecovery::Land => {
-                    self.land_settled_thread(batch_id, batch.lane_thread_id)
-                        .await
+                    match latest_unresumed_pause(
+                        self.engine.pool(),
+                        batch_id,
+                        batch.lane_thread_id,
+                    )
+                    .await
+                    {
+                        Ok(Some((notification_id, reason))) => {
+                            if let Some(notification_id) = notification_id {
+                                let title = if reason.contains("has no landing merge") {
+                                    "Landing paused: missing merges"
+                                } else {
+                                    "Landing paused"
+                                };
+                                self.ensure_pause_notification(
+                                    batch_id,
+                                    batch.lane_thread_id,
+                                    notification_id,
+                                    title,
+                                    &reason,
+                                )
+                                .await;
+                            }
+                            log_legacy!(
+                                "[LandingLane] batch {} stays paused on restart until lane thread {} runs again",
+                                batch_id,
+                                batch.lane_thread_id
+                            );
+                        }
+                        Ok(None) => {
+                            self.land_settled_thread(batch_id, batch.lane_thread_id)
+                                .await
+                        }
+                        Err(e) => log_legacy!(
+                            "[LandingLane] could not check integration pause for batch {}: {}; keeping batch paused",
+                            batch_id,
+                            e
+                        ),
+                    }
                 }
                 BatchRecovery::AwaitLaneThread => log_legacy!(
                     "[LandingLane] batch {} waits for lane thread {}",
                     batch_id,
                     batch.lane_thread_id
                 ),
+                BatchRecovery::WaitForModel(reason) => {
+                    self.wait_for_model(batch_id, batch.lane_thread_id, reason, false)
+                        .await;
+                }
                 BatchRecovery::Fail => {
                     self.fail_batch(batch_id, LANE_THREAD_CLOSED.into(), None, None)
                         .await;
@@ -2826,13 +3489,30 @@ impl Driver {
     }
 
     async fn heal_landed_members(&mut self, batch: &ResolvingBatch) -> Vec<(Change, String)> {
+        self.heal_landed_members_with(batch, None).await
+    }
+
+    async fn heal_landed_members_with(
+        &mut self,
+        batch: &ResolvingBatch,
+        known_advertised: Option<&HashMap<Uuid, &str>>,
+    ) -> Vec<(Change, String)> {
         let mut healed = Vec::new();
         let unlanded: Vec<LaneMember> = batch.unlanded().cloned().collect();
         for member in unlanded {
             if let Some(source) = &member.remote {
-                match remote::queue_oid(&self.repo_root, member.change_id).await {
-                    Ok(oid) if oid.as_deref() != Some(source.oid.as_str()) => {}
-                    _ => continue,
+                if self.origin_isolated {
+                    continue;
+                }
+                if let Some(advertised) = known_advertised {
+                    if advertised.get(&member.change_id).copied() == Some(source.oid.as_str()) {
+                        continue;
+                    }
+                } else {
+                    match remote::queue_oid(&self.repo_root, member.change_id).await {
+                        Ok(oid) if oid.as_deref() != Some(source.oid.as_str()) => {}
+                        _ => continue,
+                    }
                 }
             }
             let merge = match find_landing_merge(&self.repo_root, &member.snapshot_sha).await {
@@ -2901,6 +3581,9 @@ impl Driver {
             }
             match handoff_started(self.engine.pool(), member.change_id).await {
                 Ok(false) => {}
+                Ok(true) if self.origin_isolated => {
+                    continue;
+                }
                 Ok(true) => {
                     match self
                         .remote_handoff_state(member.change_id, &member.snapshot_sha)
@@ -3071,6 +3754,9 @@ impl Driver {
     }
 
     async fn heal_landed_waiting(&mut self) {
+        if self.origin_isolated {
+            return;
+        }
         let waiting = self.lane.waiting().to_vec();
         for member in waiting {
             if member.remote.is_some() {
@@ -3401,8 +4087,11 @@ pub(super) async fn forward_lane_events(
         {
             notify(LaneMsg::SettingChanged);
         }
-        if let BusEvent::System(SystemEvent::MainFollowed { repo, .. }) = &frame.typed {
-            notify(LaneMsg::MainFollowed(repo.clone()));
+        if let BusEvent::System(SystemEvent::MainFollowed { repo, to_sha, .. }) = &frame.typed {
+            notify(LaneMsg::MainFollowed {
+                repo: repo.clone(),
+                to_sha: to_sha.clone(),
+            });
         }
         if let BusEvent::Thread {
             thread_id,
@@ -3425,6 +4114,75 @@ pub(super) async fn forward_lane_events(
     true
 }
 
+pub(super) fn pause_notification_id(batch_id: Uuid, head_sha: &str) -> Uuid {
+    Uuid::new_v5(
+        &batch_id,
+        format!("lane-integration-paused:{head_sha}").as_bytes(),
+    )
+}
+
+async fn notification_already_created(
+    pool: &sqlx::PgPool,
+    notification_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let floor = crate::core::snapshot::boundary::read(pool)
+        .await?
+        .map_or(0, |b| b.event_sequence);
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM events \
+         WHERE sequence > $1 \
+           AND event_type = 'NotificationCreated' \
+           AND payload->'data'->>'id' = $2)",
+    )
+    .bind(floor)
+    .bind(notification_id.to_string())
+    .fetch_one(pool)
+    .await
+}
+
+async fn latest_unresumed_pause(
+    pool: &sqlx::PgPool,
+    batch_id: Uuid,
+    lane_thread_id: Uuid,
+) -> Result<Option<(Option<Uuid>, String)>, sqlx::Error> {
+    let floor = crate::core::snapshot::boundary::read(pool)
+        .await?
+        .map_or(0, |b| b.event_sequence);
+    let pause: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT sequence, \
+                COALESCE(payload->'data'->>'notification_id', ''), \
+                COALESCE(payload->'data'->>'reason', '') \
+         FROM events \
+         WHERE sequence > $1 \
+           AND event_type = 'LaneIntegrationPaused' \
+           AND payload->'data'->>'batch_id' = $2 \
+         ORDER BY sequence DESC \
+         LIMIT 1",
+    )
+    .bind(floor)
+    .bind(batch_id.to_string())
+    .fetch_optional(pool)
+    .await?;
+    let Some((pause_seq, notification_id_str, reason)) = pause else {
+        return Ok(None);
+    };
+    let resumed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM events \
+         WHERE thread_id = $1 \
+           AND sequence > $2 \
+           AND event_type = ANY($3::text[]))",
+    )
+    .bind(lane_thread_id)
+    .bind(pause_seq)
+    .bind(ThreadEvent::TERMINATOR_EVENT_TYPES)
+    .fetch_one(pool)
+    .await?;
+    if resumed {
+        return Ok(None);
+    }
+    Ok(Some((Uuid::parse_str(&notification_id_str).ok(), reason)))
+}
+
 pub(super) async fn load_lane_records(pool: &sqlx::PgPool) -> Result<Vec<LaneRecord>, sqlx::Error> {
     let floor = crate::core::snapshot::boundary::read(pool)
         .await?
@@ -3432,7 +4190,8 @@ pub(super) async fn load_lane_records(pool: &sqlx::PgPool) -> Result<Vec<LaneRec
     let rows: Vec<(String, serde_json::Value, i64)> = sqlx::query_as(
         "SELECT event_type, payload, EXTRACT(EPOCH FROM now() - created)::bigint FROM events \
          WHERE sequence > $1 AND (event_type IN ('ChangeQueued', 'ChangeUnqueued', 'LaneBatchStarted', \
-                              'LaneBatchLanded', 'LaneBatchFailed', 'LaneBatchFailureRequested', 'LaneArrivalsHeld', \
+                              'LaneBatchLanded', 'LaneBatchFailed', 'LaneBatchFailureRequested', \
+                              'LaneMissingMergesRetried', 'LaneIntegrationPaused', 'LaneArrivalsHeld', \
                               'LaneArrivalsReleased') \
             OR (event_type = 'ChangeApplied' \
                 AND payload->>'change_id' IN \
@@ -3479,6 +4238,14 @@ fn lane_record(event_type: &str, payload: &serde_json::Value, age_secs: i64) -> 
                 .and_then(|actor| serde_json::from_value(actor.clone()).ok()),
         }),
         "LaneBatchLanded" | "LaneBatchFailed" => LaneRecord::BatchEnded(data_uuid("batch_id")?),
+        "LaneMissingMergesRetried" => LaneRecord::MissingMergesRetried {
+            batch_id: data_uuid("batch_id")?,
+        },
+        "LaneIntegrationPaused" => LaneRecord::IntegrationPaused {
+            batch_id: data_uuid("batch_id")?,
+            head_sha: data?.get("head_sha")?.as_str()?.to_string(),
+            notification_id: data_uuid("notification_id")?,
+        },
         "LaneArrivalsHeld" => LaneRecord::ArrivalsHeld {
             batch_id: data_uuid("batch_id")?,
             age_secs: u64::try_from(age_secs).unwrap_or(0),
@@ -3505,13 +4272,20 @@ fn member_title(change: &Change) -> String {
         .unwrap_or_else(|| change.branch_name.clone())
 }
 
-/// INVARIANT: Send the lane thread a turn. A turn that fails before its run answers
-/// fails the batch whole, as any failure to start does. A run that did start
-/// answered already, and the closed batch makes a second answer a no-op.
+enum RetryGate {
+    Open,
+    Blocked,
+    Stopped,
+}
+
+/// INVARIANT: Send the lane thread a turn. A turn that fails before any run starts ends
+/// the batch's wait for it through [`LaneMsg::TurnFailed`]. A run that did start
+/// answers for itself, so `runs_before` lets the driver drop the second answer.
 fn spawn_lane_turn(
     landing: &Arc<LandingServiceImpl>,
     batch_id: Uuid,
     thread_id: Uuid,
+    runs_before: u64,
     prompt: String,
     title: Option<String>,
 ) {
@@ -3524,11 +4298,12 @@ fn spawn_lane_turn(
         title,
         lane_turn_reason(),
         Box::new(move |e| {
-            reporter.report_lane_thread_end(
+            reporter.notify_landing_lane(LaneMsg::TurnFailed {
                 batch_id,
                 thread_id,
-                LaneThreadEnd::Failed(format!("The lane thread's turn could not start: {e}")),
-            );
+                runs_before,
+                error: e.to_string(),
+            });
         }),
     );
 }
@@ -3560,6 +4335,7 @@ impl<'a> PassOutcome<'a> {
             (LandingStep::Landed(_), Some(e)) => Self::Fails(e),
             (LandingStep::AlreadyOnMain(Some(merge)), _) => Self::Lands(merge),
             (LandingStep::AlreadyOnMain(None), _) => Self::AlreadyOnMain,
+            (LandingStep::Refused(reason), _) => Self::Fails(reason),
             (LandingStep::SetAside, _) => Self::SetAside(None),
             (LandingStep::CheckFailed(reason), _) => Self::SetAside(Some(reason)),
         }
@@ -3719,11 +4495,17 @@ async fn deferred_uncertified_restored_member_does_not_land_locally_in_run_pass(
         deferred_landing: None,
         announced_unhardened: AnnouncedUnhardened::default(),
         hook_reentered: AnnouncedUnhardened::default(),
+        missing_merges_retried: HashSet::new(),
+        integration_pauses: HashMap::new(),
         waiting_for_origin: None,
+        model_outage: ModelOutage::default(),
         lander_lock: None,
         another_lander: false,
         lander_eligible: false,
-        multiple_landers: false,
+        origin_isolated: false,
+        multiple_landers: MultipleLandersState::default(),
+        attempted_batch_tips: HashMap::new(),
+        attempted_pass_pushes: Vec::new(),
         batch_waiting_for_origin: None,
         remote_batch_failure: None,
         origin_waiters: HashSet::new(),
@@ -3975,11 +4757,17 @@ async fn failed_origin_landing_settlement_retries_applied_instead_of_local_refus
         deferred_landing: None,
         announced_unhardened: AnnouncedUnhardened::default(),
         hook_reentered: AnnouncedUnhardened::default(),
+        missing_merges_retried: HashSet::new(),
+        integration_pauses: HashMap::new(),
         waiting_for_origin: None,
+        model_outage: ModelOutage::default(),
         lander_lock: None,
         another_lander: false,
         lander_eligible: false,
-        multiple_landers: false,
+        origin_isolated: false,
+        multiple_landers: MultipleLandersState::default(),
+        attempted_batch_tips: HashMap::new(),
+        attempted_pass_pushes: Vec::new(),
         batch_waiting_for_origin: None,
         remote_batch_failure: None,
         origin_waiters: HashSet::new(),
@@ -4158,11 +4946,17 @@ async fn withdrawn_or_newer_snapshot_does_not_reuse_origin_landed_retry() {
         deferred_landing: None,
         announced_unhardened: AnnouncedUnhardened::default(),
         hook_reentered: AnnouncedUnhardened::default(),
+        missing_merges_retried: HashSet::new(),
+        integration_pauses: HashMap::new(),
         waiting_for_origin: None,
+        model_outage: ModelOutage::default(),
         lander_lock: None,
         another_lander: false,
         lander_eligible: false,
-        multiple_landers: false,
+        origin_isolated: false,
+        multiple_landers: MultipleLandersState::default(),
+        attempted_batch_tips: HashMap::new(),
+        attempted_pass_pushes: Vec::new(),
         batch_waiting_for_origin: None,
         remote_batch_failure: None,
         origin_waiters: HashSet::new(),
@@ -4241,6 +5035,10 @@ async fn withdrawn_or_newer_snapshot_does_not_reuse_origin_landed_retry() {
 }
 
 #[cfg(test)]
+#[path = "model_wait_tests.rs"]
+mod model_wait_tests;
+
+#[cfg(test)]
 mod lane_landing_restored_hook_tests {
     use super::*;
     use crate::core::event_hooks::{
@@ -4292,7 +5090,7 @@ mod lane_landing_restored_hook_tests {
         .unwrap();
     }
 
-    fn test_driver(service: Arc<LandingServiceImpl>, repo: PathBuf) -> Driver {
+    pub(super) fn test_driver(service: Arc<LandingServiceImpl>, repo: PathBuf) -> Driver {
         Driver {
             setting: LandingSetting::Here,
             engine: service.clone(),
@@ -4307,11 +5105,17 @@ mod lane_landing_restored_hook_tests {
             deferred_landing: None,
             announced_unhardened: AnnouncedUnhardened::default(),
             hook_reentered: AnnouncedUnhardened::default(),
+            missing_merges_retried: HashSet::new(),
+            integration_pauses: HashMap::new(),
             waiting_for_origin: None,
+            model_outage: ModelOutage::default(),
             lander_lock: None,
             another_lander: false,
             lander_eligible: false,
-            multiple_landers: false,
+            origin_isolated: false,
+            multiple_landers: MultipleLandersState::default(),
+            attempted_batch_tips: HashMap::new(),
+            attempted_pass_pushes: Vec::new(),
             batch_waiting_for_origin: None,
             remote_batch_failure: None,
             origin_waiters: HashSet::new(),
@@ -4323,7 +5127,7 @@ mod lane_landing_restored_hook_tests {
         }
     }
 
-    async fn setup_branch_with_two_snapshots(
+    pub(super) async fn setup_branch_with_two_snapshots(
         pool: &sqlx::PgPool,
         engine: &Arc<crate::engine::LucidosEngine>,
         branch: &str,
@@ -4583,6 +5387,7 @@ mod lane_landing_restored_hook_tests {
                     .clone(),
             }],
             knowhow: None,
+            trace: None,
         });
         engine
             .event_bus
@@ -4762,7 +5567,7 @@ mod lane_landing_restored_hook_tests {
         let lane_thread_id = Uuid::new_v4();
         let base_sha = branch_head_sha(&repo, "main").await.expect("main sha");
         let lane_wt = LaneWorktree::of(service.workspace_path(), batch_id);
-        ensure_lane_worktree(&repo, service.workspace_path(), &lane_wt, &base_sha)
+        ensure_lane_worktree(&repo, service.workspace_path(), &lane_wt, &base_sha, None)
             .await
             .unwrap();
         git_cmd(
@@ -4854,6 +5659,1499 @@ mod lane_landing_restored_hook_tests {
             "notification must be bounded per (batch_id, head)"
         );
         assert_eq!(
+            branch_head_sha(&repo, "main").await.as_deref(),
+            Some(base_sha.as_str())
+        );
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn origin_isolated_driver_performs_zero_origin_reads_or_writes_while_another_host_still_hands_off(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (pool, db) = setup_test_db().await;
+        let host = Arc::new(NoAgentHost::default());
+        let (engine, _workspace) = boot_mock_engine_with_host(&db, host).await;
+        let (tmp, repo, service, thread_id, change_id, snapshot_a, _snapshot_b) =
+            setup_branch_with_two_snapshots(&pool, &engine, "work-origin-iso", true, false).await;
+
+        let origin = tmp.path().join("origin.git");
+        git_cmd(
+            &["init", "--bare", "-b", "main", origin.to_str().unwrap()],
+            tmp.path(),
+        )
+        .await
+        .unwrap();
+        git_cmd(
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+            &repo,
+        )
+        .await
+        .unwrap();
+        git_cmd(&["push", "-u", "origin", "main"], &repo)
+            .await
+            .unwrap();
+
+        // Install recording wrappers for both reads (upload-pack) and writes (receive-pack).
+        let log_path = tmp.path().join("origin-io.log");
+        let upload_script = tmp.path().join("record-upload-pack.sh");
+        let receive_script = tmp.path().join("record-receive-pack.sh");
+        std::fs::write(
+            &upload_script,
+            format!(
+                "#!/bin/sh\necho upload >> \"{}\"\nexec git-upload-pack \"$@\"\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &receive_script,
+            format!(
+                "#!/bin/sh\necho receive >> \"{}\"\nexec git-receive-pack \"$@\"\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&upload_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&receive_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git_cmd(
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                upload_script.to_str().unwrap(),
+            ],
+            &repo,
+        )
+        .await
+        .unwrap();
+        git_cmd(
+            &[
+                "config",
+                "remote.origin.receivepack",
+                receive_script.to_str().unwrap(),
+            ],
+            &repo,
+        )
+        .await
+        .unwrap();
+
+        // Seed a prior handoff event and an open resolving batch with a remote member.
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event: ThreadEvent::ChangeHandoffStarted {
+                    change_id: change_id.to_string(),
+                },
+                meta: EventMeta::NONE,
+            })
+            .await
+            .unwrap();
+
+        let mut isolated = test_driver(service.clone(), repo.clone());
+        isolated.origin_isolated = true;
+        isolated.setting = LandingSetting::AnotherHost;
+        isolated.lane.wait(LaneMember {
+            change_id,
+            snapshot_sha: snapshot_a.clone(),
+            remote: None,
+        });
+        let batch_id = Uuid::new_v4();
+        let lane_thread_id = Uuid::new_v4();
+        let remote_member = LaneMember {
+            change_id: Uuid::new_v4(),
+            snapshot_sha: snapshot_a.clone(),
+            remote: Some(
+                crate::engine::thread_events::landing_lane::RemoteLaneSource {
+                    oid: "deadbeef".into(),
+                    title: "remote".into(),
+                    summary: "remote".into(),
+                    branch: "remote-branch".into(),
+                    gateway: Some("gw".into()),
+                },
+            ),
+        };
+        let batch = ResolvingBatch::new(
+            batch_id,
+            branch_head_sha(&repo, "main").await.unwrap(),
+            lane_thread_id,
+            vec![remote_member.clone()],
+        );
+        isolated.lane.open_batch(batch.clone());
+
+        // Exercise intake, restore checks, batch healing, and local handoff under isolation.
+        isolated.intake_origin().await;
+        isolated.handle(LaneMsg::OriginAnswered).await;
+        isolated.unqueue_uncertified_restored_waiting().await;
+        isolated.heal_landed_waiting().await;
+        let _ = isolated.heal_landed_members(&batch).await;
+        let _ = isolated
+            .reject_remote(&[&remote_member], "test", false)
+            .await;
+
+        let change = service
+            .changes()
+            .get_by_id(change_id)
+            .await
+            .unwrap()
+            .expect("pending change");
+        let claim = service
+            .apply_claims
+            .try_claim(change_id)
+            .expect("apply claim");
+        let handoff_err = isolated
+            .handoff(PassMember {
+                member: LaneMember {
+                    change_id,
+                    snapshot_sha: snapshot_a.clone(),
+                    remote: None,
+                },
+                local: Some(LocalPassMember {
+                    change: change.clone(),
+                    claim,
+                }),
+                actor: None,
+                landing_check_failure: None,
+            })
+            .await;
+        assert!(
+            handoff_err.is_err_and(|e| e == E2E_ORIGIN_ISOLATED),
+            "isolated engine must refuse handoff cleanly"
+        );
+        assert!(
+            !log_path.exists(),
+            "origin_isolated driver must perform zero origin reads or writes, got: {:?}",
+            std::fs::read_to_string(&log_path)
+        );
+
+        // Ordinary AnotherHost (origin_isolated = false) still publishes queue refs to origin.
+        let mut normal = test_driver(service.clone(), repo.clone());
+        normal.origin_isolated = false;
+        normal.setting = LandingSetting::AnotherHost;
+        let claim2 = service
+            .apply_claims
+            .try_claim(change_id)
+            .expect("apply claim 2");
+        let handoff_ok = normal
+            .handoff(PassMember {
+                member: LaneMember {
+                    change_id,
+                    snapshot_sha: snapshot_a.clone(),
+                    remote: None,
+                },
+                local: Some(LocalPassMember {
+                    change,
+                    claim: claim2,
+                }),
+                actor: None,
+                landing_check_failure: None,
+            })
+            .await;
+        assert!(
+            handoff_ok.is_ok(),
+            "ordinary AnotherHost handoff must still succeed: {handoff_ok:?}"
+        );
+        let io_log = std::fs::read_to_string(&log_path).expect("ordinary handoff touched origin");
+        assert!(
+            io_log.contains("receive"),
+            "ordinary AnotherHost handoff must push queue ref: {io_log}"
+        );
+        assert!(
+            remote::queue_oid(&repo, change_id).await.unwrap().is_some(),
+            "queue ref must exist on origin after ordinary AnotherHost handoff"
+        );
+
+        teardown_test_db(&db).await;
+    }
+
+    async fn add_local_member_branch(
+        pool: &sqlx::PgPool,
+        service: &Arc<LandingServiceImpl>,
+        repo: &Path,
+        branch: &str,
+        file: &str,
+        content: &str,
+        title: &str,
+    ) -> (Uuid, String) {
+        let wt = repo.parent().unwrap().join(format!("wt-{branch}"));
+        git_cmd(
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                wt.to_str().unwrap(),
+                "main",
+            ],
+            repo,
+        )
+        .await
+        .unwrap();
+        std::fs::write(wt.join(file), content).unwrap();
+        git_cmd(&["add", "."], &wt).await.unwrap();
+        git_cmd(&["commit", "-m", title], &wt).await.unwrap();
+        let sha = branch_head_sha(repo, branch).await.expect("branch sha");
+        record_planned(
+            pool,
+            repo,
+            branch,
+            PlanMarkerKind::AcknowledgedSimple,
+            None,
+            Some("test"),
+            &[],
+            &sha,
+        )
+        .await
+        .unwrap();
+        record_hardened(pool, repo, branch, &sha, HardenTier::Full)
+            .await
+            .unwrap();
+        let thread_id = Uuid::new_v4();
+        start_cc_session(&service.event_bus, thread_id, branch, None).await;
+        let repo_str = repo.to_string_lossy().to_string();
+        let files = vec![file.to_string()];
+        let ProposeOutcome::Proposed(change_id) = service
+            .propose_change(
+                ProposeChangeInput {
+                    thread_id,
+                    repo_root: &repo_str,
+                    branch_name: branch,
+                    description: title,
+                    files: &files,
+                    requires_restart: false,
+                    channel: crate::engine::thread_events::EventChannel::CodingAgent,
+                    head_sha: None,
+                    origin: None,
+                },
+                HoldReentry::default(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected proposal for {branch}");
+        };
+        (change_id, sha)
+    }
+
+    #[tokio::test]
+    async fn missing_merges_retries_once_then_pauses_without_failing_and_resumes_to_land() {
+        let (pool, db) = setup_test_db().await;
+        let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(NoAgentHost {
+            engine_turn_tx: Some(turn_tx),
+            ..Default::default()
+        });
+        let (engine, _workspace) = boot_mock_engine_with_host(&db, host).await;
+        let (_tmp, repo, service, _thread_1, change_1, snap_1, _) =
+            setup_branch_with_two_snapshots(&pool, &engine, "work-retry-1", true, false).await;
+        let (change_2, snap_2) = add_local_member_branch(
+            &pool,
+            &service,
+            &repo,
+            "work-retry-2",
+            "second.txt",
+            "two\n",
+            "Second change",
+        )
+        .await;
+
+        let batch_id = Uuid::new_v4();
+        let lane_thread_id = Uuid::new_v4();
+        let base_sha = branch_head_sha(&repo, "main").await.expect("main sha");
+        let lane_wt = LaneWorktree::of(service.workspace_path(), batch_id);
+        ensure_lane_worktree(&repo, service.workspace_path(), &lane_wt, &base_sha, None)
+            .await
+            .unwrap();
+
+        let members = vec![
+            LaneMember {
+                change_id: change_1,
+                snapshot_sha: snap_1.clone(),
+                remote: None,
+            },
+            LaneMember {
+                change_id: change_2,
+                snapshot_sha: snap_2.clone(),
+                remote: None,
+            },
+        ];
+        let mut driver = test_driver(service.clone(), repo.clone());
+        driver.lane.open_batch(ResolvingBatch::new(
+            batch_id,
+            base_sha.clone(),
+            lane_thread_id,
+            members,
+        ));
+
+        // First clean turn with both members missing: emits LaneMissingMergesRetried and sends one turn.
+        driver.landing = Some(batch_id);
+        let hold1 = service
+            .engine()
+            .hold_thread_for_worktree_reset(lane_thread_id)
+            .await
+            .unwrap()
+            .expect("claim 1");
+        driver.land_batch(batch_id, hold1).await;
+
+        assert!(driver.lane.resolving_batch(batch_id).is_some());
+        let retry_turn = turn_rx.try_recv().expect("retry turn dispatched");
+        assert_eq!(retry_turn.thread_id, lane_thread_id);
+        assert!(retry_turn.prompt.contains(&change_1.to_string()));
+        assert!(retry_turn.prompt.contains(&change_2.to_string()));
+        assert!(retry_turn.prompt.contains(&snap_1));
+        assert!(retry_turn.prompt.contains(&snap_2));
+        assert!(retry_turn.prompt.contains("git merge --no-ff"));
+        assert!(retry_turn.prompt.contains("/harden"));
+        assert!(turn_rx.try_recv().is_err(), "only one retry turn");
+
+        let retried_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE event_type = 'LaneMissingMergesRetried' AND aggregate_id = $1",
+        )
+        .bind(batch_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(retried_rows, 1);
+
+        // Merge only change_1; second clean turn still misses change_2 -> pauses without failing.
+        git_cmd(
+            &["merge", "--no-ff", &snap_1, "-m", "Land: first"],
+            &lane_wt.path,
+        )
+        .await
+        .unwrap();
+        driver.landing = Some(batch_id);
+        let hold2 = service
+            .engine()
+            .hold_thread_for_worktree_reset(lane_thread_id)
+            .await
+            .unwrap()
+            .expect("claim 2");
+        driver.land_batch(batch_id, hold2).await;
+
+        assert!(turn_rx.try_recv().is_err(), "must not retry twice");
+        assert!(
+            driver.lane.resolving_batch(batch_id).is_some(),
+            "batch stays open while paused"
+        );
+        assert!(lane_wt.path.exists(), "worktree preserved while paused");
+
+        let failed_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE event_type IN ('LaneBatchFailed', 'LaneBatchFailureRequested')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(failed_rows, 0);
+
+        let notif_data: serde_json::Value = sqlx::query_scalar(
+            "SELECT payload->'data' FROM events WHERE event_type = 'NotificationCreated'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(notif_data["title"], "Landing paused: missing merges");
+        assert_eq!(notif_data["thread_id"], lane_thread_id.to_string());
+        assert!(
+            notif_data["message"]
+                .as_str()
+                .unwrap()
+                .contains(&change_2.to_string()),
+            "{notif_data}"
+        );
+        assert_eq!(notif_data["tap"]["kind"], "navigate");
+        assert_eq!(notif_data["tap"]["to"]["target"], "thread");
+        assert_eq!(notif_data["tap"]["to"]["id"], lane_thread_id.to_string());
+
+        // Resume from pause: merge change_2, harden, and land cleanly.
+        git_cmd(
+            &["merge", "--no-ff", &snap_2, "-m", "Land: second"],
+            &lane_wt.path,
+        )
+        .await
+        .unwrap();
+        let final_head = branch_head_sha(&repo, &lane_wt.branch)
+            .await
+            .expect("final head");
+        record_hardened(&pool, &repo, &lane_wt.branch, &final_head, HardenTier::Full)
+            .await
+            .unwrap();
+        driver.landing = Some(batch_id);
+        let hold3 = service
+            .engine()
+            .hold_thread_for_worktree_reset(lane_thread_id)
+            .await
+            .unwrap()
+            .expect("claim 3");
+        driver.land_batch(batch_id, hold3).await;
+
+        assert!(driver.lane.resolving_batch(batch_id).is_none());
+        assert_eq!(
+            branch_head_sha(&repo, "main").await.as_deref(),
+            Some(final_head.as_str())
+        );
+        let landed_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE event_type = 'LaneBatchLanded' AND aggregate_id = $1",
+        )
+        .bind(batch_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(landed_rows, 1);
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn crash_after_missing_merges_retried_before_dispatch_pauses_on_restart_without_redispatch(
+    ) {
+        let (pool, db) = setup_test_db().await;
+        // NoAgentHost with engine_turn_tx = None panics if spawn_engine_coding_turn_or_else runs.
+        let host = Arc::new(NoAgentHost::default());
+        let (engine, _workspace) = boot_mock_engine_with_host(&db, host).await;
+        let (_tmp, repo, service, _thread_id, change_id, snap_a, _) =
+            setup_branch_with_two_snapshots(&pool, &engine, "work-crash-retry", true, false).await;
+
+        let batch_id = Uuid::new_v4();
+        let lane_thread_id = Uuid::new_v4();
+        let base_sha = branch_head_sha(&repo, "main").await.expect("main sha");
+        let lane_wt = LaneWorktree::of(service.workspace_path(), batch_id);
+        ensure_lane_worktree(&repo, service.workspace_path(), &lane_wt, &base_sha, None)
+            .await
+            .unwrap();
+
+        let member = LaneMember {
+            change_id,
+            snapshot_sha: snap_a.clone(),
+            remote: None,
+        };
+        engine
+            .event_bus
+            .emit(BusEvent::System(SystemEvent::LaneBatchStarted {
+                batch_id,
+                members: vec![member.clone()],
+                base_sha: base_sha.clone(),
+                lane_thread_id,
+            }))
+            .await
+            .unwrap();
+        engine
+            .event_bus
+            .emit(BusEvent::System(SystemEvent::LaneMissingMergesRetried {
+                batch_id,
+                missing_change_ids: vec![change_id],
+            }))
+            .await
+            .unwrap();
+
+        // Simulate restart: load records from DB, fold into LaneRestore, restore fresh Driver.
+        let records = load_lane_records(&pool).await.unwrap();
+        let restore = LaneRestore::of(&records, |id| id == change_id);
+        assert!(restore.missing_merges_retried.contains(&batch_id));
+
+        let mut driver = test_driver(service.clone(), repo.clone());
+        driver.lane = restore.lane;
+        driver.missing_merges_retried = restore.missing_merges_retried;
+        driver.integration_pauses = restore.integration_pauses;
+        driver.landing = Some(batch_id);
+        let hold = service
+            .engine()
+            .hold_thread_for_worktree_reset(lane_thread_id)
+            .await
+            .unwrap()
+            .expect("claim");
+        driver.land_batch(batch_id, hold).await;
+
+        assert!(
+            driver.lane.resolving_batch(batch_id).is_some(),
+            "batch remains open"
+        );
+        let pause_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE event_type = 'LaneIntegrationPaused' AND aggregate_id = $1",
+        )
+        .bind(batch_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pause_rows, 1);
+        let notif_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE event_type = 'NotificationCreated'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(notif_rows, 1);
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn pause_recovery_reconciles_missing_notification_deduplicates_on_restart_and_alerts_distinct_head(
+    ) {
+        let (pool, db) = setup_test_db().await;
+        let host = Arc::new(NoAgentHost::default());
+        let (engine, _workspace) = boot_mock_engine_with_host(&db, host).await;
+        let (_tmp, repo, service, _thread_id, change_id, snap_a, _) =
+            setup_branch_with_two_snapshots(&pool, &engine, "work-pause-rec", true, false).await;
+
+        let batch_id = Uuid::new_v4();
+        let lane_thread_id = Uuid::new_v4();
+        let base_sha = branch_head_sha(&repo, "main").await.expect("main sha");
+        let lane_wt = LaneWorktree::of(service.workspace_path(), batch_id);
+        ensure_lane_worktree(&repo, service.workspace_path(), &lane_wt, &base_sha, None)
+            .await
+            .unwrap();
+        let head_1 = branch_head_sha(&repo, &lane_wt.branch)
+            .await
+            .expect("head 1");
+        let notif_1 = pause_notification_id(batch_id, &head_1);
+
+        let member = LaneMember {
+            change_id,
+            snapshot_sha: snap_a.clone(),
+            remote: None,
+        };
+        engine
+            .event_bus
+            .emit(BusEvent::System(SystemEvent::LaneBatchStarted {
+                batch_id,
+                members: vec![member],
+                base_sha: base_sha.clone(),
+                lane_thread_id,
+            }))
+            .await
+            .unwrap();
+        engine
+            .event_bus
+            .emit(BusEvent::System(SystemEvent::LaneMissingMergesRetried {
+                batch_id,
+                missing_change_ids: vec![change_id],
+            }))
+            .await
+            .unwrap();
+        // Crash between LaneIntegrationPaused and NotificationCreated.
+        engine
+            .event_bus
+            .emit(BusEvent::System(SystemEvent::LaneIntegrationPaused {
+                batch_id,
+                head_sha: head_1.clone(),
+                reason: format!("The lane thread finished, but change {change_id} has no landing merge of {snap_a}."),
+                notification_id: notif_1,
+            }))
+            .await
+            .unwrap();
+
+        // Restart 1: delivers the missing notification without duplicating LaneIntegrationPaused.
+        let records1 = load_lane_records(&pool).await.unwrap();
+        let restore1 = LaneRestore::of(&records1, |id| id == change_id);
+        let mut driver1 = test_driver(service.clone(), repo.clone());
+        driver1.lane = restore1.lane;
+        driver1.missing_merges_retried = restore1.missing_merges_retried;
+        driver1.integration_pauses = restore1.integration_pauses;
+        driver1.landing = Some(batch_id);
+        let hold1 = service
+            .engine()
+            .hold_thread_for_worktree_reset(lane_thread_id)
+            .await
+            .unwrap()
+            .expect("claim 1");
+        driver1.land_batch(batch_id, hold1).await;
+        drop(driver1);
+
+        let counts_after_r1: (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE event_type = 'LaneIntegrationPaused'), \
+                    count(*) FILTER (WHERE event_type = 'NotificationCreated') FROM events",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts_after_r1, (1, 1));
+        let stored_id: String = sqlx::query_scalar(
+            "SELECT payload->'data'->>'id' FROM events WHERE event_type = 'NotificationCreated'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored_id, notif_1.to_string());
+
+        // Restart 2 at the same head: emits neither duplicate pause nor duplicate notification.
+        let records2 = load_lane_records(&pool).await.unwrap();
+        let restore2 = LaneRestore::of(&records2, |id| id == change_id);
+        let mut driver2 = test_driver(service.clone(), repo.clone());
+        driver2.lane = restore2.lane;
+        driver2.missing_merges_retried = restore2.missing_merges_retried;
+        driver2.integration_pauses = restore2.integration_pauses;
+        driver2.landing = Some(batch_id);
+        let hold2 = service
+            .engine()
+            .hold_thread_for_worktree_reset(lane_thread_id)
+            .await
+            .unwrap()
+            .expect("claim 2");
+        driver2.land_batch(batch_id, hold2).await;
+
+        let counts_after_r2: (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE event_type = 'LaneIntegrationPaused'), \
+                    count(*) FILTER (WHERE event_type = 'NotificationCreated') FROM events",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts_after_r2, (1, 1));
+
+        // Distinct head H2 with identical missing-member text: emits a new pause and notification.
+        std::fs::write(lane_wt.path.join("unrelated.txt"), "still missing\n").unwrap();
+        git_cmd(&["add", "unrelated.txt"], &lane_wt.path)
+            .await
+            .unwrap();
+        git_cmd(&["commit", "-m", "unrelated work"], &lane_wt.path)
+            .await
+            .unwrap();
+        let head_2 = branch_head_sha(&repo, &lane_wt.branch)
+            .await
+            .expect("head 2");
+        assert_ne!(head_2, head_1);
+
+        driver2.landing = Some(batch_id);
+        let hold3 = service
+            .engine()
+            .hold_thread_for_worktree_reset(lane_thread_id)
+            .await
+            .unwrap()
+            .expect("claim 3");
+        driver2.land_batch(batch_id, hold3).await;
+
+        let counts_after_h2: (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE event_type = 'LaneIntegrationPaused'), \
+                    count(*) FILTER (WHERE event_type = 'NotificationCreated') FROM events",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts_after_h2, (2, 2));
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn dirty_worktree_and_duplicate_merges_pause_immediately_without_retrying_or_failing() {
+        let (pool, db) = setup_test_db().await;
+        // NoAgentHost panics if any retry turn is dispatched.
+        let host = Arc::new(NoAgentHost::default());
+        let (engine, _workspace) = boot_mock_engine_with_host(&db, host).await;
+        let (_tmp, repo, service, _thread_id, change_id, snap_a, _) =
+            setup_branch_with_two_snapshots(&pool, &engine, "work-dirty-dup", true, false).await;
+
+        let batch_id = Uuid::new_v4();
+        let lane_thread_id = Uuid::new_v4();
+        let base_sha = branch_head_sha(&repo, "main").await.expect("main sha");
+        let lane_wt = LaneWorktree::of(service.workspace_path(), batch_id);
+        ensure_lane_worktree(&repo, service.workspace_path(), &lane_wt, &base_sha, None)
+            .await
+            .unwrap();
+
+        let mut driver = test_driver(service.clone(), repo.clone());
+        driver.lane.open_batch(ResolvingBatch::new(
+            batch_id,
+            base_sha.clone(),
+            lane_thread_id,
+            vec![LaneMember {
+                change_id,
+                snapshot_sha: snap_a.clone(),
+                remote: None,
+            }],
+        ));
+
+        // Dirty tracked file pauses immediately without retrying or failing.
+        std::fs::write(lane_wt.path.join("seed.txt"), "dirty\n").unwrap();
+        driver.landing = Some(batch_id);
+        let hold1 = service
+            .engine()
+            .hold_thread_for_worktree_reset(lane_thread_id)
+            .await
+            .unwrap()
+            .expect("claim 1");
+        driver.land_batch(batch_id, hold1).await;
+
+        assert!(driver.lane.resolving_batch(batch_id).is_some());
+        assert!(lane_wt.path.exists());
+        let dirty_title: String = sqlx::query_scalar(
+            "SELECT payload->'data'->>'title' FROM events WHERE event_type = 'NotificationCreated'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(dirty_title, "Landing paused");
+
+        // Clean up, create duplicate landing merges at a new head, and verify pause without retry.
+        git_cmd(&["checkout", "--", "seed.txt"], &lane_wt.path)
+            .await
+            .unwrap();
+        git_cmd(
+            &["merge", "--no-ff", &snap_a, "-m", "Land: first"],
+            &lane_wt.path,
+        )
+        .await
+        .unwrap();
+        let head = branch_head_sha(&repo, &lane_wt.branch).await.unwrap();
+        let tree_out = git_cmd(&["rev-parse", "HEAD^{tree}"], &lane_wt.path)
+            .await
+            .unwrap();
+        let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+        let dup_out = git_cmd(
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &head,
+                "-p",
+                &snap_a,
+                "-m",
+                "Land: duplicate",
+            ],
+            &lane_wt.path,
+        )
+        .await
+        .unwrap();
+        let dup = String::from_utf8_lossy(&dup_out.stdout).trim().to_string();
+        git_cmd(&["reset", "--hard", &dup], &lane_wt.path)
+            .await
+            .unwrap();
+
+        driver.landing = Some(batch_id);
+        let hold2 = service
+            .engine()
+            .hold_thread_for_worktree_reset(lane_thread_id)
+            .await
+            .unwrap()
+            .expect("claim 2");
+        driver.land_batch(batch_id, hold2).await;
+
+        assert!(driver.lane.resolving_batch(batch_id).is_some());
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE event_type = 'LaneMissingMergesRetried'), \
+                    count(*) FILTER (WHERE event_type = 'LaneBatchFailed'), \
+                    count(*) FILTER (WHERE event_type = 'NotificationCreated') FROM events",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0, 2));
+
+        teardown_test_db(&db).await;
+    }
+
+    #[test]
+    fn multiple_landers_state_expires_after_ttl_and_refreshes_on_new_observation() {
+        let mut state = MultipleLandersState::default();
+        let t0 = Instant::now();
+        assert!(!state.is_active());
+        assert!(!state.expire_if_quiet(t0));
+
+        state.observe(t0);
+        assert!(state.is_active());
+        assert!(!state.expire_if_quiet(t0 + MULTIPLE_LANDERS_TTL - Duration::from_secs(1)));
+        assert!(state.is_active());
+
+        // Active interference refreshes the deadline.
+        let t1 = t0 + Duration::from_secs(600);
+        state.observe(t1);
+        assert!(!state.expire_if_quiet(t0 + MULTIPLE_LANDERS_TTL));
+        assert!(state.is_active());
+
+        // Quiet past TTL clears automatically.
+        assert!(state.expire_if_quiet(t1 + MULTIPLE_LANDERS_TTL));
+        assert!(!state.is_active());
+
+        state.observe(t1);
+        assert!(state.clear());
+        assert!(!state.is_active());
+        assert!(!state.clear());
+    }
+
+    #[tokio::test]
+    async fn multiple_landers_suppresses_lost_atomic_push_after_catch_up_reset_and_lost_pass_push()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (pool, db) = setup_test_db().await;
+        let host = Arc::new(NoAgentHost::default());
+        let (engine, _workspace) = boot_mock_engine_with_host(&db, host).await;
+        let (tmp, repo, service, _thread_id, _change_id, _snap_a, _) =
+            setup_branch_with_two_snapshots(&pool, &engine, "work-lost-push", true, false).await;
+
+        // Set up bare origin and an external clone that advances origin/main and pushes remote queue refs.
+        let origin = tmp.path().join("origin.git");
+        git_cmd(
+            &["init", "--bare", "-b", "main", origin.to_str().unwrap()],
+            tmp.path(),
+        )
+        .await
+        .unwrap();
+        git_cmd(
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+            &repo,
+        )
+        .await
+        .unwrap();
+        git_cmd(&["push", "-u", "origin", "main"], &repo)
+            .await
+            .unwrap();
+
+        let peer = tmp.path().join("peer");
+        git_cmd(
+            &["clone", origin.to_str().unwrap(), peer.to_str().unwrap()],
+            tmp.path(),
+        )
+        .await
+        .unwrap();
+        git_cmd(&["config", "user.email", "p@p"], &peer)
+            .await
+            .unwrap();
+        git_cmd(&["config", "user.name", "p"], &peer).await.unwrap();
+
+        // Create a remote change snapshot on peer and push it to origin's queue.
+        let remote_id_1 = Uuid::new_v4();
+        git_cmd(&["checkout", "-b", "remote-b1"], &peer)
+            .await
+            .unwrap();
+        std::fs::write(peer.join("remote1.txt"), "r1\n").unwrap();
+        git_cmd(&["add", "."], &peer).await.unwrap();
+        git_cmd(&["commit", "-m", "remote 1"], &peer).await.unwrap();
+        let remote_snap_1 = branch_head_sha(&peer, "remote-b1").await.unwrap();
+        remote::push_queue(
+            &peer,
+            remote_id_1,
+            &remote_snap_1,
+            QueueNote {
+                title: "Remote 1".into(),
+                summary: "r1".into(),
+                branch: "remote-b1".into(),
+                gateway: Some("gw".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let remote_member_1 = remote::read_queue(&repo)
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(Result::ok)
+            .expect("queued remote member 1");
+
+        // Prepare batch worktree with remote_member_1 merged and hardened at pre_head.
+        let batch_id = Uuid::new_v4();
+        let lane_thread_id = Uuid::new_v4();
+        let base_sha = branch_head_sha(&repo, "main").await.unwrap();
+        let lane_wt = LaneWorktree::of(service.workspace_path(), batch_id);
+        ensure_lane_worktree(&repo, service.workspace_path(), &lane_wt, &base_sha, None)
+            .await
+            .unwrap();
+        git_cmd(
+            &["merge", "--no-ff", &remote_snap_1, "-m", "Land: remote 1"],
+            &lane_wt.path,
+        )
+        .await
+        .unwrap();
+        let pre_head = branch_head_sha(&repo, &lane_wt.branch).await.unwrap();
+        record_hardened(&pool, &repo, &lane_wt.branch, &pre_head, HardenTier::Full)
+            .await
+            .unwrap();
+
+        // Advance origin/main with a disjoint commit so land_integration catches up before pushing.
+        git_cmd(&["checkout", "main"], &peer).await.unwrap();
+        std::fs::write(peer.join("disjoint.txt"), "upstream\n").unwrap();
+        git_cmd(&["add", "."], &peer).await.unwrap();
+        git_cmd(&["commit", "-m", "disjoint upstream"], &peer)
+            .await
+            .unwrap();
+        git_cmd(&["push", "origin", "main"], &peer).await.unwrap();
+
+        // Configure drop-after-receive wrapper: origin applies the atomic push, client sees transport error.
+        let wrapper = tmp.path().join("drop-after-receive.sh");
+        std::fs::write(&wrapper, "#!/bin/sh\ngit-receive-pack \"$@\"\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&wrapper, perms).unwrap();
+        git_cmd(
+            &[
+                "config",
+                "remote.origin.receivepack",
+                wrapper.to_str().unwrap(),
+            ],
+            &repo,
+        )
+        .await
+        .unwrap();
+
+        let mut driver = test_driver(service.clone(), repo.clone());
+        let batch = ResolvingBatch::new(
+            batch_id,
+            base_sha.clone(),
+            lane_thread_id,
+            vec![remote_member_1.clone()],
+        );
+        driver.lane.open_batch(batch.clone());
+        driver.hold_members(&batch).await.unwrap();
+        // Enable main_check coverage so disjoint catch-up lands without needing re-harden.
+        let origin_before = fetch_origin_main(&repo).await.unwrap().unwrap();
+        // Actually land via land_integration with covered = true by invoking land_integration directly
+        // and feeding the WaitingForOrigin result into driver (or running land_batch when covered).
+        let unlanded = vec![remote_member_1.clone()];
+        let merges = verify_integration(&lane_wt.path, &base_sha, &unlanded)
+            .await
+            .unwrap();
+        let cert = HardenCertificate::load(&pool, &repo, &lane_wt.branch).await;
+        let outcome = land_integration(
+            &[&remote_member_1],
+            &MAIN_LOCKS,
+            &repo,
+            &LandingOrder::OriginFirst,
+            &lane_wt.path,
+            cert,
+            Some(LaneLandingContext {
+                bus: &engine.event_bus,
+                batch_id,
+                lane_thread_id,
+                branch: &lane_wt.branch,
+                member_snapshots: std::slice::from_ref(&remote_snap_1),
+                merges: &merges,
+                covered: true,
+                landing_check: &driver.landing_check,
+            }),
+        )
+        .await
+        .unwrap();
+        let IntegrationLanding::WaitingForOrigin { attempted_tips, .. } = outcome else {
+            panic!("expected WaitingForOrigin on lost atomic push, got {outcome:?}");
+        };
+        assert_eq!(attempted_tips.len(), 1);
+        let lost_catchup_tip = attempted_tips[0].clone();
+        assert_ne!(
+            lost_catchup_tip, pre_head,
+            "attempted tip must be the post-catch-up commit before reset"
+        );
+        assert_eq!(
+            branch_head_sha(&repo, &lane_wt.branch).await.as_deref(),
+            Some(pre_head.as_str()),
+            "lane worktree was reset back to pre_head"
+        );
+        assert_ne!(
+            fetch_origin_main(&repo).await.unwrap().unwrap(),
+            origin_before,
+            "origin actually accepted the atomic push"
+        );
+        assert_eq!(
+            fetch_origin_main(&repo).await.unwrap().as_deref(),
+            Some(lost_catchup_tip.as_str())
+        );
+
+        driver
+            .attempted_batch_tips
+            .entry(batch_id)
+            .or_default()
+            .extend(attempted_tips);
+
+        // Restore normal receivepack.
+        git_cmd(&["config", "--unset", "remote.origin.receivepack"], &repo)
+            .await
+            .unwrap();
+
+        // MainFollowed matching our own lost push tip does NOT trigger multiple_landers.
+        driver
+            .handle(LaneMsg::MainFollowed {
+                repo: repo.to_string_lossy().to_string(),
+                to_sha: lost_catchup_tip.clone(),
+            })
+            .await;
+        assert!(!driver.multiple_landers.is_active());
+
+        // intake_origin sees queue ref gone, correlates our attempted tip, heals & closes cleanly without warning.
+        driver.intake_origin().await;
+        assert!(
+            !driver.multiple_landers.is_active(),
+            "lost atomic push landing must not set multiple_landers"
+        );
+        assert!(
+            driver.lane.resolving_batch(batch_id).is_none(),
+            "batch closed cleanly after healing our lost push"
+        );
+
+        // Now test a lost clean-pass push for a remote member.
+        git_cmd(&["fetch", "origin"], &peer).await.unwrap();
+        git_cmd(&["checkout", "-B", "remote-b2", "origin/main"], &peer)
+            .await
+            .unwrap();
+        std::fs::write(peer.join("remote2.txt"), "r2\n").unwrap();
+        git_cmd(&["add", "."], &peer).await.unwrap();
+        git_cmd(&["commit", "-m", "remote 2"], &peer).await.unwrap();
+        let remote_snap_2 = branch_head_sha(&peer, "remote-b2").await.unwrap();
+        let remote_id_2 = Uuid::new_v4();
+        remote::push_queue(
+            &peer,
+            remote_id_2,
+            &remote_snap_2,
+            QueueNote {
+                title: "Remote 2".into(),
+                summary: "r2".into(),
+                branch: "remote-b2".into(),
+                gateway: Some("gw".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let remote_member_2 = remote::read_queue(&repo)
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(Result::ok)
+            .expect("queued remote member 2");
+
+        // Re-enable drop-after-receive wrapper for the clean pass push.
+        git_cmd(
+            &[
+                "config",
+                "remote.origin.receivepack",
+                wrapper.to_str().unwrap(),
+            ],
+            &repo,
+        )
+        .await
+        .unwrap();
+        let pass_outcome = publish_clean_pass(
+            &[&remote_member_2],
+            &MAIN_LOCKS,
+            &repo,
+            &driver.landing_check,
+            &LandingOrder::OriginFirst,
+            &[LandingInput {
+                change_id: remote_id_2,
+                snapshot_sha: remote_snap_2.clone(),
+                subject: "Land: Remote 2".into(),
+                body: String::new(),
+            }],
+        )
+        .await
+        .unwrap();
+        let CleanPass::WaitingForOrigin {
+            attempted_pushes, ..
+        } = pass_outcome
+        else {
+            panic!("expected WaitingForOrigin on lost clean-pass push, got {pass_outcome:?}");
+        };
+        assert_eq!(attempted_pushes.len(), 1);
+        assert_eq!(attempted_pushes[0].1, vec![remote_id_2]);
+
+        git_cmd(&["config", "--unset", "remote.origin.receivepack"], &repo)
+            .await
+            .unwrap();
+        driver.lane.wait(remote_member_2.clone());
+        driver.attempted_pass_pushes.extend(attempted_pushes);
+        driver.intake_origin().await;
+        assert!(
+            !driver.multiple_landers.is_active(),
+            "lost clean-pass push consumption must not set multiple_landers"
+        );
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn multiple_landers_fires_on_preflight_refusal_or_unrelated_move_and_clears_on_all_three_paths(
+    ) {
+        let (pool, db) = setup_test_db().await;
+        let host = Arc::new(NoAgentHost::default());
+        let (engine, _workspace) = boot_mock_engine_with_host(&db, host).await;
+        let (tmp, repo, service, _thread_id, change_id, snap_a, _) =
+            setup_branch_with_two_snapshots(&pool, &engine, "work-ml-clear", true, false).await;
+
+        let origin = tmp.path().join("origin.git");
+        git_cmd(
+            &["init", "--bare", "-b", "main", origin.to_str().unwrap()],
+            tmp.path(),
+        )
+        .await
+        .unwrap();
+        git_cmd(
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+            &repo,
+        )
+        .await
+        .unwrap();
+        git_cmd(&["push", "-u", "origin", "main"], &repo)
+            .await
+            .unwrap();
+
+        // Preflight failure (missing queue ref on origin) yields empty attempted_tips.
+        let batch_id = Uuid::new_v4();
+        let lane_thread_id = Uuid::new_v4();
+        let base_sha = branch_head_sha(&repo, "main").await.unwrap();
+        let lane_wt = LaneWorktree::of(service.workspace_path(), batch_id);
+        ensure_lane_worktree(&repo, service.workspace_path(), &lane_wt, &base_sha, None)
+            .await
+            .unwrap();
+        git_cmd(
+            &["merge", "--no-ff", &snap_a, "-m", "Land: local"],
+            &lane_wt.path,
+        )
+        .await
+        .unwrap();
+        let head = branch_head_sha(&repo, &lane_wt.branch).await.unwrap();
+        record_hardened(&pool, &repo, &lane_wt.branch, &head, HardenTier::Full)
+            .await
+            .unwrap();
+        let bogus_remote = LaneMember {
+            change_id: Uuid::new_v4(),
+            snapshot_sha: snap_a.clone(),
+            remote: Some(
+                crate::engine::thread_events::landing_lane::RemoteLaneSource {
+                    oid: "0000000000000000000000000000000000000000".into(),
+                    title: "missing".into(),
+                    summary: "missing".into(),
+                    branch: "missing".into(),
+                    gateway: Some("gw".into()),
+                },
+            ),
+        };
+        let preflight = land_integration(
+            &[&bogus_remote],
+            &MAIN_LOCKS,
+            &repo,
+            &LandingOrder::OriginFirst,
+            &lane_wt.path,
+            HardenCertificate::load(&pool, &repo, &lane_wt.branch).await,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                &preflight,
+                IntegrationLanding::WaitingForOrigin { attempted_tips, .. } if attempted_tips.is_empty()
+            ),
+            "preflight failure must not record attempted_tips: {preflight:?}"
+        );
+
+        // Definite pre-receive hook refusal yields empty attempted_tips.
+        let hook = origin.join("hooks/pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\necho 'denied' >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&hook).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook, perms).unwrap();
+        }
+        let refused = land_integration(
+            &[],
+            &MAIN_LOCKS,
+            &repo,
+            &LandingOrder::OriginFirst,
+            &lane_wt.path,
+            HardenCertificate::load(&pool, &repo, &lane_wt.branch).await,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                &refused,
+                IntegrationLanding::WaitingForOrigin { attempted_tips, .. } if attempted_tips.is_empty()
+            ),
+            "definite hook refusal must not record attempted_tips: {refused:?}"
+        );
+        std::fs::remove_file(&hook).unwrap();
+
+        // Unrelated MainFollowed move triggers multiple_landers.
+        let mut driver = test_driver(service.clone(), repo.clone());
+        driver.lane.open_batch(ResolvingBatch::new(
+            batch_id,
+            base_sha.clone(),
+            lane_thread_id,
+            vec![LaneMember {
+                change_id,
+                snapshot_sha: snap_a.clone(),
+                remote: None,
+            }],
+        ));
+        driver
+            .handle(LaneMsg::MainFollowed {
+                repo: repo.to_string_lossy().to_string(),
+                to_sha: "unrelated-other-lander-sha".into(),
+            })
+            .await;
+        assert!(driver.multiple_landers.is_active());
+
+        // Clear path 1: switching to AnotherHost clears multiple_landers.
+        crate::core::PreferenceStore::set(
+            &pool,
+            &engine.event_bus,
+            LANDING_SETTING.key(),
+            "another-host",
+            None,
+        )
+        .await
+        .unwrap();
+        driver.handle(LaneMsg::SettingChanged).await;
+        assert!(!driver.multiple_landers.is_active());
+
+        // Switch back to Here and re-observe interference.
+        crate::core::PreferenceStore::set(
+            &pool,
+            &engine.event_bus,
+            LANDING_SETTING.key(),
+            "here",
+            None,
+        )
+        .await
+        .unwrap();
+        driver.handle(LaneMsg::SettingChanged).await;
+        driver.multiple_landers.observe(Instant::now());
+        assert!(driver.multiple_landers.is_active());
+
+        // Clear path 2: clean landing moving main clears multiple_landers.
+        driver.landing = Some(batch_id);
+        let hold = service
+            .engine()
+            .hold_thread_for_worktree_reset(lane_thread_id)
+            .await
+            .unwrap()
+            .expect("claim");
+        driver.land_batch(batch_id, hold).await;
+        assert!(
+            !driver.multiple_landers.is_active(),
+            "clean landing moving main must clear multiple_landers"
+        );
+
+        // Clear path 3: quiet intake_origin past MULTIPLE_LANDERS_TTL clears multiple_landers.
+        driver
+            .multiple_landers
+            .observe(Instant::now() - MULTIPLE_LANDERS_TTL - Duration::from_secs(1));
+        assert!(driver.multiple_landers.is_active());
+        driver.intake_origin().await;
+        assert!(
+            !driver.multiple_landers.is_active(),
+            "clean intake_origin past MULTIPLE_LANDERS_TTL must clear multiple_landers"
+        );
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn restore_batch_keeps_unresumed_integration_pause_and_lands_after_new_turn() {
+        let (pool, db) = setup_test_db().await;
+        let host = Arc::new(NoAgentHost::default());
+        let (engine, _workspace) = boot_mock_engine_with_host(&db, host).await;
+        let (tmp, repo, service, _thread_id, change_id, snap_a, _snap_b) =
+            setup_branch_with_two_snapshots(&pool, &engine, "work-restore-pause", true, false)
+                .await;
+        let _keep = tmp;
+
+        let batch_id = Uuid::new_v4();
+        let lane_thread_id = Uuid::new_v4();
+        let base_sha = branch_head_sha(&repo, "main").await.unwrap();
+        let lane_wt = LaneWorktree::of(service.workspace_path(), batch_id);
+        ensure_lane_worktree(&repo, service.workspace_path(), &lane_wt, &base_sha, None)
+            .await
+            .unwrap();
+        git_cmd(
+            &["merge", "--no-ff", &snap_a, "-m", "Land: ready"],
+            &lane_wt.path,
+        )
+        .await
+        .unwrap();
+        let head = branch_head_sha(&repo, &lane_wt.branch).await.unwrap();
+        record_hardened(&pool, &repo, &lane_wt.branch, &head, HardenTier::Full)
+            .await
+            .unwrap();
+
+        let member = LaneMember {
+            change_id,
+            snapshot_sha: snap_a.clone(),
+            remote: None,
+        };
+        engine
+            .event_bus
+            .emit(BusEvent::System(SystemEvent::LaneBatchStarted {
+                batch_id,
+                members: vec![member.clone()],
+                base_sha: base_sha.clone(),
+                lane_thread_id,
+            }))
+            .await
+            .unwrap();
+
+        let cc = EventMeta {
+            channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
+            ..EventMeta::NONE
+        };
+        crate::test_support::start_cc_session(
+            &engine.event_bus,
+            lane_thread_id,
+            &lane_wt.branch,
+            None,
+        )
+        .await;
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id: lane_thread_id,
+                event: ThreadEvent::ResponseGenerated {
+                    text: "Done.".into(),
+                    images: Vec::new(),
+                    model: None,
+                    reasoning_effort: None,
+                },
+                meta: cc.clone(),
+            })
+            .await
+            .unwrap();
+
+        let notif_id = pause_notification_id(batch_id, &head);
+        engine
+            .event_bus
+            .emit(BusEvent::System(SystemEvent::LaneIntegrationPaused {
+                batch_id,
+                head_sha: head.clone(),
+                reason: "The lane thread finished, but transient git read error.".into(),
+                notification_id: notif_id,
+            }))
+            .await
+            .unwrap();
+
+        // Restart 1: stays paused despite a clean hardened branch, and creates the missing alert.
+        let records1 = load_lane_records(&pool).await.unwrap();
+        let restore1 = LaneRestore::of(&records1, |id| id == change_id);
+        let mut driver1 = test_driver(service.clone(), repo.clone());
+        driver1.restore(restore1).await;
+        assert!(
+            driver1.lane.resolving_batch(batch_id).is_some(),
+            "restore_batch must keep an unresumed pause open instead of landing"
+        );
+        assert_eq!(
+            branch_head_sha(&repo, "main").await.as_deref(),
+            Some(base_sha.as_str()),
+            "main must not move while the integration pause is unresumed"
+        );
+        let notif_count_1: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE event_type = 'NotificationCreated'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(notif_count_1, 1);
+        drop(driver1);
+
+        // Restart 2: stays paused and does not duplicate the alert.
+        let records2 = load_lane_records(&pool).await.unwrap();
+        let restore2 = LaneRestore::of(&records2, |id| id == change_id);
+        let mut driver2 = test_driver(service.clone(), repo.clone());
+        driver2.restore(restore2).await;
+        assert!(driver2.lane.resolving_batch(batch_id).is_some());
+        let notif_count_2: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE event_type = 'NotificationCreated'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(notif_count_2, 1);
+        drop(driver2);
+
+        // Turn 2 finishes at unchanged HEAD while dirty, triggering a second pause.
+        std::fs::write(lane_wt.path.join("seed.txt"), "uncommitted\n").unwrap();
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id: lane_thread_id,
+                event: ThreadEvent::ResponseGenerated {
+                    text: "Still dirty at same head.".into(),
+                    images: Vec::new(),
+                    model: None,
+                    reasoning_effort: None,
+                },
+                meta: cc.clone(),
+            })
+            .await
+            .unwrap();
+        let mut lane_rx = service.take_landing_lane_rx().expect("lane receiver");
+        let records3 = load_lane_records(&pool).await.unwrap();
+        let restore3 = LaneRestore::of(&records3, |id| id == change_id);
+        let mut driver3 = test_driver(service.clone(), repo.clone());
+        driver3.restore(restore3).await;
+        assert_eq!(driver3.landing, Some(batch_id));
+        let msg2 = tokio::time::timeout(Duration::from_secs(5), lane_rx.recv())
+            .await
+            .expect("turn 2 land message timed out")
+            .expect("turn 2 lane message");
+        driver3.handle(msg2).await;
+        assert!(driver3.lane.resolving_batch(batch_id).is_some());
+        let counts_after_second_pause: (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE event_type = 'LaneIntegrationPaused'), \
+                    count(*) FILTER (WHERE event_type = 'NotificationCreated') FROM events",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            counts_after_second_pause,
+            (2, 1),
+            "second pause at unchanged HEAD must persist a new pause event without duplicating notification"
+        );
+        drop(driver3);
+
+        // Restart 3 after restoring dirty file without a new turn: must stay paused.
+        std::fs::write(lane_wt.path.join("seed.txt"), "seed\n").unwrap();
+        let records4 = load_lane_records(&pool).await.unwrap();
+        let restore4 = LaneRestore::of(&records4, |id| id == change_id);
+        let mut driver4 = test_driver(service.clone(), repo.clone());
+        driver4.restore(restore4).await;
+        assert!(
+            driver4.landing.is_none(),
+            "restart after second pause at unchanged HEAD must stay paused"
+        );
+        assert_eq!(
+            branch_head_sha(&repo, "main").await.as_deref(),
+            Some(base_sha.as_str())
+        );
+        drop(driver4);
+
+        // Turn 3 after the second pause lets restore_batch proceed to land.
+        engine
+            .event_bus
+            .emit(BusEvent::Thread {
+                thread_id: lane_thread_id,
+                event: ThreadEvent::ResponseGenerated {
+                    text: "Verified after second pause.".into(),
+                    images: Vec::new(),
+                    model: None,
+                    reasoning_effort: None,
+                },
+                meta: cc,
+            })
+            .await
+            .unwrap();
+        let records5 = load_lane_records(&pool).await.unwrap();
+        let restore5 = LaneRestore::of(&records5, |id| id == change_id);
+        let mut driver5 = test_driver(service.clone(), repo.clone());
+        driver5.restore(restore5).await;
+        assert_eq!(
+            driver5.landing,
+            Some(batch_id),
+            "restore_batch should schedule landing after a new turn finishes"
+        );
+        let msg = tokio::time::timeout(Duration::from_secs(5), lane_rx.recv())
+            .await
+            .expect("land message timed out")
+            .expect("lane message");
+        assert!(matches!(msg, LaneMsg::Land { batch_id: id, .. } if id == batch_id));
+        driver5.handle(msg).await;
+        assert!(
+            driver5.lane.resolving_batch(batch_id).is_none(),
+            "batch must close cleanly after resumed turn lands"
+        );
+        assert_ne!(
             branch_head_sha(&repo, "main").await.as_deref(),
             Some(base_sha.as_str())
         );

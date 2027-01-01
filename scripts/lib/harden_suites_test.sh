@@ -1217,6 +1217,13 @@ expect_eq "the engine tests to rerun" "engine::a::tests::x engine::b::tests::y" 
     "$(tr '\n' ' ' < "$TMP/retry-state/engine.retry" | sed 's/ $//')"
 expect_eq "a gone spec is dropped" "chat.spec.ts" "$(cat "$TMP/retry-state/e2e-touched.retry")"
 if [ -f "$TMP/retry-state/ts.retry" ]; then fail "a whole suite has no retry list"; else pass "a whole suite has no retry list"; fi
+printf '%s\n' 'engine engine::a::tests::x' ts 'e2e-touched chat.spec.ts' 'e2e-touched gone.spec.ts' \
+    'e2e-touched-webkit gone-all.spec.ts' 'engine engine::b::tests::y' > "$TMP/retry-record"
+echo engine > "$TMP/prior-includes"
+expect_eq "only added suites are classified, and every obligation must survive" \
+    $'new cli\nnew e2e-touched\nnew e2e-touched-webkit\nowed ts' \
+    "$(printf '%s\n' cli e2e-touched e2e-touched-webkit engine ts | \
+        hs_include_requirements "$TMP/prior-includes" "$TMP/retry-record" "$plan" "$TMP/retry-state")"
 for records in 'engine engine::a::tests::x|engine' 'engine|engine engine::a::tests::x'; do
     mkdir -p "$TMP/whole-engine-state"
     rm -f "$TMP/whole-engine-state"/*
@@ -1793,7 +1800,7 @@ hs wait --budget 20 > /dev/null
 expect_eq "uncovered include verdict passes" 0 "$?"
 HARDEN_TIER=fast hs start --include-suite gateway > /dev/null 2>&1
 expect_has "fast tier preserves explicit cargo coverage" gateway "$(cat "$REPO/.lucidos/harden-suites/suites")"
-hs wait --budget 20 > /dev/null
+HARDEN_TIER=fast hs wait --budget 20 > /dev/null
 expect_eq "fast include verdict passes" 0 "$?"
 echo gateway > "$REPO/.lucidos/harden-retry"
 hs start --include-suite cli --include-suite gateway > "$TMP/out" 2>&1
@@ -1809,6 +1816,114 @@ expect_eq "automatic and explicit requests execute once" ran "$(cat "$STUB_DIR/t
 expect_eq "an explicit driver executes once after the lane" ran "$(cat "$STUB_DIR/driver.ran")"
 git -C "$REPO" reset -q --hard HEAD~1
 rm -f "$REPO/.lucidos/harden-suites/included-suites"
+
+echo "an include of an owed suite keeps the retry and its baseline"
+reset_stub
+state="$REPO/.lucidos/harden-suites"
+retry="$REPO/.lucidos/harden-retry"
+retry_base="$REPO/.lucidos/harden-retry-base"
+include_file="$REPO/.lucidos/harden-included-suites"
+echo 1 > "$STUB_DIR/ts.rc"
+hs start --include-suite e2e-touched > "$TMP/out" 2>&1
+expect_eq "first include starts" 0 "$?"
+expect_lacks "first include is not called owed" 'Already owed' "$(cat "$TMP/out")"
+expect_lacks "first include is not called new" 'New requirement' "$(cat "$TMP/out")"
+expect_eq "first include has no decision in timings" false "$(hs timings | jq 'has("include_decision")')"
+out="$(hs wait --budget 20)"
+expect_eq "the original full round fails" 1 "$?"
+expect_eq "only ts is owed" ts "$(cat "$retry")"
+expect_has "FAIL names the owed suites" 'The next start retries only: ts.' "$out"
+expect_has "FAIL explains retry completion" 'only standalone tests change' "$out"
+expect_has "FAIL discourages duplicate includes" '--include-suite adds nothing' "$out"
+cp "$retry_base" "$TMP/saved-base"
+cp -R "$state" "$TMP/saved-run"
+for request in ts cli; do
+    echo 1 > "$STUB_DIR/cheap.rc"
+    hs start --include-suite "$request" > "$TMP/out" 2>&1
+    expect_eq "gates refuse startup for $request" 1 "$?"
+    expect_eq "refused $request leaves the retry record" ts "$(cat "$retry")"
+    expect_eq "refused $request leaves the baseline" 0 "$(cmp -s "$retry_base" "$TMP/saved-base"; echo $?)"
+    expect_eq "refused $request leaves the persisted include" e2e-touched "$(cat "$include_file")"
+    expect_eq "refused $request leaves the previous run directory untouched" '' "$(diff -r "$TMP/saved-run" "$state")"
+done
+rm -f "$STUB_DIR/cheap.rc" "$STUB_DIR/ts.rc"
+hs start --include-suite ts > "$TMP/out" 2>&1
+expect_eq "an owed include starts" 0 "$?"
+expect_has "the duplicate keeps the retry" 'Suites (normal, a retry of what failed): ts' "$(cat "$TMP/out")"
+expect_has "the duplicate is explained" 'Already owed by the retry: ts.' "$(cat "$TMP/out")"
+expect_eq "the retry selects only ts" ts "$(cat "$state/suites")"
+expect_eq "the owed include preserves the record" ts "$(cat "$retry" 2>/dev/null)"
+expect_eq "the owed include preserves the baseline" 0 "$(cmp -s "$retry_base" "$TMP/saved-base"; echo $?)"
+expect_eq "timings carry the owed decision" '{"owed":["ts"],"new":[]}' "$(hs timings | jq -c '.include_decision')"
+expect_eq "the duplicate persists with the earlier include" $'e2e-touched\nts' "$(cat "$include_file")"
+expect_eq "the retry records both includes" $'e2e-touched\nts' "$(cat "$state/included-suites")"
+out="$(hs wait --budget 20)"
+expect_eq "the owed-include retry passes" 0 "$?"
+expect_has "the retry classifies no commits" 'no commits (test-only)' "$out"
+git -C "$REPO" rev-parse HEAD > "$REPO/.lucidos/harden-review-head"
+out="$(HS_FACTORY_EVIDENCE_CMD=/usr/bin/true hs certify 2>&1)"
+expect_eq "a passing owed-include retry cannot certify" 1 "$?"
+expect_has "certify explains that exact coverage is missing" 'No domain certificate' "$out"
+hs start > /dev/null 2>&1
+hs wait --budget 20 > /dev/null
+expect_eq "the later full round passes" 0 "$?"
+expect_eq "the later full round records both includes" $'e2e-touched\nts' "$(cat "$state/included-suites")"
+expect_eq "the later full round selects both includes" $'e2e-touched\nts' "$(grep -x -e e2e-touched -e ts "$state/suites" | sort)"
+expect_eq "decision evidence does not leak to the next round" false "$(hs timings | jq 'has("include_decision")')"
+
+echo "an owed include keeps named tests and unfinished siblings"
+reset_stub
+printf '%s\n' 'engine-touched guard_tests::failed' crates ts > "$retry"
+git -C "$REPO" rev-parse HEAD > "$retry_base"
+echo 'running 1 test' > "$STUB_DIR/engine-touched.say"
+echo 1 > "$STUB_DIR/ts.rc"
+hs start --include-suite engine-touched --include-suite ts > "$TMP/out" 2>&1
+expect_eq "all three obligations run" $'engine-touched\ncrates\nts' "$(cat "$state/suites")"
+expect_eq "the test name remains exact" guard_tests::failed "$(cat "$state/engine-touched.retry" 2>/dev/null)"
+expect_eq "the named retry does not run whole" no "$([ ! -e "$state/engine-touched.whole-retry" ] && echo no)"
+out="$(hs wait --budget 20)"
+expect_eq "an owed suite that still fails cannot pass" 1 "$?"
+expect_eq "only the remaining failure is recorded" ts "$(cat "$retry")"
+rm -f "$STUB_DIR/ts.rc"
+hs start --include-suite ts > "$TMP/out" 2>&1
+expect_has "an unchanged include still keeps a retry" 'a retry of what failed' "$(cat "$TMP/out")"
+expect_eq "an unchanged include emits no decision" false "$(hs timings | jq 'has("include_decision")')"
+hs wait --budget 20 > /dev/null
+
+echo "a new include discards the entire retry plan"
+reset_stub
+printf '%s\n' 'engine-touched guard_tests::failed' ts > "$retry"
+printf 'running 1 test\ntest guard_tests::example ... ok\n' > "$STUB_DIR/engine-touched.say"
+hs start --include-suite ts --include-suite cli --include-suite engine-touched > "$TMP/out" 2>&1
+expect_lacks "a mixed include starts a full round" 'a retry of what failed' "$(cat "$TMP/out")"
+expect_has "new include explains the cost" 'New requirement: cli.' "$(cat "$TMP/out")"
+expect_has "new include announces the full set" 'runs the full set' "$(cat "$TMP/out")"
+expect_eq "timings distinguish both kinds of include" '{"owed":["engine-touched","ts"],"new":["cli"]}' \
+    "$(hs timings | jq -c '.include_decision')"
+expect_eq "no retry filters survive promotion" '' "$(find "$state" -name '*.retry' -o -name '*.whole-retry')"
+expect_lacks "the full engine command does not narrow to the failed test" 'guard_tests::failed' \
+    "$(HS_STUB_CMD='' hs_suite_command engine-touched normal "$state")"
+hs wait --budget 20 > /dev/null
+expect_eq "the mixed include passes the full set" 0 "$?"
+
+echo "owed includes do not relax the passing retry rule"
+for baseline_case in source missing; do
+    reset_stub
+    echo ts > "$retry"
+    if [ "$baseline_case" = source ]; then
+        git -C "$REPO" rev-parse HEAD > "$retry_base"
+        commit_file crates/lucidos-engine/src/owed_include_source.rs 'fn changed() {}'
+        reason=crates/lucidos-engine/src/owed_include_source.rs
+    else
+        reason='unverifiable baseline'
+    fi
+    hs start --include-suite ts > "$TMP/out" 2>&1
+    expect_has "$baseline_case case starts a retry" 'a retry of what failed' "$(cat "$TMP/out")"
+    out="$(hs wait --budget 20)"
+    expect_eq "$baseline_case case still requires a full round" 2 "$?"
+    expect_has "$baseline_case case explains the rerun" "$reason" "$out"
+    if [ "$baseline_case" = source ]; then git -C "$REPO" reset -q --hard HEAD~1; fi
+done
 
 echo "a slow codegen step holds its readers and the lane"
 reset_stub
@@ -2188,15 +2303,27 @@ reset_stub
 HARDEN_TIER=fast hs start > "$TMP/out" 2>&1
 expect_has "says the tier and runs the lint in place of the engine suite" \
     "Suites (normal, fast tier): lint-static lint-rust ts" "$(cat "$TMP/out")"
-out="$(hs wait --budget 20)"
+out="$(HARDEN_TIER=fast hs wait --budget 20)"
 expect_eq "fast run: PASS" 0 "$?"
 expect_has "the lint passes" "lint-rust PASS" "$out"
 case "$out" in
     *driver* | *"engine "*) fail "a fast run runs no engine suite" ;;
     *) pass "a fast run runs no engine suite" ;;
 esac
-expect_eq "the verdict reads the recorded tier, not the caller's" 0 \
-    "$(cd "$REPO" && HARDEN_TIER=full bash "$CLI" verdict > /dev/null 2>&1; echo $?)"
+echo full > "$STUB_DIR/lucidos.answer"
+HARDEN_TIER=fast hs wait --budget 20 > "$TMP/out"
+expect_eq "a full marker cannot reuse a fast PASS at the same HEAD" 2 "$?"
+expect_has "the changed tier requires a rerun" 'RERUN' "$(cat "$TMP/out")"
+echo fast > "$STUB_DIR/lucidos.answer"
+echo 1 > "$STUB_DIR/ts.rc"
+hs start > /dev/null 2>&1
+hs wait --budget 20 > /dev/null
+expect_eq "a fast failure records a retry" 1 "$?"
+rm "$STUB_DIR/ts.rc"
+echo full > "$STUB_DIR/lucidos.answer"
+hs start > /dev/null 2>&1
+hs wait --budget 20 > "$TMP/out"
+expect_eq "a passing retry cannot promote the fast baseline to full" 2 "$?"
 
 echo "the engine's tier wins over HARDEN_TIER"
 reset_stub
@@ -2376,12 +2503,42 @@ expect_eq "a busy e2e lock passes the verdict (ADR 0541)" 0 "$?"
 expect_has "the row says it skipped, and why" "e2e-touched SKIP every e2e slot was busy" "$out"
 review="$REPO2/.lucidos/harden-review-head"
 git -C "$REPO2" rev-parse HEAD > "$review"
+cat > "$STUB_DIR/review-coverage.sh" <<'COVERAGE'
+#!/bin/sh
+cat "$(dirname "$0")/review.json"
+COVERAGE
+cat > "$STUB_DIR/emit.sh" <<'EMIT'
+#!/bin/sh
+[ "$1 $2 $3 $4" = 'events emit HardeningPassed --payload' ] || exit 1
+printf '%s\n' "$5" >> "$(dirname "$0")/factory-evidence.log"
+printf '%s\n' '{"success":true,"event_id":"00000000-0000-4000-8000-000000000001"}'
+EMIT
 cat > "$STUB_DIR/factory-evidence.sh" <<'EVIDENCE'
 #!/bin/sh
-printf '%s\n' "$*" >> "$(dirname "$0")/factory-evidence.log"
+if [ -n "${MOVE_HEAD:-}" ]; then
+    git commit -qm 'moved during certification' --allow-empty || exit 1
+fi
+export HS_LUCIDOS_CMD="$(dirname "$0")/emit.sh"
+export LUCIDOS_AGENT_ORIGIN_TOKEN=fixture LUCIDOS_THREAD_ID=fixture
+exec python3 "$EVIDENCE_SCRIPT" "$@"
 EVIDENCE
-chmod +x "$STUB_DIR/factory-evidence.sh"
-certify2() { HS_FACTORY_EVIDENCE_CMD="$STUB_DIR/factory-evidence.sh" hs2 certify; }
+chmod +x "$STUB_DIR/factory-evidence.sh" "$STUB_DIR/emit.sh" "$STUB_DIR/review-coverage.sh"
+review_event=00000000-0000-4000-8000-000000000002
+review_answer() {
+    local sha covered=null links='[]'
+    sha=$(git -C "$REPO2" rev-parse "${2:-HEAD}")
+    if [ "$1" = covered ]; then
+        covered="\"$sha\""
+        links="[{\"rule\":\"verdict\",\"sha\":\"$sha\",\"event_id\":\"$review_event\"}]"
+    fi
+    printf '{"state":"%s","head_sha":"%s","covered_head":%s,"reason":"fixture","links":%s}\n' \
+        "$1" "$sha" "$covered" "$links" > "$STUB_DIR/review.json"
+}
+certify2() {
+    HS_COVERAGE_CMD="${1:-$STUB_DIR/review-coverage.sh}" EVIDENCE_SCRIPT="$SCRIPT_DIR/factory_evidence.py" \
+        HS_FACTORY_EVIDENCE_CMD="$STUB_DIR/factory-evidence.sh" hs2 certify
+}
+review_answer covered
 certify2 > /dev/null 2>&1
 expect_eq "a skipped suite cannot emit a certificate" 1 "$?"
 expect_eq "the skipped run emits nothing" '' "$(cat "$STUB_DIR/factory-evidence.log" 2>/dev/null)"
@@ -2389,13 +2546,39 @@ reset_stub
 rm -rf "$REPO2/.lucidos/harden-carried" "$REPO2/.lucidos/harden-carried.untracked"
 hs2 start > /dev/null 2>&1
 hs2 wait --budget 20 > /dev/null
+review_answer uncovered
 certify2 > /dev/null 2>&1
-expect_eq "an exact reviewed and passing head emits" 0 "$?"
-expect_has "certificate binds the head, tier, reviewed head and suites" \
-    "hardening-pass feature $(cat "$review") full $(cat "$review")" "$(cat "$STUB_DIR/factory-evidence.log" 2>/dev/null)"
+expect_eq "S1 local review head cannot certify uncovered work" 1 "$?"
+review_answer unknown
+out=$(certify2 2>&1)
+expect_eq "S4 unknown coverage refuses" 1 "$?"
+expect_has "S4 explains unknown coverage" 'coverage' "$out"
+out=$(certify2 "$STUB_DIR/missing-command" 2>&1)
+expect_eq "S4 missing coverage command refuses" 1 "$?"
+expect_has "S4 explains missing coverage" 'coverage' "$out"
+expect_eq "refusals emitted nothing" '' "$(cat "$STUB_DIR/factory-evidence.log" 2>/dev/null)"
+review_answer covered
+certify2 > /dev/null 2>&1
+expect_eq "T1c exact review after passing suites emits without a rerun" 0 "$?"
+python3 - "$STUB_DIR/factory-evidence.log" "$(cat "$review")" "$review_event" <<'PY'
+import json, sys
+with open(sys.argv[1]) as stream:
+    event = json.loads(stream.readlines()[-1])
+assert event['branch_name'] == 'feature' and event['tier'] == 'full'
+assert event['commit_sha'] == event['reviewed_head'] == sys.argv[2]
+assert event['suites'] and set(event['suites'].values()) == {'pass'}
+assert event.get('review_event_ids') == [sys.argv[3]], event.get('review_event_ids')
+PY
+expect_eq "S2 certificate binds branch, head, tier, suites and review_event_ids" 0 "$?"
+MOVE_HEAD=1 certify2 > /dev/null 2>&1
+expect_eq "S3 a commit before emit invalidates coverage" 1 "$?"
+expect_eq "S3 the fixture moved HEAD" "$(cat "$review")" "$(git -C "$REPO2" rev-parse HEAD^)"
+git -C "$REPO2" update-ref HEAD "$(cat "$review")" "$(git -C "$REPO2" rev-parse HEAD)"
 git -C "$REPO2" rev-parse HEAD^ > "$review"
+review_answer covered HEAD^
 certify2 > /dev/null 2>&1
 expect_eq "a stale review cannot emit a certificate" 1 "$?"
+review_answer covered
 reset_stub
 echo "$E2E_LOCK_BUSY_EXIT" > "$STUB_DIR/engine.rc"
 hs2 start > /dev/null 2>&1
@@ -2499,6 +2682,89 @@ expect_lacks "failed startup cannot restore the old retry subset" 'a retry of wh
 expect_has "the new suite remains required after failed startup" cli "$(cat "$STATE2/suites")"
 hs2 wait --budget 20 > /dev/null
 expect_eq "the full round after failed startup passes" 0 "$?"
+
+echo "a provisional suite list cannot support a retry-only pass"
+reset_stub
+mkdir -p "$REPO2/scripts"
+echo '#!/bin/bash' > "$REPO2/scripts/fixture.sh"
+git -C "$REPO2" add scripts/fixture.sh && git -C "$REPO2" commit -qm 'add a script to select static lint'
+echo board.spec.ts > "$STUB_DIR/select.out"
+echo 1 > "$STUB_DIR/lint-static.rc"
+hs2 start --include-suite e2e-touched > "$TMP/out" 2>&1
+expect_eq "the independent failure stops the full round" 1 "$?"
+expect_lacks "the provisional suite list omits the browser requirement" e2e-touched "$(cat "$STATE2/suites")"
+hs2 wait --budget 20 > /dev/null
+expect_eq "the provisional round reports failure" 1 "$?"
+expect_has "the unfinished frontend suite is owed" ts "$(cat "$REPO2/.lucidos/harden-retry")"
+rm -f "$STUB_DIR/lint-static.rc"
+hs2 start --include-suite ts > "$TMP/out" 2>&1
+expect_has "the added frontend include still retries the recorded obligations" 'a retry of what failed' "$(cat "$TMP/out")"
+out="$(hs2 wait --budget 20)"
+expect_eq "the passing retry still needs a full round" 2 "$?"
+expect_has "the retry lacks a complete baseline" 'unverifiable baseline' "$out"
+hs2 start > "$TMP/out" 2>&1
+expect_eq "the next start selects the originally requested spec" board.spec.ts "$(cat "$STATE2/e2e-touched.specs" 2>/dev/null)"
+out="$(hs2 wait --budget 20)"
+expect_eq "the full round passes" 0 "$?"
+expect_has "the full verdict includes browser coverage" 'e2e-touched PASS' "$out"
+git -C "$REPO2" reset -q --hard HEAD~1
+
+echo "new browser requirements are not owed just because they are now selected"
+reset_stub
+browser_base="$(git -C "$REPO2" rev-parse HEAD)"
+echo 1 > "$STUB_DIR/ts.rc"
+hs2 start > /dev/null 2>&1
+hs2 wait --budget 20 > /dev/null
+expect_eq "the original round owes ts only" ts "$(cat "$REPO2/.lucidos/harden-retry")"
+expect_lacks "the original round never selected e2e" e2e-touched "$(cat "$STATE2/suites")"
+rm -f "$STUB_DIR/ts.rc"
+echo 'test("new spec", () => {});' > "$REPO2/crates/lucidos-app/e2e/added.spec.ts"
+git -C "$REPO2" add . && git -C "$REPO2" commit -qm 'add standalone spec'
+echo added.spec.ts > "$STUB_DIR/select.out"
+hs2 start --include-suite e2e-touched > "$TMP/out" 2>&1
+expect_has "a currently selected but unowed suite is new" 'New requirement: e2e-touched.' "$(cat "$TMP/out")"
+expect_lacks "the unowed suite forces full coverage" 'a retry of what failed' "$(cat "$TMP/out")"
+expect_eq "the full round runs the newly selected spec" added.spec.ts "$(cat "$STATE2/e2e-touched.specs" 2>/dev/null)"
+hs2 wait --budget 20 > /dev/null
+expect_eq "coverage includes the added spec" 0 "$?"
+git -C "$REPO2" reset -q --hard "$browser_base"
+
+echo "a browser include is new if any recorded spec is gone"
+for drop in whole partial; do
+    reset_stub
+    echo board.spec.ts > "$STUB_DIR/select.out"
+    count=1
+    if [ "$drop" = partial ]; then
+        echo 'test("stable spec", () => {});' > "$REPO2/crates/lucidos-app/e2e/stable.spec.ts"
+        git -C "$REPO2" add . && git -C "$REPO2" commit -qm 'add stable spec'
+        echo stable.spec.ts >> "$STUB_DIR/select.out"
+        count=2
+    fi
+    echo 1 > "$STUB_DIR/ts.rc"
+    echo 1 > "$STUB_DIR/e2e-touched.rc"
+    printf '  %s failed\n' "$count" > "$STUB_DIR/e2e-touched.say"
+    while read -r spec; do
+        printf '    [chromium] › e2e/%s:1:1 › example\n' "$spec" >> "$STUB_DIR/e2e-touched.say"
+    done < "$STUB_DIR/select.out"
+    hs2 start > /dev/null 2>&1
+    hs2 wait --budget 20 > /dev/null
+    expect_eq "$drop browser fixture records named failures" "$count" \
+        "$(grep -c '^e2e-touched ' "$REPO2/.lucidos/harden-retry")"
+    git -C "$REPO2" mv crates/lucidos-app/e2e/board.spec.ts crates/lucidos-app/e2e/renamed.spec.ts
+    git -C "$REPO2" commit -qm 'rename failed spec'
+    grep -v -x board.spec.ts "$STUB_DIR/select.out" > "$TMP/renamed-specs"
+    echo renamed.spec.ts >> "$TMP/renamed-specs"
+    cp "$TMP/renamed-specs" "$STUB_DIR/select.out"
+    rm -f "$STUB_DIR/ts.rc" "$STUB_DIR/e2e-touched.rc" "$STUB_DIR/e2e-touched.say"
+    hs2 start --include-suite e2e-touched > "$TMP/out" 2>&1
+    expect_has "$drop browser drop is reported as new" 'New requirement: e2e-touched.' "$(cat "$TMP/out")"
+    expect_lacks "$drop browser drop runs full" 'a retry of what failed' "$(cat "$TMP/out")"
+    expect_eq "$drop browser drop runs the current specs" "$(sort "$TMP/renamed-specs")" \
+        "$(sort "$STATE2/e2e-touched.specs" 2>/dev/null)"
+    hs2 wait --budget 20 > /dev/null
+    expect_eq "$drop browser drop passes after the full round" 0 "$?"
+    git -C "$REPO2" reset -q --hard "$browser_base"
+done
 
 echo "on every host the WebKit suite starts beside the local touched specs"
 # Remote WebKit dispatch must not wait for local slots.

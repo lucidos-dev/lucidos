@@ -183,6 +183,7 @@ pub struct ModelSelection<'a> {
     pub forced_tool: Option<&'a str>,
     pub service_tier: Option<ServiceTier>,
     pub cache_mode: CacheMode,
+    pub cache_affinity: Option<&'a str>,
     /// INVARIANT: How far from `model` the router may move within its *lineage*. A
     /// default selection sets `NamedOrNewer`, so it never steps back.
     pub generation_rule: crate::llm::model_registry::GenerationRule,
@@ -243,6 +244,11 @@ impl<'a> ModelSelection<'a> {
 
     pub fn with_cache_mode(mut self, cache_mode: CacheMode) -> Self {
         self.cache_mode = cache_mode;
+        self
+    }
+
+    pub fn with_cache_affinity(mut self, cache_affinity: Option<&'a str>) -> Self {
+        self.cache_affinity = cache_affinity;
         self
     }
 

@@ -1,5 +1,9 @@
 use super::*;
 
+fn access(dir: &std::path::Path) -> FileAccessCheck {
+    FileAccessCheck::for_workspace(dir.parent().unwrap())
+}
+
 #[test]
 fn parse_knowhow_with_description() {
     let text = "---\nname: Panasonic\ndescription: Controls Panasonic heatpumps via Comfort Cloud API\n---\n## API\nBase URL...";
@@ -80,7 +84,8 @@ fn top_level_root_lists_files_and_one_group_deep() {
         "Deep content.",
     );
 
-    let summaries = KnowhowStore::load_summaries(&kh, KnowhowListDepth::FilesAndGroups);
+    let summaries =
+        KnowhowStore::load_summaries(&access(&kh), &kh, KnowhowListDepth::FilesAndGroups);
     assert_eq!(
         listed_ids(&summaries),
         vec!["lucidos/nested".to_string(), "top".to_string()],
@@ -99,7 +104,7 @@ fn a_reference_below_the_listing_depth_still_loads_by_its_full_id() {
         "Deep content.",
     );
 
-    let direct = KnowhowStore::load(&kh, "lucidos/deep/deep-file");
+    let direct = KnowhowStore::load(&access(&kh), &kh, "lucidos/deep/deep-file");
     assert_eq!(direct.map(|kh| kh.name), Some("Deep".to_string()));
 
     let fallback = KnowhowStore::load_with_fallback(&dirs(None, &kh), "lucidos/deep/deep-file");
@@ -117,11 +122,12 @@ fn load_by_id_finds_file_in_subdirectory() {
         "Nested doc content.",
     );
 
-    let summaries = KnowhowStore::load_summaries(&kh, KnowhowListDepth::FilesAndGroups);
+    let summaries =
+        KnowhowStore::load_summaries(&access(&kh), &kh, KnowhowListDepth::FilesAndGroups);
     assert_eq!(summaries.len(), 1);
     let id = &summaries[0].id;
 
-    let loaded = KnowhowStore::load(&kh, id);
+    let loaded = KnowhowStore::load(&access(&kh), &kh, id);
     assert!(loaded.is_some(), "should load nested file by id '{}'", id);
     assert_eq!(loaded.unwrap().name, "Nested Doc");
 }
@@ -137,7 +143,8 @@ fn load_summary_has_description() {
         "This is the first paragraph.",
     );
 
-    let summaries = KnowhowStore::load_summaries(&kh, KnowhowListDepth::FilesAndGroups);
+    let summaries =
+        KnowhowStore::load_summaries(&access(&kh), &kh, KnowhowListDepth::FilesAndGroups);
     assert_eq!(summaries.len(), 1);
     assert_eq!(
         summaries[0].description,
@@ -157,7 +164,8 @@ fn load_summary_uses_frontmatter_description() {
     )
     .unwrap();
 
-    let summaries = KnowhowStore::load_summaries(&kh, KnowhowListDepth::FilesAndGroups);
+    let summaries =
+        KnowhowStore::load_summaries(&access(&kh), &kh, KnowhowListDepth::FilesAndGroups);
     assert_eq!(summaries.len(), 1);
     assert_eq!(
         summaries[0].description,
@@ -167,6 +175,7 @@ fn load_summary_uses_frontmatter_description() {
 
 fn dirs(shared: Option<&std::path::Path>, local: &std::path::Path) -> KnowhowDirs {
     KnowhowDirs {
+        access: access(local),
         shared: shared.map(|p| p.to_path_buf()),
         local: local.to_path_buf(),
         apps: None,
@@ -180,6 +189,7 @@ fn dirs_with_apps(
     apps: &std::path::Path,
 ) -> KnowhowDirs {
     KnowhowDirs {
+        access: access(local),
         shared: shared.map(|p| p.to_path_buf()),
         local: local.to_path_buf(),
         apps: Some(apps.to_path_buf()),
@@ -189,6 +199,7 @@ fn dirs_with_apps(
 
 fn dirs_with_triggers(local: &std::path::Path, triggers: &std::path::Path) -> KnowhowDirs {
     KnowhowDirs {
+        access: access(local),
         shared: None,
         local: local.to_path_buf(),
         apps: None,
@@ -524,7 +535,7 @@ fn app_scoped_root_lists_only_its_own_top_level_files() {
         "Body.",
     );
 
-    let listed: Vec<String> = KnowhowStore::load_app_summaries(&apps)
+    let listed: Vec<String> = KnowhowStore::load_app_summaries(&access(&apps), &apps)
         .into_iter()
         .map(|(app_id, s)| format!("{}/{}", app_id, s.id))
         .collect();
@@ -678,7 +689,8 @@ fn load_trigger_summaries_reads_files_under_slug_knowhow_dir() {
         "Rollback procedure when a phase fails.",
     );
 
-    let summaries = KnowhowStore::load_trigger_summaries(&triggers, "nightly-build");
+    let summaries =
+        KnowhowStore::load_trigger_summaries(&access(&triggers), &triggers, "nightly-build");
     let ids: Vec<&str> = summaries.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(summaries.len(), 2, "got: {:?}", ids);
     assert!(ids.contains(&"orchestration"));
@@ -702,7 +714,8 @@ fn trigger_scoped_root_lists_only_its_own_top_level_files() {
         "Body.",
     );
 
-    let summaries = KnowhowStore::load_trigger_summaries(&triggers, "nightly-build");
+    let summaries =
+        KnowhowStore::load_trigger_summaries(&access(&triggers), &triggers, "nightly-build");
     assert_eq!(
         listed_ids(&summaries),
         vec!["orchestration".to_string()],
@@ -725,7 +738,8 @@ fn load_trigger_summaries_returns_empty_when_no_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let triggers = tmp.path().join("triggers");
     std::fs::create_dir_all(&triggers).unwrap();
-    let summaries = KnowhowStore::load_trigger_summaries(&triggers, "no-such-slug");
+    let summaries =
+        KnowhowStore::load_trigger_summaries(&access(&triggers), &triggers, "no-such-slug");
     assert!(summaries.is_empty());
 }
 
@@ -795,4 +809,116 @@ fn size_warning_fires_only_for_knowhow_over_the_cap() {
     let warning = knowhow_size_warning("knowhow/a.md", cap + 1).expect("over the cap");
     assert!(warning.starts_with("knowhow/a.md is 25 KB"), "{warning}");
     assert!(warning.contains("building-knowhow"), "{warning}");
+}
+
+const HIDDEN_DOC: &str = "---\nname: Vault\n---\nhidden words";
+
+/// A workspace whose notes link out: to `hidden/`, a private path, or to
+/// `notes/`, an ordinary folder.
+#[cfg(unix)]
+fn workspace_linked_to(target: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let top = tmp.path().canonicalize().unwrap();
+    let ws = top.join("ws");
+    for dir in ["hidden", "notes"] {
+        std::fs::create_dir_all(top.join(dir)).unwrap();
+        std::fs::write(top.join(dir).join("doc.md"), HIDDEN_DOC).unwrap();
+    }
+    for dir in [
+        "knowhow",
+        "apps/demo/knowhow",
+        "apps/demo/intents",
+        "triggers/nightly/knowhow",
+    ] {
+        let dir = ws.join("data").join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(top.join(target).join("doc.md"), dir.join("doc.md")).unwrap();
+    }
+    std::fs::create_dir_all(ws.join(".lucidos")).unwrap();
+    lucidos_home::private::replace_paths(
+        &lucidos_home::private::workspace_paths_file(&ws),
+        &[],
+        &[top.join("hidden")],
+    )
+    .unwrap();
+    (tmp, ws)
+}
+
+/// Every way a doc or an intent of the workspace reaches an agent.
+#[cfg(unix)]
+fn docs_an_agent_sees(ws: &std::path::Path) -> Vec<(&'static str, bool)> {
+    let data = ws.join("data");
+    let dirs = KnowhowDirs {
+        access: FileAccessCheck::for_workspace(ws),
+        shared: None,
+        local: data.join("knowhow"),
+        apps: Some(data.join("apps")),
+        triggers: Some(data.join("triggers")),
+    };
+    let access = &dirs.access;
+    let loads = |id| KnowhowStore::load_with_fallback(&dirs, id).is_some();
+    let intents = crate::core::IntentStore::load_all(access, &data);
+    vec![
+        ("doc", loads("doc")),
+        ("app doc", loads("demo/doc")),
+        ("trigger doc", loads("triggers/nightly/doc")),
+        (
+            "listing",
+            !KnowhowStore::load_merged_summaries(&dirs).is_empty(),
+        ),
+        (
+            "app listing",
+            !KnowhowStore::load_app_summaries(access, &data.join("apps")).is_empty(),
+        ),
+        (
+            "trigger listing",
+            !KnowhowStore::load_trigger_summaries(access, &data.join("triggers"), "nightly")
+                .is_empty(),
+        ),
+        (
+            "app bodies",
+            load_app_knowhow(access, &data.join("apps/demo/knowhow")).contains("hidden words"),
+        ),
+        (
+            "intent",
+            crate::core::IntentStore::load(access, &data, "demo/doc").is_some(),
+        ),
+        ("intents", !intents.is_empty()),
+    ]
+}
+
+#[cfg(unix)]
+#[test]
+fn a_doc_linked_to_a_private_path_never_reaches_an_agent() {
+    let (_tmp, ws) = workspace_linked_to("hidden");
+    for (what, seen) in docs_an_agent_sees(&ws) {
+        assert!(!seen, "{what} showed the hidden file");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_doc_linked_to_an_ordinary_folder_still_loads() {
+    let (_tmp, ws) = workspace_linked_to("notes");
+    for (what, seen) in docs_an_agent_sees(&ws) {
+        assert!(seen, "{what} lost a doc the user keeps elsewhere");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shipped_doc_never_links_out_of_its_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shipped = tmp.path().join("system-knowhow");
+    std::fs::create_dir_all(&shipped).unwrap();
+    std::fs::write(tmp.path().join("vault.md"), HIDDEN_DOC).unwrap();
+    std::fs::write(shipped.join("real.md"), HIDDEN_DOC).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("vault.md"), shipped.join("leak.md")).unwrap();
+
+    assert!(SystemKnowhowStore::load(&shipped, "leak").is_none());
+    assert!(SystemKnowhowStore::load(&shipped, "real").is_some());
+    assert_eq!(
+        listed_ids(&SystemKnowhowStore::load_summaries(&shipped)),
+        ["real"]
+    );
 }

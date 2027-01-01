@@ -1,5 +1,6 @@
 use lucidos_core::core::event_hooks::{
-    HookAction, HookChoice, Refusal, RefusalCause, ReturnedEvent,
+    HookAction, HookChoice, HookTrace, Refusal, RefusalCause, ReturnedEvent,
+    HOOK_TRACE_EVIDENCE_LIMIT,
 };
 use lucidos_core::core::event_subscription::validate_emittable_event_type;
 use lucidos_core::core::{redact_subprocess_output_in_json, sanitize_for_jsonb};
@@ -13,6 +14,7 @@ pub enum HookAnswer {
     Allow {
         events: Vec<ReturnedEvent>,
         knowhow: Option<String>,
+        trace: Option<HookTrace>,
     },
     NeedsInput {
         argument: String,
@@ -47,6 +49,7 @@ enum WireAnswer {
         #[serde(default)]
         events: Vec<ReturnedEvent>,
         knowhow: Option<String>,
+        trace: Option<HookTrace>,
     },
     NeedsInput {
         argument: String,
@@ -56,6 +59,7 @@ enum WireAnswer {
         reason: String,
         reenter_prompt: Option<String>,
         action: Option<HookAction>,
+        trace: Option<HookTrace>,
     },
 }
 
@@ -63,7 +67,11 @@ pub(crate) fn parse(stdout: &str) -> Result<HookAnswer, String> {
     let wire: WireAnswer = serde_json::from_str(stdout.trim())
         .map_err(|e| sanitize_for_jsonb(&format!("the stdout is not an answer: {e}")))?;
     match wire {
-        WireAnswer::Allow { events, knowhow } => {
+        WireAnswer::Allow {
+            events,
+            knowhow,
+            trace,
+        } => {
             if let Some(id) = &knowhow {
                 if id.len() > 160
                     || !id.split('/').all(|part| {
@@ -89,7 +97,11 @@ pub(crate) fn parse(stdout: &str) -> Result<HookAnswer, String> {
                 validate_emittable_event_type(&event.event_type)
                     .map_err(|e| format!("a hook returns domain events only: {e}"))?;
             }
-            Ok(HookAnswer::Allow { events, knowhow })
+            Ok(HookAnswer::Allow {
+                events,
+                knowhow,
+                trace: bounded_trace(trace)?,
+            })
         }
         WireAnswer::NeedsInput { argument, choices } => Ok(HookAnswer::NeedsInput {
             argument: non_blank("argument", &argument)?,
@@ -99,6 +111,7 @@ pub(crate) fn parse(stdout: &str) -> Result<HookAnswer, String> {
             reason,
             reenter_prompt,
             action,
+            trace,
         } => {
             let mut refusal =
                 Refusal::new(RefusalCause::Refused, non_blank("reason", &reason)?, None);
@@ -112,8 +125,19 @@ pub(crate) fn parse(stdout: &str) -> Result<HookAnswer, String> {
                     prompt: non_blank("action.prompt", &action.prompt)?,
                 }));
             }
+            refusal.trace = bounded_trace(trace)?;
             Ok(HookAnswer::Refuse(refusal))
         }
+    }
+}
+
+fn bounded_trace(trace: Option<HookTrace>) -> Result<Option<HookTrace>, String> {
+    match trace {
+        Some(trace) if trace.evidence.len() > HOOK_TRACE_EVIDENCE_LIMIT => Err(format!(
+            "a trace names at most {HOOK_TRACE_EVIDENCE_LIMIT} evidence events."
+        )),
+        Some(trace) if trace == HookTrace::default() => Ok(None),
+        trace => Ok(trace),
     }
 }
 
@@ -148,7 +172,8 @@ mod tests {
             parse("  {\"answer\": \"allow\"}\n"),
             Ok(HookAnswer::Allow {
                 events: Vec::new(),
-                knowhow: None
+                knowhow: None,
+                trace: None
             })
         );
     }
@@ -159,7 +184,8 @@ mod tests {
             parse(r#"{"answer":"allow","knowhow":"work/items"}"#),
             Ok(HookAnswer::Allow {
                 events: vec![],
-                knowhow: Some("work/items".into())
+                knowhow: Some("work/items".into()),
+                trace: None
             }),
         );
         for id in [
@@ -263,6 +289,86 @@ mod tests {
         assert_eq!(refusal_reason(answer), "No plan approved.");
         assert!(parse(r#"{"answer": "refuse", "reason": ""}"#).is_err());
         assert!(parse(r#"{"answer": "refuse"}"#).is_err());
+    }
+
+    const PROPOSAL: &str = "00000000-0000-4000-8000-000000000001";
+
+    #[test]
+    fn allow_and_refuse_carry_a_typed_trace() {
+        use lucidos_core::core::event_hooks::{EvidenceRole, HookEvidence, HookFailure};
+
+        let proposal: uuid::Uuid = PROPOSAL.parse().unwrap();
+        let stdout = json!({
+            "answer": "allow",
+            "trace": {"evidence": [{"role": "proposal", "event_id": PROPOSAL}]},
+        });
+        assert_eq!(
+            parse(&stdout.to_string()),
+            Ok(HookAnswer::Allow {
+                events: vec![],
+                knowhow: None,
+                trace: Some(HookTrace {
+                    evidence: vec![HookEvidence {
+                        role: EvidenceRole::Proposal,
+                        event_id: proposal,
+                    }],
+                    failure: None,
+                }),
+            })
+        );
+        let stdout = json!({
+            "answer": "refuse",
+            "reason": "Could not read the evidence.",
+            "trace": {"failure": "database"},
+        });
+        let HookAnswer::Refuse(refusal) = parse(&stdout.to_string()).unwrap() else {
+            panic!("expected a refusal");
+        };
+        assert_eq!(
+            refusal.trace,
+            Some(HookTrace {
+                evidence: vec![],
+                failure: Some(HookFailure::Database),
+            })
+        );
+        let HookAnswer::Refuse(refusal) =
+            parse(r#"{"answer": "refuse", "reason": "No plan."}"#).unwrap()
+        else {
+            panic!("expected a refusal");
+        };
+        assert_eq!(
+            refusal.trace, None,
+            "an answer without a trace still parses"
+        );
+    }
+
+    #[test]
+    fn a_trace_is_bounded_and_typed() {
+        let evidence = |role: &str, id: &str| json!({"role": role, "event_id": id});
+        let nine: Vec<_> = (0..9).map(|_| evidence("approval", PROPOSAL)).collect();
+        for trace in [
+            json!({"evidence": [evidence("marker", PROPOSAL)]}),
+            json!({"evidence": [evidence("proposal", "evt-1")]}),
+            json!({"evidence": [evidence("proposal", "0A7D5C3B-1E2F-4A6B-8C9D-3E4F5A6B7C8D")]}),
+            json!({"evidence": [evidence("proposal", "0a7d5c3b1e2f4a6b8c9d3e4f5a6b7c8d")]}),
+            json!({"evidence": [evidence("proposal", "{0a7d5c3b-1e2f-4a6b-8c9d-3e4f5a6b7c8d}")]}),
+            json!({"evidence": [evidence("proposal", "urn:uuid:0a7d5c3b-1e2f-4a6b-8c9d-3e4f5a6b7c8d")]}),
+            json!({"evidence": [{"role": "proposal", "event_id": PROPOSAL, "note": "x"}]}),
+            json!({"failure": "postgresql://agent:secret@db/ws"}),
+            json!({"failure": "timeout"}),
+            json!({"failure": "database", "detail": "connection refused"}),
+            json!({"evidence": nine}),
+            json!("database"),
+        ] {
+            for answer in [
+                json!({"answer": "allow", "trace": trace}),
+                json!({"answer": "refuse", "reason": "x", "trace": trace}),
+            ] {
+                assert!(parse(&answer.to_string()).is_err(), "{answer} parsed");
+            }
+        }
+        let needs_input = json!({"answer": "needs-input", "argument": "x", "trace": {}});
+        assert!(parse(&needs_input.to_string()).is_err());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 pub const WORKTREE_WORKSPACE_MARKER: &str = ".lucidos-workspace";
 
 /// INVARIANT: Engine-injected runtime directory under every workspace.
-/// `ensure_workspace_bin_symlink` writes `.lucidos/bin/lucidos` (the CLI
+/// `ensure_bin_symlink` writes `.lucidos/bin/lucidos` (the CLI
 /// symlink) here. External repos rarely gitignore `.lucidos/`, so without
 /// the exclude every auto-commit drags the symlink along as a fake "diff".
 /// `branch_changed_files` filters the same prefix so already-committed

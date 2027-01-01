@@ -7,8 +7,7 @@
 //!   reached resumes from its root only.
 //!
 //! Both answer `{"held": bool, "changed": bool}` and refuse an unknown thread
-//! with 404. The retired `/automation-pause` route is a one-release
-//! alias (see `docs/temporary-measures.md`).
+//! with 404.
 
 use axum::{
     extract::{rejection::JsonRejection, Path, State},

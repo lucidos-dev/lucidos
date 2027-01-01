@@ -1,4 +1,5 @@
 use crate::claude_code::{BILLING_INITIALIZE_REQUEST_ID, BILLING_STATUS_REQUEST_ID};
+use crate::engine::thread_events::ProviderError;
 use crate::engine::ApiUsage;
 use crate::log_legacy;
 use crate::runtime::agent_runtime::{AgentEvent, ToolCallStatus};
@@ -36,7 +37,39 @@ pub struct CcStreamState {
     /// INVARIANT: Sub-agent `message.id`s already emitted in this process.
     /// Prevents a duplicate `assistant` frame or replay from emitting twice.
     sub_agent_reported_ids: HashSet<String>,
-    turn_ending_api_error: Option<String>,
+    turn_ending_api_error: Option<ApiErrorBanner>,
+}
+
+#[derive(Debug)]
+struct ApiErrorBanner {
+    text: String,
+    provider_error: Option<ProviderError>,
+}
+
+impl ApiErrorBanner {
+    fn from_frame(frame: &serde_json::Value) -> Option<Self> {
+        let text = message_text(frame.get("message"));
+        (!text.is_empty()).then(|| Self {
+            text,
+            provider_error: provider_error_of(frame),
+        })
+    }
+}
+
+/// INVARIANT: `api_error` names the cause, `error` only its broad category.
+fn provider_error_of(frame: &serde_json::Value) -> Option<ProviderError> {
+    let field = |name: &str| frame.get(name).and_then(|v| v.as_str());
+    let code = field("api_error")
+        .or_else(|| field("error").filter(|category| *category != "unknown"))
+        .or_else(|| field("api_error_type"))?;
+    Some(ProviderError {
+        code: code.to_string(),
+        detail: None,
+        status: frame
+            .get("api_error_status")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|status| u16::try_from(status).ok()),
+    })
 }
 
 fn is_always_thinking(model: Option<&str>) -> bool {
@@ -601,8 +634,8 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
             // (a spend cap, say) carries no `API Error` prefix to match on.
             if parent_tool_use_id.is_none() {
                 state.turn_ending_api_error = is_api_error_banner
-                    .then(|| message_text(message))
-                    .filter(|text| !text.is_empty());
+                    .then(|| ApiErrorBanner::from_frame(&val))
+                    .flatten();
             }
             let prose = |text: String| match &parent_tool_use_id {
                 Some(parent) => AgentEvent::SubAgentMessage {
@@ -778,6 +811,7 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
                 .get("is_error")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let banner = state.turn_ending_api_error.take();
             let error = if is_error {
                 let joined = val
                     .get("errors")
@@ -836,7 +870,10 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
             } else {
                 None
             }
-            .or_else(|| state.turn_ending_api_error.take());
+            .or_else(|| banner.as_ref().map(|banner| banner.text.clone()));
+            let provider_error = error
+                .as_ref()
+                .and_then(|_| banner.and_then(|banner| banner.provider_error));
             let structured_output = if state.read_only_review && !is_error && error.is_none() {
                 val.get("structured_output")
                     .filter(|value| !value.is_null())
@@ -850,7 +887,7 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
                 text,
                 duration_ms: duration,
                 error,
-                provider_error: None,
+                provider_error,
                 turn_end: None,
             });
             events

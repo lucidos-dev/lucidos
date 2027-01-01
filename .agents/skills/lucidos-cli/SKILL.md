@@ -225,6 +225,8 @@ The CLI reads `$LUCIDOS_WORKSPACE`, `$LUCIDOS_THREAD_ID`, `$LUCIDOS_EVENT_ID`, a
 - **`--relation child` — same-workspace child thread.** The CLI emits `parent_thread_id` + `spawning_event_id`; the spawned thread calls back to the parent on completion. `--to` must resolve to the same workspace as `$LUCIDOS_WORKSPACE`, else the CLI errors out. (`--relation sub` is accepted as a back-compat alias for `child` — the pre-glossary wire name; *child thread* is the direct descendant the spawn produces, while *sub-thread* is the transitive descendant concept.)
 
   `--wake-mode` decides what the report does. `wake` wakes the parent, and `wake-when-all-done` wakes it for a failure or when the batch is done. `no-wake` files every report, a failure too, for the parent's next turn.
+
+  **Name the reader in the message.** The mode only says when the parent hears. "Report to me" keeps a routine result out of Review. A `no-wake` report wakes nobody, so when the user waits, use `wake` or write "The user reads this thread". For a batch, write "Report to me", pass `wake-when-all-done` and give one combined report (`system-knowhow/orchestrating-sub-threads.md` § Who reads a child's result).
 - **`--relation top` (default) — top-thread, fire-and-forget.** The CLI emits `caller_workspace` + `caller_thread_id` + `caller_event_id`. There is no callback, no progress signal, no completion notification. The thread appears in the target workspace's UI as an independent top-level thread; that's the only confirmation you get. Works for both same-workspace and cross-workspace targets.
 
   **`top` needs no permission.** Any thread may create a top-thread, in any turn, with no card (ADR 0475). It sits under the workspace rather than under you, so you gain no reach over it.

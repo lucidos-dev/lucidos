@@ -91,7 +91,7 @@ The certificate that lets every browser on the gateway's own machine open `https
 See also: `system-knowhow/remote-access/the-three-routes.md` § The local certificate, `system-knowhow/lucidos-cli/subcommands-14.md` § `lucidos tls trust | forget`.
 
 ### Lucidos Agent
-The LLM driving a *thread* on the user's behalf: chat responses, trigger-thread runs, sub-thread callbacks, anything the LLM authored. UI actor-chip label: "Lucidos Agent". Returned by `mcp::client::mcp_client_name(ActorMode::Agent)` in `crates/lucidos-guard/src/mcp/client.rs`. Contrast with *Lucidos Engine*.
+The software that uses a language model to respond and act on your behalf in a Lucidos *thread*. This covers chat responses, trigger-thread runs, sub-thread callbacks and anything else it produces with the model. The model generates the content, but the agent is the actor. UI actor-chip label: "Lucidos Agent". Returned by `mcp::client::mcp_client_name(ActorMode::Agent)` in `crates/lucidos-mcp/src/mcp/client.rs`. Contrast with *Lucidos Engine*, and with a *coding agent*, which drives a *coding-agent thread*.
 
 ### Lucidos Engine
 The engine itself acting without LLM mediation: recovery sweeps, *hardening*, scheduler ticks, system-initiated cancellations. UI actor-chip label: "Lucidos Engine". Returned by `mcp::client::mcp_client_name(ActorMode::Engine)`.

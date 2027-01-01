@@ -104,6 +104,21 @@ export function secretIsExpected(row: KnownOAuthProvider | undefined): boolean {
   return row?.client_type === 'confidential';
 }
 
+type PrefilledAddresses = Record<'auth_url' | 'token_url' | 'userinfo_url' | 'redirect_uri', string>;
+
+export function isKnownProvidersOwn(
+  providers: KnownOAuthProvider[],
+  prefilled: PrefilledAddresses,
+): boolean {
+  return providers.some(
+    (p) =>
+      prefilled.auth_url === p.auth_url &&
+      prefilled.token_url === p.token_url &&
+      prefilled.userinfo_url === (p.userinfo_url ?? '') &&
+      prefilled.redirect_uri === (p.redirect_uri ?? ''),
+  );
+}
+
 export function rowForService(
   providers: KnownOAuthProvider[],
   service: string,

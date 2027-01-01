@@ -1,6 +1,6 @@
 # 0759: One designated workspace lands queued Lucidos-source changes per repository
 
-- **Status**: Accepted
+- **Status**: Accepted, amended by [0985](0985-lane-missing-merges-pause-and-lander-correlation.md)
 - **Date**: 2026-11-21
 - **Amends**: [0463](0463-landing-lane.md), [0589](0589-github-first-landing.md),
   [0694](0694-harden-round-in-minutes.md)

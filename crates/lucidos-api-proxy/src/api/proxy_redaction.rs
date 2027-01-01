@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 
 use crate::api::proxy_pipeline::PipelineOutcome;
-use crate::core::{redact_secret_bytes, redact_secret_values};
+use crate::core::{echo_forms, header_echo_forms, redact_secret_bytes, redact_secret_values};
 
 const BYTE_DESCRIBING_HEADERS: [&str; 4] =
     ["content-length", "content-digest", "repr-digest", "digest"];
@@ -14,18 +14,11 @@ pub(crate) struct InjectedSecrets(Vec<String>);
 
 impl InjectedSecrets {
     pub(crate) fn add_hop(&mut self, outcome: &PipelineOutcome) {
-        let header_values = outcome.headers.iter().map(|(_, value)| value);
-        for value in header_values {
-            self.add_with_echo_forms(value);
-            if let Some((scheme, credentials)) = auth_scheme_credentials(value) {
-                self.add_with_echo_forms(credentials);
-                if scheme.eq_ignore_ascii_case("basic") {
-                    self.add_basic_pair(credentials);
-                }
-            }
+        for (_, value) in &outcome.headers {
+            self.0.extend(header_echo_forms(value));
         }
         for (_, value) in &outcome.query {
-            self.add_with_echo_forms(value);
+            self.0.extend(echo_forms(value));
         }
     }
 
@@ -85,63 +78,6 @@ impl InjectedSecrets {
         };
         Ok(Response::from_parts(parts, Body::from(body)))
     }
-
-    fn add(&mut self, form: String) {
-        if !self.0.contains(&form) {
-            self.0.push(form);
-        }
-    }
-
-    fn add_with_echo_forms(&mut self, value: &str) {
-        let encoded = urlencoding::encode(value).into_owned();
-        let lower_hex = lowercase_percent_escapes(&encoded);
-        if value.contains('/') {
-            self.add(value.replace('/', "\\/"));
-        }
-        if value.contains(' ') {
-            self.add(encoded.replace("%20", "+"));
-            self.add(lower_hex.replace("%20", "+"));
-        }
-        self.add(value.to_string());
-        self.add(encoded);
-        self.add(lower_hex);
-    }
-
-    fn add_basic_pair(&mut self, credentials: &str) {
-        use base64::Engine;
-        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(credentials) else {
-            return;
-        };
-        let Ok(pair) = String::from_utf8(decoded) else {
-            return;
-        };
-        if let Some((_, password)) = pair.split_once(':') {
-            self.add_with_echo_forms(password);
-        }
-        self.add_with_echo_forms(&pair);
-    }
-}
-
-fn auth_scheme_credentials(value: &str) -> Option<(&str, &str)> {
-    let (scheme, credentials) = value.split_once(' ')?;
-    let credentials = credentials.trim_start_matches(' ');
-    let is_token_char = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
-    let scheme_ok = !scheme.is_empty() && scheme.chars().all(is_token_char);
-    let credentials_ok =
-        !credentials.is_empty() && !credentials.contains(|c: char| c.is_whitespace() || c == ',');
-    (scheme_ok && credentials_ok).then_some((scheme, credentials))
-}
-
-fn lowercase_percent_escapes(encoded: &str) -> String {
-    let mut out = String::with_capacity(encoded.len());
-    let mut chars = encoded.chars();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        if c == '%' {
-            out.extend(chars.by_ref().take(2).map(|h| h.to_ascii_lowercase()));
-        }
-    }
-    out
 }
 
 fn unreadable_encoding(headers: &HeaderMap, body: &Bytes) -> Option<String> {

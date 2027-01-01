@@ -34,7 +34,7 @@ pub async fn resolve_covered_gates(
         let granted =
             tool_grants::granted_lines(host.event_bus(), GrantFile::AgentCommands, Some(thread_id))
                 .await;
-        if recheck(&granted, registry) {
+        if recheck(&granted, registry).await {
             allow_covered_command_card(host, &request_id, &by, actor.clone()).await;
         }
     }
@@ -46,7 +46,7 @@ pub async fn resolve_covered_gates(
             Some(thread_id),
         )
         .await;
-        if recheck(&granted, registry) {
+        if recheck(&granted, registry).await {
             allow_covered_agent_card(host, &request_id, &by, actor.clone()).await;
         }
     }

@@ -13,6 +13,15 @@ vi.mock('../../utils/bootSplash', async (original) => ({
   handOverBootOwnership: vi.fn(),
 }));
 
+const spinnerDelay = vi.hoisted(() => ({ held: false }));
+vi.mock('../../hooks/useDelayedLoading', async (original) => {
+  const actual = await original<typeof import('../../hooks/useDelayedLoading')>();
+  return {
+    ...actual,
+    useDelayedFlag: (active: boolean, delayMs?: number) => actual.useDelayedFlag(active, delayMs) && !spinnerDelay.held,
+  };
+});
+
 const secret = 'ldp_abcdefghijklmnopqrstuvwxyz';
 const rejection = 'That pairing secret is invalid, expired or already used. Create a new pairing code and try again.';
 const container = document.createElement('div');
@@ -34,6 +43,7 @@ afterEach(() => {
   resetPairingCodeSeedForTest();
   localStorage.clear();
   history.replaceState(null, '', '/');
+  spinnerDelay.held = false;
 });
 
 it.each(['focusin', 'click'])('moves an interior caret to the last digit on %s', async (event) => {
@@ -61,6 +71,7 @@ it('redeems a launch code once before showing the form, then shows the expiry re
   vi.mocked(dismissBootSplash).mockClear();
   vi.mocked(handOverBootOwnership).mockClear();
   resetPairingCodeSeedForTest();
+  spinnerDelay.held = true;
   history.replaceState(null, '', '/~/#pair=12345678');
   let rejectCode!: (response: Response) => void;
   fetchMock.mockResolvedValueOnce(Response.json({ paired: false }));

@@ -12,10 +12,14 @@
 //! release updater, `updater.rs`.
 
 use super::background_build::{BackgroundBuild, BuildHost, FinishedBuild};
+use super::build_source::BuildSource;
 use super::event_bus::{BusEvent, EventBus, SystemEvent};
 use super::frontend_refresh::FrontendRefreshExt;
 use super::service::boot_service;
+use super::store_frontend::StoreFrontend;
 use super::LucidosEngine;
+use crate::paths::published_engine_exe;
+use crate::paths::published_launch_dir;
 pub use lucidos_core::engine::boot_types::{
     BuildFailure, BuildFailureKind, BuildWatchRestart, CommitGroup, CommitGroupKind, DeferredBuild,
     FrontendBuildWatch, PendingCommits, QueuedBuild, VersionStatus, ENGINE_BUILD_LOG_PATH,
@@ -106,35 +110,20 @@ impl DeliveryRetry {
     }
 }
 
-/// Linux retains the unlinked inode as `/proc/self/exe` after atomic publish.
-/// Probe the published pathname, rather than the old inode's deleted spelling.
-pub fn published_engine_exe() -> Option<std::path::PathBuf> {
-    Some(published_engine_path(
-        std::env::current_exe().ok()?,
-        cfg!(target_os = "linux"),
-    ))
-}
-
-fn published_engine_path(exe: std::path::PathBuf, linux: bool) -> std::path::PathBuf {
-    if linux && exe.file_name() == Some(std::ffi::OsStr::new("lucidos-engine (deleted)")) {
-        return exe.with_file_name("lucidos-engine");
-    }
-    exe
-}
-
-/// A source build and a standalone Switch must target the same published layout.
-pub fn published_launch_dir(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    let dir = exe.parent()?;
-    (dir.parent()?.parent()?.file_name()? == std::ffi::OsStr::new(".launch"))
-        .then(|| dir.to_path_buf())
-}
-
 async fn uncached_engine_disk_build_id() -> Option<String> {
     disk_build_id_at(&published_engine_exe()?).await
 }
 
+/// INVARIANT: Only a program inside a source store runs here. An agent can
+/// replace every file of a checkout, its launch folder included.
 #[doc(hidden)]
 pub async fn disk_build_id_at(exe: &std::path::Path) -> Option<String> {
+    lucidos_home::source_builds::store_holding(exe)?;
+    build_id_printed_by(exe).await
+}
+
+#[doc(hidden)]
+pub async fn build_id_printed_by(exe: &std::path::Path) -> Option<String> {
     let out = tokio::time::timeout(
         Duration::from_secs(10),
         tokio::process::Command::new(exe)
@@ -213,6 +202,7 @@ pub fn classify_build_failure(
         remedy,
         summary,
         kind: None,
+        review: None,
     })
 }
 
@@ -232,7 +222,7 @@ pub fn unrecognized_build_failure(exit: &str, last_line: Option<&str>) -> BuildF
 
 /// Trim a summary to [`BUILD_FAILURE_SUMMARY_CAP`] without splitting a
 /// character.
-fn cap_summary(summary: &str) -> String {
+pub(crate) fn cap_summary(summary: &str) -> String {
     summary
         .get(..summary.floor_char_boundary(BUILD_FAILURE_SUMMARY_CAP))
         .unwrap_or(summary)
@@ -394,49 +384,258 @@ fn observation_is_newest(stored: Option<Instant>, started: Instant) -> bool {
     stored.is_none_or(|at| at <= started)
 }
 
-/// Throttled cache of the `source_behind_head` verdict (see
-/// [`LucidosEngine::source_behind_head`]). `checked_at == None` means "never
-/// computed". TTL-gated by `SOURCE_BEHIND_TTL`, so the git probe runs at most
-/// once per interval across all status readers.
-#[derive(Default)]
-pub struct SourceBehindCache {
-    checked_at: Option<Instant>,
-    behind: bool,
+struct InFlightProbe<T> {
+    id: u64,
+    rx: tokio::sync::watch::Receiver<Option<T>>,
 }
 
-/// Throttled cache of the checkout's HEAD sha (see [`LucidosEngine::head_sha`]).
-/// `checked_at == None` means "never read". A cached `sha` of `None` is a cached
-/// UNKNOWN, deliberately cached so a broken git is not re-forked on every poll.
-/// TTL-gated by [`SOURCE_BEHIND_TTL`], the window the sibling probes use.
-#[derive(Default)]
-pub struct HeadShaCache {
-    checked_at: Option<Instant>,
-    sha: Option<String>,
-}
-
-/// Throttled cache of [`LucidosEngine::pending_commits`], mirroring
-/// [`SourceBehindCache`]. `checked_at == None` means "never computed", and
-/// `commits == None` is a cached UNKNOWN, cached so a wedged git is not
-/// re-forked per poll. `checked_at` is the latest claim and gates the TTL;
-/// `observed_at` is when the read behind `commits` began.
-#[derive(Default)]
-pub struct PendingCommitsCache {
-    checked_at: Option<Instant>,
+struct SingleflightState<T> {
+    /// When the last completed observation finished (monotonic; gates TTL).
+    completed_at: Option<Instant>,
+    /// When the read behind `value` started (gates out-of-order rejection).
     observed_at: Option<Instant>,
-    commits: Option<PendingCommits>,
+    /// Cached value, `None` when cold (never observed).
+    value: Option<T>,
+    next_id: u64,
+    in_flight: Option<InFlightProbe<T>>,
 }
 
-impl PendingCommitsCache {
-    /// Store a finished read unless a later-started read already stored its
-    /// answer. A claim still reading does not block it: the watcher announces
-    /// what it read, so the cache must serve that until something newer lands.
-    fn record(&mut self, started: Instant, commits: Option<PendingCommits>) {
-        if observation_is_newest(self.observed_at, started) {
-            self.observed_at = Some(started);
-            self.commits = commits;
+impl<T> Default for SingleflightState<T> {
+    fn default() -> Self {
+        Self {
+            completed_at: None,
+            observed_at: None,
+            value: None,
+            next_id: 0,
+            in_flight: None,
         }
     }
 }
+
+impl<T> SingleflightState<T> {
+    /// Store a finished read unless a later-started read already stored its
+    /// answer. Updates `completed_at` monotonically so slow probes never
+    /// self-expire or regress a newer completion timestamp.
+    fn record(&mut self, started: Instant, completed: Instant, value: T) {
+        if observation_is_newest(self.observed_at, started) {
+            self.observed_at = Some(started);
+            self.value = Some(value);
+            self.completed_at = Some(match self.completed_at {
+                Some(prev) => prev.max(completed),
+                None => completed,
+            });
+        }
+    }
+}
+
+struct InFlightGuard<T> {
+    state: Arc<std::sync::Mutex<SingleflightState<T>>>,
+    id: u64,
+    armed: bool,
+}
+
+impl<T> Drop for InFlightGuard<T> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.in_flight.as_ref().is_some_and(|f| f.id == self.id) {
+                state.in_flight = None;
+            }
+        }
+    }
+}
+
+enum ProbeAction<T, Fut> {
+    Wait(tokio::sync::watch::Receiver<Option<T>>),
+    Lead {
+        id: u64,
+        started: Instant,
+        tx: tokio::sync::watch::Sender<Option<T>>,
+        rx: tokio::sync::watch::Receiver<Option<T>>,
+        fut: Fut,
+    },
+}
+
+async fn wait_for_probe<T: Clone>(mut rx: tokio::sync::watch::Receiver<Option<T>>) -> Option<T> {
+    loop {
+        if let Some(val) = rx.borrow_and_update().as_ref() {
+            return Some(val.clone());
+        }
+        if rx.changed().await.is_err() {
+            return rx.borrow().clone();
+        }
+    }
+}
+
+/// Singleflight TTL cache shared by the version-status git probes.
+///
+/// In-flight ownership is tracked separately from TTL freshness
+/// (`completed_at`). Each probe runs in a detached task so cancelling one
+/// caller never orphans a duplicate git child. Freshness stamps monotonically
+/// at completion so slow probes do not self-expire.
+pub struct SingleflightTtlCache<T> {
+    state: Arc<std::sync::Mutex<SingleflightState<T>>>,
+}
+
+impl<T> Default for SingleflightTtlCache<T> {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(std::sync::Mutex::new(SingleflightState::default())),
+        }
+    }
+}
+
+impl<T> Clone for SingleflightTtlCache<T> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<T> SingleflightTtlCache<T> {
+    async fn get_or_refresh<F, Fut>(
+        &self,
+        ttl: Duration,
+        stale_while_revalidate: bool,
+        probe: F,
+    ) -> T
+    where
+        T: Clone + Default + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+    {
+        let mut probe = Some(probe);
+        loop {
+            let action = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.completed_at.is_some_and(|at| at.elapsed() < ttl) {
+                    if let Some(value) = &state.value {
+                        return value.clone();
+                    }
+                }
+                if let Some(in_flight) = &state.in_flight {
+                    if stale_while_revalidate {
+                        if let Some(value) = &state.value {
+                            return value.clone();
+                        }
+                    }
+                    ProbeAction::Wait(in_flight.rx.clone())
+                } else if let Some(make_probe) = probe.take() {
+                    let id = state.next_id;
+                    state.next_id = state.next_id.wrapping_add(1);
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    state.in_flight = Some(InFlightProbe { id, rx: rx.clone() });
+                    let started = Instant::now();
+                    ProbeAction::Lead {
+                        id,
+                        started,
+                        tx,
+                        rx,
+                        fut: make_probe(),
+                    }
+                } else {
+                    return state.value.clone().unwrap_or_default();
+                }
+            };
+
+            match action {
+                ProbeAction::Wait(rx) => {
+                    if let Some(value) = wait_for_probe(rx).await {
+                        return value;
+                    }
+                    // The previous leader task exited without publishing a value;
+                    // loop to re-check freshness or take over if we still hold `probe`.
+                }
+                ProbeAction::Lead {
+                    id,
+                    started,
+                    tx,
+                    rx,
+                    fut,
+                } => {
+                    let state_for_task = Arc::clone(&self.state);
+                    tokio::spawn(async move {
+                        let mut guard = InFlightGuard {
+                            state: Arc::clone(&state_for_task),
+                            id,
+                            armed: true,
+                        };
+                        let value = fut.await;
+                        let completed = Instant::now();
+                        {
+                            let mut state =
+                                state_for_task.lock().unwrap_or_else(|e| e.into_inner());
+                            state.record(started, completed, value.clone());
+                            if state.in_flight.as_ref().is_some_and(|f| f.id == id) {
+                                state.in_flight = None;
+                            }
+                        }
+                        guard.armed = false;
+                        let _ = tx.send(Some(value));
+                    });
+                    if let Some(value) = wait_for_probe(rx).await {
+                        return value;
+                    }
+                    return self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .value
+                        .clone()
+                        .unwrap_or_default();
+                }
+            }
+        }
+    }
+
+    /// The answer changed just now, so the next caller probes again. A probe
+    /// that runs already may have read the old state. No later caller joins it,
+    /// and its answer is not kept.
+    fn forget(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.completed_at = None;
+        state.observed_at = Some(Instant::now());
+        state.in_flight = None;
+    }
+
+    #[cfg(test)]
+    fn record_for_test(&self, started: Instant, completed: Instant, value: T) {
+        self.state.lock().unwrap().record(started, completed, value);
+    }
+
+    #[cfg(test)]
+    fn set_completed_at_for_test(&self, completed_at: Option<Instant>) {
+        self.state.lock().unwrap().completed_at = completed_at;
+    }
+
+    #[cfg(test)]
+    fn completed_at_for_test(&self) -> Option<Instant> {
+        self.state.lock().unwrap().completed_at
+    }
+
+    #[cfg(test)]
+    fn value_for_test(&self) -> Option<T>
+    where
+        T: Clone,
+    {
+        self.state.lock().unwrap().value.clone()
+    }
+}
+
+/// Throttled singleflight cache of the `source_behind_head` verdict (see
+/// [`LucidosEngine::source_behind_head`]). TTL-gated by `SOURCE_BEHIND_TTL`.
+pub type SourceBehindCache = SingleflightTtlCache<bool>;
+
+/// Throttled singleflight cache of the checkout's HEAD sha (see
+/// [`LucidosEngine::head_sha`]). A cached `None` is a cached UNKNOWN,
+/// deliberately cached so a broken git is not re-forked on every poll.
+pub type HeadShaCache = SingleflightTtlCache<Option<String>>;
+
+/// Throttled singleflight cache of [`LucidosEngine::pending_commits`].
+/// A cached `None` is a cached UNKNOWN, cached so a wedged git is not
+/// re-forked per poll.
+pub type PendingCommitsCache = SingleflightTtlCache<Option<PendingCommits>>;
 
 /// How a DIFFERENT on-disk engine binary relates to the running one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,12 +789,14 @@ pub(crate) trait EngineVersionExt {
     async fn disk_id_has_engine_upgrade(&self, disk: Option<&str>) -> bool;
     async fn disk_relation(&self, disk_id: &str) -> DiskRelation;
     async fn source_behind_head(&self) -> bool;
+    async fn only_unreviewed_work_is_new(&self) -> Option<BuildFailure>;
     async fn head_sha(&self) -> Option<String>;
     async fn running_is_ahead_of_head(&self) -> bool;
     async fn version_status(&self) -> VersionStatus;
     fn build_queued(&self) -> Option<QueuedBuild>;
+    async fn engine_build_log_path(&self) -> std::path::PathBuf;
+    fn forget_head(&self);
     async fn pending_commits(&self) -> Option<PendingCommits>;
-    async fn read_pending_commits(&self) -> Option<PendingCommits>;
     async fn self_heal_engine_version_if_needed(self: &Arc<Self>);
     fn join_or_start_background_rebuild(self: &Arc<Self>);
     async fn automatic_background_rebuild(self: &Arc<Self>)
@@ -656,11 +857,18 @@ impl EngineVersionExt for LucidosEngine {
         update_available: bool,
         disk_build_id: Option<&str>,
     ) -> Option<FailedBuildSupersession> {
+        if self
+            .build_state()
+            .failure()
+            .is_some_and(|f| f.needs_owner())
+        {
+            return None;
+        }
         let running_covers = self.running_covers_head().await;
         if running_covers {
             return failed_build_supersession(true, update_available, None);
         }
-        let (Some(head), Ok(root)) = (self.head_sha().await, crate::paths::repo_root()) else {
+        let (Some(head), Ok(source)) = (self.head_sha().await, BuildSource::current()) else {
             return None;
         };
         failed_build_supersession_in_repo(
@@ -668,7 +876,7 @@ impl EngineVersionExt for LucidosEngine {
             update_available,
             disk_build_id,
             Some(&head),
-            &root,
+            &source,
         )
         .await
     }
@@ -778,9 +986,9 @@ impl EngineVersionExt for LucidosEngine {
                 }
             }
         }
-        let root = crate::paths::repo_root().ok();
+        let source = BuildSource::current().ok();
         let relation =
-            probe_disk_relation(root.as_deref(), disk_id, crate::build_identity().id).await;
+            probe_disk_relation(source.as_ref(), disk_id, crate::build_identity().id).await;
         if relation == DiskRelation::Older {
             crate::log_legacy!(
                 "[Rebuild] on-disk engine binary ({}) is OLDER than the running engine ({}): \
@@ -818,31 +1026,42 @@ impl EngineVersionExt for LucidosEngine {
             return false;
         }
         let boot = boot_service(self);
-        {
-            let cache = boot.source_behind_cache.lock().unwrap();
-            if cache
-                .checked_at
-                .is_some_and(|at| at.elapsed() < SOURCE_BEHIND_TTL)
-            {
-                return cache.behind;
-            }
-        }
-        // `Some(false)` means a restart-requiring change is pending between the
-        // running engine's commit and HEAD. `Some(true)` (frontend-only) and
-        // `None` (git unavailable) both read as not behind.
-        let started = Instant::now();
-        let behind = self.engine_source_matches_head().await == Some(false)
-            && !self.running_is_ahead_of_head().await;
-        let mut cache = boot.source_behind_cache.lock().unwrap();
-        if observation_is_newest(cache.checked_at, started) {
-            cache.checked_at = Some(started);
-            cache.behind = behind;
-        }
-        behind
+        let head_sha_cache = boot.head_sha_cache.clone();
+        boot.source_behind_cache
+            .get_or_refresh(SOURCE_BEHIND_TTL, false, move || async move {
+                // `Some(false)` means a restart-requiring change is pending between the
+                // running engine's commit and HEAD. `Some(true)` (frontend-only) and
+                // `None` (git unavailable) both read as not behind.
+                if own_source_matches_head().await != Some(false) {
+                    return false;
+                }
+                !running_is_ahead_of_head_with(&head_sha_cache).await
+            })
+            .await
     }
 
-    /// The checkout's HEAD sha, TTL-cached ([`SOURCE_BEHIND_TTL`]), or `None`
-    /// when git could not say.
+    /// Why a build now would compile nothing new: `main` has commits that wait
+    /// for the owner, and the newest binary covers everything before them.
+    async fn only_unreviewed_work_is_new(&self) -> Option<BuildFailure> {
+        let source = BuildSource::current().ok()?;
+        if !source.main_waits_for_the_owner().await {
+            return None;
+        }
+        let head = source.head().await?;
+        let newest = uncached_engine_disk_build_id()
+            .await
+            .unwrap_or_else(|| crate::build_identity().id.to_string());
+        let covered = build_covers_commit(build_id_commit(&newest)?, &head, &source).await;
+        (covered == Some(true)).then(|| {
+            BuildFailure::delivery(
+                BuildFailureKind::AwaitsReview,
+                "main has commits to review before a build.",
+            )
+        })
+    }
+
+    /// The commit builds should reach, TTL-cached ([`SOURCE_BEHIND_TTL`]), or
+    /// `None` when nothing could say.
     ///
     /// The version-status response and self-heal driver's per-HEAD budget
     /// share this cache. Uncached, that is a
@@ -850,24 +1069,14 @@ impl EngineVersionExt for LucidosEngine {
     /// question whose answer only changes when someone commits. Dev-only: no
     /// caller reaches it packaged.
     async fn head_sha(&self) -> Option<String> {
+        cached_head_sha(&boot_service(self).head_sha_cache).await
+    }
+
+    /// The build target moved just now, so ask about it again.
+    fn forget_head(&self) {
         let boot = boot_service(self);
-        {
-            let cache = boot.head_sha_cache.lock().unwrap();
-            if cache
-                .checked_at
-                .is_some_and(|at| at.elapsed() < SOURCE_BEHIND_TTL)
-            {
-                return cache.sha.clone();
-            }
-        }
-        let started = Instant::now();
-        let sha = current_head_sha().await;
-        let mut cache = boot.head_sha_cache.lock().unwrap();
-        if observation_is_newest(cache.checked_at, started) {
-            cache.checked_at = Some(started);
-            cache.sha.clone_from(&sha);
-        }
-        sha
+        boot.source_behind_cache.forget();
+        boot.head_sha_cache.forget();
     }
 
     /// Is the running engine's commit a strict DESCENDANT of HEAD, so that this
@@ -875,16 +1084,7 @@ impl EngineVersionExt for LucidosEngine {
     /// guard for [`Self::source_behind_head`]. `false` whenever git cannot tell,
     /// so an indeterminate answer changes nothing.
     async fn running_is_ahead_of_head(&self) -> bool {
-        let Some(running_commit) = build_id_commit(crate::build_identity().id) else {
-            return false; // `src-…` or unstamped id: no commit to compare
-        };
-        let Ok(root) = crate::paths::repo_root() else {
-            return false;
-        };
-        let Some(head) = self.head_sha().await else {
-            return false;
-        };
-        commit_is_strict_ancestor(&root, &head, running_commit).await == Some(true)
+        running_is_ahead_of_head_with(&boot_service(self).head_sha_cache).await
     }
 
     /// Full version status for `GET /api/v1/engine/version-status`. A newer
@@ -894,8 +1094,10 @@ impl EngineVersionExt for LucidosEngine {
     async fn version_status(&self) -> VersionStatus {
         let boot = boot_service(self);
         let disk_build_id = self.engine_disk_build_id().await;
-        let update_available = self.disk_id_is_upgrade(disk_build_id.as_deref()).await;
-        let source_behind_head = self.source_behind_head().await;
+        let (update_available, source_behind_head) = tokio::join!(
+            self.disk_id_is_upgrade(disk_build_id.as_deref()),
+            self.source_behind_head(),
+        );
         // Fail-OPEN-to-false probe: an indeterminate answer must not read as "a
         // build is running", which would hide the Rebuild escape hatch.
         let shared_build_in_progress = !crate::runtime::is_packaged()
@@ -911,24 +1113,31 @@ impl EngineVersionExt for LucidosEngine {
                 build_state = self.build_state();
             }
         }
-        let pending_commits = if wants_pending_commits(
+        let need_pending = wants_pending_commits(
             build_state.elapsed().is_some(),
             shared_build_in_progress,
             source_behind_head,
             update_available,
-        ) {
-            self.pending_commits().await
-        } else {
-            None
-        };
+        );
         // The HEAD rides the SAME gate, for the same reason. It only ever
         // answers "which pending version is this?", so a workspace with nothing
         // pending has no question to answer.
-        let head_commit = if source_behind_head {
-            self.head_sha().await
-        } else {
-            None
-        };
+        let (pending_commits, head_commit) = tokio::join!(
+            async {
+                if need_pending {
+                    self.pending_commits().await
+                } else {
+                    None
+                }
+            },
+            async {
+                if source_behind_head {
+                    self.head_sha().await
+                } else {
+                    None
+                }
+            },
+        );
         let build_deferred = if let Some(deferred) = build_state.deferred() {
             match super::build_deferral::active_coding_threads(self.pool()).await {
                 Ok(active) => Some(DeferredBuild {
@@ -945,15 +1154,17 @@ impl EngineVersionExt for LucidosEngine {
         } else {
             None
         };
+        let message = super::owner_message::owner_message(self).await;
+        let (build_state_wire, build_failure) = with_owner_message(&build_state, message);
         VersionStatus {
             build_id: crate::build_identity().id.to_string(),
             update_available,
             disk_build_id,
             packaged: crate::runtime::is_packaged(),
-            build_state: build_state.as_wire(),
+            build_state: build_state_wire,
             source_behind_head,
             head_commit,
-            build_failure: build_state.failure().cloned(),
+            build_failure,
             shared_build_in_progress,
             build_elapsed_ms: build_state
                 .elapsed()
@@ -974,6 +1185,20 @@ impl EngineVersionExt for LucidosEngine {
     ///
     /// The build also runs steps that hold no slot, such as publishing and the
     /// SDK build. A priority waiter must be up, or those would read as queued.
+    async fn engine_build_log_path(&self) -> std::path::PathBuf {
+        let state = self.build_state();
+        if state.elapsed().is_none() {
+            if let Some(log) = super::owner_message::review_log().await {
+                return log;
+            }
+        }
+        build_log_path(
+            state.failure().and_then(|failure| failure.kind.as_ref()),
+            self.workspace_path(),
+            StoreFrontend::current().as_ref(),
+        )
+    }
+
     fn build_queued(&self) -> Option<QueuedBuild> {
         if crate::runtime::is_packaged() {
             return None;
@@ -996,48 +1221,25 @@ impl EngineVersionExt for LucidosEngine {
     }
 
     /// The [`PendingCommits`] a switch would bring, or `None` when git could
-    /// not answer. TTL-cached
-    /// ([`PENDING_COMMITS_TTL`]) so the `git log` runs at most once per interval
-    /// across all status readers.
+    /// not answer. TTL-cached ([`PENDING_COMMITS_TTL`]) so the `git log` runs
+    /// at most once per interval across all status readers. Warm refreshes
+    /// serve the previous value while one probe runs; cold callers await it.
     async fn pending_commits(&self) -> Option<PendingCommits> {
-        let boot = boot_service(self);
-        let claimed = Instant::now();
-        {
-            let mut cache = boot.pending_commits_cache.lock().unwrap();
-            if cache
-                .checked_at
-                .is_some_and(|at| at.elapsed() < PENDING_COMMITS_TTL)
-            {
-                return cache.commits.clone();
-            }
-            // Claim the refresh BEFORE dropping the lock and forking git, so a
-            // client polling during the read reuses the previous answer instead
-            // of starting a second `git log`. Stamping only on completion leaves
-            // the TTL bounding nothing under concurrency: every client arriving
-            // mid-read sees the same expired timestamp and forks its own. The
-            // cost is one stale generation for the length of a single `git log`.
-            cache.checked_at = Some(claimed);
-        }
-        let commits = self.read_pending_commits().await;
-        boot.pending_commits_cache
-            .lock()
-            .unwrap()
-            .record(claimed, commits.clone());
-        commits
-    }
-
-    /// Uncached read behind [`Self::pending_commits`]. `None` at every step
-    /// that cannot produce a trustworthy answer: packaged, a `src-…` build id
-    /// with no commit to range from, no resolvable checkout, or a failed
-    /// `git log`.
-    async fn read_pending_commits(&self) -> Option<PendingCommits> {
         if crate::runtime::is_packaged() {
             return None;
         }
-        let running = build_id_commit(crate::build_identity().id)?;
-        let root = crate::paths::repo_root().ok()?;
+        let running = build_id_commit(crate::build_identity().id);
+        let source = BuildSource::current().ok();
         let served = self.served_frontend_source_commit();
-        pending_commits_since(running, served.as_deref(), &root).await
+        boot_service(self)
+            .pending_commits_cache
+            .get_or_refresh(PENDING_COMMITS_TTL, true, move || async move {
+                let (Some(running), Some(source)) = (running, source) else {
+                    return None;
+                };
+                pending_commits_since(running, served.as_deref(), &source).await
+            })
+            .await
     }
 
     /// One periodic self-heal tick (dev only). Retriggers a background rebuild
@@ -1334,6 +1536,11 @@ async fn build_and_verify(
                 BuildState::failed_with(reason)
             }
             EngineBuildOutcome::SkippedLocked => BuildState::Idle,
+            EngineBuildOutcome::Superseded => {
+                measurements.record(run.started_at);
+                fresh = false;
+                continue;
+            }
         };
         return FinishedBuild { state, built_head };
     }
@@ -1395,23 +1602,55 @@ impl DeliveryHost for LucidosEngine {
         current_head_sha().await
     }
     async fn build(&self, previous_failure: Option<&str>, fresh: bool) -> EngineBuildRun {
+        self.settle_source_main().await;
+        if let Some(reason) = self.only_unreviewed_work_is_new().await {
+            return EngineBuildRun {
+                outcome: EngineBuildOutcome::Failed(reason),
+                started_at: None,
+            };
+        }
         let boot = boot_service(self);
-        boot.engine_build_runner
+        let waiting = StoreFrontend::current().zip(
+            published_engine_exe()
+                .as_deref()
+                .and_then(published_launch_dir),
+        );
+        if let (Some((frontend, launch_dir)), false) = (&waiting, fresh) {
+            if frontend.staged_covers_target(launch_dir).await {
+                let started_at = Some(Instant::now());
+                return EngineBuildRun {
+                    outcome: frontend
+                        .deliver(launch_dir, &boot.build_process_group)
+                        .await,
+                    started_at,
+                };
+            }
+        }
+        let mut run = boot
+            .engine_build_runner
             .run(
                 self.workspace_path(),
                 previous_failure,
                 &boot.build_process_group,
                 fresh,
             )
-            .await
+            .await;
+        if let (Some((frontend, launch_dir)), EngineBuildOutcome::Succeeded) =
+            (&waiting, &run.outcome)
+        {
+            run.outcome = frontend
+                .deliver(launch_dir, &boot.build_process_group)
+                .await;
+        }
+        run
     }
     async fn delivered(&self, head: Option<&str>) -> Result<bool, BuildFailure> {
         let head = head.ok_or_else(|| delivery_probe_failure("cannot read checkout HEAD"))?;
         let Some(commit) = newly_published_commit().await? else {
             return Ok(false);
         };
-        let root = source_checkout()?;
-        build_covers_commit(&commit, head, &root)
+        let source = build_source()?;
+        build_covers_commit(&commit, head, &source)
             .await
             .ok_or_else(|| delivery_probe_failure("source coverage probe failed"))
     }
@@ -1420,8 +1659,8 @@ impl DeliveryHost for LucidosEngine {
         let Some(commit) = newly_published_commit().await? else {
             return Ok(false);
         };
-        let root = source_checkout()?;
-        snapshot_since(&commit, start, &root)
+        let source = build_source()?;
+        snapshot_since(&commit, start, &source)
             .await
             .ok_or_else(|| delivery_probe_failure("source coverage probe failed"))
     }
@@ -1439,27 +1678,31 @@ async fn newly_published_commit() -> Result<Option<String>, BuildFailure> {
     Ok(build_id_commit(&disk).map(str::to_string))
 }
 
-fn source_checkout() -> Result<std::path::PathBuf, BuildFailure> {
-    crate::paths::repo_root().map_err(|_| delivery_probe_failure("cannot resolve source checkout"))
+fn build_source() -> Result<BuildSource, BuildFailure> {
+    BuildSource::current().map_err(|why| delivery_probe_failure(&why))
 }
 
 /// Whether a binary built from `commit` serves `head`: the same commit, or no
 /// restart-requiring file between them. `None` when git could not answer.
-async fn build_covers_commit(commit: &str, head: &str, root: &std::path::Path) -> Option<bool> {
+pub(crate) async fn build_covers_commit(
+    commit: &str,
+    head: &str,
+    source: &BuildSource,
+) -> Option<bool> {
     if head.starts_with(commit) {
         return Some(true);
     }
-    no_restart_between(commit, head, root).await
+    no_restart_between(commit, head, source).await
 }
 
 /// Whether a binary built from `commit` is the snapshot of `start` or a later
 /// one. The script snapshots the checkout as cargo starts, so a queued build
 /// can publish a descendant of the HEAD the engine read (ADR 0668).
-async fn snapshot_since(commit: &str, start: &str, root: &std::path::Path) -> Option<bool> {
-    if commit_is_strict_ancestor(root, start, commit).await == Some(true) {
+async fn snapshot_since(commit: &str, start: &str, source: &BuildSource) -> Option<bool> {
+    if commit_is_strict_ancestor(source, start, commit).await == Some(true) {
         return Some(true);
     }
-    build_covers_commit(commit, start, root).await
+    build_covers_commit(commit, start, source).await
 }
 
 #[async_trait::async_trait]
@@ -1468,18 +1711,18 @@ impl BuildHost for LucidosEngine {
         if !self.source_behind_head().await {
             return false;
         }
-        let (Some(built), Some(head), Ok(root)) = (
+        let (Some(built), Some(head), Ok(source)) = (
             uncached_engine_disk_build_id()
                 .await
                 .as_deref()
                 .and_then(build_id_commit)
                 .map(str::to_string),
             current_head_sha().await,
-            crate::paths::repo_root(),
+            BuildSource::current(),
         ) else {
             return true;
         };
-        !build_covers_head(&built, &head, &root).await
+        !build_covers_head(&built, &head, &source).await
     }
 
     fn background_build(&self) -> &BackgroundBuild {
@@ -1558,20 +1801,20 @@ impl BuildHost for LucidosEngine {
                 .map(str::to_string),
             _ => finished.built_head.clone(),
         };
-        let (Some(built), Some(head), Ok(root)) =
-            (built, current_head_sha().await, crate::paths::repo_root())
+        let (Some(built), Some(head), Ok(source)) =
+            (built, current_head_sha().await, BuildSource::current())
         else {
             return false;
         };
-        build_covers_head(&built, &head, &root).await
+        build_covers_head(&built, &head, &source).await
     }
 }
 
 /// Whether a build of commit `built` already reflects `head`: the same commit,
 /// or no restart-requiring file between them. An unknown answer reads as
 /// "not covered", since one more build costs less than a binary behind HEAD.
-async fn build_covers_head(built: &str, head: &str, root: &std::path::Path) -> bool {
-    build_covers_commit(built, head, root).await == Some(true)
+async fn build_covers_head(built: &str, head: &str, source: &BuildSource) -> bool {
+    build_covers_commit(built, head, source).await == Some(true)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1627,17 +1870,43 @@ async fn failed_build_supersession_in_repo(
     update_available: bool,
     disk_build_id: Option<&str>,
     head: Option<&str>,
-    root: &std::path::Path,
+    source: &BuildSource,
 ) -> Option<FailedBuildSupersession> {
     let disk_covers = if !running_covers_head && update_available {
         match (disk_build_id.and_then(build_id_commit), head) {
-            (Some(disk_commit), Some(head)) => build_covers_commit(disk_commit, head, root).await,
+            (Some(disk_commit), Some(head)) => build_covers_commit(disk_commit, head, source).await,
             _ => None,
         }
     } else {
         None
     };
     failed_build_supersession(running_covers_head, update_available, disk_covers)
+}
+
+/// What the client hears about the build, given what waits for the owner now.
+/// The message comes first, since it can hold the fix of a failed build.
+/// `AwaitsReview` in the build state only repeats it, and can outlive it.
+fn with_owner_message(
+    state: &BuildState,
+    message: Option<BuildFailure>,
+) -> (&'static str, Option<BuildFailure>) {
+    let own = state.failure();
+    if own.is_some_and(|f| f.kind == Some(BuildFailureKind::AwaitsReview)) {
+        return (BuildState::Idle.as_wire(), message);
+    }
+    (state.as_wire(), message.or_else(|| own.cloned()))
+}
+
+/// A failed frontend has its own log, which every workspace of the store shares.
+fn build_log_path(
+    failure: Option<&BuildFailureKind>,
+    workspace: &std::path::Path,
+    frontend: Option<&StoreFrontend>,
+) -> std::path::PathBuf {
+    match (failure, frontend) {
+        (Some(BuildFailureKind::FrontendFailed), Some(frontend)) => frontend.log_path(),
+        _ => workspace.join(ENGINE_BUILD_LOG_PATH),
+    }
 }
 
 /// Outcome of a background engine build. `SkippedLocked` is distinct from
@@ -1649,6 +1918,9 @@ pub enum EngineBuildOutcome {
     /// Carries why, so the toast can say it.
     Failed(BuildFailure),
     SkippedLocked,
+    /// Newer engine changes landed while the build waited for its frontend, so
+    /// nothing can publish it any more.
+    Superseded,
 }
 
 pub struct EngineBuildRun {
@@ -1751,22 +2023,22 @@ fn wants_pending_commits(
 async fn pending_commits_since(
     running: &str,
     served: Option<&str>,
-    root: &std::path::Path,
+    source: &BuildSource,
 ) -> Option<PendingCommits> {
     let served = match served {
-        Some(commit) => compatible_served_commit(running, commit, root).await,
+        Some(commit) => compatible_served_commit(running, commit, source).await,
         None => None,
     };
     let mut args = vec![
         "log".to_string(),
         "--no-merges".to_string(),
         "--format=%s".to_string(),
-        "HEAD".to_string(),
+        source.head().await?,
         format!("^{running}"),
     ];
     args.extend(served.map(|commit| format!("^{commit}")));
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    classify_pending_commits(crate::engine::git_ops::git_cmd(&args, root).await)
+    classify_pending_commits(source.git(&args).await)
 }
 
 /// `candidate` when a client built from it runs on the `running` engine, else
@@ -1778,24 +2050,20 @@ async fn pending_commits_since(
 async fn compatible_served_commit(
     running: &str,
     candidate: &str,
-    root: &std::path::Path,
+    source: &BuildSource,
 ) -> Option<String> {
-    (no_restart_between(running, candidate, root).await == Some(true))
+    (no_restart_between(running, candidate, source).await == Some(true))
         .then(|| candidate.to_string())
 }
 
 /// Whether no file `files_require_restart` flags differs between `from` and
 /// `to`. `None` when git could not answer: a failed spawn, the timeout, or a
 /// commit this checkout does not know.
-pub(crate) async fn no_restart_between(
-    from: &str,
-    to: &str,
-    root: &std::path::Path,
-) -> Option<bool> {
-    let out =
-        crate::engine::git_ops::git_cmd(&["diff", "--no-renames", "--name-only", from, to], root)
-            .await
-            .ok()?;
+pub(crate) async fn no_restart_between(from: &str, to: &str, source: &BuildSource) -> Option<bool> {
+    let out = source
+        .git(&["diff", "--no-renames", "--name-only", from, to])
+        .await
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1825,8 +2093,8 @@ fn settle_ready_state(state: BuildState, disk_has_upgrade: bool) -> BuildState {
 /// `None` for an unstamped id, no checkout, or a git probe that could not run.
 pub(crate) async fn own_source_matches_head() -> Option<bool> {
     let commit = build_id_commit(crate::build_identity().id)?;
-    let root = crate::paths::repo_root().ok()?;
-    no_restart_between(commit, "HEAD", &root).await
+    let source = BuildSource::current().ok()?;
+    no_restart_between(commit, &source.head().await?, &source).await
 }
 
 /// What `lucidos-engine --build-id --source-state` prints.
@@ -1978,7 +2246,7 @@ fn is_clean_commit_id(id: &str) -> bool {
 ///   git answers fall back to [`DiskRelation::Upgrade`] so a real update is
 ///   never missed.
 async fn probe_disk_relation(
-    root: Option<&std::path::Path>,
+    source: Option<&BuildSource>,
     disk_id: &str,
     running_id: &str,
 ) -> DiskRelation {
@@ -1990,15 +2258,15 @@ async fn probe_disk_relation(
     if disk_commit == running_commit {
         return DiskRelation::Upgrade;
     }
-    let Some(root) = root else {
+    let Some(source) = source else {
         return DiskRelation::Upgrade;
     };
-    if commit_is_strict_ancestor(root, disk_commit, running_commit).await == Some(true) {
+    if commit_is_strict_ancestor(source, disk_commit, running_commit).await == Some(true) {
         return DiskRelation::Older;
     }
     if is_clean_commit_id(disk_id)
         && is_clean_commit_id(running_id)
-        && no_restart_between(running_commit, disk_commit, root).await == Some(true)
+        && no_restart_between(running_commit, disk_commit, source).await == Some(true)
     {
         return DiskRelation::NoEngineChange;
     }
@@ -2027,27 +2295,25 @@ fn disk_upgrade_verdict(disk_id: Option<&str>, running_id: &str, relation: DiskR
 /// `crates/lucidos-gateway-base/src/build_id.rs`. ADR 0014 keeps that crate free of
 /// any dependency on the engine, so **keep the two in step**.
 ///
-/// Takes `root` rather than resolving it internally so the tests can drive it
+/// Takes `source` rather than resolving it internally so the tests can drive it
 /// against a throwaway repo.
 ///
 /// STRICT is enforced here, not by git: `git merge-base --is-ancestor X X`
 /// exits 0, so the same commit must be screened out first. The screen is
 /// prefix-aware because build ids carry git's SHORT sha while
 /// `current_head_sha` returns the full one.
-async fn commit_is_strict_ancestor(
-    root: &std::path::Path,
+pub(crate) async fn commit_is_strict_ancestor(
+    source: &BuildSource,
     ancestor: &str,
     descendant: &str,
 ) -> Option<bool> {
     if ancestor.starts_with(descendant) || descendant.starts_with(ancestor) {
         return Some(false); // same commit, possibly abbreviated, so not OLDER
     }
-    let out = crate::engine::git_ops::git_cmd(
-        &["merge-base", "--is-ancestor", ancestor, descendant],
-        root,
-    )
-    .await
-    .ok()?;
+    let out = source
+        .git(&["merge-base", "--is-ancestor", ancestor, descendant])
+        .await
+        .ok()?;
     match out.status.code() {
         Some(0) => Some(true),  // is an ancestor
         Some(1) => Some(false), // is not an ancestor
@@ -2056,12 +2322,30 @@ async fn commit_is_strict_ancestor(
     }
 }
 
-/// The checkout's current HEAD sha (`git rev-parse HEAD`), or `None` when git is
-/// unavailable. Keys the self-heal attempt counter so a broken `main` gives up
+async fn cached_head_sha(cache: &HeadShaCache) -> Option<String> {
+    cache
+        .get_or_refresh(SOURCE_BEHIND_TTL, false, current_head_sha)
+        .await
+}
+
+async fn running_is_ahead_of_head_with(head_sha_cache: &HeadShaCache) -> bool {
+    let Some(running_commit) = build_id_commit(crate::build_identity().id) else {
+        return false; // `src-…` or unstamped id: no commit to compare
+    };
+    let Ok(source) = BuildSource::current() else {
+        return false;
+    };
+    let Some(head) = cached_head_sha(head_sha_cache).await else {
+        return false;
+    };
+    commit_is_strict_ancestor(&source, &head, running_commit).await == Some(true)
+}
+
+/// The commit builds should reach ([`BuildSource::head`]), or `None` when
+/// nothing could say. Keys the self-heal attempt counter so a broken `main` gives up
 /// per-HEAD and retries once new work lands.
 async fn current_head_sha() -> Option<String> {
-    let root = crate::paths::repo_root().ok()?;
-    crate::engine::git_ops::current_head_sha(&root).await
+    BuildSource::current().ok()?.head().await
 }
 
 #[cfg(test)]
@@ -2075,22 +2359,296 @@ mod tests {
         assert!(!super::observation_is_newest(Some(newer), older));
     }
 
-    /// A read that finishes while a later claim is still reading must still
-    /// replace an older answer: the watcher announces what it read, and a
-    /// client refreshing on that announcement must be served it.
+    /// A read that finishes while a later completion timestamp exists must
+    /// still replace an older answer and never regress `completed_at`.
     #[test]
     fn pending_commits_serve_the_newest_finished_read() {
         let first = std::time::Instant::now();
         let second = first + std::time::Duration::from_millis(5);
         let third = second + std::time::Duration::from_millis(5);
-        let mut cache = super::PendingCommitsCache::default();
-        cache.record(first, None);
-        cache.checked_at = Some(third);
-        cache.record(second, Some(super::PendingCommits::from_groups(Vec::new())));
-        assert!(cache.commits.is_some());
-        cache.record(first, None);
-        assert!(cache.commits.is_some());
-        assert_eq!(cache.checked_at, Some(third));
+        let cache = super::PendingCommitsCache::default();
+        cache.record_for_test(first, first, None);
+        cache.set_completed_at_for_test(Some(third));
+        cache.record_for_test(
+            second,
+            second,
+            Some(super::PendingCommits::from_groups(Vec::new())),
+        );
+        assert!(cache.value_for_test().flatten().is_some());
+        cache.record_for_test(first, third + std::time::Duration::from_millis(5), None);
+        assert!(cache.value_for_test().flatten().is_some());
+        assert_eq!(cache.completed_at_for_test(), Some(third));
+    }
+
+    #[tokio::test]
+    async fn slow_probe_deduplicates_past_ttl_and_retains_completion_ttl() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let ttl = Duration::from_millis(40);
+        let cache = super::SourceBehindCache::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = cache.clone();
+        let calls1 = Arc::clone(&calls);
+        let release1 = Arc::clone(&release);
+        let entered1 = Arc::clone(&entered);
+        let leader = tokio::spawn(async move {
+            c1.get_or_refresh(ttl, false, move || async move {
+                calls1.fetch_add(1, Ordering::SeqCst);
+                entered1.notify_one();
+                release1.notified().await;
+                true
+            })
+            .await
+        });
+
+        entered.notified().await;
+        // Sleep longer than the TTL while the leader probe is still in flight.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let c2 = cache.clone();
+        let calls2 = Arc::clone(&calls);
+        let follower = tokio::spawn(async move {
+            c2.get_or_refresh(ttl, false, move || async move {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                false
+            })
+            .await
+        });
+
+        // Give follower a chance to register on the in-flight probe.
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        release.notify_waiters();
+        assert!(leader.await.unwrap());
+        assert!(follower.await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Immediately after completion, the cache must still be fresh (stamped
+        // at completion, not start) so a third caller does not re-probe.
+        let calls3 = Arc::clone(&calls);
+        let third = cache
+            .get_or_refresh(ttl, false, move || async move {
+                calls3.fetch_add(1, Ordering::SeqCst);
+                false
+            })
+            .await;
+        assert!(third);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_cache_neither_joins_nor_keeps_a_probe_already_running() {
+        use std::sync::Arc;
+
+        let ttl = std::time::Duration::from_secs(60);
+        let cache = super::SourceBehindCache::default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (old, entered_old, release_old) = (cache.clone(), entered.clone(), release.clone());
+        let before = tokio::spawn(async move {
+            old.get_or_refresh(ttl, false, move || async move {
+                entered_old.notify_one();
+                release_old.notified().await;
+                false
+            })
+            .await
+        });
+        entered.notified().await;
+
+        cache.forget();
+        let after = cache.get_or_refresh(ttl, false, || async { true });
+        let after = tokio::time::timeout(std::time::Duration::from_secs(5), after).await;
+        assert_eq!(after, Ok(true), "a caller after forget() asks for itself");
+
+        release.notify_one();
+        assert!(!before.await.unwrap());
+        assert!(cache.get_or_refresh(ttl, false, || async { false }).await);
+    }
+
+    #[tokio::test]
+    async fn cancelling_leader_keeps_single_probe_and_wakes_follower() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let ttl = Duration::from_secs(5);
+        let cache = super::HeadShaCache::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = cache.clone();
+        let calls1 = Arc::clone(&calls);
+        let finished1 = Arc::clone(&finished);
+        let entered1 = Arc::clone(&entered);
+        let release1 = Arc::clone(&release);
+        let leader = tokio::spawn(async move {
+            c1.get_or_refresh(ttl, false, move || async move {
+                calls1.fetch_add(1, Ordering::SeqCst);
+                entered1.notify_one();
+                release1.notified().await;
+                finished1.store(true, Ordering::SeqCst);
+                Some("abc1234".to_string())
+            })
+            .await
+        });
+
+        entered.notified().await;
+
+        let c2 = cache.clone();
+        let calls2 = Arc::clone(&calls);
+        let follower = tokio::spawn(async move {
+            c2.get_or_refresh(ttl, false, move || async move {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                Some("duplicate".to_string())
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+
+        // Cancel the leader caller (simulating a dropped HTTP request).
+        leader.abort();
+        let _ = leader.await;
+
+        // Probe stays singleflight; no duplicate probe is spawned.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!finished.load(Ordering::SeqCst));
+
+        release.notify_waiters();
+        assert_eq!(follower.await.unwrap().as_deref(), Some("abc1234"));
+        assert!(finished.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn panicking_probe_releases_in_flight_so_follower_takes_over() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let ttl = Duration::from_secs(5);
+        let cache = super::SourceBehindCache::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = cache.clone();
+        let calls1 = Arc::clone(&calls);
+        let entered1 = Arc::clone(&entered);
+        let release1 = Arc::clone(&release);
+        let leader = tokio::spawn(async move {
+            c1.get_or_refresh(ttl, false, move || async move {
+                calls1.fetch_add(1, Ordering::SeqCst);
+                entered1.notify_one();
+                release1.notified().await;
+                panic!("simulated probe failure");
+            })
+            .await
+        });
+
+        entered.notified().await;
+
+        let c2 = cache.clone();
+        let calls2 = Arc::clone(&calls);
+        let follower = tokio::spawn(async move {
+            c2.get_or_refresh(ttl, false, move || async move {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                true
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+
+        release.notify_waiters();
+        let _ = leader.await;
+        assert!(follower.await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn pending_commits_awaits_when_cold_and_serves_stale_while_revalidating_when_warm() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let ttl = Duration::from_millis(30);
+        let cache = super::PendingCommitsCache::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        // Cold cache: concurrent follower must await the active probe rather than reading None.
+        let c1 = cache.clone();
+        let calls1 = Arc::clone(&calls);
+        let entered1 = Arc::clone(&entered);
+        let release1 = Arc::clone(&release);
+        let cold_leader = tokio::spawn(async move {
+            c1.get_or_refresh(ttl, true, move || async move {
+                calls1.fetch_add(1, Ordering::SeqCst);
+                entered1.notify_one();
+                release1.notified().await;
+                Some(super::PendingCommits::from_groups(Vec::new()))
+            })
+            .await
+        });
+
+        entered.notified().await;
+        let c2 = cache.clone();
+        let calls2 = Arc::clone(&calls);
+        let cold_follower = tokio::spawn(async move {
+            c2.get_or_refresh(ttl, true, move || async move {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        release.notify_waiters();
+        assert!(cold_leader.await.unwrap().is_some());
+        assert!(cold_follower.await.unwrap().is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Expire TTL, start warm refresh, verify follower gets stale value without blocking.
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let entered_warm = Arc::new(tokio::sync::Notify::new());
+        let release_warm = Arc::new(tokio::sync::Notify::new());
+        let c3 = cache.clone();
+        let calls3 = Arc::clone(&calls);
+        let entered3 = Arc::clone(&entered_warm);
+        let release3 = Arc::clone(&release_warm);
+        let warm_leader = tokio::spawn(async move {
+            c3.get_or_refresh(ttl, true, move || async move {
+                calls3.fetch_add(1, Ordering::SeqCst);
+                entered3.notify_one();
+                release3.notified().await;
+                None
+            })
+            .await
+        });
+
+        entered_warm.notified().await;
+        let stale = cache.get_or_refresh(ttl, true, || async { None }).await;
+        assert!(stale.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        release_warm.notify_waiters();
+        assert!(warm_leader.await.unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -2568,6 +3126,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         delivered: bool,
         probe_failure: bool,
         skip_locked: bool,
+        superseded: std::sync::atomic::AtomicUsize,
         delivered_head: Option<String>,
         published_since: Option<String>,
         timed_heads: Option<(tokio::time::Instant, Vec<u64>)>,
@@ -2649,6 +3208,14 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
                 };
             }
             let started_at = Some(super::Instant::now());
+            let left = self.superseded.load(super::Ordering::SeqCst);
+            if left > 0 {
+                self.superseded.store(left - 1, super::Ordering::SeqCst);
+                return super::EngineBuildRun {
+                    outcome: super::EngineBuildOutcome::Superseded,
+                    started_at,
+                };
+            }
             if let Some(launch) = self.timed_head() {
                 self.launches.lock().unwrap().push(launch);
                 return super::EngineBuildRun {
@@ -2736,6 +3303,54 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             delivered: true,
             ..Default::default()
         })
+    }
+
+    #[tokio::test]
+    async fn a_superseded_build_runs_again_without_a_fresh_retry() {
+        let host = DeliveryStub {
+            delivered: true,
+            superseded: 1.into(),
+            ..Default::default()
+        };
+        let finished = assert_engine_build_fact(&host, "succeeded", Some("head1"), 2).await;
+        assert!(matches!(finished.state, BuildState::Ready { .. }));
+        assert_eq!(*host.fresh.lock().unwrap(), [false, false]);
+    }
+
+    #[test]
+    fn what_waits_for_the_owner_shows_beside_any_build_state() {
+        use super::{with_owner_message, BuildFailure, BuildFailureKind, BuildState};
+        let review = BuildFailure::delivery(BuildFailureKind::AwaitsReview, "review");
+        let broken = BuildFailure::plain("error: boom".into());
+        let failed = |why: &BuildFailure| BuildState::failed_with(why.clone());
+        let (idle, some) = ("idle", Some(review.clone()));
+        assert_eq!(
+            with_owner_message(&BuildState::Idle, some.clone()),
+            (idle, some.clone())
+        );
+        assert_eq!(
+            with_owner_message(&failed(&broken), some.clone()),
+            ("failed", some)
+        );
+        assert_eq!(
+            with_owner_message(&failed(&broken), None),
+            ("failed", Some(broken))
+        );
+        assert_eq!(with_owner_message(&failed(&review), None), (idle, None));
+    }
+
+    #[test]
+    fn a_failed_frontend_shows_its_own_log() {
+        let workspace = std::path::Path::new("/ws");
+        let own = workspace.join(super::ENGINE_BUILD_LOG_PATH);
+        for failure in [None, Some(super::BuildFailureKind::NotDelivered)] {
+            assert_eq!(
+                super::build_log_path(failure.as_ref(), workspace, None),
+                own
+            );
+        }
+        let frontend = super::BuildFailureKind::FrontendFailed;
+        assert_eq!(super::build_log_path(Some(&frontend), workspace, None), own);
     }
 
     #[tokio::test]
@@ -2961,19 +3576,6 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
     }
 
     #[test]
-    fn published_path_recovers_only_linux_deleted_engine_name() {
-        let path =
-            std::path::PathBuf::from("/checkout/.launch/release/plain/lucidos-engine (deleted)");
-        assert_eq!(
-            super::published_engine_path(path.clone(), true),
-            path.with_file_name("lucidos-engine")
-        );
-        assert_eq!(super::published_engine_path(path.clone(), false), path);
-        let other = path.with_file_name("other (deleted)");
-        assert_eq!(super::published_engine_path(other.clone(), true), other);
-    }
-
-    #[test]
     fn verification_and_delivery_failure_have_distinct_wire_states() {
         assert_eq!(BuildState::Verifying.as_wire(), "verifying");
         let failure =
@@ -3104,6 +3706,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
     async fn no_restart_between_passes_a_css_move_and_stops_a_rust_move() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
+        let source = super::BuildSource::from(dir.as_path());
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")
                 .args(args)
@@ -3126,10 +3729,19 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         };
         let built = commit_file("README.md");
         commit_file("crates/lucidos-app/src/styles/header-mark.css");
-        assert_eq!(no_restart_between(&built, "HEAD", &dir).await, Some(true));
+        assert_eq!(
+            no_restart_between(&built, "HEAD", &source).await,
+            Some(true)
+        );
         commit_file("crates/lucidos-engine/src/lib.rs");
-        assert_eq!(no_restart_between(&built, "HEAD", &dir).await, Some(false));
-        assert_eq!(no_restart_between("0123456789ab", "HEAD", &dir).await, None);
+        assert_eq!(
+            no_restart_between(&built, "HEAD", &source).await,
+            Some(false)
+        );
+        assert_eq!(
+            no_restart_between("0123456789ab", "HEAD", &source).await,
+            None
+        );
     }
 
     /// A late snapshot past the start HEAD, even by engine source, counts as
@@ -3139,6 +3751,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
     async fn a_later_snapshot_is_published_since_its_start_but_does_not_cover_it() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
+        let source = super::BuildSource::from(dir.as_path());
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")
                 .args(args)
@@ -3162,11 +3775,14 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         let older = commit_file("crates/lucidos-engine/src/a.rs");
         let start = commit_file("crates/lucidos-engine/src/b.rs");
         let later = commit_file("crates/lucidos-engine/src/c.rs");
-        assert_eq!(snapshot_since(&start, &start, &dir).await, Some(true));
-        assert_eq!(snapshot_since(&later, &start, &dir).await, Some(true));
-        assert_eq!(snapshot_since(&older, &start, &dir).await, Some(false));
-        assert_eq!(build_covers_commit(&later, &start, &dir).await, Some(false));
-        assert_eq!(snapshot_since("0123456789ab", &start, &dir).await, None);
+        assert_eq!(snapshot_since(&start, &start, &source).await, Some(true));
+        assert_eq!(snapshot_since(&later, &start, &source).await, Some(true));
+        assert_eq!(snapshot_since(&older, &start, &source).await, Some(false));
+        assert_eq!(
+            build_covers_commit(&later, &start, &source).await,
+            Some(false)
+        );
+        assert_eq!(snapshot_since("0123456789ab", &start, &source).await, None);
     }
 
     #[test]
@@ -3287,6 +3903,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
     async fn probe_disk_relation_ignores_non_restart_rebuilds_and_keeps_real_upgrades() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
+        let source = super::BuildSource::from(dir.as_path());
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")
                 .args(args)
@@ -3338,17 +3955,17 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         let engine_change = git(&["rev-parse", "--short", "HEAD"]);
 
         assert_eq!(
-            probe_disk_relation(Some(&dir), &frontend_only, &base).await,
+            probe_disk_relation(Some(&source), &frontend_only, &base).await,
             DiskRelation::NoEngineChange,
             "a clean peer rebuild after a frontend-only commit must not offer a Switch"
         );
         assert_eq!(
-            probe_disk_relation(Some(&dir), &engine_change, &base).await,
+            probe_disk_relation(Some(&source), &engine_change, &base).await,
             DiskRelation::Upgrade,
             "a binary that includes a Rust change must offer a Switch"
         );
         assert_eq!(
-            probe_disk_relation(Some(&dir), &base, &frontend_only).await,
+            probe_disk_relation(Some(&source), &base, &frontend_only).await,
             DiskRelation::Older,
             "an older binary is still a downgrade"
         );
@@ -3356,7 +3973,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         // that `git diff` cannot see, so it must remain an Upgrade.
         let dirty_frontend = format!("{frontend_only}-0badc0ffee123456");
         assert_eq!(
-            probe_disk_relation(Some(&dir), &dirty_frontend, &base).await,
+            probe_disk_relation(Some(&source), &dirty_frontend, &base).await,
             DiskRelation::Upgrade,
             "a dirty on-disk build cannot be skipped via clean-commit diff"
         );
@@ -3364,13 +3981,13 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         // stay an Upgrade (the running engine has uncommitted edits).
         let dirty_base = format!("{base}-0badc0ffee123456");
         assert_eq!(
-            probe_disk_relation(Some(&dir), &frontend_only, &dirty_base).await,
+            probe_disk_relation(Some(&source), &frontend_only, &dirty_base).await,
             DiskRelation::Upgrade,
             "a dirty running engine cannot skip a clean on-disk build via commit diff"
         );
         // Unknown commit or missing repo root fails safe to Upgrade.
         assert_eq!(
-            probe_disk_relation(Some(&dir), "deadbeef99", &base).await,
+            probe_disk_relation(Some(&source), "deadbeef99", &base).await,
             DiskRelation::Upgrade
         );
         assert_eq!(
@@ -3401,7 +4018,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         let archived_migration = git(&["rev-parse", "--short", "HEAD"]);
 
         assert_eq!(
-            probe_disk_relation(Some(&dir), &archived_migration, &with_migration).await,
+            probe_disk_relation(Some(&source), &archived_migration, &with_migration).await,
             DiskRelation::Upgrade,
             "moving a migration to docs/ must still trigger a Switch"
         );
@@ -3428,6 +4045,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
     async fn commit_is_strict_ancestor_reads_history_direction() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
+        let source = super::BuildSource::from(dir.as_path());
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .args(args)
@@ -3454,17 +4072,17 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             .to_string();
 
         assert_eq!(
-            commit_is_strict_ancestor(&dir, &first, &second).await,
+            commit_is_strict_ancestor(&source, &first, &second).await,
             Some(true),
             "the earlier commit IS a strict ancestor of the later one"
         );
         assert_eq!(
-            commit_is_strict_ancestor(&dir, &second, &first).await,
+            commit_is_strict_ancestor(&source, &second, &first).await,
             Some(false),
             "the later commit is NOT an ancestor of the earlier one"
         );
         assert_eq!(
-            commit_is_strict_ancestor(&dir, &first, &first).await,
+            commit_is_strict_ancestor(&source, &first, &first).await,
             Some(false),
             "a commit is not a STRICT ancestor of itself"
         );
@@ -3472,12 +4090,12 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         // arrives full, and `git merge-base --is-ancestor X X` exits 0. Without
         // the prefix-aware screen the same commit reads as provably older.
         assert_eq!(
-            commit_is_strict_ancestor(&dir, &second[..9], &second).await,
+            commit_is_strict_ancestor(&source, &second[..9], &second).await,
             Some(false),
             "the same commit abbreviated is still not a strict ancestor of itself"
         );
         assert_eq!(
-            commit_is_strict_ancestor(&dir, "0000000000000000000000000000000000000000", &second)
+            commit_is_strict_ancestor(&source, "0000000000000000000000000000000000000000", &second)
                 .await,
             None,
             "an unknown object is indeterminate, never 'provably older'"
@@ -3698,6 +4316,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
     async fn pending_commits_leave_out_what_the_served_client_carries() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
+        let source = super::BuildSource::from(dir.as_path());
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .args(args)
@@ -3741,7 +4360,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         // INV-A lets the served client advance to here, and no further.
         let served = stdout(&["rev-parse", "HEAD"]);
         assert_eq!(
-            compatible_served_commit(&running, &served, &dir).await,
+            compatible_served_commit(&running, &served, &source).await,
             Some(served.clone()),
             "a frontend-only landing can count as served"
         );
@@ -3775,7 +4394,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         .unwrap();
         let stamped = crate::engine::frontend_snapshot::read_source_commit(&snapshot);
         assert_eq!(stamped.as_deref(), Some(served.as_str()));
-        let commits = pending_commits_since(&running, stamped.as_deref(), &dir)
+        let commits = pending_commits_since(&running, stamped.as_deref(), &source)
             .await
             .expect("a resolvable range is a real answer");
         assert_eq!(
@@ -3819,31 +4438,31 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         // The served client never advanced (a failed rebuild, or no served
         // commit known): the frontend commit is listed too.
         for served in [Some(running.as_str()), None] {
-            let all = pending_commits_since(&running, served, &dir).await;
+            let all = pending_commits_since(&running, served, &source).await;
             assert_eq!(all.map(|c| c.total), Some(5), "served {served:?}");
         }
 
         // Running at HEAD: a real, empty answer.
         let head = stdout(&["rev-parse", "HEAD"]);
         assert_eq!(
-            compatible_served_commit(&running, &head, &dir).await,
+            compatible_served_commit(&running, &head, &source).await,
             None,
             "a commit past an engine change never counts as served"
         );
         // A snapshot stamped past the engine change: a client for the new
         // engine. The switch still brings the engine change, so all five show.
-        let past_engine = pending_commits_since(&running, Some(&head), &dir).await;
+        let past_engine = pending_commits_since(&running, Some(&head), &source).await;
         assert_eq!(
             past_engine.map(|c| c.total),
             Some(5),
             "an engine change is never left out as already served"
         );
-        let level = pending_commits_since(&head, Some(&head), &dir).await;
+        let level = pending_commits_since(&head, Some(&head), &source).await;
         assert_eq!(level.map(|c| c.total), Some(0), "nothing to bring");
 
         // A range git refuses (unknown object) exits non-zero: unknown, not empty.
         assert_eq!(
-            pending_commits_since("0000000000000000000000000000000000000000", None, &dir).await,
+            pending_commits_since("0000000000000000000000000000000000000000", None, &source).await,
             None,
             "a range git cannot resolve says nothing about what is pending"
         );
@@ -3912,6 +4531,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
 
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
+        let source = super::BuildSource::from(dir.as_path());
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")
                 .args(args)
@@ -3948,7 +4568,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
                 true,
                 Some(fixed_short),
                 Some(&fixed_head),
-                &dir,
+                &source,
             )
             .await,
             Some(FailedBuildSupersession::DiskCoversHead)
@@ -3961,7 +4581,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
                 true,
                 Some(fixed_short),
                 Some(&frontend_head),
-                &dir,
+                &source,
             )
             .await,
             Some(FailedBuildSupersession::DiskCoversHead)
@@ -3974,7 +4594,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
                 true,
                 Some(older_short),
                 Some(&fixed_head),
-                &dir,
+                &source,
             )
             .await,
             None
@@ -3987,7 +4607,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
                 false,
                 Some(fixed_short),
                 Some(&fixed_head),
-                &dir,
+                &source,
             )
             .await,
             None
@@ -4000,7 +4620,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
                 true,
                 Some("0000000000"),
                 Some(&fixed_head),
-                &dir,
+                &source,
             )
             .await,
             None
@@ -4008,7 +4628,7 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
 
         // Positive proof that running engine already covers HEAD: superseded.
         assert_eq!(
-            failed_build_supersession_in_repo(true, false, None, None, &dir).await,
+            failed_build_supersession_in_repo(true, false, None, None, &source).await,
             Some(FailedBuildSupersession::RunningCoversHead)
         );
     }

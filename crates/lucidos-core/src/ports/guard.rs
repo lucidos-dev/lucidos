@@ -17,13 +17,13 @@ use crate::engine::permission::{PermissionRequest, PickedBy, Resolution};
 use crate::engine::thread_events::permission::batch::{BatchItemOutcome, ClassifiedOrigin};
 use crate::engine::thread_events::permission::JudgeFailureInfo;
 use crate::engine::thread_events::{
-    AllowScope, AnswerKind, EventChannel, EventMeta, GrantOffer, McpEnablementSource,
+    AllowScope, AnswerKind, CardGrant, EventChannel, EventMeta, GrantOffer, McpEnablementSource,
     MessageOrigin, ThreadEvent,
 };
 use crate::ports::notifications::Tap;
 use crate::ports::scheduler::triggers::TriggerConfig;
 use crate::ports::scheduler::{BlockedRunAllow, TriggerCommandBlocked};
-use lucidos_events::core::mcp_servers::{McpEnvValue, McpServer};
+use lucidos_events::core::mcp_servers::{McpEnvValue, McpLaunchLine, McpServer, McpToolSwitches};
 use lucidos_events::llm::context_tokens::{
     agent_context_char_budget, agent_context_char_budget_for, estimate_tokens_from_chars,
     tool_definitions_chars,
@@ -254,16 +254,12 @@ pub struct JudgedClassification {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingCheckpoint {
-    pub checkpoint_id: String,
-    pub command: String,
-    pub summary: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuardDecision {
     Proceed,
-    ProceedCheckpointed(PendingCheckpoint),
+    /// The command runs. The loop appends this note on its safety copy to the result.
+    ProceedCheckpointed {
+        note: String,
+    },
     Refuse(String),
     FailTrigger(Box<TriggerCommandBlocked>),
 }
@@ -287,12 +283,6 @@ pub struct CommandGuardCtx<'a> {
     pub judge_enabled: bool,
     pub judge_cache: &'a mut HashMap<String, JudgedClassification>,
     pub bash_directory_resolution: Option<lucidos_events::core::shell::BashDirectoryResolution>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommandCheckpointOrigin {
-    pub thread_id: Uuid,
-    pub request_event_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,7 +310,8 @@ impl CanonicalTool {
     }
 }
 
-pub const FILE_TOOL_NO_BROAD: &[&str] = &["Edit", "ExitPlanMode", "NotebookEdit", "Write"];
+pub const FILE_TOOL_NO_BROAD: &[&str] =
+    &["Edit", "ExitPlanMode", "MultiEdit", "NotebookEdit", "Write"];
 
 pub fn canonicalize_standard_file_tool(raw_tool: &str) -> CanonicalTool {
     match raw_tool {
@@ -400,7 +391,11 @@ pub type DedupKey = (Uuid, String, String);
 /// A waiting card's own grant check, captured when it parked. A standing grant
 /// on another card runs it again over the card's current grant lines.
 pub type GrantRecheck = Arc<
-    dyn Fn(&crate::engine::permission::tool_grants::GrantedLines, &dyn GuardToolRegistry) -> bool
+    dyn for<'a> Fn(
+            &'a crate::engine::permission::tool_grants::GrantedLines,
+            &'a dyn GuardToolRegistry,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
         + Send
         + Sync,
 >;
@@ -608,7 +603,7 @@ pub struct McpServerStatus {
     pub running: bool,
     pub auto_approve: bool,
     pub dispatchable: bool,
-    pub launch_line: Option<String>,
+    pub launch_line: Option<McpLaunchLine>,
     pub launch_approved: bool,
     pub tools_source: McpToolsSource,
     pub tools_observed_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -978,10 +973,10 @@ pub trait McpManagerHandle: Send + Sync {
     async fn set_tool_disabled(
         &self,
         id: &str,
-        wire_name: &str,
+        tool_name: &str,
         disabled: bool,
         actor: Option<MessageOrigin>,
-    ) -> Result<Option<Vec<String>>, BoxError>;
+    ) -> Result<Option<McpToolSwitches>, BoxError>;
 
     async fn list_servers(&self) -> Result<Vec<McpServerStatus>, BoxError>;
 
@@ -1124,10 +1119,10 @@ impl McpManagerHandle for NoopMcpManager {
     async fn set_tool_disabled(
         &self,
         _id: &str,
-        _wire_name: &str,
+        _tool_name: &str,
         _disabled: bool,
         _actor: Option<MessageOrigin>,
-    ) -> Result<Option<Vec<String>>, BoxError> {
+    ) -> Result<Option<McpToolSwitches>, BoxError> {
         Ok(None)
     }
 
@@ -1269,25 +1264,6 @@ pub trait GuardService: Send + Sync {
         sandbox: Option<&Sandbox>,
     ) -> GuardDecision;
 
-    async fn finalize_command_checkpoint(
-        &self,
-        pending: PendingCheckpoint,
-        thread_id: Uuid,
-        meta: &EventMeta,
-    );
-
-    async fn undo_command_checkpoint(
-        &self,
-        checkpoint_id: &str,
-        origin: CommandCheckpointOrigin,
-        actor: Option<MessageOrigin>,
-    ) -> Result<(), String>;
-
-    async fn command_checkpoint_origin(
-        &self,
-        checkpoint_id: &str,
-    ) -> Result<Option<CommandCheckpointOrigin>, String>;
-
     #[allow(clippy::too_many_arguments)]
     async fn resolve_command_permission(
         &self,
@@ -1386,7 +1362,7 @@ pub trait GuardService: Send + Sync {
         request_id: String,
         allowed: bool,
         reason: Option<String>,
-        persist_scope: Option<AllowScope>,
+        grant: CardGrant,
         standing_deny: Option<String>,
         meta: EventMeta,
         log_context: &str,
@@ -1501,14 +1477,15 @@ pub fn coding_agent_permission_resolved(
     request_id: String,
     allowed: bool,
     reason: Option<String>,
-    persist_scope: Option<AllowScope>,
+    grant: CardGrant,
     standing_deny: Option<String>,
 ) -> ThreadEvent {
     ThreadEvent::CodingAgentPermissionResolved {
         request_id,
         allowed,
         reason,
-        persist_scope,
+        persist_scope: grant.saved(),
+        unsaved_scope: grant.unsaved(),
         standing_deny,
         covered_by: None,
     }
@@ -1521,7 +1498,7 @@ pub async fn emit_coding_agent_permission_resolved(
     request_id: String,
     allowed: bool,
     reason: Option<String>,
-    persist_scope: Option<AllowScope>,
+    grant: CardGrant,
     standing_deny: Option<String>,
     meta: EventMeta,
     log_context: &str,
@@ -1534,7 +1511,7 @@ pub async fn emit_coding_agent_permission_resolved(
                     request_id,
                     allowed,
                     reason,
-                    persist_scope,
+                    grant,
                     standing_deny,
                 ),
                 meta,
@@ -1623,7 +1600,7 @@ async fn resolve_pending_permissions_with_reason(
             request_id,
             false,
             Some(reason.to_string()),
-            None,
+            CardGrant::NotAsked,
             None,
             EventMeta::with_actor(actor.clone()),
             log_label,
@@ -1639,7 +1616,7 @@ pub async fn emit_command_permission_resolved(
     request_id: String,
     allowed: bool,
     reason: Option<String>,
-    persist_scope: Option<AllowScope>,
+    grant: CardGrant,
     standing_deny: Option<String>,
     meta: EventMeta,
     log_context: &str,
@@ -1652,7 +1629,8 @@ pub async fn emit_command_permission_resolved(
                     request_id,
                     allowed,
                     reason,
-                    persist_scope,
+                    persist_scope: grant.saved(),
+                    unsaved_scope: grant.unsaved(),
                     standing_deny,
                     covered_by: None,
                 },
@@ -1714,36 +1692,13 @@ pub async fn resolve_pending_command_permissions_as_superseded(
             request_id,
             false,
             Some(SUPERSEDED_REASON.to_string()),
-            None,
+            CardGrant::NotAsked,
             None,
             EventMeta::with_actor(actor.clone()),
             "[CommandGuard] CommandPermissionResolved (superseded)",
         )
         .await;
     }
-}
-
-pub async fn command_checkpoint_origin(
-    pool: &PgPool,
-    checkpoint_id: &str,
-) -> Result<Option<CommandCheckpointOrigin>, String> {
-    let row: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
-        "SELECT thread_id, payload->>'request_event_id' FROM events \
-         WHERE event_type = 'CommandCheckpointed' \
-           AND payload->>'checkpoint_id' = $1 \
-         LIMIT 1",
-    )
-    .bind(checkpoint_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("checkpoint lookup failed: {e}"))?;
-    Ok(match row {
-        Some((Some(thread_id), request_event_id)) => Some(CommandCheckpointOrigin {
-            thread_id,
-            request_event_id: request_event_id.and_then(|s| Uuid::parse_str(&s).ok()),
-        }),
-        _ => None,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1753,7 +1708,7 @@ pub async fn emit_mcp_permission_resolved(
     request_id: String,
     allowed: bool,
     reason: Option<String>,
-    persist_scope: Option<AllowScope>,
+    grant: CardGrant,
     meta: EventMeta,
     log_context: &str,
 ) {
@@ -1765,7 +1720,8 @@ pub async fn emit_mcp_permission_resolved(
                     request_id,
                     allowed,
                     reason,
-                    persist_scope,
+                    persist_scope: grant.saved(),
+                    unsaved_scope: grant.unsaved(),
                 },
                 meta,
             },
@@ -1825,7 +1781,7 @@ pub async fn resolve_pending_mcp_permissions_as_superseded(
             request_id,
             false,
             Some(SUPERSEDED_REASON.to_string()),
-            None,
+            CardGrant::NotAsked,
             EventMeta::with_actor(actor.clone()),
             "[McpPermission] McpPermissionResolved (superseded)",
         )

@@ -22,4 +22,10 @@ pub mod engine {
 
     #[path = "event_bus_tests/mod.rs"]
     mod event_bus_tests;
+
+    #[path = "engine_tests/apply_claim.rs"]
+    mod apply_claim_tests;
+
+    #[path = "engine_tests/thread_family.rs"]
+    mod thread_family_tests;
 }

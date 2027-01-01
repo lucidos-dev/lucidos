@@ -36,7 +36,8 @@ function inlineFormsEqual(a: InlineForm | null, b: InlineForm | null): boolean {
   switch (a.type) {
     case 'credential': {
       const bb = b as typeof a;
-      return a.editing === bb.editing && a.request?.service === bb.request?.service;
+      return a.editing === bb.editing && a.request?.service === bb.request?.service
+        && a.origin?.guide.address === bb.origin?.guide.address;
     }
     case 'app-edit': return a.appId === (b as typeof a).appId;
     case 'new-app': return true;

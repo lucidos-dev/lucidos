@@ -188,6 +188,17 @@
     }
 }
 
+@media (--phone-layout) {
+    .file-preview-path {
+        padding-block: 0;
+        line-height: var(--touch-row-height);
+    }
+
+    .file-preview-path-folder {
+        line-height: inherit;
+    }
+}
+
 .file-preview-path-sep {
     margin: 0 var(--space-xs);
     opacity: 0.6;

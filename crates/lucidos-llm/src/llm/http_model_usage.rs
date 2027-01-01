@@ -185,9 +185,11 @@ impl Invocation {
             return None;
         }
         let path = path.trim_end_matches('/');
-        let endpoint = path
+        let decoded = percent_decoded(path);
+        let whole = decoded.trim_end_matches('/');
+        let endpoint = whole
             .rsplit_once("/v1/")
-            .map_or(path.trim_start_matches('/'), |(_, endpoint)| endpoint);
+            .map_or(whole.trim_start_matches('/'), |(_, endpoint)| endpoint);
         match endpoint {
             "messages" => Some(Self::Messages),
             SPEECH_PATH => Some(Self::Speech),
@@ -205,19 +207,21 @@ impl Invocation {
             | "images/variations" => Some(Self::OpenAi),
             _ if path.rsplit_once('/').is_some_and(|(scope, tail)| {
                 scope.rsplit('/').next() == Some("models")
-                    && tail.split_once(':').is_some_and(|(model, action)| {
-                        !model.is_empty()
-                            && matches!(
-                                action,
-                                "generateContent"
-                                    | "streamGenerateContent"
-                                    | "rawPredict"
-                                    | "streamRawPredict"
-                                    | "predict"
-                                    | "embedContent"
-                                    | "batchEmbedContents"
-                            )
-                    })
+                    && percent_decoded(tail)
+                        .split_once(':')
+                        .is_some_and(|(model, action)| {
+                            !model.is_empty()
+                                && matches!(
+                                    action,
+                                    "generateContent"
+                                        | "streamGenerateContent"
+                                        | "rawPredict"
+                                        | "streamRawPredict"
+                                        | "predict"
+                                        | "embedContent"
+                                        | "batchEmbedContents"
+                                )
+                        })
             }) =>
             {
                 Some(Self::Google)
@@ -241,8 +245,14 @@ impl Invocation {
 
 const SPEECH_PATH: &str = "audio/speech";
 
+/// The reading an upstream takes of `encoded`. A malformed escape stays as written.
+fn percent_decoded(encoded: &str) -> Cow<'_, str> {
+    urlencoding::decode(encoded).unwrap_or(Cow::Borrowed(encoded))
+}
+
 pub fn is_openai_speech(base_url: &str, path: &str) -> bool {
     let openai = host_of(crate::llm::OPENAI_DEFAULT_BASE_URL);
+    let path = percent_decoded(path);
     let path = path.trim_matches('/');
     host_of(base_url) == openai
         && (path == SPEECH_PATH
@@ -300,12 +310,13 @@ impl ModelRequest<'_> {
             return None;
         }
         let request: Option<Value> = serde_json::from_slice(self.body).ok();
+        let model_in_path = requested_model_in_path(&self.path);
         let model = request
             .as_ref()
             .and_then(|body| body.get("model")?.as_str())
             .filter(|model| !model.is_empty())
             .or_else(|| requested_model_in_multipart(self.body))
-            .or_else(|| requested_model_in_path(&self.path))
+            .or(model_in_path.as_deref())
             .or(served_model.as_deref())
             .unwrap_or_default()
             .to_owned();
@@ -335,10 +346,11 @@ impl ModelRequest<'_> {
     }
 }
 
-fn requested_model_in_path(path: &str) -> Option<&str> {
+fn requested_model_in_path(path: &str) -> Option<String> {
     let (_, after) = path.rsplit_once("models/")?;
-    let model = after.split([':', '/']).next()?;
-    (!model.is_empty()).then_some(model)
+    let segment = percent_decoded(after.split('/').next()?);
+    let model = segment.split(':').next()?;
+    (!model.is_empty()).then(|| model.to_owned())
 }
 
 fn requested_model_in_multipart(body: &[u8]) -> Option<&str> {

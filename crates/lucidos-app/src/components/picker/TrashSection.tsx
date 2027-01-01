@@ -13,6 +13,8 @@ import { LoadingFade } from '../shared/LoadingFade';
 import { SkBlock, SkText, SkeletonProvider } from '../shared/Skeleton';
 import { withProgressToast } from './progressToast';
 
+const HALF_EMPTIED_WARNING = 'Emptying Trash may have stopped partway through this entry. Some files may be missing.\n\n';
+
 function trashStatus(entry: TrashEntry): string {
   if (entry.finish_available) return 'Delete interrupted';
   if (entry.status === 'restoring') return 'Restore interrupted';
@@ -90,13 +92,15 @@ export function TrashSection({ inventory, showSkeleton, onChanged }: {
   function restore(entry: TrashEntry) {
     void run(async () => {
       if (!await showConfirm(
-        'Recovered worktrees use detached HEAD at the saved commit. The workspace stays stopped after recovery.',
+        (entry.possibly_incomplete ? HALF_EMPTIED_WARNING : '')
+          + 'Recovered worktrees use detached HEAD at the saved commit, unless their Git record was never removed. The workspace stays stopped after recovery.',
         'Restore',
         { title: `Restore "${entry.name}"?`, variant: 'default' },
       )) return;
       await mutate(async () => {
         await withProgressToast('trash-action', `Restoring "${entry.name}"…`, restoreTrash(entry.id));
-        showToast(`Restored "${entry.name}".`, 'success');
+        if (entry.possibly_incomplete) showToast(`Restored "${entry.name}". Some files may be missing.`, 'warning');
+        else showToast(`Restored "${entry.name}".`, 'success');
       });
     });
   }

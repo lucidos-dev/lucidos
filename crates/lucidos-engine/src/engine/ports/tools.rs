@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::core::email::mail_command::MailSendDraft;
 use crate::core::email::mailbox::MailboxRequest;
 use crate::core::events::{walk_thread_images, HasEventPayload, ThreadImage};
+use crate::core::keep_before_change::{CommittedChange, NotKept};
 use crate::core::plugin_marketplaces::{InstalledPluginSummary, PluginMarketplace};
 use crate::core::{ArtifactManager, Intent};
 use crate::engine::event_bus::{ArtifactWriter, EventBus};
@@ -320,7 +321,7 @@ impl EditOutcome {
 /// Where an edit landed, and what that implies about durability.
 pub enum EditTarget {
     /// A `data/` file, committed to the workspace repo.
-    Workspace { commit: String },
+    Workspace { commit: String, not_kept: NotKept },
     /// A registered repository's working tree. Deliberately uncommitted: see
     /// `docs/adr/0093-file-tools-reach-registered-repos.md`.
     RepoWorkingTree,
@@ -330,6 +331,14 @@ pub struct FileEditResult {
     pub path: String,
     pub outcome: EditOutcome,
     pub target: EditTarget,
+    /// Something the caller must tell the user, although the edit landed.
+    pub warning: Option<String>,
+}
+
+pub fn warning_note(warning: Option<&str>) -> String {
+    warning
+        .map(|text| format!("\n\nWarning: {text}"))
+        .unwrap_or_default()
 }
 
 impl FileEditResult {
@@ -337,20 +346,21 @@ impl FileEditResult {
     /// dirty in place of a commit sha, because that is the fact the next actor
     /// needs: nothing has been recorded, and `git diff` is where the work is.
     pub fn tool_message(&self) -> String {
-        match &self.target {
-            EditTarget::Workspace { commit } => format!(
+        let line = match &self.target {
+            EditTarget::Workspace { commit, not_kept } => not_kept.note_after(format!(
                 "[ACTION COMPLETED] UPDATED: {}{} (commit: {})",
                 self.path,
                 self.outcome.summary(),
                 commit
-            ),
+            )),
             EditTarget::RepoWorkingTree => format!(
                 "[ACTION COMPLETED] UPDATED: {}{} (repo working tree, NOT committed: review with \
                  git diff, or hand it to run_coding_agent to land as a reviewable change)",
                 self.path,
                 self.outcome.summary()
             ),
-        }
+        };
+        line + &warning_note(self.warning.as_deref())
     }
 }
 
@@ -361,6 +371,7 @@ pub struct FindHit {
     pub probability: f64,
 }
 
+#[derive(Debug)]
 pub struct LocalChangeReport {
     pub merged: Vec<String>,
     pub conflicted: Vec<String>,
@@ -391,6 +402,7 @@ pub struct ConfirmedUninstall {
 pub struct ProposedUpstream {
     pub patch_path: String,
     pub thread_id: Uuid,
+    pub not_kept: NotKept,
 }
 
 #[derive(Debug, Clone)]
@@ -403,12 +415,12 @@ pub struct MarketplaceRegistration {
     pub marketplace: PluginMarketplace,
     pub marketplaces: Vec<PluginMarketplace>,
     pub created: bool,
-    pub commit: String,
+    pub saved: CommittedChange,
 }
 
 pub struct MarketplaceRemoval {
     pub marketplaces: Vec<PluginMarketplace>,
-    pub commit: String,
+    pub saved: CommittedChange,
 }
 
 #[derive(Debug)]

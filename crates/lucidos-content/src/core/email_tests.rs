@@ -855,6 +855,27 @@ fn an_attachment_that_links_out_of_its_tree_is_refused() {
     }
 }
 
+#[test]
+fn an_attachment_swapped_for_a_link_after_the_check_is_refused() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let reports = ws.path().join("data/artifacts/reports");
+    std::fs::create_dir_all(&reports).unwrap();
+    std::fs::write(reports.join("a.txt"), "mine").unwrap();
+    std::fs::write(outside.path().join("a.txt"), "hidden").unwrap();
+    let (link, target) = (reports.clone(), outside.path().to_path_buf());
+    crate::core::pinned_path::swap_hook::before_next_use(&reports.join("a.txt"), move || {
+        std::fs::rename(&link, link.with_extension("aside")).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
+    });
+
+    let read =
+        EmailAttachment::read_from_workspace(ws.path(), &["artifacts/reports/a.txt".to_string()]);
+
+    assert!(reports.is_symlink(), "the swap never ran");
+    assert!(read.is_err(), "the hidden file was attached");
+}
+
 #[tokio::test]
 async fn deleting_an_email_password_ends_mail_access() {
     use crate::core::{AuthType, CredentialStore};
@@ -932,4 +953,36 @@ async fn deleting_an_email_password_ends_mail_access() {
     );
 
     crate::test_support::teardown_test_db(&db).await;
+}
+
+#[test]
+fn a_reply_carries_both_threading_headers_in_the_standard_form() {
+    let headers = |reply_to: Option<&str>| {
+        let message = EmailClient::build_message(
+            "me@example.com",
+            "you@example.com",
+            "Re: Hello",
+            "Hi",
+            None,
+            None,
+            reply_to,
+            &[],
+        )
+        .unwrap();
+        ["In-Reply-To", "References"].map(|name| {
+            let raw = message.headers().get_raw(name);
+            raw.map(str::to_string)
+        })
+    };
+    let expected = Some("<abc.123@mail.example.com>".to_string());
+    for id in [
+        "abc.123@mail.example.com",
+        "<abc.123@mail.example.com>",
+        " <abc.123@mail.example.com>\r\n",
+    ] {
+        assert_eq!(headers(Some(id)), [expected.clone(), expected.clone()]);
+    }
+    for none in [None, Some(""), Some(" "), Some("<>")] {
+        assert_eq!(headers(none), [None, None], "{none:?}");
+    }
 }

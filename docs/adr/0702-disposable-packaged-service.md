@@ -1,6 +1,7 @@
 # 0702: Disposable packaged services own fresh storage and a bounded process tree
 
-- **Status**: Accepted
+- **Status**: Accepted, amended by [0931](0931-disposable-resume-and-scope-local-routes.md)
+  (scope-local product routes and resume of a released scope)
 - **Date**: 2026-11-15
 
 ## Context

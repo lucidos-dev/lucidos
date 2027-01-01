@@ -218,6 +218,11 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
   `opencode_free_enabled` above IS settable by you, because turning a keyless
   free tier on cannot leave the workspace unable to answer. An app may not set
   it: sending chat to an anonymous relay is the user's informed opt-in.
+- `memory_module`: how a turn gets its past, `classic` or `tree`. It has no
+  default: unset runs Classic, and the memory choice asks the user. Tree costs
+  money, so only the user sets it, in the memory choice or in Settings →
+  System → Memory. Both show the cost first. A change applies from the next
+  turn. See "The memory module" in `how-a-write-propagates.md`.
 - `local_base_url`: the base URL of the `local` OpenAI-compatible provider,
   `http://localhost:11434/v1` by default. The user sets it in Settings →
   Providers. Neither you (`preferences(action="set")`) nor an app may set it: that host

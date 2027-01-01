@@ -1,3 +1,5 @@
+import { effect, signal, untracked } from '@preact/signals';
+
 export function focusIfNeeded(el: HTMLElement | null | undefined): void {
   if (el && document.activeElement !== el) {
     el.focus({ preventScroll: true });
@@ -51,6 +53,30 @@ export function readableVisualViewport(): VisualViewport | null {
 
 export function viewportIsKeyboardShrunk(vvHeight: number, innerHeight: number): boolean {
   return isViewportReading(vvHeight) && vvHeight < innerHeight - KEYBOARD_SHRINK_MIN_PX;
+}
+
+export interface NativeKeyboard {
+  coveredPx: number;
+  durationMs: number;
+}
+
+export const nativeKeyboard = signal<NativeKeyboard | null>(null);
+
+export const nativeKeyboardMoving = signal(false);
+
+export function visibleViewport(): { top: number; bottom: number } {
+  const native = nativeKeyboard.peek();
+  if (native) return { top: 0, bottom: window.innerHeight - native.coveredPx };
+  const vv = readableVisualViewport();
+  return vv ? { top: vv.offsetTop, bottom: vv.offsetTop + vv.height } : { top: 0, bottom: window.innerHeight };
+}
+
+export function onNativeKeyboard(run: () => void): () => void {
+  return effect(() => {
+    const native = nativeKeyboard.value;
+    nativeKeyboardMoving.value;
+    if (native) untracked(run);
+  });
 }
 
 export function getRemPx(): number {

@@ -375,6 +375,80 @@ fn a_persisted_engine_port_overrides_the_stable_default() {
 }
 
 #[test]
+fn a_data_folder_linked_to_an_unmounted_disk_is_still_listed() {
+    let fx = Fixture::new();
+    fx.bundle("1.2.3");
+    let app = fx
+        .dir("Library/Application Support")
+        .join("com.lucidos.app");
+    let checkout = fx.dir(".lucidos/private").join("gateway");
+    for folder in [&app, &checkout] {
+        std::os::unix::fs::symlink(fx.home.join("unmounted"), folder).unwrap();
+    }
+
+    let inv = scan(&fx.roots(), &RunningProcess::default());
+
+    let folders: Vec<_> = inv.installs.iter().map(|i| i.data_dir.clone()).collect();
+    assert_eq!(folders, vec![Some(app), Some(checkout)]);
+}
+
+#[test]
+fn an_instance_linked_to_an_unmounted_disk_is_listed_without_a_unit() {
+    let fx = Fixture::new();
+    let prefix = fx.dir(".lucidos");
+    let link = |target: &Path, name: &str| {
+        let path = prefix.join(name);
+        std::os::unix::fs::symlink(target, &path).unwrap();
+        path
+    };
+    let unmounted = fx.home.join("unmounted");
+    let expected = vec![
+        Some(link(&prefix.join("dead-mount"), "dead-mount")),
+        Some(link(&fx.dir("empty-mount-point"), "default")),
+        Some(link(&unmounted, "second")),
+    ];
+    for other in [
+        "current",
+        "old.bak",
+        "codex",
+        "workspaces",
+        "knowhow",
+        "private",
+        "run",
+    ] {
+        link(&unmounted, other);
+    }
+    fx.dir(".lucidos/empty");
+    let notes = fx.file("notes/todo.md", "");
+    link(notes.parent().unwrap(), "notes");
+    link(&notes, "todo");
+
+    let inv = scan(&fx.roots(), &RunningProcess::default());
+
+    let folders: Vec<_> = inv.installs.iter().map(|i| i.data_dir.clone()).collect();
+    assert_eq!(folders, expected);
+    assert!(inv.installs.iter().all(|i| i.port.is_none()));
+}
+
+#[test]
+fn an_instance_folder_that_cannot_be_read_is_listed_without_a_unit() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    fx.instance("default", 5300);
+    let folder = fx.home.join(".lucidos/default");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o000);
+
+    let inv = scan(&fx.roots(), &RunningProcess::default());
+
+    set_mode(0o700);
+    assert_eq!(inv.installs.len(), 1);
+    assert_eq!(inv.installs[0].data_dir, Some(folder.clone()));
+}
+
+#[test]
 fn an_unreadable_port_marker_leaves_the_port_unknown() {
     let fx = Fixture::new();
     fx.file(".lucidos/default/port", "not-a-port\n");
@@ -416,6 +490,132 @@ fn every_job_that_can_start_an_install_is_named() {
     assert_eq!(instance.agents.len(), 2);
     assert_eq!(instance.agents[0].manager, AgentManager::Launchd);
     assert_eq!(instance.agents[1].manager, AgentManager::Systemd);
+}
+
+fn service_sh(script: &str, args: &[&str]) -> String {
+    let lib = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/lib/service.sh");
+    let out = std::process::Command::new("bash")
+        .args(["-c", &format!(". \"$0\"; {script}"), lib])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn plist(prefix: &Path, data: &Path) -> String {
+    service_sh(
+        r#"service_launchd_plist l gw "$2" o e "$(service_runtime_env_pairs "$1/runtime/current" "$2" 5300)""#,
+        &[prefix.to_str().unwrap(), data.to_str().unwrap()],
+    )
+}
+
+const PLIST: &str = "Library/LaunchAgents/com.lucidos.gateway.default.plist";
+
+#[test]
+fn a_unit_reads_the_same_here_and_in_the_installer() {
+    let fx = Fixture::new();
+    let prefix = Path::new("/srv/100% \"mine\" & <co>");
+    let data = Path::new("/mnt/a b/50%% \\ \"q\" &amp; 'x'");
+    let args = [prefix.to_str().unwrap(), data.to_str().unwrap()];
+    fx.file(PLIST, &plist(prefix, data));
+    fx.file(
+        ".config/systemd/user/lucidos-gateway-default.service",
+        &service_sh(
+            r#"service_systemd_unit gw "$2" "$(service_runtime_env_pairs "$1/runtime/current" "$2" 5300)""#,
+            &args,
+        ),
+    );
+
+    let units = installer_units(&fx.roots());
+
+    assert_eq!(units.len(), 2);
+    for unit in units {
+        assert_eq!(unit.data_dir.as_deref(), Some(data), "{unit:?}");
+        assert_eq!(unit.prefix.as_deref(), Some(prefix), "{unit:?}");
+        let shell = service_sh(
+            r#"service_read_unit "$1" "$2"; printf '%s\n%s' "$SERVICE_UNIT_DATA" "$SERVICE_UNIT_PREFIX""#,
+            &[
+                match unit.agent.manager {
+                    AgentManager::Launchd => "launchd",
+                    AgentManager::Systemd => "systemd-user",
+                },
+                unit.agent.path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(shell, format!("{}\n{}", args[1], args[0]));
+    }
+}
+
+#[test]
+fn a_unit_is_an_instance_whatever_its_prefix_and_folder() {
+    let fx = Fixture::new();
+    let prefix = fx.dir("elsewhere");
+    let data = fx.file("mnt/data/port", "5300\n");
+    let data = data.parent().unwrap();
+    fx.file(PLIST, &plist(&prefix, data));
+    let running = RunningProcess {
+        exe: None,
+        data_dir: Some(data.to_path_buf()),
+    };
+
+    let inv = scan(&fx.roots(), &running);
+
+    assert_eq!(inv.installs.len(), 1);
+    let found = &inv.installs[0];
+    assert_eq!(found.data_dir.as_deref(), Some(data));
+    assert_eq!(found.port, Some(5300));
+    assert_eq!(found.agents.len(), 1);
+    assert!(found.running_here);
+    assert!(found.name.contains("mnt/data"), "{}", found.name);
+    assert!(found.removal.contains("--name default --prefix"));
+}
+
+#[test]
+fn a_leftover_folder_does_not_borrow_the_service_or_contend_for_its_port() {
+    let fx = Fixture::new();
+    fx.instance("default", 5300);
+    let data = fx.file("mnt/data/port", "5300\n");
+    fx.file(
+        PLIST,
+        &plist(&fx.home.join(".lucidos"), data.parent().unwrap()),
+    );
+
+    let inv = scan(&fx.roots(), &RunningProcess::default());
+
+    let agents: Vec<usize> = inv.installs.iter().map(|i| i.agents.len()).collect();
+    assert_eq!(agents, vec![0, 1]);
+    assert!(inv.conflicts.is_empty(), "{:?}", inv.conflicts);
+}
+
+#[test]
+fn a_subfolder_that_is_another_instances_data_is_listed_once() {
+    let fx = Fixture::new();
+    fx.instance("odd", 5300);
+    let prefix = fx.home.join(".lucidos");
+    fx.file(PLIST, &plist(&prefix, &prefix.join("odd")));
+
+    let inv = scan(&fx.roots(), &RunningProcess::default());
+
+    assert_eq!(inv.installs.len(), 1);
+    assert!(inv.installs[0].name.contains("\"default\""));
+}
+
+#[test]
+fn a_unit_with_an_unreadable_folder_is_listed_without_one() {
+    let fx = Fixture::new();
+    fx.instance("default", 5300);
+    let good = plist(&fx.home.join(".lucidos"), Path::new("/mnt/data"));
+    let edited = good.replace(
+        "<key>LUCIDOS_GATEWAY_DATA</key>",
+        "<key>LUCIDOS_GATEWAY_DATA</key> <!-- edited -->",
+    );
+    for text in [edited, good.replace("/mnt/data", "data")] {
+        fx.file(PLIST, &text);
+        let inv = scan(&fx.roots(), &RunningProcess::default());
+        let unit = inv.installs.iter().find(|i| !i.agents.is_empty()).unwrap();
+        assert_eq!(unit.data_dir, None);
+    }
 }
 
 #[test]
@@ -546,4 +746,48 @@ fn describe_this_machine() {
         );
     }
     println!("conflicts: {}", inventory.conflicts.len());
+}
+
+#[test]
+fn a_leftover_folder_is_removed_by_a_command_that_spares_the_service() {
+    let fx = Fixture::new();
+    fx.instance("default", 5300);
+    let data = fx.file("mnt/data/port", "5300\n");
+    fx.file(
+        PLIST,
+        &plist(&fx.home.join(".lucidos"), data.parent().unwrap()),
+    );
+
+    let inv = scan(&fx.roots(), &RunningProcess::default());
+
+    let leftover = inv.installs.iter().find(|i| i.agents.is_empty()).unwrap();
+    let service = inv.installs.iter().find(|i| !i.agents.is_empty()).unwrap();
+    assert_ne!(leftover.removal, service.removal);
+    let folder = fx.home.join(".lucidos/default");
+    assert!(
+        leftover
+            .removal
+            .contains(&format!("LUCIDOS_GATEWAY_DATA={}", folder.display()))
+            && leftover.removal.contains("--purge"),
+        "{}",
+        leftover.removal
+    );
+}
+
+#[test]
+fn a_service_whose_runtime_moved_reports_the_runtime_it_runs() {
+    let fx = Fixture::new();
+    fx.instance("default", 5300);
+    let moved = fx.dir("elsewhere");
+    let runtime = fx.dir("elsewhere/runtime/lucidos-9.9.9");
+    std::os::unix::fs::symlink(&runtime, moved.join("runtime/current")).unwrap();
+    fx.file(PLIST, &plist(&moved, &fx.home.join(".lucidos/default")));
+
+    let inv = scan(&fx.roots(), &RunningProcess::default());
+
+    assert_eq!(inv.installs.len(), 1, "{:#?}", inv.installs);
+    let found = &inv.installs[0];
+    assert_eq!(found.agents.len(), 1);
+    assert_eq!(found.root.as_deref(), Some(runtime.as_path()));
+    assert!(found.removal.contains("--prefix"), "{}", found.removal);
 }

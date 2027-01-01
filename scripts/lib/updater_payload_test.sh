@@ -417,17 +417,31 @@ else
     ( use_throwaway_key; tauri_signer_sign_file "$PAYLOAD" )
     if [ -s "$PAYLOAD.sig" ]; then
         pass "the shared signer produces a .sig"
-        BEFORE="$(cat "$PAYLOAD.sig")"
-        printf 'pretend REPACKED payload\n' > "$PAYLOAD"
+        verify_fixture() {
+            python3 "$SCRIPT_DIR/minisign_verify.py" "$KEY.pub" "$1" "$PAYLOAD"
+        }
+        cp "$PAYLOAD.sig" "$WORK/stale.sig"
+        verify_fixture "$WORK/stale.sig" || fail "initial signature did not verify"
+        if [ "$HAVE_CODESIGN" = 1 ]; then
+            updater_payload_repack "$ADHOC_APP" "$PAYLOAD" || fail "fixture repack failed"
+        else
+            printf 'pretend REPACKED payload\n' > "$PAYLOAD"
+        fi
         if ( use_throwaway_key; updater_payload_resign "$PAYLOAD" ); then
             pass "updater_payload_resign succeeds over the repacked bytes"
         else
             fail "updater_payload_resign failed with a valid key"
         fi
-        if [ "$(cat "$PAYLOAD.sig")" != "$BEFORE" ]; then
-            pass "the signature changed, so the stale one cannot ship"
+        if verify_fixture "$PAYLOAD.sig" && ! verify_fixture "$WORK/stale.sig"; then
+            pass "only the new signature covers the final repacked bytes"
         else
-            fail "the signature is unchanged after re-signing different bytes"
+            fail "repacked bytes need a fresh valid signature"
+        fi
+        printf 'x' >> "$PAYLOAD"
+        if verify_fixture "$PAYLOAD.sig"; then
+            fail "signature accepted a one-byte change"
+        else
+            pass "signature rejects a one-byte change"
         fi
     else
         fail "the shared signer produced no .sig with a freshly generated key"

@@ -1,11 +1,15 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::{beneath, Policy};
 
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
+/// Each of these hands a program to a service that runs outside the sandbox.
+const LAUNCHERS: &str = "(deny job-creation)\n(deny lsopen)\n(deny appleevent-send)\n";
+
 pub fn profile(policy: &Policy) -> String {
-    let mut out = String::from("(version 1)\n(allow default)\n");
+    let mut out = format!("(version 1)\n(allow default)\n{LAUNCHERS}");
     let mut visibility: Vec<(&PathBuf, bool)> = policy
         .hidden
         .iter()
@@ -43,15 +47,31 @@ pub fn profile(policy: &Policy) -> String {
         )
         .collect();
     write_rules.sort_by_key(|(path, is_writable)| (path.components().count(), *is_writable));
-    for (path, is_writable) in write_rules {
-        if is_writable {
-            out.push_str(&format!(
-                "(allow file-write* {})\n",
+    for group in write_rules
+        .chunk_by(|a, b| (a.0.components().count(), a.1) == (b.0.components().count(), b.1))
+    {
+        let is_writable = group[0].1;
+        let verdict = if is_writable { "allow" } else { "deny" };
+        let filter = |path: &Path| {
+            if is_writable {
                 visible_subpath_filter(path, policy)
-            ));
+            } else {
+                format!("(subpath {})", quoted(path))
+            }
+        };
+        if group.len() == 1 {
+            out.push_str(&format!("({verdict} file-write* {})\n", filter(group[0].0)));
         } else {
-            rule(&mut out, "deny", path, false);
+            out.push_str(&format!("({verdict} file-write* (require-any"));
+            for (path, _) in group {
+                out.push(' ');
+                out.push_str(&filter(path));
+            }
+            out.push_str("))\n");
         }
+    }
+    for link in &policy.kept_links {
+        out.push_str(&format!("(deny file-write* (literal {}))\n", quoted(link)));
     }
     rules(&mut out, "deny", &policy.private, true);
     if let Some(roots) = &policy.write_scope {
@@ -61,31 +81,43 @@ pub fn profile(policy: &Policy) -> String {
         }
         out.push_str(")))\n");
     }
+    for sockets in &policy.refused_sockets {
+        out.push_str(&unix_sockets("deny", sockets));
+    }
     for socket in &policy.connectable_sockets {
         out.push_str(&format!(
             "(allow network-outbound (remote unix-socket (path-literal {})))\n",
             quoted(socket)
         ));
     }
-    for ancestor in fixed_ancestors(policy) {
+    let ancestors = fixed_ancestors(policy);
+    if ancestors.len() == 1 {
         out.push_str(&format!(
             "(deny file-write-unlink (literal {}))\n",
-            quoted(&ancestor)
+            quoted(&ancestors[0])
         ));
+    } else if ancestors.len() > 1 {
+        out.push_str("(deny file-write-unlink (require-any");
+        for ancestor in &ancestors {
+            out.push_str(&format!(" (literal {})", quoted(ancestor)));
+        }
+        out.push_str("))\n");
     }
     out
 }
 
 fn fixed_ancestors(policy: &Policy) -> Vec<PathBuf> {
+    let mut seen: HashSet<&Path> = HashSet::new();
     let mut out: Vec<PathBuf> = Vec::new();
     for root in policy
         .hidden
         .iter()
         .chain(&policy.read_only)
+        .chain(&policy.kept_links)
         .chain(&policy.private)
     {
         for ancestor in root.ancestors().skip(1) {
-            if ancestor.parent().is_some() && !out.iter().any(|p| p == ancestor) {
+            if ancestor.parent().is_some() && seen.insert(ancestor) {
                 out.push(ancestor.to_path_buf());
             }
         }
@@ -167,12 +199,18 @@ fn rule(out: &mut String, verdict: &str, path: &Path, whole: bool) {
     let subpath = format!("(subpath {})", quoted(path));
     if whole {
         out.push_str(&format!("({verdict} file-read* file-write* {subpath})\n"));
-        out.push_str(&format!(
-            "({verdict} network-outbound (remote unix-socket {subpath}))\n"
-        ));
+        out.push_str(&unix_sockets(verdict, path));
     } else {
         out.push_str(&format!("({verdict} file-write* {subpath})\n"));
     }
+}
+
+/// The socket at `path`, and each one below it.
+fn unix_sockets(verdict: &str, path: &Path) -> String {
+    format!(
+        "({verdict} network-outbound (remote unix-socket (subpath {})))\n",
+        quoted(path)
+    )
 }
 
 fn rules(out: &mut String, verdict: &str, paths: &[PathBuf], whole: bool) {
@@ -190,7 +228,7 @@ fn quoted(path: &Path) -> String {
 pub fn probe() -> crate::Availability {
     use crate::Availability;
     let trial = format!(
-        "(version 1)\n(allow default)\n(deny file-read* (subpath {}))\n",
+        "(version 1)\n(allow default)\n{LAUNCHERS}(deny file-read* (subpath {}))\n",
         quoted(Path::new("/var/empty/lucidos-sandbox-probe"))
     );
     match std::process::Command::new(SANDBOX_EXEC)

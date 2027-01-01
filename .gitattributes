@@ -14,3 +14,8 @@ system-knowhow/glossary.md merge=lucidos-blocks
 CHANGELOG.md merge=lucidos-blocks
 docs/system-events.md merge=lucidos-blocks
 docs/database-schema-notes.md merge=lucidos-blocks
+
+# Generated files whose format has no comment to say so. /harden-project skips
+# them, and so do GitHub's diffs.
+**/generated/**/*.json linguist-generated
+package-lock.json linguist-generated

@@ -194,7 +194,7 @@ async fn closing_a_card_delivers_a_pre_card_offered_child_report_on_an_idle_thre
     .unwrap();
     let event = ThreadEvent::from_stored("UserQuestionAnswered", payload).unwrap();
 
-    release_held_wakes(&engine, thread, &event, seq)
+    release_held_wakes(&engine, thread, &event, None, seq)
         .await
         .unwrap();
 
@@ -232,7 +232,7 @@ async fn closing_a_card_queues_an_offered_child_report_on_a_live_session_without
     .unwrap();
     let event = ThreadEvent::from_stored("UserQuestionAnswered", payload).unwrap();
 
-    release_held_wakes(&engine, thread, &event, seq)
+    release_held_wakes(&engine, thread, &event, None, seq)
         .await
         .unwrap();
 
@@ -280,7 +280,7 @@ async fn a_non_quiet_resumable_answer_on_an_idle_thread_does_not_spawn_a_second_
         .unwrap()
         .expect("persisted");
 
-    release_held_wakes(&engine, thread, &answered, emitted.seq)
+    release_held_wakes(&engine, thread, &answered, None, emitted.seq)
         .await
         .unwrap();
 
@@ -423,5 +423,157 @@ async fn boot_sweep_wakes_only_cleanly_idle_post_restore_threads_with_unsettled_
         starts.try_recv().is_err(),
         "no unsafe, pre-restore, or settled thread may wake on boot"
     );
+    teardown_test_db(&db).await;
+}
+
+fn owner() -> Option<MessageOrigin> {
+    Some(MessageOrigin::Device {
+        device_id: "test-device".into(),
+    })
+}
+
+async fn owner_stop(bus: &EventBus, thread_id: Uuid) {
+    bus.emit(BusEvent::Thread {
+        thread_id,
+        event: ThreadEvent::ResponseCanceled {
+            text: String::new(),
+            images: vec![],
+            model: None,
+            reasoning_effort: None,
+            cause: CancelCause::UserStop,
+        },
+        meta: EventMeta::with_actor(owner()),
+    })
+    .await
+    .unwrap();
+}
+
+/// A parked coding thread with a held message and two reports owed since its card
+/// went up: an offered child report and a plain filed one.
+async fn parked_with_owed_reports(bus: &EventBus) -> (Uuid, String) {
+    let thread = seed_idle_coding_thread(bus, None).await;
+    let card = raise_card(bus, thread).await;
+    seed_offered_child_report(bus, thread, "report filed while parked").await;
+    seed_thread_event(
+        bus,
+        thread,
+        ThreadEvent::ChildReportFiled {
+            child_thread_id: Uuid::new_v4(),
+            never_started: false,
+            child_thread_title: Some("child".into()),
+            status: ChildCompletionStatus::Success,
+            summary: "plain report".into(),
+            pending_change_ids: vec![],
+            sub_thread_pending_changes: vec![],
+            integrated_branch: None,
+        },
+    )
+    .await;
+    seed_thread_event(
+        bus,
+        thread,
+        ThreadEvent::MessageHeld {
+            text: "coordinator order".into(),
+            user_image_hashes: vec![],
+            mode: crate::engine::thread_events::ActorMode::Agent,
+            origin: None,
+        },
+    )
+    .await;
+    (thread, card)
+}
+
+/// Emit the owner's Cancel answer and hand back the exact broadcast the card
+/// queue sees, so its actor travels the real path.
+async fn owner_cancels(
+    bus: &EventBus,
+    thread_id: Uuid,
+    card: &str,
+) -> crate::engine::event_bus::EmittedEvent {
+    let mut rx = bus.subscribe();
+    bus.emit(BusEvent::Thread {
+        thread_id,
+        event: ThreadEvent::UserQuestionAnswered {
+            compose: None,
+            tool_use_id: card.into(),
+            answer: AnswerKind::Canceled,
+            quiet: false,
+        },
+        meta: EventMeta::with_actor(owner()),
+    })
+    .await
+    .unwrap();
+    loop {
+        let emitted = rx.recv().await.unwrap();
+        if matches!(
+            &emitted.typed,
+            BusEvent::Thread {
+                event: ThreadEvent::UserQuestionAnswered { .. },
+                ..
+            }
+        ) {
+            return emitted;
+        }
+    }
+}
+
+async fn count(pool: &sqlx::PgPool, thread_id: Uuid, event_type: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE thread_id = $1 AND event_type = $2")
+        .bind(thread_id)
+        .bind(event_type)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn assert_nothing_started(
+    engine: &Arc<LucidosEngine>,
+    thread: Uuid,
+    starts: &mut tokio::sync::mpsc::UnboundedReceiver<RecordedStart>,
+) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(starts.try_recv().is_err(), "a Stop must start no turn");
+    let pool = engine.pool();
+    assert_eq!(count(pool, thread, "ContinuationRequested").await, 0);
+    assert_eq!(count(pool, thread, "HeldMessageReleased").await, 0);
+    assert!(
+        !may_start_turn(pool, thread).await,
+        "the owner's Stop must still hold"
+    );
+}
+
+#[tokio::test]
+async fn stop_on_a_parked_card_requests_no_resume_when_the_card_closes_first() {
+    let (_pool, db) = setup_test_db().await;
+    let (engine, _workspace, mut starts) = boot_recording_engine(&db).await;
+    let bus = &engine.event_bus;
+    let (thread, card) = parked_with_owed_reports(bus).await;
+
+    // The incident order: the card queue reacts before the Stop is written.
+    let answered = owner_cancels(bus, thread, &card).await;
+    crate::engine::card_queue::handle_event(&engine, &answered).await;
+    owner_stop(bus, thread).await;
+
+    assert_nothing_started(&engine, thread, &mut starts).await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn stop_on_a_parked_card_holds_when_the_stop_lands_first() {
+    let (_pool, db) = setup_test_db().await;
+    let (engine, _workspace, mut starts) = boot_recording_engine(&db).await;
+    let bus = &engine.event_bus;
+    let (thread, card) = parked_with_owed_reports(bus).await;
+
+    owner_stop(bus, thread).await;
+    let answered = owner_cancels(bus, thread, &card).await;
+    crate::engine::card_queue::handle_event(&engine, &answered).await;
+
+    assert_nothing_started(&engine, thread, &mut starts).await;
+    // A later report still wakes nothing while the Stop stands.
+    crate::engine::card_hold::hand_over_held_wakes(&engine, thread, 0)
+        .await
+        .unwrap();
+    assert_nothing_started(&engine, thread, &mut starts).await;
     teardown_test_db(&db).await;
 }

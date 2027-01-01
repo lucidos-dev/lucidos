@@ -25,6 +25,9 @@ mod guard_wiring;
 #[path = "../src/wiring/tools.rs"]
 mod tools_wiring;
 
+#[path = "api_threads_integration/config_undo_cases.rs"]
+mod config_undo_cases;
+
 use std::sync::Arc;
 
 use axum::{body::Body, http::Request};
@@ -35,6 +38,9 @@ use uuid::Uuid;
 use lucidos_api::api::create_router_with_api_surface;
 use lucidos_api::api::gateway_stamp::test_support::stamped_device_headers;
 use lucidos_api::test_support::{bootstrap_scheduler_cases, workspace_operations_cases};
+use lucidos_engine::core::subprocess_origin::{
+    init_agent_origin_secret, mint_agent_origin_token, HEADER_AGENT_ORIGIN_TOKEN,
+};
 use lucidos_engine::engine::LucidosEngine;
 use lucidos_engine::test_support::{
     boot_mock_engine_with_host, in_engine_child, seed_coding_thread, teardown_test_db,
@@ -198,6 +204,63 @@ async fn saving_a_saved_thread_is_a_200_no_op_not_a_409() {
     teardown_test_db(&db).await;
 }
 
+/// The engine no longer has these two event types, and old rows keep them.
+#[tokio::test]
+async fn a_thread_with_retired_checkpoint_rows_still_opens() {
+    if !in_engine_child("a_thread_with_retired_checkpoint_rows_still_opens").await {
+        return;
+    }
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_threads_engine(&db).await;
+    let app = router_for(&engine, &pool).await;
+    let thread = seed_coding_thread(&engine.event_bus, None).await;
+    for (event_type, payload) in [
+        (
+            "CommandCheckpointed",
+            json!({
+                "checkpoint_id": "cp-1",
+                "command": "rm data/a.txt",
+                "summary": "Deletes a file",
+                "restores": 1,
+                "removes": 0,
+            }),
+        ),
+        (
+            "CommandCheckpointReverted",
+            json!({"checkpoint_id": "cp-1"}),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO events (id, event_type, payload, thread_id, aggregate, aggregate_id) \
+             VALUES (gen_random_uuid(), $1, $2, $3, 'thread', $3::text)",
+        )
+        .bind(event_type)
+        .bind(payload)
+        .bind(thread)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    for path in [
+        format!("/threads/{thread}/events"),
+        format!("/threads/{thread}/events?limit=50"),
+    ] {
+        let (status, body) = send(&app, "GET", &path, json!({})).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let events = body["events"].to_string();
+        assert!(
+            events.contains("cp-1"),
+            "{path}: the rows are served as stored"
+        );
+    }
+
+    drop(app);
+    drop(engine);
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
 #[tokio::test]
 async fn a_caller_naming_no_device_is_refused_the_way_the_route_refuses_it() {
     if !in_engine_child("a_caller_naming_no_device_is_refused_the_way_the_route_refuses_it").await {
@@ -264,6 +327,48 @@ async fn an_owning_agent_edits_data_settings_and_grants_but_never_a_human_only_k
         workspace.path().to_path_buf(),
     )
     .await;
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn an_agent_may_not_trust_commits_of_main() {
+    if !in_engine_child("an_agent_may_not_trust_commits_of_main").await {
+        return;
+    }
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_threads_engine(&db).await;
+    let app = router_for(&engine, &pool).await;
+    init_agent_origin_secret("trust-route-test-secret".to_string());
+    let token = mint_agent_origin_token(None, 0, None).expect("the secret is installed above");
+    let access = Request::builder()
+        .method("POST")
+        .uri("/api/v1/engine/origin-access")
+        .header(HEADER_AGENT_ORIGIN_TOKEN, &token)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"address":"https://example.org/repo","value":"sentinel"}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(access).await.unwrap().status().as_u16(),
+        403
+    );
+    let commit = "a".repeat(40);
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/engine/rebuild?trust={commit}"))
+        .header(HEADER_AGENT_ORIGIN_TOKEN, token)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    let trusted: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_type = 'MainTrusted'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(trusted, 0);
     pool.close().await;
     teardown_test_db(&db).await;
 }

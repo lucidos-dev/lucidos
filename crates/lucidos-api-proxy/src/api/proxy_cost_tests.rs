@@ -99,6 +99,7 @@ async fn configured_anthropic_usage_uses_only_the_auth_forwarded_on_the_wire() {
             Bytes::new(),
             crate::api::proxy::Transport::Verified,
             crate::api::proxy_timeout::default_wait(),
+            &crate::api::proxy::Attempt::Retrying,
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -233,6 +234,7 @@ async fn proxy_persists_known_and_unknown_calls_without_changing_the_reply() {
             request.clone(),
             crate::api::proxy::Transport::Verified,
             crate::api::proxy_timeout::default_wait(),
+            &crate::api::proxy::Attempt::Retrying,
         )
         .await;
         server.abort();
@@ -335,6 +337,7 @@ async fn forward_request_hands_back_a_streamed_upstream_reply_as_one_buffer() {
         Bytes::new(),
         crate::api::proxy::Transport::Verified,
         crate::api::proxy_timeout::default_wait(),
+        &crate::api::proxy::Attempt::Retrying,
     )
     .await;
     let chunks: Vec<_> = response.into_body().into_data_stream().collect().await;

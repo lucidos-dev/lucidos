@@ -27,6 +27,7 @@ async fn uninstall_removes_the_plugins_widget() {
     );
     let unpacked = extract_to(&archive_dir, &archive);
     let write = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &scratch,
         &MockEventBus::new(),
         &unpacked,
@@ -49,8 +50,16 @@ async fn uninstall_removes_the_plugins_widget() {
         files_missing: Vec::new(),
         created_at: chrono::Utc::now(),
     };
-    uninstall_with_bus(&scratch, &MockEventBus::new(), &pending, &[], None, vec![])
-        .await
-        .expect("uninstall");
+    uninstall_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
+        &scratch,
+        &MockEventBus::new(),
+        &pending,
+        &[],
+        None,
+        vec![],
+    )
+    .await
+    .expect("uninstall");
     assert!(!scratch.join("data/apps/board").exists());
 }

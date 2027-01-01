@@ -151,6 +151,9 @@ the timeline names which interruption the resume recovered from:
 - `auto_resume_after_api_error`: the engine resumed after a transient upstream
   failure the agent reported itself. Labelled "Resumed after the model
   connection dropped".
+- `lane_model_retry`: a landing lane thread could not reach the AI model, and
+  the lane tries again. It has no attempt limit. Labelled "Tried again to reach
+  the AI model".
 - `effort_restart`: older threads only. The user picked a new reasoning effort
   on a Claude Code thread mid-turn, and the engine resumed the session at the
   new effort. Nothing emits it now (ADR 0542). Labelled "Restarted at the new
@@ -164,6 +167,9 @@ legacy rows, agent or CLI chat continues, and the answer-driven fallback.
 Continue resumes. A unique index allows one `ContinuationStarted` per abort, so
 a double Continue opens one boundary and one rerun. It is absent on the
 coding-agent path, on the answer-driven fallback, and on legacy rows.
+
+`request_event_id` (optional) names the `ContinuationRequested` a coding-agent
+resume answers. It is absent on legacy rows.
 
 **The boundary confers no thread type.** `ContinuationStarted` is emitted on all
 three channels. `chat` and `trigger` come from `emit_resume_anchor` (reached from

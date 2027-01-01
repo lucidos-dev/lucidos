@@ -42,6 +42,7 @@ use crate::core::event_hooks::{
     HookListing, ObservationOutcome, FIRST_MESSAGE_EVENT_TYPE, HOOKS_DIR, HOOK_AGGREGATE,
     OBSERVED_EVENT_TYPE,
 };
+use crate::core::keep_before_change::CommittedChange;
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 use crate::engine::permission::Action;
 use crate::engine::thread_events::MessageOrigin;
@@ -637,12 +638,14 @@ async fn act(
                 slug: slug.clone(),
                 actor,
             };
+            let mut reply = serde_json::Map::from_iter([("removed".into(), slug.clone().into())]);
             if folder {
-                delete_folder(state, &held, &slug, removed).await?;
+                let deleted = delete_folder(state, &held, &slug, removed).await?;
+                reply.extend(deleted.not_kept.reply_fields());
             } else {
                 record(state, &slug, removed).await?;
             }
-            return Ok(Json(serde_json::json!({ "removed": slug })).into_response());
+            return Ok(Json(reply).into_response());
         }
     }
     let row = read_row(state, &slug).await?;
@@ -703,7 +706,7 @@ async fn delete_folder(
     held: &crate::engine::git_ops::WorkspaceRepoLock,
     slug: &str,
     removed: SystemEvent,
-) -> Result<(), ApiError> {
+) -> Result<CommittedChange, ApiError> {
     let rel = format!("{HOOKS_DIR}/{slug}");
     let manager = crate::core::artifacts::ArtifactManager::new(state.workspace_path.clone())
         .map_err(|e| ApiError::internal(format!("The workspace repository cannot open: {e}")))?;
@@ -719,8 +722,7 @@ async fn delete_folder(
             removed,
         )
         .await
-        .map_err(|e| ApiError::internal(format!("Removing data/{rel} failed: {e}")))?;
-    Ok(())
+        .map_err(|e| ApiError::internal(format!("Removing data/{rel} failed: {e}")))
 }
 
 /// The hook feature for a test router: a workspace with no hooks.

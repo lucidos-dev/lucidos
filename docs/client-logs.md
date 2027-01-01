@@ -12,6 +12,13 @@ a device.
 
 ## Where the lines land
 
+**The picker at `/~/` posts to the gateway, not to an engine.** The gateway
+writes those lines to its own diagnostic log under the label `Client`, so
+query the gateway source to read them. Only a paired picker posts. It holds
+its lines until pairing resolves, and drops them when the browser is unpaired.
+A 401 from either route marks the picker unpaired and closes the logger
+(ADR 0934).
+
 **An agent queries the diagnostic log.** Each engine also writes its own lines,
 sanitized, to its workspace's diagnostic log. Read them with
 `lucidos diagnostic-log query`, for example

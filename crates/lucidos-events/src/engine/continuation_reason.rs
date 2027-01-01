@@ -56,6 +56,16 @@ pub const REPORTS_REQUESTED_REASON: &str = "reports_requested";
 pub const REPORTS_REQUESTED_MESSAGE: &str = "Reports arrived while this thread was on hold or \
      waited on a card. That has ended, so read them, then carry on.";
 
+/// INVARIANT: Tag stamped on `ContinuationRequested.reason` when the landing lane retries
+/// a lane thread whose last run could not reach the AI model (ADR 0953). It has no
+/// attempt limit. A live run on the thread makes the request moot.
+pub const LANE_MODEL_RETRY_REASON: &str = "lane_model_retry";
+
+pub const LANE_MODEL_RETRY_MESSAGE: &str = "Your last turn on this landing ended early, \
+     because the AI model could not be reached. Lucidos is trying again. Part of the work may \
+     be done already. Check the worktree first with `git status` and `git log`. Then carry on \
+     from there and finish the landing. Do not start over.";
+
 pub const EFFORT_RESTART_REASON: &str = "effort_restart";
 
 /// INVARIANT: Tag stamped on `ContinuationStarted.reason` when the owner answers
@@ -76,6 +86,7 @@ pub fn continue_should_open_resume_exchange(reason: Option<&str>) -> bool {
             | Some(AUTO_RECOVERY_AFTER_HANG_REASON)
             | Some(AUTO_RESUME_AFTER_SWITCH_REASON)
             | Some(AUTO_RESUME_AFTER_API_ERROR_REASON)
+            | Some(LANE_MODEL_RETRY_REASON)
     )
 }
 

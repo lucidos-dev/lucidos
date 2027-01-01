@@ -7,6 +7,20 @@ One part of `system-knowhow/lucidos-cli`, which lists every part.
 
 ## Subcommands (continued)
 
+### `lucidos repair-oauth-history`
+
+Run from a coding-agent thread in the workspace being repaired. Specify
+`--workspace <gateway-slug> --thread <uuid> --first-sequence <N> --last-sequence <N>`.
+Both endpoints are inclusive. The default dry run reports exact-match counts
+for up to 500 events and that thread's first-message preview. Never supply the
+credential itself.
+
+If the command returns `request_id`, ask the question tool
+with only that ID. Run the identical command again after a verified-device
+**Allow once**. Add `--apply` only for a repair, with a separate approval. Do
+not retry an unknown outcome automatically. The command does not revoke OAuth
+credentials or find retired values the workspace no longer holds. See ADR 0930.
+
 ### `lucidos snapshot`
 
 Local workspace snapshots capture the database and backup-scope workspace files
@@ -152,7 +166,7 @@ If the owner allows it, do the act next, in this turn. **Allow once** covers one
 - **Refusals**: a 409 when you already hold the authority: your turn carries the standing instruction, the target is inside your own subtree for any action but `submit-draft`, or a live permission covers it. Act at once then. A 403 outside a coding-agent session. A 400 for a missing reason or a missing `--thread`.
 - **Only the owner can allow it.** An agent answering the card is refused, including the agent that asked. The owner taps an option. A typed reply answers the card as free text and allows nothing, as do "Don't allow", Cancel and no answer.
 
-Over `POST /api/v1/permission-requests`, with body `{action, target_thread_id, reason}`. The request lands on the thread your origin token names. `lucidos ask-owner-approval` is the retired spelling, kept as a hidden alias for one release.
+Over `POST /api/v1/permission-requests`, with body `{action, target_thread_id, reason}`. The request lands on the thread your origin token names.
 
 ### `lucidos ask-permission <action> --trigger <id> --reason <R>`
 

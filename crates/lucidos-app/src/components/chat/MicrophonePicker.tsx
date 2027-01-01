@@ -10,6 +10,7 @@ import { setVoiceInputDevice, storedVoiceInputDevice } from '../../store/actions
 import { anyMicrophoneNamed, microphoneChoices } from '../../voice/microphone';
 import { isOnCall } from '../../voice/callState';
 import { voiceCall } from '../../store/voiceCall';
+import { inIosShell } from '../../utils/iosShell';
 
 export function MicrophoneList({ run }: { run: (fn: () => void) => (e: MouseEvent) => void }) {
   useEffect(() => {
@@ -47,7 +48,7 @@ export function MicrophoneList({ run }: { run: (fn: () => void) => (e: MouseEven
           {found.error}
         </div>
       )}
-      {found.status === 'loaded' && !anyMicrophoneNamed(devices) && (
+      {found.status === 'loaded' && !anyMicrophoneNamed(devices) && !inIosShell() && (
         <>
           <div class="thread-overflow-divider" role="separator" />
           <button

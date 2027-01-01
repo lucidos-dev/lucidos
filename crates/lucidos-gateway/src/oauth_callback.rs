@@ -3,13 +3,16 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{RawQuery, State};
-use axum::http::{HeaderMap, Method, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, Method, Request, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::{Extension, Router};
+use lucidos_gateway_base::auth::AuthenticatedDevice;
 pub use lucidos_gateway_constants::HEADER_LOCAL_BROWSER;
 use lucidos_gateway_constants::{
-    OAUTH_CALLBACK_PATH, OAUTH_CALLBACK_PORT, OAUTH_DELIVERY_ROUTE, OAUTH_STATE_PREFIX_SEPARATOR,
+    HEADER_BROWSER_ORIGIN, HEADER_BROWSER_ORIGIN_STAMP, OAUTH_CALLBACK_PATH, OAUTH_CALLBACK_PORT,
+    OAUTH_DELIVERY_ROUTE, OAUTH_STATE_PREFIX_SEPARATOR,
 };
+use lucidos_gateway_stamp::{Claim, StampKey};
 
 use crate::pairing::{is_forwarded, Peer};
 use crate::server::GatewayState;
@@ -138,10 +141,93 @@ pub async fn web_callback(
 #[derive(Clone, Copy, Debug)]
 pub struct LocalBrowser;
 
-pub fn stamp_locality(req: &mut axum::extract::Request) {
+/// The browser's own origin, as this gateway or the one that relayed the
+/// request validated it. Never built from a raw header alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserOrigin(String);
+
+impl BrowserOrigin {
+    /// An http or https origin in the exact form a browser serializes it.
+    pub fn parse(value: &str) -> Option<Self> {
+        let url = reqwest::Url::parse(value).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let origin = url.origin().ascii_serialization();
+        origin.eq_ignore_ascii_case(value).then_some(Self(origin))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn of_request(req: &axum::extract::Request) -> Option<Self> {
+        let headers = req.headers();
+        let origin = Self::parse(only_value(headers, &header::ORIGIN)?)?;
+        let fetch_site = HeaderName::from_static("sec-fetch-site");
+        let same_origin = if headers.contains_key(&fetch_site) {
+            only_value(headers, &fetch_site) == Some("same-origin")
+        } else if headers.contains_key(header::HOST) {
+            origin.is_served_at(only_value(headers, &header::HOST)?)
+        } else {
+            origin.is_served_at(req.uri().authority()?.as_str())
+        };
+        same_origin.then_some(origin)
+    }
+
+    fn is_served_at(&self, authority: &str) -> bool {
+        self.0
+            .split_once("://")
+            .and_then(|(scheme, _)| reqwest::Url::parse(&format!("{scheme}://{authority}")).ok())
+            .is_some_and(|url| url.origin().ascii_serialization() == self.0)
+    }
+}
+
+fn only_value<'h>(headers: &'h HeaderMap, name: &HeaderName) -> Option<&'h str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+/// Record where the browser behind `req` runs and which origin it is on.
+///
+/// INVARIANT: only the gateway facing the browser calls this. A gateway that
+/// receives a relayed request reads the signed values instead.
+pub fn note_browser(req: &mut axum::extract::Request) {
     if from_this_machine(req.extensions().get::<Peer>(), req.headers()) {
         req.extensions_mut().insert(LocalBrowser);
     }
+    if let Some(origin) = BrowserOrigin::of_request(req) {
+        req.extensions_mut().insert(origin);
+    }
+}
+
+/// The headers that tell the engine of `slug` about the browser.
+///
+/// The origin goes out only under a stamp for the authenticated device.
+pub(crate) fn browser_headers(
+    extensions: &axum::http::Extensions,
+    slug: &str,
+    stamp_key: Option<&StampKey>,
+) -> Vec<(&'static str, String)> {
+    let mut headers = Vec::new();
+    if extensions.get::<LocalBrowser>().is_some() {
+        headers.push((HEADER_LOCAL_BROWSER, "1".to_string()));
+    }
+    if let (Some(BrowserOrigin(origin)), Some(device), Some(key)) = (
+        extensions.get::<BrowserOrigin>(),
+        extensions.get::<AuthenticatedDevice>(),
+        stamp_key,
+    ) {
+        let stamp = key.sign_now(Claim::BrowserOrigin {
+            workspace_id: slug,
+            device_id: &device.id,
+            origin,
+        });
+        headers.push((HEADER_BROWSER_ORIGIN, origin.clone()));
+        headers.push((HEADER_BROWSER_ORIGIN_STAMP, stamp));
+    }
+    headers
 }
 
 pub fn is_relayed_callback(method: &Method, rest: &str) -> bool {

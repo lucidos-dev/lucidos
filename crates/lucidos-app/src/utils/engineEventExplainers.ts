@@ -6,25 +6,69 @@ import {
   CONTINUATION_EFFORT_RESTART_REASON,
   CONTINUATION_HANDOFF_REQUESTED_REASON,
   CONTINUATION_HARDEN_REQUESTED_REASON,
+  CONTINUATION_LANE_MODEL_RETRY_REASON,
   CONTINUATION_PERMISSION_CARD_ANSWERED_REASON,
   CONTINUATION_PLAN_REQUESTED_REASON,
   CONTINUATION_REPORTS_REQUESTED_REASON,
   CONTINUATION_USER_CLICKED_REASON,
+  originMode,
   plainEventName,
+  unattestedCallerLabel,
   type AbortCause,
   type CancelCause,
   type EngineReason,
   type EventWaitReason,
+  type MessageOrigin,
   type PluginSetupCause,
   type PluginSetupOccasion,
 } from '../store/thread-events';
 
-export function describeCancelCause(cause: CancelCause | undefined): string {
+function cancelSubject(actor: MessageOrigin | undefined): string {
+  if (!actor) return 'You';
+  switch (actor.kind) {
+    case 'unattested_caller':
+      return actor.claimed_workspace
+        ? `A caller claiming to be workspace "${actor.claimed_workspace}"`
+        : unattestedCallerLabel(actor);
+    case 'engine':
+    case 'system':
+    case 'event_hook':
+      return 'Lucidos';
+    case 'webhook':
+      return 'A webhook';
+    case 'agent':
+    case 'owning_agent':
+      return 'An agent';
+    case 'device':
+    case 'saved_draft':
+      return 'You';
+    case 'api':
+      switch (originMode(actor)) {
+        case 'human': return 'You';
+        case 'agent': return 'An agent';
+        case 'engine': return 'An API caller';
+      }
+    case 'workspace':
+      switch (originMode(actor)) {
+        case 'human': return 'You';
+        case 'agent': return 'An agent';
+        case 'engine': return 'Another workspace';
+      }
+    case 'thread_link':
+      return originMode(actor) === 'human' ? 'You' : 'An agent';
+  }
+}
+
+export function describeCancelCause(
+  cause: CancelCause | undefined,
+  actor?: MessageOrigin,
+): string {
+  const who = cancelSubject(actor);
   switch (cause) {
     case 'user_stop':
-      return 'You stopped the reply while it was running.';
+      return `${who} stopped the reply while it was running.`;
     case 'user_action':
-      return 'You applied, discarded or archived this thread while the agent was still working, so Lucidos stopped the agent first.';
+      return `${who} applied, discarded or archived this thread while the agent was still working, so Lucidos stopped the agent first.`;
     case 'superseded_by_followup':
       return 'You sent a follow-up while the agent was working. Lucidos stopped that reply and answered your follow-up next. Work already done is kept.';
     case 'effort_restart':
@@ -35,7 +79,7 @@ export function describeCancelCause(cause: CancelCause | undefined): string {
       return 'This thread was put on hold, so Lucidos stopped the reply. Nothing starts here by itself until Resume.';
     case 'unknown':
     case undefined:
-      return 'You stopped the reply. Lucidos did not record how.';
+      return `${who} stopped the reply. Lucidos did not record how.`;
   }
 }
 
@@ -83,6 +127,8 @@ export function describeContinuationReason(reason: string | undefined): string |
       return 'You picked a new reasoning effort. This agent takes effort only when it starts, so Lucidos restarted it at the new effort and it carried on where it stopped.';
     case CONTINUATION_AUTO_RESUME_AFTER_API_ERROR_REASON:
       return 'The connection to the model dropped part-way through the reply above, so it stopped unfinished. Nothing restarted: Lucidos picked the reply back up. It does this a few times in a row at most, then leaves the failure standing.';
+    case CONTINUATION_LANE_MODEL_RETRY_REASON:
+      return 'The agent could not reach the AI model, so the landing waited. Lucidos tried again by itself, and keeps trying until the model answers.';
     case CONTINUATION_PERMISSION_CARD_ANSWERED_REASON:
       return 'You answered the permission card above, and Lucidos started a follow-up turn with your choice.';
     default:

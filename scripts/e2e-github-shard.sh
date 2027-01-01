@@ -160,7 +160,7 @@ cmd_plan() {
     # shellcheck source=scripts/lib/e2e.sh
     source "$SCRIPT_DIR/lib/e2e.sh"
     mkdir -p "$OUT_ROOT/plan"
-    local entries="$OUT_ROOT/plan/entries" linux="" macos="" own="" confinement=false suite project count shards i id entry
+    local entries="$OUT_ROOT/plan/entries" linux="" macos="" own="" confinement="" suite project count shards i id entry
     : >"$entries"
     while IFS= read -r suite; do
         case "$suite" in
@@ -173,9 +173,11 @@ cmd_plan() {
                     own="$own{\"id\":\"$suite-macos\",\"suite\":\"$suite\",\"os\":\"macos-15\"},"
                 fi
                 ;;
-            confinement)
-                echo "confinement confinement - 1 1" >>"$entries"
-                confinement=true
+            confinement | confinement-macos)
+                echo "$suite confinement - 1 1" >>"$entries"
+                entry=ubuntu-latest
+                [ "$suite" = confinement ] || entry="macos-15"
+                confinement="$confinement{\"id\":\"$suite\",\"os\":\"$entry\"},"
                 ;;
             api | wasm | embedder)
                 echo "$suite $suite - 1 1" >>"$entries"
@@ -210,7 +212,8 @@ EOF
         echo "has_macos=$([ -n "$macos" ] && echo true || echo false)"
         echo "suites={\"include\":[${own%,}]}"
         echo "has_suites=$([ -n "$own" ] && echo true || echo false)"
-        echo "has_confinement=$confinement"
+        echo "confinement={\"include\":[${confinement%,}]}"
+        echo "has_confinement=$([ -n "$confinement" ] && echo true || echo false)"
     } >>"${GITHUB_OUTPUT:-/dev/stdout}"
     cat "$entries"
 }
@@ -788,6 +791,7 @@ cmd_run() {
             cmd=(run_script_suites)
             ;;
         confinement)
+            use_native_test_postgres || return 1
             cmd=("$SCRIPT_DIR/confinement-tests.sh" --here)
             ;;
         api)

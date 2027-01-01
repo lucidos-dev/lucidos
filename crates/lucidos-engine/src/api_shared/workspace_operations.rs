@@ -117,6 +117,7 @@ pub struct SpawnReservation<'a> {
 
 const HAS_SPAWN_RECORD_SQL: &str = "SELECT EXISTS(SELECT 1 FROM events WHERE event_type = 'ThreadQueued' AND payload->'data'->>'thread_id' = $1)";
 const RESERVE_SPAWN_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM thread_summaries WHERE thread_id = $1) OR EXISTS(SELECT 1 FROM events WHERE thread_id = $1) OR EXISTS(SELECT 1 FROM events WHERE event_type = 'ThreadQueued' AND payload->'data'->>'thread_id' = $2)";
+const THREAD_DELETED_SQL: &str = "SELECT EXISTS(SELECT 1 FROM events WHERE event_type = 'ThreadsDeleted' AND payload->'data'->'thread_ids' @> jsonb_build_array($1::text))";
 
 pub async fn has_spawn_record(pool: &sqlx::PgPool, thread: uuid::Uuid) -> Result<bool, ApiError> {
     sqlx::query_scalar(HAS_SPAWN_RECORD_SQL)
@@ -147,7 +148,12 @@ pub async fn reserve_spawn(
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    if exists {
+    let deleted: bool = sqlx::query_scalar(THREAD_DELETED_SQL)
+        .bind(thread.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if exists || deleted {
         return Err(existing_routed_spawn());
     }
     Ok(SpawnReservation {
@@ -366,6 +372,39 @@ mod tests {
             .err()
             .expect("existing event thread should be refused");
         assert_eq!(existing_err.status, StatusCode::FORBIDDEN);
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn reserve_spawn_refuses_a_deleted_thread_id() {
+        let (pool, db) = setup_test_db().await;
+        let deleted_root = Uuid::new_v4();
+        let deleted_child = Uuid::new_v4();
+
+        sqlx::query(
+            "INSERT INTO events (id, event_type, payload, aggregate, aggregate_id)
+             VALUES (gen_random_uuid(), 'ThreadsDeleted',
+                     jsonb_build_object('type', 'ThreadsDeleted',
+                                        'data', jsonb_build_object('thread_ids', $1::jsonb)),
+                     'ops', 'global')",
+        )
+        .bind(serde_json::json!([deleted_root, deleted_child]))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let reservation = reserve_spawn(&pool, Uuid::new_v4()).await;
+        assert!(reservation.is_ok(), "an unused id stays available");
+        drop(reservation);
+
+        for deleted in [deleted_root, deleted_child] {
+            let refusal = reserve_spawn(&pool, deleted)
+                .await
+                .err()
+                .expect("a deleted thread's id should be refused");
+            assert_eq!(refusal.status, StatusCode::FORBIDDEN);
+        }
 
         teardown_test_db(&db).await;
     }

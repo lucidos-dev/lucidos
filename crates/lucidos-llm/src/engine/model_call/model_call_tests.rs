@@ -11,6 +11,89 @@ fn ask(text: &str) -> Vec<Message> {
     }]
 }
 
+struct AffinityEcho;
+
+#[async_trait::async_trait]
+impl LlmProvider for AffinityEcho {
+    async fn chat(
+        &self,
+        _messages: Vec<Message>,
+        _tools: Vec<ToolDefinition>,
+        selection: ModelSelection<'_>,
+        _system_prompt: Option<&str>,
+        _on_token: Option<TokenCallback>,
+        _call: crate::llm::metered::CallToken,
+    ) -> Result<LlmResponse, BoxError> {
+        Ok(LlmResponse {
+            content: selection.cache_affinity.map(str::to_owned),
+            ..LlmResponse::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_thread_affinity_reaches_the_routed_provider() {
+    use crate::llm::model_registry::ModelRouting;
+    use crate::llm::routing::{RoutingBackends, RoutingProvider};
+    use crate::llm::ProviderKind;
+    use std::sync::RwLock;
+
+    let bus = MockEventEmitter::new();
+    let model = "test-model";
+    let route = ModelRouting::single(ProviderKind::OpenAi, model);
+    let provider = RoutingProvider::new(
+        RoutingBackends {
+            openai: Some(Arc::new(AffinityEcho)),
+            ..RoutingBackends::default()
+        },
+        Arc::new(RwLock::new([(model.to_owned(), route)].into())),
+        model.to_owned(),
+    );
+    let thread = Uuid::new_v4();
+    let (response, capture) = turn_chat(
+        &bus,
+        thread,
+        EventMeta::NONE,
+        1,
+        &provider,
+        ask("hi"),
+        vec![],
+        ModelSelection::model(model),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    capture.finish(turn_row(model)).await;
+    let turn_key = response.content.expect("the turn has affinity");
+
+    let aux_key = async |thread_id| {
+        AuxCapture::for_thread_or_home(&bus, thread_id, ContextPurpose::Title)
+            .chat(
+                &provider,
+                ask("title"),
+                vec![],
+                ModelSelection::model(model),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .content
+    };
+    assert_eq!(
+        aux_key(Some(thread)).await.as_deref(),
+        Some(turn_key.as_str())
+    );
+    assert_ne!(
+        aux_key(Some(Uuid::new_v4()))
+            .await
+            .expect("thread affinity"),
+        turn_key
+    );
+    assert_eq!(aux_key(None).await, None);
+}
+
 #[tokio::test]
 async fn each_chat_attempt_records_one_row() {
     let (pool, db) = setup_test_db().await;

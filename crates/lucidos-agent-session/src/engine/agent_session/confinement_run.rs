@@ -329,7 +329,7 @@ pub(crate) impl LucidosEngine {
         let sandbox = Sandbox::outside_for_confinement(&permission)
             .ok_or("The permission the gate found does not cover a confinement run.")?;
         let env_vars = self
-            .build_agent_task_env_vars(thread_id, &cwd, sandbox.compile_cache())
+            .build_agent_task_env_vars(thread_id, &cwd, &sandbox)
             .await?;
         let tree = tree_state(&cwd).await;
         let spec = TaskSpec {

@@ -20,6 +20,7 @@ vi.mock('./basePath', () => ({
   get API() { return `${context.base}/api/v1`; },
   get REMOTE_GATEWAY() { return context.remote; },
   get WORKSPACE_ID() { return context.base.slice(1) || null; },
+  IS_PICKER: false,
 }));
 
 afterEach(() => {

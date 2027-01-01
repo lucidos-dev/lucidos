@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::core::pinned_path::PinnedPath;
 use crate::core::repositories::{Repository, RepositoryStore};
 
 pub(crate) async fn resolve_repo(pool: &sqlx::PgPool, repo: &str) -> Result<Repository, String> {
@@ -17,7 +18,7 @@ pub(crate) async fn resolve_repo(pool: &sqlx::PgPool, repo: &str) -> Result<Repo
     }
 }
 
-pub(crate) fn resolve_in_repo(repo_root: &Path, relative: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_in_repo(repo_root: &Path, relative: &str) -> Result<PinnedPath, String> {
     let relative = relative.trim().trim_start_matches("./");
     if relative.is_empty() {
         return Err("'path' is empty".to_string());
@@ -28,15 +29,10 @@ pub(crate) fn resolve_in_repo(repo_root: &Path, relative: &str) -> Result<PathBu
         ));
     }
 
-    let full = repo_root.join(relative);
-    if let (Ok(root), Ok(target)) = (repo_root.canonicalize(), full.canonicalize()) {
-        if !target.starts_with(&root) {
-            return Err(format!(
-                "'{relative}' resolves outside the repository through a symlink"
-            ));
-        }
-    }
-    Ok(full)
+    let pinned = crate::core::contained_path::pin_contained(repo_root, relative)
+        .ok_or_else(|| format!("'{relative}' resolves outside the repository through a symlink"))?;
+    crate::core::git_metadata::refuse_git_dir(&[repo_root], &pinned)?;
+    Ok(pinned)
 }
 
 pub(crate) async fn repo_entries(repo_root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
@@ -169,7 +165,7 @@ mod tests {
         write(repo.path(), "src/main.rs", "fn main() {}");
 
         let got = resolve_in_repo(repo.path(), "src/main.rs").unwrap();
-        assert_eq!(std::fs::read_to_string(got).unwrap(), "fn main() {}");
+        assert_eq!(got.read_to_string().unwrap(), "fn main() {}");
     }
 
     #[test]
@@ -178,7 +174,7 @@ mod tests {
         write(repo.path(), "README.md", "hi");
 
         let got = resolve_in_repo(repo.path(), "./README.md").unwrap();
-        assert_eq!(std::fs::read_to_string(got).unwrap(), "hi");
+        assert_eq!(got.read_to_string().unwrap(), "hi");
     }
 
     #[test]
@@ -218,14 +214,47 @@ mod tests {
             .unwrap();
 
         let got = resolve_in_repo(repo.path(), "link.rs").unwrap();
-        assert_eq!(std::fs::read_to_string(got).unwrap(), "inside");
+        assert_eq!(got.read_to_string().unwrap(), "inside");
+    }
+
+    #[test]
+    fn a_path_inside_git_is_refused_and_the_files_beside_it_are_not() {
+        let repo = tempfile::tempdir().unwrap();
+        write(repo.path(), ".git/config", "[core]");
+        std::os::unix::fs::symlink(".git", repo.path().join("linked")).unwrap();
+
+        for bad in [
+            ".git",
+            ".git/config",
+            "./.git/hooks/post-checkout",
+            ".GIT/config",
+            ".g\u{200c}it/config",
+            "vendor/lib/.git/config",
+            "linked/config",
+        ] {
+            let err = resolve_in_repo(repo.path(), bad).unwrap_err();
+            assert!(err.contains("Use git commands"), "{bad} gave: {err}");
+        }
+        for good in [".gitignore", ".gitattributes", ".github/workflows/ci.yml"] {
+            assert!(resolve_in_repo(repo.path(), good).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn a_repository_that_lies_inside_a_git_folder_still_serves_its_files() {
+        let outer = tempfile::tempdir().unwrap();
+        let repo = outer.path().join(".git/modules/checkout");
+        write(&repo, "src/main.rs", "fn main() {}");
+
+        assert!(resolve_in_repo(&repo, "src/main.rs").is_ok());
+        assert!(resolve_in_repo(&repo, ".git/config").is_err());
     }
 
     #[test]
     fn a_missing_path_is_not_a_security_error() {
         let repo = tempfile::tempdir().unwrap();
         let got = resolve_in_repo(repo.path(), "src/nope.rs").unwrap();
-        assert!(!got.exists());
+        assert!(!got.real().exists());
     }
 
     #[tokio::test]

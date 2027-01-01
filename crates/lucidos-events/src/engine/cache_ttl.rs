@@ -2,6 +2,7 @@ use serde::Deserialize;
 
 use crate::llm::api_usage::ApiUsage;
 pub use crate::llm::cache_lifetime::CacheLifetime;
+use crate::llm::model_prices::CacheShares;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheTtl {
@@ -71,6 +72,13 @@ impl CacheTtl {
             (_, Some(_)) => Self::Reported(CacheLifetime::FiveMinutes),
             (_, None) => Self::Unknown,
         }
+    }
+
+    /// INVARIANT: A write with no known lifetime bills at the plain write rate,
+    /// as `ApiUsage::usd_on` prices one.
+    pub fn write_share(self, cache: CacheShares) -> f64 {
+        self.lifetime()
+            .map_or(cache.write_5m, |lifetime| lifetime.write_share(cache))
     }
 
     pub fn lifetime(self) -> Option<CacheLifetime> {

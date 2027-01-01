@@ -39,6 +39,7 @@ async fn seed_session_started_for_repo(
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "go".into(),
@@ -532,6 +533,7 @@ async fn emit_failed(bus: &EventBus, thread_id: Uuid, code: Option<&str>) {
             provider_error: code.map(|code| crate::engine::thread_events::ProviderError {
                 code: code.into(),
                 detail: None,
+                status: None,
             }),
         },
     )
@@ -1791,6 +1793,7 @@ async fn api_error_budget_accumulates_then_resets_on_a_completed_turn() {
             &Some(
                 crate::engine::agent_session::lifecycle::TerminalKind::Failed {
                     error: "API Error: Connection closed mid-response.".to_string(),
+                    provider_error: None
                 }
             ),
             api_error_auto_resumes_spent(&pool, thread_id, reason).await,
@@ -2068,6 +2071,10 @@ mod run_resume {
             kind,
             Some("old-session".into()),
             None,
+            RunStart {
+                carried_event_ids: &[],
+                coding_agent: CodingAgent::ClaudeCode,
+            },
         )
         .await
         .unwrap()
@@ -2123,6 +2130,178 @@ mod run_resume {
     }
 
     #[tokio::test]
+    async fn replaying_a_failed_successor_never_resumes_its_predecessor() {
+        replay_a_failed_successor(serde_json::json!({"type":"MessageReceived", "text":"Fresh start", "mode":"engine", "origin":{"kind":"engine","reason":{"kind":"successor_session"}}})).await;
+    }
+
+    #[tokio::test]
+    async fn replaying_a_successor_a_user_started_keeps_its_handoff() {
+        replay_a_failed_successor(serde_json::json!({"type":"MessageReceived", "text":"Fresh start", "mode":"human", "origin":{"kind":"device","device_id":"test-device"}})).await;
+    }
+
+    #[tokio::test]
+    async fn retrying_a_later_message_never_revives_a_failed_handoff() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        seed_session_started(&bus, thread_id, "old-session", "lane/batch").await;
+        emit(&bus, thread_id, handed_off(CodingAgent::ClaudeCode)).await;
+        let later = Uuid::new_v4();
+        for event in [
+            serde_json::json!({"type":"MessageReceived", "text":"Fresh start", "mode":"human", "origin":{"kind":"device","device_id":"test-device"}}),
+            serde_json::json!({"type":"ResponseFailed", "error":"no binary", "agent_exit":{"stage":"startup"}}),
+            serde_json::json!({"type":"MessageReceived", "text":"Carry on", "mode":"human", "origin":{"kind":"device","device_id":"test-device"}}),
+            serde_json::json!({"type":"ResponseGenerated", "text":"Done"}),
+        ] {
+            emit(&bus, thread_id, serde_json::from_value(event).unwrap()).await;
+        }
+        bus.emit(BusEvent::Thread {
+            thread_id,
+            event: serde_json::from_value(serde_json::json!({"type":"MessageReceived", "text":"One more", "mode":"human", "origin":{"kind":"device","device_id":"test-device"}})).unwrap(),
+            meta: EventMeta { event_id: Some(later), ..EventMeta::NONE },
+        })
+        .await
+        .unwrap();
+        emit(
+            &bus,
+            thread_id,
+            serde_json::from_value(serde_json::json!({"type":"ResponseFailed", "error":"no binary", "agent_exit":{"stage":"startup"}})).unwrap(),
+        )
+        .await;
+        let resume = resolve_run_resume(
+            &pool,
+            bus.changes_projection(),
+            thread_id,
+            RunKind::Lane,
+            Some("old-session".into()),
+            None,
+            RunStart {
+                carried_event_ids: &[later],
+                coding_agent: CodingAgent::ClaudeCode,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resume.pending_handoff.is_none());
+        assert_eq!(resume.session_id.as_deref(), Some("old-session"));
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_on_another_backend_never_takes_the_failed_handoff() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        seed_session_started(&bus, thread_id, "old-session", "lane/batch").await;
+        emit(&bus, thread_id, handed_off(CodingAgent::Codex)).await;
+        let opening = Uuid::new_v4();
+        bus.emit(BusEvent::Thread {
+            thread_id,
+            event: serde_json::from_value(serde_json::json!({"type":"MessageReceived", "text":"Fresh start", "mode":"human", "origin":{"kind":"device","device_id":"test-device"}})).unwrap(),
+            meta: EventMeta { event_id: Some(opening), ..EventMeta::NONE },
+        })
+        .await
+        .unwrap();
+        emit(
+            &bus,
+            thread_id,
+            serde_json::from_value(serde_json::json!({"type":"ResponseFailed", "error":"no binary", "agent_exit":{"stage":"startup"}})).unwrap(),
+        )
+        .await;
+        let carried = [opening];
+        let retry = |coding_agent| {
+            resolve_run_resume(
+                &pool,
+                bus.changes_projection(),
+                thread_id,
+                RunKind::Lane,
+                Some("old-session".into()),
+                None,
+                RunStart {
+                    carried_event_ids: &carried,
+                    coding_agent,
+                },
+            )
+        };
+        assert!(retry(CodingAgent::ClaudeCode)
+            .await
+            .unwrap()
+            .pending_handoff
+            .is_none());
+        assert!(retry(CodingAgent::Codex)
+            .await
+            .unwrap()
+            .pending_handoff
+            .is_some());
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    async fn replay_a_failed_successor(opening: serde_json::Value) {
+        use lucidos_engine::engine::undelivered_input::resume_input;
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        seed_session_started(&bus, thread_id, "old-session", "lane/batch").await;
+        emit(
+            &bus,
+            thread_id,
+            ThreadEvent::CodingAgentTextStreamed {
+                text: "Handing off".into(),
+                parent_tool_use_id: None,
+                progress_note: false,
+                coding_agent: CodingAgent::ClaudeCode,
+            },
+        )
+        .await;
+        emit(
+            &bus,
+            thread_id,
+            serde_json::from_value(serde_json::json!({"type":"ResponseGenerated", "text":"Done"}))
+                .unwrap(),
+        )
+        .await;
+        emit(&bus, thread_id, handed_off(CodingAgent::ClaudeCode)).await;
+        for event in [
+            opening,
+            serde_json::json!({"type":"ResponseFailed", "error":"no binary", "agent_exit":{"stage":"startup"}}),
+        ] {
+            emit(&bus, thread_id, serde_json::from_value(event).unwrap()).await;
+        }
+        assert!(pending_handoff(&pool, thread_id).await.unwrap().is_none());
+        let input = resume_input(&pool, thread_id, Some("user_clicked_continue"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(input.text, "Fresh start");
+        for kind in [RunKind::Lane, RunKind::Ordinary] {
+            let resume = resolve_run_resume(
+                &pool,
+                bus.changes_projection(),
+                thread_id,
+                kind,
+                Some("old-session".into()),
+                None,
+                RunStart {
+                    carried_event_ids: &input.event_ids,
+                    coding_agent: CodingAgent::ClaudeCode,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(resume.session_id, None);
+            assert_eq!(
+                resume.pending_handoff.map(|h| h.message).as_deref(),
+                Some("A fresh session starts here."),
+                "the retry opens with the handoff, as the failed start would have"
+            );
+        }
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
     async fn a_lane_run_without_a_handoff_keeps_the_callers_session() {
         let (pool, db_name) = setup_test_db().await;
         let (bus, _rx) = EventBus::new(pool.clone());
@@ -2166,6 +2345,7 @@ mod run_resume {
             thread_id,
             ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: "fix the bug".into(),
@@ -2228,6 +2408,10 @@ mod run_resume {
             RunKind::Ordinary,
             None,
             None,
+            RunStart {
+                carried_event_ids: &[],
+                coding_agent: CodingAgent::ClaudeCode,
+            },
         )
         .await
         .unwrap();
@@ -2260,6 +2444,10 @@ mod run_resume {
                 RunKind::Ordinary,
                 None,
                 None,
+                RunStart {
+                    carried_event_ids: &[],
+                    coding_agent: CodingAgent::ClaudeCode,
+                },
             ),
         )
         .await;

@@ -15,13 +15,14 @@ use crate::engine::apply_estimate::ApplyEstimateCache;
 use crate::engine::build_deferral::BuildRequest;
 use crate::engine::change_ops::apply_claim::ApplyClaims;
 use crate::engine::event_bus::EventBus;
-use crate::engine::git_ops::{LandingOrder, PlanMarkerSnapshot};
+use crate::engine::git_ops::{LandingOrder, PlanMarkerSnapshot, ReviewCoverage};
 use crate::engine::landing_lane::{LaneMsg, LaneSnapshot};
 use crate::engine::ports::landing::{
     AppliedMerge, ApplyAllBatchSnapshot, ApplyAllOutcome, ApplyKindContext, BoxError, DisarmScope,
     HoldReentry, LandingPort, LaneDuty, LaneRemoval, LaneThreadEnd, PlanFloor, ProposalHold,
     ProposeChangeInput, ProposeOutcome, StandingApply,
 };
+use crate::engine::source_trust::{confirm_source_main, settle_source_main};
 use crate::engine::standing_apply::ArmedThreads;
 use crate::engine::thread_events::{CodingAgentKind, MessageOrigin};
 use crate::engine::types::AgentSession;
@@ -86,6 +87,7 @@ pub struct LandingServiceImpl {
     pub agent_sessions: Arc<tokio::sync::Mutex<HashMap<Uuid, AgentSession>>>,
     pub apply_estimates: Arc<ApplyEstimateCache>,
     pub(crate) machine_made_workspace: bool,
+    pub(crate) origin_isolated: bool,
     pub state: LandingState,
 }
 
@@ -107,6 +109,7 @@ impl LandingServiceImpl {
             agent_sessions: Arc::clone(&engine.agent_sessions),
             apply_estimates: Arc::default(),
             machine_made_workspace: engine.machine_made_workspace,
+            origin_isolated: engine.origin_isolated,
             state: LandingState::new(),
         });
         let _ = service.self_arc.set(Arc::downgrade(&service));
@@ -231,6 +234,7 @@ impl LandingPort for LandingServiceImpl {
 
     async fn emit_entity_events_for_change_apply(
         &self,
+        repo_root: &Path,
         files: &[String],
         pre_merge_sha: Option<&str>,
         post_merge_sha: Option<&str>,
@@ -238,6 +242,7 @@ impl LandingPort for LandingServiceImpl {
         writer_thread_id: Option<Uuid>,
     ) {
         self.emit_entity_events_for_change_apply(
+            repo_root,
             files,
             pre_merge_sha,
             post_merge_sha,
@@ -527,6 +532,10 @@ impl LandingPort for LandingServiceImpl {
         self.landing_lane_snapshot()
     }
 
+    fn report_lane_run_started(&self, batch_id: Uuid, thread_id: Uuid) {
+        self.report_lane_run_started(batch_id, thread_id);
+    }
+
     fn report_lane_thread_end(&self, batch_id: Uuid, thread_id: Uuid, end: LaneThreadEnd) {
         self.report_lane_thread_end(batch_id, thread_id, end);
     }
@@ -568,8 +577,13 @@ impl LandingPort for LandingServiceImpl {
     }
 
     async fn ensure_lane_worktree(&self, duty: &LaneDuty, repo_root: &Path) -> Result<(), String> {
-        crate::engine::landing_lane::ensure_lane_worktree(duty, repo_root, self.workspace_path())
-            .await
+        crate::engine::landing_lane::ensure_lane_worktree(
+            duty,
+            repo_root,
+            self.workspace_path(),
+            self.pool(),
+        )
+        .await
     }
 
     async fn landing_setting(
@@ -582,6 +596,63 @@ impl LandingPort for LandingServiceImpl {
         crate::landing_gateway::landing_order().await
     }
 
+    async fn settle_source_main(&self) {
+        if self.origin_isolated {
+            return;
+        }
+        if let Some(engine) = self.engine.upgrade() {
+            let root = engine.repo_root();
+            lucidos_core::ports::git::with_git_workspace(
+                root,
+                self.pool(),
+                settle_source_main(root),
+            )
+            .await;
+        }
+    }
+
+    fn origin_guide(
+        &self,
+        main: &str,
+        address: &str,
+    ) -> Option<lucidos_core::engine::boot_types::OriginGuide> {
+        crate::engine::source_trust::origin_access::guide(
+            self.engine.upgrade()?.repo_root(),
+            self.pool(),
+            main,
+            address,
+        )
+    }
+
+    async fn save_origin_access(
+        &self,
+        address: &str,
+        value: &str,
+        actor: MessageOrigin,
+    ) -> Result<bool, String> {
+        let engine = self.engine.upgrade().ok_or("Lucidos is shutting down")?;
+        crate::engine::source_trust::origin_access::save(
+            engine.repo_root(),
+            self.pool(),
+            &engine.event_bus,
+            address,
+            value,
+            Some(actor),
+        )
+        .await
+    }
+
+    async fn confirm_source_main(&self, commit: &str) -> Result<(), String> {
+        let engine = self.engine.upgrade().ok_or("Lucidos is shutting down")?;
+        let root = engine.repo_root();
+        lucidos_core::ports::git::with_git_workspace(
+            root,
+            self.pool(),
+            confirm_source_main(root, commit),
+        )
+        .await
+    }
+
     fn landing_setting_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.state.landing_setting_gate)
     }
@@ -592,8 +663,39 @@ impl LandingPort for LandingServiceImpl {
         self.apply_estimates.current(self.pool()).await
     }
 
-    async fn reviewed_heads(&self, branch_name: &str) -> Result<Vec<String>, sqlx::Error> {
-        crate::engine::reviewed_heads::reviewed_heads(self.pool(), branch_name).await
+    async fn reviewed_heads(
+        &self,
+        repo_root: &Path,
+        branch_name: &str,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        crate::engine::reviewed_heads::reviewed_heads(self.pool(), repo_root, branch_name).await
+    }
+
+    async fn review_coverage(
+        &self,
+        repo_root: &Path,
+        branch_name: &str,
+        head: &str,
+        cycle: Option<&str>,
+        fast_fork: Option<&str>,
+    ) -> ReviewCoverage {
+        let certified = match self.reviewed_heads(repo_root, branch_name).await {
+            Ok(heads) => heads,
+            Err(e) => {
+                crate::log_legacy!("[ReviewCoverage] reviewed heads: {e}");
+                return ReviewCoverage::unknown(head, "Could not read certified heads");
+            }
+        };
+        crate::engine::review_coverage::review_coverage(
+            self.pool(),
+            repo_root,
+            branch_name,
+            head,
+            cycle,
+            &certified,
+            fast_fork,
+        )
+        .await
     }
 
     async fn send_approved_plan_reentry(

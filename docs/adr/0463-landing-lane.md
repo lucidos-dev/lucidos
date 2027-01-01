@@ -1,6 +1,6 @@
 # 0463: A landing lane is the only mover of main for Lucidos-source changes
 
-- **Status**: Accepted, amended by [0480](0480-apply-all-press-lands-as-one-lane-batch.md), [0694](0694-harden-round-in-minutes.md), [0759](0759-one-lander-per-repository.md) and [0851](0851-landing-waits-for-lane-thread-to-settle.md)
+- **Status**: Accepted, amended by [0480](0480-apply-all-press-lands-as-one-lane-batch.md), [0694](0694-harden-round-in-minutes.md), [0759](0759-one-lander-per-repository.md), [0851](0851-landing-waits-for-lane-thread-to-settle.md), [0953](0953-lane-waits-for-an-unreachable-model.md) and [0985](0985-lane-missing-merges-pause-and-lander-correlation.md)
 - **Date**: 2026-10-12
 - **Amends**: [0060](0060-apply-merge-ownership.md),
   [0241](0241-session-spawn-does-not-merge-main.md),
@@ -64,9 +64,9 @@ auto-apply.
   *Amended by ADR 0662: a closed lane thread never resumes ordinary duty.*
 - **Every run carrying a batch answers the lane once.** Its completion
   reports how the turn ended. A run that never reaches it answers from
-  `run_direct_agent`: a Stop during startup keeps the batch open, and a run
-  that cannot start or prepare the lane worktree fails it. So does a lane
-  turn the router could not spawn. A shutdown and a stale resume answer
+  `run_direct_agent`. *Amended by [ADR 0954](0954-lane-failure-pauses-the-batch.md):
+  a failure after taking lane duty keeps the batch open, even during startup or worktree preparation.*
+  A shutdown and a stale resume answer
   nothing: the restart and the caller's retry answer instead.
 - **A Stop with no live run answers the lane too.** It never proposes the
   integration branch. That holds while the batch is open, or while the
@@ -92,14 +92,15 @@ auto-apply.
   Stop ends the lane thread's turn and keeps the session resumable. The batch
   stays open with its worktree, reads as resolving, and its overlap rules
   hold. The thread's next turn, a follow-up or a Continue, carries it on.
-- **A failed batch fails whole and queues nothing.** These fail it: a failed
-  turn, a run that cannot start, and a branch that fails the check. So do
+- **A failed batch fails whole and queues nothing.** Setup errors before a run takes duty and a failed branch check end the batch. So do
   the lane row's Cancel (`POST /api/v1/changes/lane/cancel`), and
   discarding, archiving or deleting the lane thread. Every member stays
   pending and apply-ready, each with `ChangeUnqueued { reason: batch_failed }`.
   The lane removes the lane worktree and branch once the lane thread holds no
   run. Cancel takes the actor check, and the reach check over every member,
   as Apply does.
+  *Amended by [ADR 0953](0953-lane-waits-for-an-unreachable-model.md): a turn
+  that could not reach the model leaves the batch open, and the lane retries.*
 - **An archive or a delete fails the batch, live run or not.** The lane hears
   `ThreadArchived` and `ThreadsDeleted` on the bus and ends the batch as
   Cancel does. An idle lane thread, the usual state after a Stop, has no run

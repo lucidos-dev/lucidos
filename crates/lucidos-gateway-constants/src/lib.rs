@@ -16,6 +16,10 @@ pub const PAIR_PARAM: &str = "pair";
 
 pub const SIGIL: char = '~';
 
+/// The engine command that runs a login shell inside the agent sandbox. The
+/// gateway cannot link the sandbox (ADR 0738), so it asks the engine binary.
+pub const LOGIN_SHELL_COMMAND: &str = "login-shell";
+
 pub const GATEWAY_HEALTH_PATH: &str = "/~/api/v1/health";
 
 pub const REMOTE_ROUTE_SEPARATOR: char = '@';
@@ -38,6 +42,9 @@ pub const NO_RESTORE_GENERATION: &str = "none";
 pub const RESTORE_GENERATION_CHANGED: &str = "restore_generation_changed";
 
 pub const HEADER_LOCAL_BROWSER: &str = "x-lucidos-local-browser";
+
+pub const HEADER_BROWSER_ORIGIN: &str = "x-lucidos-browser-origin";
+pub const HEADER_BROWSER_ORIGIN_STAMP: &str = "x-lucidos-browser-origin-stamp";
 
 pub const WORKSPACE_DATABASE_PREFIX: &str = "lucidos_";
 
@@ -203,3 +210,4 @@ mod tests {
 }
 
 pub mod backup_archive;
+pub mod database_marker;

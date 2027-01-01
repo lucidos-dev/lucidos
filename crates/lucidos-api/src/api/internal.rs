@@ -1,11 +1,12 @@
 use super::*;
 use crate::api::error::ApiError;
-use crate::diagnostic_log::CLIENT_LOG_MAX_BATCH;
 use crate::engine::agent_permission::{prompt_coding_agent_permission, CodingAgentPermissionInput};
 use crate::engine::coding_agent::control::ControlExt;
 use crate::engine::event_bus::BusEvent;
-use crate::engine::git_ops::{PlanApprovalError, PlanMarkerKind};
+use crate::engine::git_ops::{CoverageState, PlanApprovalError, PlanMarkerKind, ReviewCoverage};
 use crate::engine::thread_events::{EventChannel, EventMeta, ThreadEvent};
+use axum::response::Response;
+use lucidos_diagnostic_log::client::{client_lines, ClientLogRequest};
 
 #[derive(Deserialize)]
 pub(super) struct PermissionPromptRequest {
@@ -188,180 +189,8 @@ fn may_deliver_oauth_callback(headers: &HeaderMap) -> bool {
         && crate::api::local_auth::is_local_process(headers)
 }
 
-#[derive(Deserialize)]
-pub(super) struct ClientLogRequest {
-    pub category: String,
-    #[serde(default)]
-    pub code: Option<String>,
-    pub message: String,
-    #[serde(default)]
-    pub data: serde_json::Value,
-}
-
-const CLIENT_LOG_MAX_FIELD_LEN: usize = 256;
-const CLIENT_LOG_MAX_DATA_LEN: usize = 4096;
-
-/// INVARIANT: Validate one breadcrumb's caps, returning its serialized `data` on success.
-/// `Err(reason)` on a cap violation (the caller maps it to a 400). Pure — does
-/// NOT log, so a batch can validate every entry before committing any line.
-fn validate_client_entry(entry: &ClientLogRequest) -> Result<String, &'static str> {
-    if entry.category.len() > CLIENT_LOG_MAX_FIELD_LEN
-        || entry.message.len() > CLIENT_LOG_MAX_FIELD_LEN
-        || entry
-            .code
-            .as_ref()
-            .is_some_and(|code| code.len() > CLIENT_LOG_MAX_FIELD_LEN)
-    {
-        return Err("category/message too long");
-    }
-    let data_str = entry.data.to_string();
-    if data_str.len() > CLIENT_LOG_MAX_DATA_LEN {
-        return Err("data too large");
-    }
-    Ok(data_str)
-}
-
-/// INVARIANT: Only this closed vocabulary can cross the maintainer boundary. A client
-/// cannot mark arbitrary strings shareable by choosing a JSON field name.
-/// Unknown/older codes remain useful to the owner as private values.
-enum ClientToken<'a> {
-    Known(&'static str),
-    Private(&'a str),
-}
-
-impl std::fmt::Display for ClientToken<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Known(value) => f.write_str(value),
-            Self::Private(value) => f.write_str(value),
-        }
-    }
-}
-
-impl lucidos_diagnostic_log::LogValue for ClientToken<'_> {
-    fn is_private(&self) -> bool {
-        matches!(self, Self::Private(_))
-    }
-}
-
-fn client_token<'a>(value: &'a str, vocabulary: &[&'static str]) -> ClientToken<'a> {
-    vocabulary
-        .iter()
-        .copied()
-        .find(|known| *known == value)
-        .map(ClientToken::Known)
-        .unwrap_or(ClientToken::Private(value))
-}
-
-const CLIENT_CATEGORIES: &[&str] = &[
-    "sw",
-    crate::core::prefs::THEME_MODE.key(),
-    "perf",
-    "error",
-    "lifecycle",
-    "deeplink",
-    "nav",
-    "widget",
-    "chunk",
-    "device-database",
-    "scroll",
-    "restore-admission",
-    "event-stream",
-    "native-tap",
-    "devices",
-    "mobile",
-    "page-health",
-    "safe-area",
-    "seen-target",
-    "ipc",
-    "connection",
-    "chat",
-    "toast-press",
-    "render",
-    "shell-scroll",
-    "composer-press",
-    "follow",
-    "composer-typing",
-    "app-link",
-    "app-fullscreen",
-    "storage-pressure",
-];
-
-const CLIENT_CODES: &[&str] = &[
-    "quota",
-    "uncaught",
-    "unhandledrejection",
-    "startup",
-    "dispatch",
-    "probe",
-    "load_failed",
-    "prefetch_failed",
-    "fetch_path_slow",
-    "fetch_path_wedged",
-    "released_on_hide",
-    "open_blocked",
-    "restore",
-    "failed",
-    "stalled",
-    "admitted_after_stall",
-    "drain",
-    "hand_over_failed",
-    "cleared_ghost_focus",
-    "focus-reveal",
-    "sample",
-    "stall",
-    "invoke-failed",
-    "invoke-recovered",
-    "state_changed",
-    "send_retried",
-    "thread_render_probe",
-    "rebuild_corrupted_thread",
-    "snap-back",
-    "short",
-    "outcome",
-    "reading",
-    "settled",
-    "missed-frame",
-    "asset_failed",
-    "push",
-    "notificationclick",
-    "fouc",
-    "pageshow",
-    "route_thread_hash_landed",
-    "route_thread_hash_not_found",
-    "route_thread_hash_failed",
-    "route_notifications_hash",
-    "route_thread_hash",
-    "handle_hash_location",
-    "external-url-blocked",
-    "external-url-opened-on-retry",
-    "link-click-after-swipe",
-    "thread-load",
-    "thread-backfill",
-    "main-thread-stall",
-    "interaction",
-    "loaf",
-    "longtask",
-    "perf-probe-support",
-    "boot",
-    "navigation",
-    "group",
-    "thread-render",
-    "thread-rerender",
-    "open",
-    "answer",
-];
-
-fn client_line(entry: &ClientLogRequest, data: &str, ua: &str) -> lucidos_diagnostic_log::Line {
-    use lucidos_diagnostic_log::{line, private};
-    line!(
-        "[Client/{}] {} {} code={} ua={}",
-        client_token(&entry.category, CLIENT_CATEGORIES),
-        private(&entry.message),
-        private(data),
-        client_token(entry.code.as_deref().unwrap_or(""), CLIENT_CODES),
-        private(ua)
-    )
+fn engine_client_categories() -> [&'static str; 1] {
+    [crate::core::prefs::THEME_MODE.key()]
 }
 
 fn user_agent(headers: &HeaderMap) -> &str {
@@ -371,41 +200,27 @@ fn user_agent(headers: &HeaderMap) -> &str {
         .unwrap_or("")
 }
 
-pub(super) async fn client_log(
-    headers: HeaderMap,
-    Json(body): Json<ClientLogRequest>,
-) -> impl IntoResponse {
-    match validate_client_entry(&body) {
-        Ok(data_str) => {
-            crate::typed_log_line(
-                "Client",
-                client_line(&body, &data_str, user_agent(&headers)),
-            );
+fn record_client_entries(headers: &HeaderMap, entries: &[ClientLogRequest]) -> Response {
+    match client_lines(entries, user_agent(headers), &engine_client_categories()) {
+        Ok(lines) => {
+            for line in lines {
+                crate::typed_log_line("Client", line);
+            }
             StatusCode::NO_CONTENT.into_response()
         }
         Err(reason) => (StatusCode::BAD_REQUEST, reason).into_response(),
     }
 }
 
+pub(super) async fn client_log(headers: HeaderMap, Json(body): Json<ClientLogRequest>) -> Response {
+    record_client_entries(&headers, std::slice::from_ref(&body))
+}
+
 pub(super) async fn client_logs(
     headers: HeaderMap,
     Json(body): Json<Vec<ClientLogRequest>>,
-) -> impl IntoResponse {
-    if body.len() > CLIENT_LOG_MAX_BATCH {
-        return (StatusCode::BAD_REQUEST, "too many entries").into_response();
-    }
-    let mut serialized = Vec::with_capacity(body.len());
-    for entry in &body {
-        match validate_client_entry(entry) {
-            Ok(data_str) => serialized.push(data_str),
-            Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
-        }
-    }
-    let ua = user_agent(&headers);
-    for (entry, data_str) in body.iter().zip(serialized) {
-        crate::typed_log_line("Client", client_line(entry, &data_str, ua));
-    }
-    StatusCode::NO_CONTENT.into_response()
+) -> Response {
+    record_client_entries(&headers, &body)
 }
 
 #[derive(Deserialize)]
@@ -413,6 +228,7 @@ pub(super) struct MarkHardenedRequest {
     pub repo_root: String,
     pub branch_name: String,
     pub head_sha: String,
+    pub review_cycle: Option<String>,
     /// INVARIANT: `fast` or `full`. Absent means `full`, which is every marker a CLI
     /// predating the tier writes.
     #[serde(default)]
@@ -637,6 +453,38 @@ async fn off_tracked_branch_refusal(
     )
 }
 
+async fn coverage_for(
+    state: &AppState,
+    request: &MarkHardenedRequest,
+    tier: crate::engine::git_ops::HardenTier,
+) -> ReviewCoverage {
+    let fork = if tier == crate::engine::git_ops::HardenTier::Fast {
+        crate::engine::integrated::branch_fork_sha(state.engine.pool(), &request.branch_name).await
+    } else {
+        None
+    };
+    state
+        .engine
+        .review_coverage(
+            std::path::Path::new(&request.repo_root),
+            &request.branch_name,
+            &request.head_sha,
+            request.review_cycle.as_deref(),
+            fork.as_deref(),
+        )
+        .await
+}
+
+async fn query_review_coverage(
+    State(state): State<AppState>,
+    Query(request): Query<MarkHardenedRequest>,
+) -> Json<ReviewCoverage> {
+    let expected =
+        crate::engine::integrated::expected_harden_tier(state.engine.pool(), &request.branch_name)
+            .await;
+    Json(coverage_for(&state, &request, expected).await)
+}
+
 pub(super) async fn mark_hardened(
     headers: HeaderMap,
     State(state): State<AppState>,
@@ -664,6 +512,30 @@ pub(super) async fn mark_hardened(
             .await;
     if let Some(refusal) = tier_refusal(tier, expected) {
         return (StatusCode::CONFLICT, refusal).into_response();
+    }
+    let coverage = coverage_for(&state, &body, tier).await;
+    match coverage.state {
+        CoverageState::Covered => {}
+        CoverageState::Uncovered => {
+            let from = coverage
+                .covered_head
+                .as_deref()
+                .unwrap_or("the upstream branch");
+            return ApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "{}. Request independent review from {from} to {} before marking.",
+                    coverage.reason, body.head_sha
+                ),
+            )
+            .with_reason("review-coverage-missing")
+            .into_response();
+        }
+        CoverageState::Unknown => {
+            return ApiError::new(StatusCode::CONFLICT, coverage.reason)
+                .with_reason("review-coverage-unknown")
+                .into_response();
+        }
     }
     let repo_root = std::path::PathBuf::from(&body.repo_root);
     match state
@@ -1152,7 +1024,11 @@ pub(super) async fn query_reviewed_heads(
     State(state): State<AppState>,
     Query(q): Query<QueryHardenedQuery>,
 ) -> impl IntoResponse {
-    match state.engine.reviewed_heads(&q.branch_name).await {
+    match state
+        .engine
+        .reviewed_heads(std::path::Path::new(&q.repo_root), &q.branch_name)
+        .await
+    {
         Ok(heads) => Json(ReviewedHeadsResponse { heads }).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1160,6 +1036,43 @@ pub(super) async fn query_reviewed_heads(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct SeedReviewForTest {
+    parent_thread_id: Uuid,
+    range: crate::engine::thread_events::ReviewRange,
+    changed_files: Vec<String>,
+}
+
+async fn seed_review_for_test(
+    State(state): State<AppState>,
+    Json(body): Json<SeedReviewForTest>,
+) -> Result<StatusCode, ApiError> {
+    use crate::engine::event_bus::SystemEvent;
+    use crate::engine::review_verdict::{ReviewStatus, ReviewVerdict};
+    if !cfg!(feature = "e2e-test-hooks") {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "test-only endpoint"));
+    }
+    state
+        .engine
+        .event_bus
+        .emit(BusEvent::System(SystemEvent::ReviewVerdictRecorded {
+            parent_thread_id: body.parent_thread_id,
+            review_thread_id: Uuid::new_v4(),
+            family: crate::runtime::CodingAgent::Pi,
+            model: None,
+            range: body.range,
+            verdict: ReviewVerdict {
+                status: ReviewStatus::Reviewed,
+                summary: "Fixture review".into(),
+                changed_files: body.changed_files,
+                findings: Vec::new(),
+            },
+        }))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(StatusCode::OK)
 }
 
 #[derive(Deserialize)]
@@ -1420,10 +1333,11 @@ pub(super) async fn ask_user_question(
         .into_response()
     };
     use crate::engine::permission::prepare::{prepared_ask, PreparedAsk, QUIET_ANSWER_NOTE};
-    let prepared = match prepared_ask(&state.pool, thread_id, &body.questions).await {
-        Ok(prepared) => prepared,
-        Err(refusal) => return refuse(body.questions, refusal),
-    };
+    let prepared =
+        match prepared_ask(&state.pool, thread_id, &body.tool_use_id, &body.questions).await {
+            Ok(prepared) => prepared,
+            Err(refusal) => return refuse(body.questions, refusal),
+        };
     if !matches!(prepared, PreparedAsk::Request { .. }) {
         use crate::engine::integrated::{read_thread_is_integrated, REPORT_DECISION_TO_PARENT};
         let refusal = match read_thread_is_integrated(&state.pool, thread_id).await {
@@ -1597,6 +1511,7 @@ pub(super) fn router() -> Router<AppState> {
             post(coding_agent_diff_refresh),
         )
         .route("/internal/hardened-state", get(query_hardened))
+        .route("/internal/review-coverage", get(query_review_coverage))
         .route("/internal/reviewed-heads", get(query_reviewed_heads))
         .route("/internal/start-plan", post(start_plan))
         .route("/internal/mark-planned", post(mark_planned))
@@ -1605,6 +1520,7 @@ pub(super) fn router() -> Router<AppState> {
         .route("/internal/client-log", post(client_log))
         .route("/internal/client-logs", post(client_logs))
         .route("/internal/seed-change-for-test", post(seed_change_for_test))
+        .route("/internal/seed-review-for-test", post(seed_review_for_test))
         .route(
             "/internal/request-app-capture-for-test",
             post(request_app_capture_for_test),
@@ -1920,7 +1836,8 @@ mod tests {
                 StatusCode::NO_CONTENT
             );
             let mut invalid = entry();
-            invalid.code = Some("x".repeat(CLIENT_LOG_MAX_FIELD_LEN + 1));
+            invalid.code =
+                Some("x".repeat(lucidos_diagnostic_log::client::CLIENT_LOG_MAX_FIELD_LEN + 1));
             assert_eq!(
                 client_logs(headers, Json(vec![entry(), invalid]))
                     .await
@@ -1964,65 +1881,20 @@ mod tests {
     }
 
     #[test]
-    fn client_lines_keep_codes_but_never_share_message_data_or_user_agent() {
+    fn the_engine_shares_the_theme_mode_category() {
         use lucidos_diagnostic_log::Destination;
-        let mut e = entry(
-            "error",
-            "PRIVATE_CLIENT_MESSAGE",
-            serde_json::json!({
-                "url": "PRIVATE_CLIENT_DATA", "status": 500
-            }),
-        );
-        e.code = Some("uncaught".into());
-        let line = client_line(
-            &e,
-            &validate_client_entry(&e).unwrap(),
-            "PRIVATE_USER_AGENT",
-        );
-        let maintainer = line.render(Destination::Maintainer);
-        assert!(maintainer.contains("[Client/error]"));
-        assert!(maintainer.contains("code=uncaught"));
-        assert!(!maintainer.contains("PRIVATE_"), "{maintainer}");
-        let owner = line.render(Destination::Owner);
-        for marker in [
-            "PRIVATE_CLIENT_MESSAGE",
-            "PRIVATE_CLIENT_DATA",
-            "PRIVATE_USER_AGENT",
-        ] {
-            assert!(owner.contains(marker));
-        }
-    }
-
-    #[test]
-    fn client_supplied_classifications_cannot_make_arbitrary_text_shareable() {
-        use lucidos_diagnostic_log::Destination;
-        let mut e = entry(
-            "PRIVATE_CATEGORY",
-            "PRIVATE_MESSAGE",
-            serde_json::Value::Null,
-        );
-        e.code = Some("PRIVATE_CODE".into());
-        let line = client_line(&e, "null", "");
-        assert!(!line.render(Destination::Maintainer).contains("PRIVATE_"));
-        assert!(line.render(Destination::Owner).contains("PRIVATE_CODE"));
-        let e = entry("error", "PRIVATE_LEGACY_MESSAGE", serde_json::Value::Null);
-        assert!(!client_line(&e, "null", "")
+        let category = crate::core::prefs::THEME_MODE.key();
+        let line = client_lines(
+            &[entry(category, "m", serde_json::Value::Null)],
+            "",
+            &engine_client_categories(),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert!(line
             .render(Destination::Maintainer)
-            .contains("PRIVATE_"));
-    }
-
-    #[test]
-    fn validate_client_entry_accepts_normal_breadcrumb_and_returns_serialized_data() {
-        let e = entry(
-            "perf",
-            "open",
-            serde_json::json!({ "eventCount": 7847, "openMs": 1234 }),
-        );
-        let data = validate_client_entry(&e).expect("normal entry valid");
-        assert!(
-            data.contains("7847") && data.contains("openMs"),
-            "returns serialized data for logging"
-        );
+            .contains(&format!("[Client/{category}]")));
     }
 
     pub(super) async fn repo_on_main() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -2094,23 +1966,6 @@ mod tests {
             probe_branch_has_diff(&repo, "bare").await,
             Ok(false),
             "a branch level with main has nothing to show"
-        );
-    }
-
-    #[test]
-    fn validate_client_entry_rejects_oversized_fields_and_data() {
-        let long = "x".repeat(CLIENT_LOG_MAX_FIELD_LEN + 1);
-        assert_eq!(
-            validate_client_entry(&entry(&long, "m", serde_json::Value::Null)),
-            Err("category/message too long")
-        );
-        let mut oversized_code = entry("error", "uncaught", serde_json::Value::Null);
-        oversized_code.code = Some(long);
-        assert!(validate_client_entry(&oversized_code).is_err());
-        let big = serde_json::json!({ "blob": "y".repeat(CLIENT_LOG_MAX_DATA_LEN) });
-        assert_eq!(
-            validate_client_entry(&entry("perf", "m", big)),
-            Err("data too large")
         );
     }
 

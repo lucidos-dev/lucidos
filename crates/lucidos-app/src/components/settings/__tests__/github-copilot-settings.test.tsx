@@ -130,6 +130,26 @@ describe('GitHubCopilotSettings', () => {
     expect(buttonNamed('Open GitHub')).toBeDefined();
   });
 
+  it('says why a saved account is not used, above the sign-in button', async () => {
+    const reason = 'The saved GitHub Copilot sign-in uses evil.example.';
+    getGitHubCopilotStatus.mockResolvedValue({
+      account: null,
+      unusable_account: reason,
+      sign_in: { state: 'idle' },
+    });
+
+    await act(async () => {
+      render(<GitHubCopilotSettings />, host);
+    });
+    await openBlock();
+    await vi.waitFor(() => expect(host.textContent).toContain(reason));
+    const alert = host.querySelector('[role="alert"]')!;
+    const button = buttonNamed('Sign in with GitHub')!;
+    expect(alert.textContent).toContain(reason);
+    expect(alert.compareDocumentPosition(button)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(host.textContent).not.toContain('lucidos github-copilot sign-in');
+  });
+
   it('polls while pending and transitions to signed-in when approved', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     githubCopilotStatus.value = {

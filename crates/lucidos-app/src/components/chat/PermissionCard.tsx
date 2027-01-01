@@ -18,7 +18,15 @@ import { usePickMark, type PickMark } from '../../hooks/usePickMark';
 import { followConfirmedCard, followResolvedPermission } from './scrollState';
 import type { GrantOffer, JudgeFailureInfo, JudgeSuggestion, PermissionChoice, PermissionRequest } from '../../generated/thread-event-wire';
 import { CHANGE_JUDGE_MODEL_LABEL } from '../../utils/commandJudgeSettings';
-import { UNPROVEN_WORKSPACE_DESTRUCTION_NOTE } from '../../generated/permission-notes';
+import {
+  JUDGE_FAILURE_NOTICE_TITLE,
+  SECRET_READ_NOTE,
+  STANDING_DENY_UNAVAILABLE_NOTE,
+  STANDING_DENY_UNAVAILABLE_SECRET_READ_NOTE,
+  UNPROVEN_WORKSPACE_DESTRUCTION_CONCERN_NOTE,
+  UNPROVEN_WORKSPACE_DESTRUCTION_NOTE,
+  UNSAVED_GRANT_NOTE,
+} from '../../generated/permission-notes';
 import type { AnswerKind, QuestionOption, TypedAnswer } from '../../store/thread-events';
 import { QUESTION_SUPERSEDED_NOTE, QuestionText, TypedAnswerBlock, UnsentNotice, pickAnswer, retryPick, typedAnswerBlock, useAnswerLifecycle } from './QuestionCard';
 import { parseMcpToolName } from '../../utils/mcpToolName';
@@ -33,10 +41,18 @@ interface PermissionEvent {
   judge_failure?: JudgeFailureInfo;
 }
 
+export interface PermissionVerdict {
+  allowed: boolean;
+  reason?: string;
+  persist_scope?: AllowScope;
+  unsaved_scope?: AllowScope;
+  standing_deny?: string;
+}
+
 interface PermissionBodyProps {
   threadId?: string;
   event: PermissionEvent;
-  resolved?: { allowed: boolean; reason?: string; persist_scope?: AllowScope; standing_deny?: string };
+  resolved?: PermissionVerdict;
   terminated?: boolean;
 }
 
@@ -284,6 +300,10 @@ export function engineResolutionNote(
   return end === -1 ? reason : reason.slice(0, end + 1);
 }
 
+export function resolutionNote(resolved: PermissionVerdict | undefined): string | null {
+  return resolved?.unsaved_scope ? UNSAVED_GRANT_NOTE : engineResolutionNote(resolved);
+}
+
 export function permissionButtonState({
   answered,
   terminated,
@@ -401,7 +421,6 @@ function JudgeModelLink() {
   );
 }
 
-export const JUDGE_FAILURE_NOTICE_TITLE = 'Command judge failed — asking you instead';
 
 export function switchJudgeLabel(offer: JudgeSuggestion): string {
   return `Switch judge to ${offer.model} (${providerLabel(offer.provider)})`;
@@ -603,18 +622,15 @@ function grantButtons(
 }
 
 export function withheldNote(offer: GrantOffer): string | null {
-  if (offer.withheld === 'standing-deny-unavailable' || offer.withheld === 'standing-deny-unavailable-secret-read') {
-    const note = 'Couldn’t check Always deny rules. Review this command before allowing it once.';
-    return offer.withheld === 'standing-deny-unavailable-secret-read'
-      ? `${note} This reads Lucidos’s private files.`
-      : note;
-  }
+  if (offer.withheld === 'standing-deny-unavailable') return STANDING_DENY_UNAVAILABLE_NOTE;
+  if (offer.withheld === 'standing-deny-unavailable-secret-read') return STANDING_DENY_UNAVAILABLE_SECRET_READ_NOTE;
   if (offer.withheld === 'unproven-workspace-destruction') {
-    return UNPROVEN_WORKSPACE_DESTRUCTION_NOTE;
+    const concern = offer.floor_concern;
+    return concern
+      ? UNPROVEN_WORKSPACE_DESTRUCTION_CONCERN_NOTE.replace('{concern}', () => concern)
+      : UNPROVEN_WORKSPACE_DESTRUCTION_NOTE;
   }
-  return offer.withheld === 'secret-read'
-    ? "This reads Lucidos's private files. No grant can cover that, so it can only be allowed once."
-    : null;
+  return offer.withheld === 'secret-read' ? SECRET_READ_NOTE : null;
 }
 
 export function PermissionBody({ threadId, event, resolved, terminated }: PermissionBodyProps) {
@@ -661,7 +677,7 @@ export function PermissionBody({ threadId, event, resolved, terminated }: Permis
       mark={mark}
       terminated={!!terminated}
       judgeFailure={event.judge_failure}
-      note={engineResolutionNote(resolved) ?? withheldNote(offer)}
+      note={resolutionNote(resolved) ?? withheldNote(offer)}
       settingsLink={
         !isCommandTool(event.tool_name) || event.judge_failure ? null
           : currentCodingAgentAutoAnswer() ? 'judge-model'
@@ -686,7 +702,7 @@ interface CommandPermissionEvent {
 interface CommandPermissionBodyProps {
   threadId?: string;
   event: CommandPermissionEvent;
-  resolved?: { allowed: boolean; reason?: string; persist_scope?: AllowScope; standing_deny?: string };
+  resolved?: PermissionVerdict;
   terminated?: boolean;
 }
 
@@ -740,7 +756,7 @@ export function CommandPermissionBody({ threadId, event, resolved, terminated }:
       answered={answered}
       mark={mark}
       terminated={!!terminated}
-      note={engineResolutionNote(resolved) ?? withheldNote(offer)
+      note={resolutionNote(resolved) ?? withheldNote(offer)
         ?? (event.grant_offer ? null : 'This card comes from an older Lucidos, so it can only allow once.')}
     />
   );
@@ -769,7 +785,7 @@ interface McpPermissionEvent {
 interface McpPermissionBodyProps {
   threadId?: string;
   event: McpPermissionEvent;
-  resolved?: { allowed: boolean; reason?: string; persist_scope?: AllowScope };
+  resolved?: PermissionVerdict;
   terminated?: boolean;
 }
 
@@ -828,7 +844,7 @@ export function McpPermissionBody({ threadId, event, resolved, terminated }: Mcp
       answered={answered}
       mark={mark}
       terminated={!!terminated}
-      note={engineResolutionNote(resolved)}
+      note={resolutionNote(resolved)}
     />
   );
 }

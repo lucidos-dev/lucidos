@@ -137,15 +137,15 @@ impl AnswerKind {
         }
     }
 
-    pub fn is_a_reply(&self) -> bool {
-        !matches!(
+    pub fn is_question_answer(&self) -> bool {
+        matches!(
             self,
-            AnswerKind::Canceled
-                | AnswerKind::Superseded
-                | AnswerKind::JudgeCleared { .. }
-                | AnswerKind::ModelRetried { .. }
-                | AnswerKind::GrantCovered { .. }
+            Self::Selected { .. } | Self::MultiSelected { .. } | Self::FreeText { .. }
         )
+    }
+
+    pub fn is_a_reply(&self) -> bool {
+        self.is_question_answer() || matches!(self, Self::HookInput { .. })
     }
 
     pub fn image_hashes(&self) -> &[String] {

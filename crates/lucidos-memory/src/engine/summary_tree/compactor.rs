@@ -1421,7 +1421,7 @@ impl Compactor {
             (text, Some(model))
         };
         let node = StoredNode {
-            text,
+            text: crate::core::sanitize_for_jsonb(&text),
             model,
             source_event_id,
             source_thread_id,

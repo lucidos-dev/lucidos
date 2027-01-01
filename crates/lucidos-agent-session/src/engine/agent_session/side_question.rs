@@ -580,7 +580,13 @@ async fn finish_driver_side_question(
         },
     )
     .await;
-    reply.answer.map_err(SideQuestionFailure::Failed)
+    reply
+        .answer
+        .map(|mut answer| {
+            answer.truncate(lucidos_turn_markers::strip_trailing_markers(&answer).len());
+            answer
+        })
+        .map_err(SideQuestionFailure::Failed)
 }
 
 #[cfg(feature = "test-support")]

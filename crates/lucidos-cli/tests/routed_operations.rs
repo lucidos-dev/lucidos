@@ -171,7 +171,9 @@ async fn reads_and_discovery_use_the_source_engine_and_keep_stdout_json() {
         let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(reply["kind"], kind);
         if kind == "events" || kind == "thread-messages" {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("# thread: working"));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("# thread: working"));
+            assert!(stderr.contains("# hint: For thread verdicts"), "{stderr}");
         }
     }
     let seen = seen.lock().unwrap();

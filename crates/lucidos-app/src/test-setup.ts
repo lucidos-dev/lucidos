@@ -189,6 +189,17 @@ if (typeof (globalThis as any).requestAnimationFrame === 'function') {
   });
 }
 
+const globalsFakeTimersReplace = [
+  'Date', 'performance', 'queueMicrotask', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
+  'setImmediate', 'clearImmediate', 'requestAnimationFrame', 'cancelAnimationFrame',
+  'requestIdleCallback', 'cancelIdleCallback',
+].filter(name => name in globalThis);
+afterEach(() => {
+  const deleted = globalsFakeTimersReplace.filter(name => !(name in globalThis));
+  if (deleted.length === 0) return;
+  throw new Error(`This test deleted ${deleted.join(', ')}. Call vi.useRealTimers() before restoring a stubbed global.`);
+});
+
 const drawsHostMarkdown = (testPath: string): boolean => !testPath.includes('/packages/lucidos-sdk/');
 let markdownPreloaded = false;
 beforeAll(async () => {

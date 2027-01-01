@@ -387,7 +387,3 @@ pub async fn discard(
     tx.commit().await?;
     Ok(report)
 }
-
-#[cfg(test)]
-#[path = "boot_tests.rs"]
-mod tests;

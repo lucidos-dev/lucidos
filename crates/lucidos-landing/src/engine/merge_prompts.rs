@@ -97,6 +97,44 @@ pub fn build_lane_thread_prompt(members: &[LaneMemberBrief<'_>]) -> String {
     prompt
 }
 
+pub struct MissingMergeBrief<'a> {
+    pub change_id: uuid::Uuid,
+    pub title: &'a str,
+    pub branch: &'a str,
+    pub snapshot_sha: &'a str,
+}
+
+pub fn build_lane_missing_merges_prompt(missing: &[MissingMergeBrief<'_>]) -> String {
+    let mut prompt = match missing.len() {
+        1 => "Your previous turn finished, but this change still has no landing merge on the \
+              integration branch:\n"
+            .to_string(),
+        n => format!(
+            "Your previous turn finished, but these {n} changes still have no landing merge on \
+             the integration branch:\n"
+        ),
+    };
+    for (i, member) in missing.iter().enumerate() {
+        let message = shell_single_quote(&format!("Land: {}", member.title));
+        prompt.push_str(&format!(
+            "\n{}. {} (change `{}`, branch `{}`)\n   `git merge --no-ff {} -m {}`\n",
+            i + 1,
+            member.title,
+            member.change_id,
+            member.branch,
+            member.snapshot_sha,
+            message
+        ));
+    }
+    prompt.push_str(
+        "\nMerge each listed snapshot with `--no-ff` so it appears as a landing merge on the \
+         first-parent line, resolve any conflicts, and run `/harden` once after the last merge. \
+         Never rebase, and never touch a source thread's worktree. End your turn when every \
+         listed change is merged and hardened.",
+    );
+    prompt
+}
+
 const LANE_CATCH_UP_COMMITS: usize = 20;
 
 pub fn build_lane_catch_up_prompt(main_sha: &str, commits: &[String]) -> String {
@@ -143,6 +181,47 @@ mod tests {
             snapshot_sha: sha,
             landing_check_failure: None,
         }
+    }
+
+    #[test]
+    fn build_lane_missing_merges_prompt_lists_every_missing_member_and_harden() {
+        let c1 = uuid::Uuid::from_u128(1);
+        let c2 = uuid::Uuid::from_u128(2);
+        let prompt = build_lane_missing_merges_prompt(&[
+            MissingMergeBrief {
+                change_id: c1,
+                title: "First fix",
+                branch: "lucidos-claude-code-repo-lucidos-a",
+                snapshot_sha: "aaa111",
+            },
+            MissingMergeBrief {
+                change_id: c2,
+                title: "Owner's tweak",
+                branch: "lucidos-claude-code-repo-lucidos-b",
+                snapshot_sha: "bbb222",
+            },
+        ]);
+        assert!(prompt.contains("these 2 changes"), "{prompt}");
+        assert!(prompt.contains(&c1.to_string()), "{prompt}");
+        assert!(prompt.contains(&c2.to_string()), "{prompt}");
+        assert!(
+            prompt.contains("git merge --no-ff aaa111 -m 'Land: First fix'"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(r"git merge --no-ff bbb222 -m 'Land: Owner'\''s tweak'"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("/harden"), "{prompt}");
+
+        let single = build_lane_missing_merges_prompt(&[MissingMergeBrief {
+            change_id: c1,
+            title: "Only fix",
+            branch: "lucidos-claude-code-repo-lucidos-a",
+            snapshot_sha: "ccc333",
+        }]);
+        assert!(single.contains("this change"), "{single}");
+        assert!(single.contains("git merge --no-ff ccc333"), "{single}");
     }
 
     #[test]

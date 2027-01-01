@@ -7,6 +7,73 @@ One part of `system-knowhow/lucidos-cli`, which lists every part.
 
 ## Subcommands (continued)
 
+### `lucidos claude-gateway status [--json]` / `sign-in [--url <U>]` / `sign-out`
+
+Sign Lucidos in to a *Claude gateway*: the Anthropic Messages API that an
+organisation runs behind its own sign-in. Settings → Providers does the
+same through the same routes, so a sign-in started here shows there too.
+
+```bash
+lucidos claude-gateway sign-in --url https://gateway.example
+# Open https://gateway.example/device?user_code=ABCD-EFGH and enter the code ABCD-EFGH.
+# Waiting for approval. Press Ctrl-C to stop waiting; the sign-in keeps running.
+# Signed in to https://gateway.example.
+
+lucidos claude-gateway status
+# Gateway URL: https://gateway.example
+# Signed in to https://gateway.example as user@example.com.
+# Your organisation's gateway collects usage telemetry for your account: model, tokens, cost and timing per thread, never content.
+
+lucidos claude-gateway sign-out
+# Signed out of the Claude gateway.
+```
+
+- `--url` sets the `claude_gateway_url` preference first. It must be an
+  `https` origin with no path. A URL that names another gateway signs out of
+  the old one. The URL is the owner's to set: from an agent's own process,
+  `--url` answers 403.
+- The person approves the code on the gateway's page, on any device. The code
+  expires after the time the gateway sets, often ten minutes.
+- The engine keeps the tokens and refreshes them. No command prints one.
+- `status --json` prints the engine's own answer from
+  `GET /api/v1/providers/claude-gateway`: `url`, `account`, `sign_in`,
+  `sign_in_again`, `telemetry` and `suggested_url`.
+- `suggested_url` is the gateway Claude Code's managed settings name on this
+  machine (`forceLoginGatewayUrl`). Nothing signs in to it until a person runs
+  `sign-in --url` with it, or confirms it in Settings.
+- `sign_in_again` is true when the gateway rejected the stored sign-in and none
+  has been made since. Run `sign-in` again.
+- `telemetry` is true when the gateway's managed settings turn on usage
+  telemetry, and the engine's environment does not opt out
+  (`CLAUDE_CODE_ENABLE_TELEMETRY=0` or `DISABLE_TELEMETRY=1`). The plain status
+  then prints the telemetry line above. Each record holds the model, the token
+  counts, the cost and the timing of one call. It also names the thread, and
+  the account's email and id when the token carries them. Never a prompt or a
+  reply. The
+  policy may send records to its own collector instead of the gateway.
+- The managed settings can also limit the models: a non-empty `availableModels`
+  list replaces what the gateway's model listing offers.
+- `sign-out` also asks the gateway to revoke both tokens, when its discovery
+  document names a revocation endpoint on the same origin.
+- Starting is `POST /api/v1/providers/claude-gateway/sign-in` with a JSON body,
+  `{}` or `{"url": "<U>"}`. Stopping is
+  `POST /api/v1/providers/claude-gateway/sign-out`. An agent may call
+  both, but only the owner passes a `url`. An app cannot reach either.
+
+
+### `lucidos migrate-claude-profile`
+
+Run this once on the Linux engine host as the user who runs Lucidos. Stop
+Claude Code processes using the default profile first. The command moves
+`~/.claude` into `~/.claude-state/profile` and keeps the original path as a
+relative symlink. Credentials, settings, and saved sessions move together.
+
+This lets a confined Claude Code process create both OAuth renewal locks
+without write access to the home directory itself. A repeat run recognizes
+the completed migration. The command refuses conflicting profiles, concurrent
+migrations, and relative links whose targets might change after the move.
+Custom `CLAUDE_CONFIG_DIR` paths are outside the scope of this command.
+
 ### `lucidos chatgpt-plan status [--json]` / `sign-in` / `sign-out [--forget-account]`
 
 Sign Lucidos in with ChatGPT, for the *ChatGPT plan provider*: GPT models on
@@ -55,38 +122,33 @@ lucidos chatgpt-plan sign-out --forget-account
   `authorize_url` and `expires_at`. Stopping is
   `POST /api/v1/providers/chatgpt-plan/sign-out`, with `?forget_account=true`
   to forget the account. It answers `signed_out` and `account_forgotten`.
-  Both need a person's
-  credential, and an app cannot reach either.
+  An agent may call both, and an app cannot reach either.
 
-### `lucidos github-copilot status [--json]` / `sign-in [--domain <host>]` / `sign-out`
+### `lucidos github-copilot status [--json]` / `sign-in` / `sign-out`
 
-Sign Lucidos in with GitHub, for the *GitHub Copilot provider*: registered
-Claude, GPT, Gemini, and Grok models on the user's GitHub Copilot subscription,
-for both chat and Pi threads. Settings → Providers uses the same routes, so a
-sign-in started here shows there too.
+Show or end the sign-in of the *GitHub Copilot provider*: registered Claude,
+GPT, Gemini, and Grok models on the user's GitHub Copilot subscription, for both
+chat and Pi threads.
 
 ```bash
-lucidos github-copilot sign-in
-# Open https://github.com/login/device and enter the code ABCD-1234.
-# Waiting for approval. Press Ctrl-C to stop waiting.
-# Signed in to GitHub Copilot as octocat.
-
-lucidos github-copilot sign-in --domain company.ghe.com
 lucidos github-copilot status
 lucidos github-copilot sign-out
 ```
 
-- Pass `--domain <host>` only for a dedicated GitHub Enterprise Cloud domain.
-  Leave it out for `github.com` (including SAML SSO and EMU accounts).
+- **Only the owner signs in, in Settings → Providers → GitHub Copilot.** An
+  agent cannot start it. `lucidos github-copilot sign-in` fails and says so.
+  Ask the user to open that page.
+- Copilot signs in on `github.com` (including SAML SSO and EMU accounts) or on a
+  GitHub Enterprise Cloud address such as `company.ghe.com`. Any other address
+  is refused.
 - The engine verifies an active Copilot seat before saving the encrypted OAuth
   token. No command prints a token, and no token enters Pi's environment.
 - `status --json` prints `GET /api/v1/providers/github-copilot/status`:
   `account` (`enterprise_domain`, `github_login`, `signed_in_at`) and
-  `sign_in`.
-- Device start is `POST /api/v1/providers/github-copilot/device/start`, poll is
-  `POST /api/v1/providers/github-copilot/device/poll`, and sign-out is
-  `POST /api/v1/providers/github-copilot/sign-out`. All three require a
-  person's credential, and an app cannot reach them.
+  `sign_in`. `unusable_account` appears when a saved account has an address
+  Lucidos does not accept, and says why it counts as signed out.
+- Sign-out is `POST /api/v1/providers/github-copilot/sign-out`. An agent
+  may call it too, and an app cannot reach it.
 
 ### `lucidos pair` (mint a code that lets a device in)
 

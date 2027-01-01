@@ -231,7 +231,7 @@ async fn command(
     confinement: &Confinement<'_>,
 ) -> Result<SandboxedCommand, Box<dyn std::error::Error + Send + Sync>> {
     if script.extension().is_some_and(|ext| ext == "py") {
-        confinement.python.ensure_venv().await?;
+        confinement.python.ensure_venv(confinement.sandbox).await?;
         let mut cmd = confinement
             .sandbox
             .command(confinement.python.python_bin())?;
@@ -351,7 +351,11 @@ impl Finished {
 fn masked_answer(slug: &str, answer: HookAnswer, secrets: &[String]) -> HookAnswer {
     let mask = |text: &str| redact_subprocess_output(text, secrets);
     match answer {
-        HookAnswer::Allow { events, knowhow } => {
+        HookAnswer::Allow {
+            events,
+            knowhow,
+            trace,
+        } => {
             if knowhow.as_ref().is_some_and(|id| mask(id) != *id) {
                 return invalid(slug, "a knowhow ID holds a secret".to_string(), None);
             }
@@ -363,6 +367,7 @@ fn masked_answer(slug: &str, answer: HookAnswer, secrets: &[String]) -> HookAnsw
             }
             HookAnswer::Allow {
                 knowhow,
+                trace: trace.filter(|trace| trace.survives_mask(mask)),
                 events: events
                     .into_iter()
                     .map(|event| masked_event(event, secrets))

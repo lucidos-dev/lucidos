@@ -1,5 +1,5 @@
 import { effect, signal } from '@preact/signals';
-import { useRef } from 'preact/hooks';
+import { useEffect, useRef } from 'preact/hooks';
 import { SplitLayout } from './components/layout/SplitLayout';
 import { SearchEverywhere } from './components/search/SearchEverywhere';
 import { StepDetailModal } from './components/chat/StepDetailModal';
@@ -34,7 +34,6 @@ import {
   popupImage,
   messageRoutePanel,
   stepDetailModal,
-  checkpointDiffModal,
   contextViewer,
   eventConditionPopover,
   searchEverywhereOpen,
@@ -49,6 +48,7 @@ import { releaseNoticeModalOpen } from './store/releaseNotices';
 import { memoryChoiceOpen } from './store/memoryChoice';
 import { openBuildLog } from './store/engineBuildLog';
 import { diagnosticDialog } from './store/diagnostics';
+import { announceChangeServerControl } from './utils/iosShell';
 import { viewportIsMobile } from './utils/viewport';
 import { CameraCaptureSlot } from './components/chat/PromptInput';
 import { DashboardRail } from './components/dashboard/DashboardRail';
@@ -62,7 +62,6 @@ const FileSearchModal = lazyComponent(() => import('./components/files/FileSearc
 const ImagePopup = lazyComponent(() => import('./components/shared/ImagePopup').then(m => m.ImagePopup));
 const MessageRoutePanel = lazyComponent(() => import('./components/chat/MessageRoutePanel').then(m => m.MessageRoutePanel));
 const BuildLogModal = lazyComponent(() => import('./components/layout/BuildLogModal').then(m => m.BuildLogModal));
-const CheckpointDiffModal = lazyComponent(() => import('./components/chat/CheckpointDiffModal').then(m => m.CheckpointDiffModal));
 const ContextViewerModal = lazyComponent(() => import('./components/chat/ContextViewerModal').then(m => m.ContextViewerModal));
 const EventConditionPopover = lazyComponent(() => import('./components/chat/EventConditionPopover').then(m => m.EventConditionPopover));
 const ScaleModal = lazyComponent(() => import('./components/shared/ScaleModal').then(m => m.ScaleModal));
@@ -80,7 +79,6 @@ function ImagePopupSlot()        { return popupImage.value           ? <ImagePop
 function MessageRoutePanelSlot() { return messageRoutePanel.value    ? <MessageRoutePanel /> : null; }
 function BuildLogSlot()          { const source = openBuildLog.value; return source ? <BuildLogModal source={source} /> : null; }
 function StepDetailModalSlot()   { return stepDetailModal.value      ? <StepDetailModal />   : null; }
-function CheckpointDiffSlot()    { return checkpointDiffModal.value  ? <CheckpointDiffModal /> : null; }
 function ContextViewerSlot()     { return contextViewer.value        ? <ContextViewerModal /> : null; }
 function EventConditionSlot()    { return eventConditionPopover.value ? <EventConditionPopover /> : null; }
 function ScaleModalSlot()        { return scaleModalOpen.value       ? <ScaleModal />        : null; }
@@ -108,6 +106,7 @@ export function App() {
   useTooltip();
   useScrollLock();
   useKeyboardShortcuts();
+  useEffect(announceChangeServerControl, []);
 
   const mobile = viewportIsMobile.value;
   const stripRef = useRef<HTMLDivElement>(null);
@@ -151,7 +150,6 @@ export function App() {
         <ProgressDialog />
         <StepDetailModalSlot />
         <BuildLogSlot />
-        <CheckpointDiffSlot />
         <ContextViewerSlot />
         <EventConditionSlot />
         <FilePreviewModalSlot />

@@ -2,15 +2,13 @@ use super::*;
 use crate::engine::agent_recovery::recovery::AgentRecoveryExt;
 use crate::engine::event_bus::BusEvent;
 use crate::engine::ports::agent_session::wait_for_prompt_turn;
+use crate::engine::ports::landing::{
+    read_hardening_settle, wait_until_settled, HARDEN_TURN_SETTLE_LIMIT,
+};
 use crate::engine::thread_events::{ActorMode, EngineReason};
-use std::time::Duration;
-
-const HARDEN_TURN_SETTLE_LIMIT: Duration = Duration::from_secs(120);
 
 const HARDEN_TURN_UNSETTLED: &str = "Hardening finished, but its thread did not settle in time, \
      so the change was not applied. Apply it again.";
-
-const SETTLE_RECHECK: Duration = Duration::from_secs(5);
 
 pub(crate) enum HardeningRun {
     Ended {
@@ -20,42 +18,6 @@ pub(crate) enum HardeningRun {
     /// INVARIANT: The run's thread did not settle in time, or its settle could not be
     /// read. Applying could merge a branch its proposal still writes.
     Unsettled,
-}
-
-pub(crate) async fn wait_until_settled<T, F, Fut>(
-    mut settled: F,
-    wakes: &mut tokio::sync::broadcast::Receiver<T>,
-    is_wake: impl Fn(&T) -> bool,
-    limit: Duration,
-) -> bool
-where
-    T: Clone,
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + limit;
-    loop {
-        if settled().await {
-            return true;
-        }
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            return false;
-        }
-        let next_wake = async {
-            loop {
-                match wakes.recv().await {
-                    Ok(event) if is_wake(&event) => return,
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        std::future::pending::<()>().await
-                    }
-                }
-            }
-        };
-        let _ = tokio::time::timeout(left.min(SETTLE_RECHECK), next_wake).await;
-    }
 }
 
 #[easy_ext::ext(CodingAgentSpawnExt)]
@@ -71,6 +33,7 @@ pub(crate) impl LucidosEngine {
         actor: Option<MessageOrigin>,
     ) {
         let engine = self.clone_arc();
+        let mut wakes = self.event_bus.subscribe();
         Self::spawn_cc_task_guarded(engine.clone(), thread_id, async move {
             let prompt = "Your changes have not been hardened. Run /harden now.";
 
@@ -174,9 +137,12 @@ pub(crate) impl LucidosEngine {
             };
 
             let run = match result {
-                Ok(_) => HardeningRun::Ended {
-                    aborted: cancel_token.is_cancelled(),
-                },
+                Ok(_) if cancel_token.is_cancelled() => HardeningRun::Ended { aborted: true },
+                Ok(_) => {
+                    engine
+                        .hardening_settle(thread_id, change_id, &mut wakes)
+                        .await
+                }
                 Err(e) => HardeningRun::Failed(e.to_string()),
             };
             engine
@@ -187,8 +153,8 @@ pub(crate) impl LucidosEngine {
 
     /// INVARIANT: Finish an Apply that routed `/harden` through the thread's live
     /// session, whose own turn end proposes but never applies. Re-enters the
-    /// apply once that turn has settled. Its idle follows the proposal, and an
-    /// earlier apply would race the proposal on the same branch.
+    /// apply once hardening has settled, including its review wakes. Its idle
+    /// follows the proposal, and an earlier apply would race the proposal.
     fn spawn_apply_after_session_harden(
         &self,
         thread_id: Uuid,
@@ -203,40 +169,42 @@ pub(crate) impl LucidosEngine {
             if let Err(e) = wait_for_prompt_turn(answered, "waiting for hardening").await {
                 log_legacy!("[CodingAgent] Hardening for change {}: {}", change_id, e);
             }
-            let settled = wait_until_settled(
-                || engine.agent_turn_settled(thread_id),
-                &mut wakes,
-                |event| match &event.typed {
-                    BusEvent::Thread { thread_id: t, .. } => *t == thread_id,
-                    BusEvent::System(_) => false,
-                },
-                HARDEN_TURN_SETTLE_LIMIT,
-            )
-            .await;
-            let run = if settled {
-                HardeningRun::Ended { aborted: false }
-            } else {
-                log_legacy!(
-                    "[CodingAgent] Thread {} did not settle within {:?} of its hardening turn; \
-                     not applying change {}",
-                    thread_id,
-                    HARDEN_TURN_SETTLE_LIMIT,
-                    change_id
-                );
-                HardeningRun::Unsettled
-            };
+            let run = engine
+                .hardening_settle(thread_id, change_id, &mut wakes)
+                .await;
             engine
                 .apply_after_hardening(thread_id, change_id, batch_id, run, actor)
                 .await;
         });
     }
 
-    async fn agent_turn_settled(&self, thread_id: Uuid) -> bool {
-        use crate::engine::standing_apply::{read_turn_settle, TurnSettle};
-        matches!(
-            read_turn_settle(&self.pool, thread_id, &self.agent_sessions).await,
-            Some(TurnSettle::Settled | TurnSettle::CutOff)
+    async fn hardening_settle(
+        &self,
+        thread_id: Uuid,
+        change_id: Uuid,
+        wakes: &mut tokio::sync::broadcast::Receiver<crate::engine::event_bus::EmittedEvent>,
+    ) -> HardeningRun {
+        let settled = wait_until_settled(
+            || read_hardening_settle(&self.pool, thread_id, &self.agent_sessions),
+            wakes,
+            |event| match &event.typed {
+                BusEvent::Thread { thread_id: t, .. } => *t == thread_id,
+                BusEvent::System(_) => false,
+            },
+            HARDEN_TURN_SETTLE_LIMIT,
         )
+        .await;
+        if settled {
+            return HardeningRun::Ended { aborted: false };
+        }
+        log_legacy!(
+            "[CodingAgent] Thread {} stayed unsettled for {:?} after hardening went quiet; \
+             not applying change {}",
+            thread_id,
+            HARDEN_TURN_SETTLE_LIMIT,
+            change_id
+        );
+        HardeningRun::Unsettled
     }
 
     async fn apply_after_hardening(
@@ -247,6 +215,23 @@ pub(crate) impl LucidosEngine {
         run: HardeningRun,
         actor: Option<MessageOrigin>,
     ) {
+        // INVARIANT: Apply All tracks its members by change id, so a batch
+        // member keeps the id it was submitted with.
+        let replacement = match batch_id {
+            Some(_) => Ok(change_id),
+            None => self.changes().change_to_apply(change_id).await,
+        };
+        let change_id = match replacement {
+            Ok(current) => current,
+            Err(e) => {
+                log_legacy!(
+                    "[CodingAgent] Replacement lookup for change {}: {}. Applying it as asked",
+                    change_id,
+                    e
+                );
+                change_id
+            }
+        };
         // INVARIANT: Idempotency: if another device clicked Apply while CC was
         // running /harden, the change row is already applied and the
         // marker has been consumed by the apply. Every arm below would
@@ -483,6 +468,13 @@ pub(crate) impl LucidosEngine {
                 )
                 .await;
 
+            let starter = Uuid::new_v4();
+            let start = crate::engine::event_bus::late_failure::RunStart::note(
+                engine.pool(),
+                cc_thread_id,
+                starter,
+            )
+            .await;
             let result = engine
                 .agent_host()
                 .process_message_with_steps(
@@ -496,7 +488,7 @@ pub(crate) impl LucidosEngine {
                     images_owned.as_deref(),
                     device_id_owned.as_deref(),
                     Some(true),
-                    None,
+                    Some(&starter.to_string()),
                     Some(cc_thread_id),
                     None,
                     repo_id_owned.as_deref(),
@@ -547,7 +539,8 @@ pub(crate) impl LucidosEngine {
                     emit_background_task_failure(
                         &engine,
                         cc_thread_id,
-                        &e,
+                        e.as_ref(),
+                        start,
                         "[CodingAgent] run_agent_thread_spawn failure",
                     )
                     .await;
@@ -587,9 +580,6 @@ pub(crate) impl LucidosEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     fn end_of_guard_block(src: &str, lock_at: usize) -> Option<usize> {
         let open = src[..lock_at].rfind('{')?;
         let mut depth = 0usize;
@@ -606,110 +596,6 @@ mod tests {
             }
         }
         None
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_settle_wait_re_asks_on_its_threads_event() {
-        let (tx, mut wakes) = tokio::sync::broadcast::channel::<u32>(8);
-        let done = Arc::new(AtomicBool::new(false));
-        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let flip = done.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            tx.send(9).unwrap();
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            flip.store(true, Ordering::SeqCst);
-            tx.send(7).unwrap();
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        });
-        let started = tokio::time::Instant::now();
-        let settled = wait_until_settled(
-            || {
-                let done = done.clone();
-                let asked = asked.clone();
-                async move {
-                    asked.fetch_add(1, Ordering::SeqCst);
-                    done.load(Ordering::SeqCst)
-                }
-            },
-            &mut wakes,
-            |event| *event == 7,
-            Duration::from_secs(600),
-        )
-        .await;
-        assert!(settled);
-        assert!(
-            started.elapsed() < SETTLE_RECHECK,
-            "the event on the thread wakes the wait, not the recheck tick"
-        );
-        assert_eq!(
-            asked.load(Ordering::SeqCst),
-            2,
-            "another thread's event never re-asks"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_settle_wait_that_never_settles_gives_up_at_its_limit() {
-        let (tx, mut wakes) = tokio::sync::broadcast::channel::<u32>(8);
-        let limit = Duration::from_secs(60);
-        let started = tokio::time::Instant::now();
-        let settled = wait_until_settled(|| async { false }, &mut wakes, |_| true, limit).await;
-        drop(tx);
-        assert!(!settled);
-        assert!(started.elapsed() >= limit);
-        assert!(started.elapsed() < limit + SETTLE_RECHECK);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_closed_bus_still_re_asks_on_the_tick() {
-        let (tx, mut wakes) = tokio::sync::broadcast::channel::<u32>(8);
-        drop(tx);
-        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let count = asked.clone();
-        let settled = wait_until_settled(
-            || {
-                let count = count.clone();
-                async move { count.fetch_add(1, Ordering::SeqCst) >= 2 }
-            },
-            &mut wakes,
-            |_| true,
-            Duration::from_secs(60),
-        )
-        .await;
-        assert!(settled);
-        assert_eq!(asked.load(Ordering::SeqCst), 3, "one ask per tick, no spin");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_lagged_bus_re_asks_at_once_instead_of_waiting_out_the_tick() {
-        let (tx, mut wakes) = tokio::sync::broadcast::channel::<u32>(2);
-        let done = Arc::new(AtomicBool::new(false));
-        let flip = done.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            flip.store(true, Ordering::SeqCst);
-            for n in 0..5 {
-                tx.send(n).unwrap();
-            }
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        });
-        let started = tokio::time::Instant::now();
-        let settled = wait_until_settled(
-            || {
-                let done = done.clone();
-                async move { done.load(Ordering::SeqCst) }
-            },
-            &mut wakes,
-            |_| false,
-            Duration::from_secs(600),
-        )
-        .await;
-        assert!(settled);
-        assert!(
-            started.elapsed() < SETTLE_RECHECK,
-            "skipped events may hold the settle, so the wait re-asks without the tick"
-        );
     }
 
     mod guard_tests {
@@ -737,11 +623,29 @@ mod tests {
         }
 
         #[test]
+        fn a_fresh_hardening_run_waits_for_its_reviews_before_applying() {
+            let body = body_between(
+                &production_src(),
+                "fn spawn_hardening_session(",
+                "fn spawn_apply_after_session_harden(",
+            );
+            let subscribe = body
+                .find("event_bus.subscribe()")
+                .expect("the subscription");
+            let run = body.find(".run_direct_agent(").expect("the run");
+            let settle = body
+                .find(".hardening_settle(")
+                .expect("a run that ends at a review wait has not finished hardening");
+            let apply = body.find(".apply_after_hardening(").expect("the apply");
+            assert!(subscribe < run && run < settle && settle < apply);
+        }
+
+        #[test]
         fn the_session_harden_wait_subscribes_before_its_task_starts() {
             let body = body_between(
                 &production_src(),
                 "fn spawn_apply_after_session_harden(",
-                "async fn agent_turn_settled(",
+                "async fn hardening_settle(",
             );
             let subscribe = body
                 .find("event_bus.subscribe()")

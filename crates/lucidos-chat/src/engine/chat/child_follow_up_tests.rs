@@ -9,6 +9,7 @@ async fn emit_message(bus: &EventBus, thread_id: Uuid, parent: Option<Uuid>, tex
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: text.into(),
@@ -282,6 +283,7 @@ async fn coding_agent_routing_is_derived_from_the_child_row() {
         thread_id: cc_child,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "coding task".into(),
@@ -334,6 +336,7 @@ async fn the_home_thread_follows_up_a_coding_agent_thread_it_never_spawned() {
         thread_id: cc_thread,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "coding task".into(),
@@ -1107,6 +1110,7 @@ async fn parent_redirects_a_coding_agent_child_and_the_card_count_matches() {
         thread_id: child,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "task B".into(),
@@ -1209,6 +1213,7 @@ async fn follow_up_marks_the_callback_pending() {
                 thread_id: child,
                 event: ThreadEvent::MessageReceived {
                     provider: None,
+                    reaction_event_id: None,
                     voice_session_id: None,
                     wake_mode: None,
                     text: "child task".into(),
@@ -1275,6 +1280,7 @@ async fn a_coding_agent_child_ending_with_response_generated_reports_nothing() {
         thread_id: child,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "coding task".into(),
@@ -1352,6 +1358,7 @@ async fn a_question_parked_coding_agent_child_acks_held() {
         thread_id: cc_child,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "coding task".into(),

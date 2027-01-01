@@ -1,0 +1,17 @@
+{
+  "github.com": {
+    "name": "GitHub",
+    "steps": [
+      "The name, expiry and read-only permission are already filled in.",
+      "Under Repository access, choose Only select repositories and pick {repo}.",
+      "Tap Generate token and copy it."
+    ],
+    "token_page": "https://github.com/settings/personal-access-tokens/new",
+    "parameters": {
+      "name": "Lucidos {repo}",
+      "target_name": "{owner}",
+      "expires_in": "366",
+      "contents": "read"
+    }
+  }
+}

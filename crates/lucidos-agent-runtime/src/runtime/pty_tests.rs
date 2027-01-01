@@ -455,3 +455,24 @@ fn the_login_shell_is_an_executable_absolute_path() {
     assert!(shell.is_absolute());
     assert!(is_executable(&shell));
 }
+
+#[test]
+fn a_process_we_may_not_signal_is_alive() {
+    assert!(is_alive(1));
+    assert!(!is_alive(0));
+}
+
+#[test]
+fn a_start_mark_holds_for_one_process_only() {
+    let own = start_mark(std::process::id()).expect("our own start");
+    assert_eq!(start_mark(std::process::id()).as_ref(), Some(&own));
+    assert_ne!(start_mark(1), Some(own));
+    assert_eq!(start_mark(u32::MAX >> 1), None);
+}
+
+#[test]
+fn start_ticks_survive_a_command_name_with_spaces_and_parentheses() {
+    let stat = b"7 (a) b (c)) S 1 7 7 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 98765 1 1";
+    assert_eq!(stat_start_ticks(stat), Some(98765));
+    assert_eq!(stat_start_ticks(b"7 (sh) S 1"), None);
+}

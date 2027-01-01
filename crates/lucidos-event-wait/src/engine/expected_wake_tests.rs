@@ -70,6 +70,7 @@ async fn an_agent_statement_records_wake_expected() {
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "release it".into(),

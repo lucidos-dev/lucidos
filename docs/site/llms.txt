@@ -21,7 +21,7 @@
 ## Memory and learning
 
 - Long-term memory carries across conversations.
-- Knowhow files hold how to do things: API details, quirks, procedures. The assistant writes and updates them as it learns, and loads them when a request matches. This is the Lucidos form of an agent "skill".
+- An intent says what you want. Knowhow is what the assistant needs to know to achieve it: facts, API details, quirks, procedures. The assistant writes and updates knowhow as it learns, and loads the relevant docs on demand. What other tools bundle as a "skill" can map to knowhow, scripts, apps, triggers or a plugin in Lucidos.
 
 ## Integrations
 

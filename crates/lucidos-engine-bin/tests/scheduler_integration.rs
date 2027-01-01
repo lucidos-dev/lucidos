@@ -115,7 +115,7 @@ async fn boot_scheduler_engine(db: &str) -> (Arc<LucidosEngine>, SharedHost, tem
 }
 
 mod push_integration {
-    use lucidos_engine::engine::notification_plain_text::plain_text_body;
+    use lucidos_engine::core::plain_text::plain_text_body;
     use lucidos_scheduler::ports::notifications::{Notification, PushSubscription, Tap};
     use lucidos_scheduler::scheduler::push::{
         badge_deliveries, build_push_payload_fitted, build_wake_payload_with_plain_body,

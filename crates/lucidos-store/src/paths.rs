@@ -7,6 +7,43 @@ const REPO_MARKER: &str = "scripts/web-dev.sh";
 
 pub use lucidos_home::WORKTREES_SUBPATH;
 
+pub(crate) const ENGINE_EXE_NAME: &str = "lucidos-engine";
+
+/// Linux can append ` (deleted)` after an atomic publish. Use the published path.
+pub fn published_engine_exe() -> Option<PathBuf> {
+    Some(published_engine_path(
+        std::env::current_exe().ok()?,
+        cfg!(target_os = "linux"),
+    ))
+}
+
+fn published_engine_path(exe: PathBuf, linux: bool) -> PathBuf {
+    if linux && exe.file_name() == Some(std::ffi::OsStr::new("lucidos-engine (deleted)")) {
+        return exe.with_file_name(ENGINE_EXE_NAME);
+    }
+    exe
+}
+
+/// A source build and a standalone Switch must target the same published layout.
+pub fn published_launch_dir(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    (dir.parent()?.parent()?.file_name()? == lucidos_home::source_builds::LAUNCH_DIR)
+        .then(|| dir.to_path_buf())
+}
+
+#[cfg(test)]
+#[test]
+fn published_path_recovers_only_linux_deleted_engine_name() {
+    let path = PathBuf::from("/checkout/.launch/release/plain/lucidos-engine (deleted)");
+    assert_eq!(
+        published_engine_path(path.clone(), true),
+        path.with_file_name(ENGINE_EXE_NAME)
+    );
+    assert_eq!(published_engine_path(path.clone(), false), path);
+    let other = path.with_file_name("other (deleted)");
+    assert_eq!(published_engine_path(other.clone(), true), other);
+}
+
 /// Where a thread's pi sessions and scratch files live, inside the workspace.
 pub const PI_SESSIONS_SUBPATH: &str = ".lucidos/pi-sessions";
 
@@ -67,7 +104,57 @@ pub fn gateway_data_dirs() -> Vec<PathBuf> {
     if let Some(dir) = lucidos_home::gateway_data_dir().filter(|dir| !dirs.contains(dir)) {
         dirs.push(dir);
     }
+    match lucidos_installs::records::read() {
+        Ok(records) => {
+            for record in records {
+                if can_guard(&record.data_dir) {
+                    lucidos_agent_sandbox::push_unique(&mut dirs, record.data_dir);
+                }
+            }
+        }
+        Err(e) => crate::log_legacy!("[Paths] Cannot read the install records: {e}"),
+    }
     dirs
+}
+
+/// The folders on this machine that hold installed Lucidos programs.
+pub fn installed_program_dirs() -> std::io::Result<Vec<PathBuf>> {
+    let records = lucidos_installs::records::read()?;
+    let prefixes = lucidos_installs::ScanRoots::for_machine()
+        .map(|roots| roots.installer_prefixes)
+        .unwrap_or_default();
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.canonicalize().unwrap_or(exe));
+    let mut dirs = program_dirs_from(&records, &prefixes, exe.as_deref());
+    dirs.retain(|dir| can_guard(dir));
+    Ok(dirs)
+}
+
+pub(crate) fn program_dirs_from(
+    records: &[lucidos_installs::records::InstallRecord],
+    prefixes: &[PathBuf],
+    exe: Option<&Path>,
+) -> Vec<PathBuf> {
+    use lucidos_installs::records::{program_dir, runtime_dir};
+    let mut dirs = Vec::new();
+    let prefixes = records.iter().map(|record| &record.prefix).chain(prefixes);
+    for dir in prefixes
+        .map(|prefix| runtime_dir(prefix))
+        .chain(exe.and_then(program_dir))
+    {
+        lucidos_agent_sandbox::push_unique(&mut dirs, dir);
+    }
+    dirs
+}
+
+/// INVARIANT: Landlock refuses a new entry in every folder above a guarded path.
+/// So a folder that is gone, or one inside a temp root, is never guarded.
+pub(crate) fn can_guard(dir: &Path) -> bool {
+    dir.is_dir()
+        && !lucidos_agent_sandbox::temp_dirs::roots()
+            .iter()
+            .any(|root| dir.starts_with(root))
 }
 
 pub fn registered_workspace_dirs(data_dirs: &[PathBuf]) -> Vec<PathBuf> {
@@ -151,15 +238,44 @@ fn verified_legacy_root(
         && owned(&root.join(lucidos_home::HOME_DIR_NAME), true)
 }
 
+/// The owner's checkout, which threads branch from and Apply updates.
+///
+/// INVARIANT: Agents can write it, so nothing here runs or serves a file from
+/// it. Use [`build_tree`] for that.
 pub fn repo_root() -> Result<PathBuf, BoxError> {
     static CACHED: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     CACHED
-        .get_or_init(compute_repo_root)
+        .get_or_init(|| {
+            let tree = build_tree().map_err(|e| e.to_string())?;
+            lucidos_home::source_builds::checkout_behind(tree).map_err(|e| e.to_string())
+        })
         .clone()
         .map_err(|e| e.into())
 }
 
-fn compute_repo_root() -> Result<PathBuf, String> {
+/// The source this engine was built from: the *build tree* of a source store,
+/// or the checkout itself for a build in place.
+pub fn build_tree() -> Result<PathBuf, BoxError> {
+    static CACHED: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    CACHED
+        .get_or_init(compute_build_tree)
+        .clone()
+        .map_err(|e| e.into())
+}
+
+/// The source the frontend is built from. It follows every trusted commit, also
+/// one that starts no engine build. A store before its first frontend build has
+/// only the build tree.
+pub fn frontend_tree() -> Result<PathBuf, BoxError> {
+    let tree = build_tree()?;
+    let frontend = lucidos_home::source_builds::store_holding(&tree)
+        .map(|store| store.join(lucidos_home::source_builds::FRONTEND_TREE_DIR));
+    Ok(frontend
+        .filter(|frontend| frontend.join(REPO_MARKER).exists())
+        .unwrap_or(tree))
+}
+
+fn compute_build_tree() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Cannot resolve current executable path: {e}"))?;
 
@@ -217,8 +333,9 @@ fn workspace_root_fallback(workspace: Option<PathBuf>) -> PathBuf {
     workspace.unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// A script of the running version, which this engine may start.
 pub fn script(name: &str) -> Result<PathBuf, BoxError> {
-    let path = repo_root()?.join("scripts").join(name);
+    let path = build_tree()?.join("scripts").join(name);
     if !path.exists() {
         return Err(format!("Script not found: {}", path.display()).into());
     }

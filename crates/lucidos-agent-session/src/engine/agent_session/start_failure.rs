@@ -1,6 +1,8 @@
 use crate::engine::review_verdict::{ReviewStatus, ReviewVerdict, VerdictOutcome};
 use crate::engine::start_failure::AgentStartFailure;
-use crate::runtime::agent_sandbox::{ExactWriteScopeUnavailable, LinuxSandboxUnavailable};
+use crate::runtime::agent_sandbox::{
+    exact_write_scope_guidance, ExactWriteScopeUnavailable, LinuxSandboxUnavailable,
+};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -13,8 +15,17 @@ pub(super) fn spawn_failed(error: BoxError) -> BoxError {
             message: format!("{PREFIX}: {}", failure.message),
             exit: failure.exit,
         }),
-        Err(other) => format!("{PREFIX}: {other}").into(),
+        Err(other) => AgentStartFailure::startup(format!("{PREFIX}: {other}")),
     }
+}
+
+pub(super) fn exact_write_scope_refusal<'a>(
+    error: &'a (dyn std::error::Error + Send + Sync + 'static),
+) -> Option<&'a ExactWriteScopeUnavailable> {
+    error
+        .downcast_ref::<std::io::Error>()?
+        .get_ref()?
+        .downcast_ref::<ExactWriteScopeUnavailable>()
 }
 
 pub(super) fn unavailable_review(
@@ -27,11 +38,7 @@ pub(super) fn unavailable_review(
             ExactWriteScopeUnavailable::MissingLandlockTruncate
         )
     } else {
-        error
-            .downcast_ref::<std::io::Error>()?
-            .get_ref()?
-            .downcast_ref::<ExactWriteScopeUnavailable>()?
-            .to_string()
+        exact_write_scope_guidance(exact_write_scope_refusal(error)?)
     };
     Some(VerdictOutcome::Unavailable(ReviewVerdict {
         status: ReviewStatus::Unable,
@@ -39,6 +46,32 @@ pub(super) fn unavailable_review(
         changed_files: vec![],
         findings: vec![],
     }))
+}
+
+#[cfg(test)]
+mod guard_tests {
+    #[test]
+    fn review_drivers_propagate_the_sandbox_refusal() {
+        for (driver, source) in [
+            ("Pi", include_str!("../../../../lucidos-agent-pi/src/pi.rs")),
+            (
+                "Claude Code",
+                include_str!("../../../../lucidos-agent-claude-code/src/claude_code.rs"),
+            ),
+            (
+                "Copilot",
+                include_str!("../../../../lucidos-agent-copilot/src/runtime.rs"),
+            ),
+        ] {
+            let (_, result) = source.split_once(".for_review(&private)").expect(driver);
+            let (before_return, _) = result.split_once('?').expect(driver);
+            assert_eq!(
+                before_return.trim(),
+                ".await",
+                "{driver} lost the review refusal type"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -52,7 +85,7 @@ mod tests {
         use crate::engine::review_verdict::format_verdict_report;
 
         let reason = ExactWriteScopeUnavailable::MissingLandlockTruncate;
-        let error = std::io::Error::other(reason);
+        let error = std::io::Error::other(reason.clone());
         let outcome = unavailable_review(&error).expect("typed review refusal");
         let VerdictOutcome::Unavailable(ref verdict) = outcome else {
             panic!("host refusal counted as a review: {outcome:?}");
@@ -66,6 +99,25 @@ mod tests {
             format!("Codex review unavailable on this host. {reason}")
         );
         assert!(unavailable_review(&std::io::Error::other(reason.to_string())).is_none());
+    }
+
+    #[test]
+    fn apparmor_review_refusal_names_the_executable_and_settings() {
+        use crate::engine::review_verdict::format_verdict_report;
+        use crate::runtime::agent_sandbox::MountNamespaceCause;
+
+        let reason = ExactWriteScopeUnavailable::MountNamespaceUnavailable(
+            MountNamespaceCause::AppArmorMissingProfile,
+        );
+        let outcome = unavailable_review(&std::io::Error::other(reason)).unwrap();
+        let report = format_verdict_report("Codex", &outcome);
+        let exe = crate::paths::published_engine_exe().unwrap();
+        assert!(report.contains(exe.to_str().unwrap()), "{report}");
+        assert!(
+            report.contains("Settings → Permissions → Agent sandbox"),
+            "{report}"
+        );
+        assert!(!report.contains("abi <abi/4.0>"), "{report}");
     }
 
     #[test]
@@ -116,13 +168,19 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_spawn_without_an_exit_stays_plain() {
+    fn a_failed_spawn_without_an_exit_marks_the_input_unread() {
         let failure = spawn_failed("No such file or directory".into());
         assert_eq!(
             failure.to_string(),
             "Failed to start the coding agent: No such file or directory"
         );
-        assert_eq!(agent_exit_of(failure.as_ref()), None);
+        assert_eq!(
+            agent_exit_of(failure.as_ref()),
+            Some(CodingAgentExit {
+                stage: CodingAgentExitStage::Startup,
+                code: None
+            })
+        );
     }
 
     #[test]

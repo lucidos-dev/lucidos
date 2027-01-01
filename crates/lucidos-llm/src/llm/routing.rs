@@ -246,7 +246,8 @@ impl RoutingProvider {
             .with_attempt_timeout(selection.attempt_timeout)
             .with_forced_tool(selection.forced_tool)
             .with_service_tier(selection.service_tier)
-            .with_cache_mode(selection.cache_mode);
+            .with_cache_mode(selection.cache_mode)
+            .with_cache_affinity(selection.cache_affinity);
         let messages = self.messages_for_model(model, messages);
         crate::llm::call_trace::routed_to(route.provider);
         let outcome = provider

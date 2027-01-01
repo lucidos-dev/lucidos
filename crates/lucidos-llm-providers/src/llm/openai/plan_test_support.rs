@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use super::OpenAiProvider;
+use super::{OpenAiProvider, RecordedRequests};
 
 const SOL: &str = "gpt-6.1-sol";
 
@@ -65,12 +65,12 @@ pub(super) fn plan_refusal(body: &serde_json::Value) -> Option<String> {
     ))
 }
 
-type PlanRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
-
 pub(super) const PLAN_MODELS: &str = r#"{"models":[{"slug":"gpt-6.1-sol","visibility":"list"},{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"}]}"#;
 
-pub(super) async fn serve_plan(answer: fn(usize) -> (u16, &'static str)) -> (String, PlanRequests) {
-    let requests = PlanRequests::default();
+pub(super) async fn serve_plan(
+    answer: fn(usize) -> (u16, &'static str),
+) -> (String, RecordedRequests) {
+    let requests = RecordedRequests::default();
     let record = requests.clone();
     let app = axum::Router::new()
         .route("/v1/models", axum::routing::get(|| async { PLAN_MODELS }))
@@ -78,14 +78,9 @@ pub(super) async fn serve_plan(answer: fn(usize) -> (u16, &'static str)) -> (Str
             "/v1/responses",
             axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
                 let body: serde_json::Value = serde_json::from_str(&body).unwrap();
-                let auth = headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string();
                 let index = {
                     let mut record = record.lock().unwrap();
-                    record.push((auth, body.clone()));
+                    record.push((headers, body.clone()));
                     record.len() - 1
                 };
                 async move {
@@ -123,7 +118,7 @@ pub(super) fn plan_provider(base: &str, tokens: std::sync::Arc<FakeTokens>) -> O
     OpenAiProvider::new_chatgpt_plan(access, SOL.into(), base).unwrap()
 }
 
-pub async fn plan_availability_fixture() -> (OpenAiProvider, PlanRequests) {
+pub async fn plan_availability_fixture() -> (OpenAiProvider, RecordedRequests) {
     let (base, requests) = serve_plan(|_| panic!("availability must not call a model")).await;
     (plan_provider(&base, Default::default()), requests)
 }

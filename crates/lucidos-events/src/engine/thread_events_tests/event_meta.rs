@@ -76,6 +76,7 @@ fn event_meta_actor_none_omits_field() {
 fn indexable_text_returns_content_for_chat_events() {
     let msg = ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: "hello".into(),

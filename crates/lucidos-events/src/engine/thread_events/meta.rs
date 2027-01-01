@@ -12,6 +12,9 @@ pub struct EventMeta {
     /// Backend resolved for a message that launches a coding-agent session.
     pub initial_coding_agent: Option<CodingAgent>,
     pub start_hook_knowhow: Vec<String>,
+    /// On a child's report: the newest child event sequence the report covers.
+    /// A turn that began later still owes the parent its own report.
+    pub covers_through_sequence: Option<i64>,
 }
 
 impl EventMeta {
@@ -23,6 +26,7 @@ impl EventMeta {
         queued_for_permission: false,
         initial_coding_agent: None,
         start_hook_knowhow: Vec::new(),
+        covers_through_sequence: None,
     };
 
     pub fn with_actor(actor: Option<MessageOrigin>) -> Self {
@@ -64,6 +68,9 @@ impl EventMeta {
                 serde_json::json!(self.start_hook_knowhow),
             );
         }
+        if let Some(sequence) = self.covers_through_sequence {
+            obj.insert(COVERS_THROUGH_SEQUENCE_KEY.into(), sequence.into());
+        }
         if let Some(actor) = &self.actor {
             obj.insert(
                 ACTOR_KEY.into(),
@@ -86,10 +93,12 @@ impl EventMeta {
             queued_for_permission: payload["queued_for_permission"].as_bool().unwrap_or(false),
             initial_coding_agent: field(INITIAL_CODING_AGENT_KEY)
                 .and_then(|v| serde_json::from_value(v).ok()),
+            covers_through_sequence: payload[COVERS_THROUGH_SEQUENCE_KEY].as_i64(),
         }
     }
 }
 
+pub const COVERS_THROUGH_SEQUENCE_KEY: &str = "covers_through_sequence";
 pub const START_HOOK_KNOWHOW_KEY: &str = "start_hook_knowhow";
 const REQUEST_EVENT_ID_KEY: &str = "request_event_id";
 const CHANNEL_KEY: &str = "channel";
@@ -113,6 +122,7 @@ mod tests {
             queued_for_permission: true,
             initial_coding_agent: Some(CodingAgent::Pi),
             start_hook_knowhow: vec!["work/items".into()],
+            covers_through_sequence: Some(42),
         };
         let payload = ThreadEvent::ThreadArchived.to_payload(&meta);
 
@@ -124,6 +134,7 @@ mod tests {
         assert!(read.queued_for_permission);
         assert_eq!(read.initial_coding_agent, meta.initial_coding_agent);
         assert_eq!(read.start_hook_knowhow, meta.start_hook_knowhow);
+        assert_eq!(read.covers_through_sequence, meta.covers_through_sequence);
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub enum Gate {
     JudgmentProvider,
     MemoryTree,
     MemoryClassic,
+    Reactions,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -611,7 +612,7 @@ const TRIGGERS_OPS: &[Operation] = &[
     },
     Operation {
         action: "update",
-        summary: "Update name, schedule, subscriptions or run config in place, keeping run history. Send the full replacement 'on' array.",
+        summary: "Update fields in place, keeping run history, or only ask for grants. Send the full replacement 'on' array.",
         method: Method::Put,
         path: "/triggers",
         args: &[
@@ -1004,7 +1005,7 @@ const EVENTS_OPS: &[Operation] = &[
     },
     Operation {
         action: "query",
-        summary: "Events newest-first as {events, total_matching, returned, byte_size, truncated, hint?}. Three calls a turn is a soft ceiling.",
+        summary: "Events newest-first as {events, total_matching?, returned, byte_size, truncated, hint?}. Three calls a turn is a soft ceiling.",
         method: Method::Get,
         path: "/events/query",
         args: &[],
@@ -1597,7 +1598,7 @@ const ENV_VARS_OPS: &[Operation] = &[
 const ENV_VARS_DOMAIN: Domain = Domain {
     name: "env_vars",
     tool_name: "env_vars",
-    tool_summary: "Non-secret environment variables. A subprocess Lucidos spawns sees a change on its next spawn, no restart. The engine's own env gets them only at startup, so an engine-read var needs an engine restart. They appear in logs and events, so use request_credential for an API key, token or password.",
+    tool_summary: "Non-secret environment variables. One you set reaches agent commands on their next start. Lucidos itself and the terminal load only what the user saved in Settings, plus a few names. They appear in logs and events, so use request_credential for an API key, token or password.",
     llm: true,
     cli: true,
     sdk: false,
@@ -1634,7 +1635,7 @@ const WIDGET_PARAMS_ARG: Arg = Arg {
 pub const WIDGET_SIZE_ARG: Arg = Arg {
     name: "size",
     ty: ArgType::Str,
-    enum_values: &["small", "medium", "tall", "large", "xl"],
+    enum_values: &["small", "medium", "large", "tall", "xl"],
     required: true,
     loc: ArgIn::Body,
     description: "One the widget declares. Only a size the user named this turn.",
@@ -1690,7 +1691,7 @@ const DASHBOARD_TILES_ARG: Arg = Arg {
     loc: ArgIn::Body,
     description: "Tiles in order: [{app_id, params?, size}].",
 };
-pub const DASHBOARD_ARRANGE_LLM_SCHEMA: &str = r#"{"dashboard":{"type":"string","enum":["phone","desktop"]},"tiles":{"type":"array","description":"Tiles in order.","items":{"type":"object","properties":{"app_id":{"type":"string"},"params":{"type":"object"},"size":{"enum":["quarter","small","medium","tall","large","xl"]}},"required":["app_id","size"]}}}"#;
+pub const DASHBOARD_ARRANGE_LLM_SCHEMA: &str = r#"{"dashboard":{"type":"string","enum":["phone","desktop"]},"tiles":{"type":"array","description":"Tiles in order.","items":{"type":"object","properties":{"app_id":{"type":"string"},"params":{"type":"object"},"size":{"enum":["quarter","small","medium","large","tall","xl"]}},"required":["app_id","size"]}}}"#;
 
 const fn widget_op(
     action: &'static str,

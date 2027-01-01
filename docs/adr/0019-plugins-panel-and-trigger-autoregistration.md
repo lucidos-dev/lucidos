@@ -113,3 +113,21 @@ This ADR records the design settled in the grill thread that produced
 - **Two-way `trigger.toml` (file edits stage a change).** Deferred, not rejected:
   the pure read-model ships first (matches existing projections); a file-watcher +
   staging pipeline can layer on later without changing the projection direction.
+
+## Addendum (2026-12-27): what an update compares an edited trigger with
+
+`trigger.toml` is ignored by git, so the install commit cannot say what a plugin
+shipped. An update therefore lost trigger edits without a report.
+
+- **The event log holds the shipped version.** It is the first `TriggerCreated`
+  or `TriggerUpdated` after `PluginInstalled` that carries the plugin's id. A
+  later event with that id is an undo, never a baseline.
+- **Rejected: a new field in `PluginInstalled`.** It would be empty for every
+  plugin installed before the change.
+- **Rejected: committing `trigger.toml`.** The engine rewrites it on every
+  trigger event, so the workspace repo would always be dirty.
+- **An unknown shipped version never counts as unedited.** The update saves the
+  user's copy and reports it as replaced.
+- **A plugin trigger's slug is fixed.** It is the key an update matches on, so
+  the trigger update route refuses to change it.
+- **Schedule and group belong to the user.** An update sends neither.

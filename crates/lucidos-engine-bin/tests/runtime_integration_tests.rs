@@ -227,7 +227,10 @@ async fn a_crashed_staged_run_also_cleans_up() {
 async fn python_via_bash_background_runs_stdlib_script_and_drains_output() {
     let dir = tempdir().unwrap();
     let runtime = PythonRuntime::new(dir.path().to_path_buf()).unwrap();
-    runtime.ensure_venv().await.expect("ensure_venv");
+    runtime
+        .ensure_venv(&Sandbox::unsandboxed())
+        .await
+        .expect("ensure_venv");
 
     let script_dir = dir.path().join(".lucidos/exhaust/test-run");
     std::fs::create_dir_all(&script_dir).unwrap();
@@ -292,7 +295,10 @@ async fn python_via_bash_background_runs_stdlib_script_and_drains_output() {
 async fn python_via_bash_background_inherits_provided_env_vars() {
     let dir = tempdir().unwrap();
     let runtime = PythonRuntime::new(dir.path().to_path_buf()).unwrap();
-    runtime.ensure_venv().await.expect("ensure_venv");
+    runtime
+        .ensure_venv(&Sandbox::unsandboxed())
+        .await
+        .expect("ensure_venv");
 
     let script_dir = dir.path().join(".lucidos/exhaust/env-test");
     std::fs::create_dir_all(&script_dir).unwrap();

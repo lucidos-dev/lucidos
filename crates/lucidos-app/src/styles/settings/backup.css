@@ -137,3 +137,28 @@
     font-size: var(--font-size-xs);
     color: var(--accent-red);
 }
+
+@media (--phone-layout) {
+    .backup-folder-link-row {
+        padding-block: var(--space-md);
+        margin-bottom: 0;
+    }
+
+    .backup-actions-row {
+        position: relative;
+        z-index: 1;
+        margin-top: var(--compact-control-reach);
+    }
+
+    .backup-blocked-state {
+        margin-bottom: max(var(--space-sm), var(--compact-control-reach) - var(--space-xs));
+    }
+
+    .backup-key-reveal {
+        margin-bottom: max(var(--space-xs), 2 * var(--compact-control-reach) - 1.25rem);
+    }
+
+    .backup-key-actions {
+        row-gap: calc(2 * var(--compact-control-reach));
+    }
+}

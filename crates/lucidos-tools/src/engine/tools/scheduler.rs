@@ -318,7 +318,7 @@ pub(crate) impl LucidosEngine {
                         let status = if config.paused { "paused" } else { "active" };
                         let last_run = config
                             .last_run
-                            .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+                            .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
                             .unwrap_or_else(|| "never".to_string());
                         let run_info = match &config.run {
                             TriggerRun::Intent { intent } => {
@@ -419,6 +419,7 @@ pub(crate) impl LucidosEngine {
                     .get("actor")
                     .map(|raw| ActorField::parse(Some(raw)))
                     .transpose()?;
+                let requested: RequestedTriggerGrants = serde_json::from_value(args.clone())?;
 
                 if new_name.is_none()
                     && new_run.is_none()
@@ -434,6 +435,7 @@ pub(crate) impl LucidosEngine {
                     && new_mcp_servers.is_none()
                     && new_continue_key.is_none()
                     && new_actor.is_none()
+                    && requested.is_empty()
                 {
                     return Err("At least one field besides trigger_id must be provided".into());
                 }
@@ -534,7 +536,7 @@ pub(crate) impl LucidosEngine {
                     format!("\n\n{}", existing.grants_cleared_notice())
                 });
 
-                let requested: RequestedTriggerGrants = serde_json::from_value(args.clone())?;
+                let names_grants = !requested.is_empty();
                 let wakes_thread = requested.wake_on_grant_answer;
                 let asked = self
                     .trigger_registry_writer()
@@ -548,7 +550,11 @@ pub(crate) impl LucidosEngine {
                         self.permission_bridge(),
                     )
                     .await?;
-                let grant_status = trigger_grant_status(asked, wakes_thread);
+                let grant_status = if names_grants && !asked {
+                    "\n\nThe trigger already has the requested grants.".to_string()
+                } else {
+                    trigger_grant_status(asked, wakes_thread)
+                };
                 if let (Some(_), Some(engine)) = (&grant_notice, self.try_clone_arc()) {
                     crate::scheduler::user_tasks::notify_trigger_grants_cleared(&engine, &existing)
                         .await;
@@ -564,9 +570,20 @@ pub(crate) impl LucidosEngine {
                     .map(|c| c.advice_suffix())
                     .unwrap_or_default();
 
+                let outcome = if updated_fields.is_empty() {
+                    format!("No setting changed on trigger '{display_name}' (ID: {trigger_id}).")
+                } else {
+                    format!(
+                        "Updated trigger '{display_name}' (ID: {trigger_id}). Changed: {}.",
+                        updated_fields.join(", ")
+                    )
+                };
+
                 Ok(format!(
-                    "[ACTION COMPLETED] Updated trigger '{}' (ID: {}). Changed: {}. Schedule: {} ({}){}{}{grant_status}{}",
-                    display_name, trigger_id, updated_fields.join(", "), display_schedule, existing.timezone, advice,
+                    "[ACTION COMPLETED] {outcome} Schedule: {} ({}){}{}{grant_status}{}",
+                    display_schedule,
+                    existing.timezone,
+                    advice,
                     warning_suffix(&event_warnings),
                     grant_notice.unwrap_or_default()
                 ))

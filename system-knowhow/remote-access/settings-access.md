@@ -39,6 +39,11 @@ the top of the page; see its own section below. **External
 address**, at the bottom of the page, is for a route other than Tailscale
 (§ Any other VPN).
 
+**In the Lucidos iPhone app, the page also has a Change server row.** It leaves
+this server and opens the app's connect screen. The pairing stays valid, so
+revoke it under Settings → Devices if the phone should lose access. The row does
+not show in a browser or in the installed web app.
+
 Every section renders **everywhere**, phone browsers and the installed PWA
 included, Other addresses among them. Platform changes how much each can say,
 never whether it appears. Only the **actions** are gated. Sign in to Tailscale
@@ -232,6 +237,12 @@ launch URL is fixed. Use the pairing screen inside the app:
 - **Scan QR.** The app opens its own camera and reads the QR off the host's
   screen. It shows on a phone over HTTPS, where a camera can open at all. An
   expired code leaves no QR, so the host makes a fresh one first.
+
+**The Lucidos iPhone app skips the install steps.** It scans the QR on its first
+screen and pairs by itself. It is one more device, beside Safari and the
+home-screen app. Until it is published, someone has to build it on a Mac
+(`ios/README.md`). Permission cards in it ask for a one-time code,
+confirmed on another paired device, because passkeys do not work there.
 
 **A paired app that suddenly asks again has lost its cookie, not its row.** The
 credential lives only in the container's cookie jar, and an iOS home-screen app

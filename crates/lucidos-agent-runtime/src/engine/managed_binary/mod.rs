@@ -813,7 +813,9 @@ pub use github_checksums::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use installer::begin;
-pub(crate) use installer::{newer_than, operation_status, BeforePublish, InstallPolicy};
+pub(crate) use installer::{
+    newer_than, operation_status, BeforePublish, InstallPolicy, OperationStatus, RecordedError,
+};
 pub use installer::{Binary, InstallEvent, State};
 pub(crate) use upstream::fetch_bounded_metadata;
 pub use upstream::{

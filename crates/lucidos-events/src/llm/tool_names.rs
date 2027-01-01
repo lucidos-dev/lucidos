@@ -135,6 +135,7 @@ pub const ASK_USER_QUESTION: &str = "ask_user_question";
 pub const AWAIT_EVENT: &str = "await_event";
 pub const LIST_EVENT_WAITS: &str = "list_event_waits";
 pub const CANCEL_EVENT_WAIT: &str = "cancel_event_wait";
+pub const REACT: &str = "react";
 pub const REQUEST_READ: &str = "request_read";
 pub const EXPECT_WAKE: &str = "expect_wake";
 pub const WAKE_PARENT: &str = "wake_parent";

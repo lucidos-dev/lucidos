@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::core::{plugins::PluginManifest, DATA_DIR};
+use crate::triggers::definition::TriggerDefinition;
 
 pub struct PendingUninstall {
     pub plugin_id: String,
@@ -76,8 +77,8 @@ pub enum LocalChangeOutcome {
     /// version is saved aside. These files are LLM context, so conflict markers
     /// would become an instruction the engine acts on.
     Conflict,
-    /// INVARIANT: Locally edited but not mergeable: a trigger projection, a binary, or an
-    /// oversized file. Upstream wins on disk and the user's version is saved
+    /// INVARIANT: Not mergeable: an edited trigger, a binary, an oversized file, or a file
+    /// that cannot be shown to be as shipped. Upstream wins on disk and the user's version is saved
     /// aside, so `Replaced` always implies a saved copy exists.
     Replaced,
     Restored,
@@ -111,21 +112,53 @@ pub struct LocalChange {
     /// content no diff can express, such as a binary or an oversized file.
     pub patch: Option<String>,
     /// INVARIANT: The user's copy as it hashed when the plan was made, streamed off disk.
-    /// Re-read at confirm so an edit landing inside the staging window cannot
-    /// be silently clobbered. `None` when they had deleted the file.
+    /// `None` when they had deleted the file, so there is nothing to save aside.
     pub ours_oid: Option<git2::Oid>,
 }
 
 #[derive(Default)]
 pub struct UpdatePlan {
     pub changes: Vec<LocalChange>,
-    /// INVARIANT: Edited paths whose copy already equalled the staged version, with the
-    /// hash that made them equal. No decision, so the panel never lists them
-    /// and the confirm never resolves them. Still watched for drift: the user
-    /// edits these files, and one edited inside the staging window is real
-    /// work the confirm would otherwise overwrite unseen.
-    pub unchanged: Vec<(String, git2::Oid)>,
-    pub removals: Vec<(String, git2::Oid)>,
+    pub removals: Vec<String>,
+    /// INVARIANT: Every path the confirm writes or removes, as it stood at staging.
+    /// The user can edit any of them while the panel is open, listed or not.
+    pub watched: Vec<(String, StagedContent)>,
+}
+
+pub enum StagedContent {
+    /// `None` when no file was there.
+    File(Option<git2::Oid>),
+    Trigger(Box<TriggerDefinition>),
+}
+
+impl StagedContent {
+    pub fn of_file(path: &Path) -> Self {
+        Self::File(hash_on_disk(path))
+    }
+
+    /// INVARIANT: The engine rewrites a trigger projection on its own, so its
+    /// bytes prove nothing. A file that does not parse is compared as bytes.
+    pub fn of_trigger(path: &Path) -> Self {
+        match replaceable_definition(path) {
+            Some(definition) => Self::Trigger(Box::new(definition)),
+            None => Self::of_file(path),
+        }
+    }
+
+    fn is_still_at(&self, path: &Path) -> bool {
+        match self {
+            Self::File(staged) => hash_on_disk(path) == *staged,
+            Self::Trigger(staged) => {
+                replaceable_definition(path).is_some_and(|now| now == **staged)
+            }
+        }
+    }
+}
+
+fn replaceable_definition(path: &Path) -> Option<TriggerDefinition> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let definition = TriggerDefinition::from_toml(&text).ok()?;
+    Some(definition.shipped_part())
 }
 
 pub fn normalize_setup(setup: Option<&str>) -> Option<String> {
@@ -150,7 +183,7 @@ impl UpdatePlan {
         let mut paths: Vec<String> = self
             .removals
             .iter()
-            .map(|(path, _)| path.clone())
+            .cloned()
             .chain(
                 self.changes
                     .iter()
@@ -160,6 +193,12 @@ impl UpdatePlan {
             .collect();
         paths.sort();
         paths
+    }
+
+    /// Whether a confirm may save an edit aside, whichever way the panel's keep
+    /// control is set.
+    pub fn may_save_copies(&self) -> bool {
+        self.changes.iter().any(|c| c.ours_oid.is_some())
     }
 
     pub fn preview_json(&self) -> serde_json::Value {
@@ -176,28 +215,24 @@ impl UpdatePlan {
         )
     }
 
-    /// INVARIANT: Re-read each edited file and compare it to the blob recorded at staging
-    /// time. A mismatch means the file changed after the panel was reviewed.
-    /// The confirm then refuses, rather than writing a merge computed against
-    /// content that is gone. Returns the first drifted path.
-    ///
-    /// Over every edited path, listed or not, and every path it would remove.
-    /// A path dropped for already matching upstream is silent in the panel,
-    /// never in here. Nothing is deleted on a judgment the user did not see.
+    /// INVARIANT: The first watched path that changed after the panel was reviewed.
+    /// The confirm then refuses. Nothing is overwritten or deleted on a
+    /// judgment the user did not see.
     pub fn detect_drift(&self, workspace_path: &Path) -> Option<String> {
         let data_dir = workspace_path.join(DATA_DIR);
-        self.changes
+        self.watched
             .iter()
-            .map(|c| (&c.data_relative, c.ours_oid))
-            .chain(
-                self.unchanged
-                    .iter()
-                    .chain(&self.removals)
-                    .map(|(path, oid)| (path, Some(*oid))),
-            )
-            .find_map(|(path, staged)| {
-                (hash_on_disk(&data_dir.join(path)) != staged).then(|| path.clone())
-            })
+            .find(|(path, staged)| !staged.is_still_at(&data_dir.join(path)))
+            .map(|(path, _)| path.clone())
+    }
+
+    /// Whether one path still holds what the panel was reviewed against.
+    pub fn is_as_reviewed(&self, workspace_path: &Path, data_relative: &str) -> bool {
+        let live = workspace_path.join(DATA_DIR).join(data_relative);
+        self.watched
+            .iter()
+            .filter(|(path, _)| path == data_relative)
+            .all(|(_, staged)| staged.is_still_at(&live))
     }
 
     pub fn resolve(&self, keep_local_changes: bool) -> Vec<ResolvedChange<'_>> {

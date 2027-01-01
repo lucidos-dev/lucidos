@@ -1,10 +1,10 @@
 # Concepts
 
 Everything you do is recorded as an **event**. Your files are **artifacts**. What
-you want is an **intent**, and how to do it is **knowhow**. An **app** gives that
-a UI. A **trigger** runs a script, or starts the assistant or a coding agent, on
-a schedule or when an event happens. A **webhook** lets an outside service set
-off a trigger.
+you want is an **intent**, and what the agent needs to know to do it is
+**knowhow**. An **app** gives that a UI. A **trigger** runs a script, or starts
+the assistant or a coding agent, on a schedule or when an event happens. A
+**webhook** lets an outside service set off a trigger.
 
 Every chat, trigger run and coding-agent run is a **thread**. The **proxy**
 connects your accounts to the assistant, your apps and your scripts. A
@@ -37,8 +37,9 @@ Because events are the authority, these always hold:
 
 ## Intent, knowhow, and scripts
 
-Lucidos keeps three things apart: **what** you want (stable, in your words),
-**how** to do it (technical, evolving), and the **code** that does it.
+Lucidos keeps three things apart: **what** you want (stable, in your words), what
+the agent needs to **know** to do it (technical, evolving), and the **code** that
+does it.
 
 {%
    include-markdown "../taxonomy.md"
@@ -145,14 +146,18 @@ skill into these pieces:
 
 | Where a "skill" elsewhere bundles… | In Lucidos it's a… |
 |---|---|
-| Instructions the agent follows for a task | **Knowhow**: how-to docs the *Lucidos Agent* writes, keeps up to date, and loads on demand |
+| What the agent needs to know to do a task well | **Knowhow**: facts, procedures and quirks the *Lucidos Agent* writes down, keeps up to date, and loads on demand |
 | A reusable interface for the capability | **App**: a persistent UI under `data/apps/<id>/` |
 | Helper code the instructions call | **Script** |
 | The whole capability shipped as one installable | **Plugin**: a bundle of apps + knowhow + triggers + scripts |
 | "Do this automatically / when X happens" | **Trigger** |
 
-**Knowhow** is the closest match to a skill, but you never invoke it by name. The
-agent matches your request against each knowhow file's description at runtime,
-and loads the file when it is relevant. A new knowhow file is available as soon
-as it exists. The agent writes one when it learns something new, and updates a
-file when it finds a quirk or a better approach. You can write and edit them too.
+An **intent** says what you want. **Knowhow** is what the agent needs to know to
+achieve it, and that often isn't instructions. "The site returns 200 even for a
+missing page" is a fact, and it is knowhow too.
+
+You don't have to name a knowhow file. The agent sees a list of knowhow docs with
+their descriptions, loads the ones that fit, and combines relevant knowledge
+to carry out the intent. A new knowhow doc is available as soon as it exists. The
+agent writes one when it learns something new, and updates a doc when it finds a
+quirk or a better approach. You can write and edit them too.

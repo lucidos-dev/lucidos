@@ -342,6 +342,7 @@ impl ThreadQueueExecutor for EngineThreadQueueExecutor {
                     .event_bus
                     .observe_first_message(
                         child_thread_id,
+                        Some(emit.event_id),
                         &observed_event,
                         &observed_meta,
                         hook_args,
@@ -438,6 +439,25 @@ impl EventWaitServiceImpl {
         }
 
         let mut pre_emitted_origin = None;
+        if let ThreadQueueRequest::AgentChat {
+            thread_id,
+            event_id: Some(id),
+            mode: ActorMode::Human,
+            ..
+        } = &entry.request
+        {
+            let wake = lucidos_core::engine::event_bus::reactions::wake_message_id(entry.id);
+            if Uuid::parse_str(id)? == wake {
+                let Some(message) = self
+                    .event_bus
+                    .deliver_reaction_wake(*thread_id, entry.id)
+                    .await?
+                else {
+                    return Ok(());
+                };
+                pre_emitted_origin = Some(crate::engine::PreEmittedOrigin::Message(message));
+            }
+        }
         if matches!(
             &entry.request,
             ThreadQueueRequest::AgentChat {
@@ -467,7 +487,9 @@ impl EventWaitServiceImpl {
                 origin.clone(),
             )
             .await?;
-            if audience == crate::engine::agent_pause::MessageAudience::Agent {
+            if pre_emitted_origin.is_none()
+                && audience == crate::engine::agent_pause::MessageAudience::Agent
+            {
                 match await_permission_for_accepted_message(&self.event_bus, &entry.request).await?
                 {
                     PermissionInput::Removed => return Ok(()),
@@ -1180,7 +1202,7 @@ mod tests {
             b"GIF89a-first"
         );
         assert_eq!(images.len(), 3);
-        std::fs::remove_file(&first.path).unwrap();
+        std::fs::remove_file(first.path.real()).unwrap();
         assert!(resolve_message_images(workspace.path(), &hashes).is_err());
         assert!(resolve_message_images(workspace.path(), &[])
             .unwrap()
@@ -1191,7 +1213,7 @@ mod tests {
     fn queued_images_refuse_corrupted_blob_bytes() {
         let workspace = tempfile::tempdir().unwrap();
         let blob = crate::core::blobs::write_blob(workspace.path(), b"GIF89a-original").unwrap();
-        std::fs::write(&blob.path, b"GIF89a-replacement").unwrap();
+        std::fs::write(blob.path.real(), b"GIF89a-replacement").unwrap();
         assert!(resolve_message_images(workspace.path(), &[blob.hash]).is_err());
     }
 

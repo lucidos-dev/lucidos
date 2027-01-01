@@ -57,6 +57,54 @@ entry's removal condition should name them).
 
 ## 1. Temporary measures & workarounds
 
+### Read sightings without a read request generation
+
+- **Added:** 2026-12-24
+- **Lives in:** the `ThreadReplySeen` check in
+  `crates/lucidos-core/src/engine/event_bus/mod.rs` (its `summary_version`
+  arm), and `summary_version` in `ReplySeenBody`
+  (`crates/lucidos-api-threads/src/api/threads/read_request.rs`).
+- **Impermanent because:** a client built before ADR 0933 sends only the
+  summary version. A peer gateway can serve such a client for this workspace
+  (ADR 0807), so the version check stays for it. That client can still meet
+  the 409 after a silent summary write.
+- **Removal / resolution condition:** the workspace-client contract's
+  `MIN_SUPPORTED_VERSION` (`crates/lucidos-gateway-stamp/src/workspace_client.rs`)
+  rises past 5, so every served client sends the generation. Then make
+  `read_request_generation` required and drop the version arm.
+- **Status:** active
+
+### MCP tool switches sent by wire name
+
+- **Added:** 2026-12-31
+- **Lives in:** `wire_name` in `McpToolSwitchRequest` and `switched_tool_name`
+  (`crates/lucidos-api/src/api/mcp.rs`), and the `wire_name` that
+  `setMcpToolDisabled` still sends (`crates/lucidos-app/src/api/client/mcp.ts`).
+- **Impermanent because:** a client built before ADR 0980 sends only the wire
+  name, and an engine built before it reads only the wire name. A peer gateway
+  can pair either with the other (ADR 0723), so both halves stay.
+- **Removal / resolution condition:** the workspace-client contract's
+  `MIN_SUPPORTED_VERSION` (`crates/lucidos-gateway-stamp/src/workspace_client.rs`)
+  rises past 6, so every client and engine speaks `tool_name`. Then make
+  `tool_name` required and stop sending `wire_name`.
+- **Status:** active
+
+### Voice echo loudness log and playback sink switch
+
+- **Added:** 2026-12-24
+- **Lives in:** `crates/lucidos-app/src/voice/{ports,echoLevelLog,call}.ts`.
+- **Impermanent because:** the device comparison needs both playback paths and a loudness trace.
+- **Removal condition:** remove the switch and log when Phase 3 records the gate decision in `docs/plans/2026-12-24-voice-echo-path-barge-in.md`.
+- **Status:** active
+
+### Voice echo regression witnesses
+
+- **Added:** 2026-12-24
+- **Lives in:** `crates/lucidos-app/src/voice/echoMatrix.test.ts`, `skipRedWitnesses`.
+- **Impermanent because:** the matrix still models raw echo rather than the browser's residual echo.
+- **Removal condition:** remove the flag when Phase 3 settles the matrix echo model and accounts for each witness.
+- **Status:** active
+
 ### Upstream fallback before verdict key rollout
 
 - **Added:** 2026-12-10
@@ -134,7 +182,9 @@ entry's removal condition should name them).
 - **Removal / resolution condition:** The Factory owns dispatch and repair.
   Verify that neither delivery path uses the shadow reader, then remove it
   and its gate. Keep the historical event declaration queryable.
-- **Status:** `active`.
+- **Status:** `removed` on 2026-12-28. The Factory owns dispatch and repair, and
+  no trigger called the reader. Its shared-reader cases moved to
+  `scripts/main-check-factory/test_github_ops.py`.
 - **Investigation:** n/a. The W1.4 main check plan owns it.
 
 ### Manifest tools that run in-process
@@ -556,6 +606,23 @@ Diagnostics, scaffolding, and "workaround until upstream fixes X" code.
 - **Status:** `active`.
 - **Investigation:** none.
 
+### Split of comma-joined GitHub scopes at boot
+
+- **Added:** 2026-12-27
+- **Lives in:** `OAuthStore::split_joined_github_scopes` in
+  `crates/lucidos-content/src/core/oauth.rs`, called from
+  `crates/lucidos-engine/src/engine/engine_impl/construction.rs`.
+- **Impermanent because:** older engines stored GitHub's `repo,read:user`
+  answer as one scope, so Settings called both refused. New connections store
+  them apart. Only accounts connected before that need the correction. It runs
+  in Rust because the token endpoint that identifies GitHub is sealed.
+- **Removal / resolution condition:** the oldest release a user can upgrade
+  from carries this correction. Lucidos records no upgrade floor today. Remove
+  once one exists in the tree and sits at or above the release that ships this.
+  Delete the function, its boot call, its `ExemptWriter` row and its two tests.
+- **Status:** `active`.
+- **Investigation:** none.
+
 ### Respawn engines older than the https loopback
 
 - **Added:** 2026-11-20
@@ -571,6 +638,24 @@ Diagnostics, scaffolding, and "workaround until upstream fixes X" code.
 - **Removal / resolution condition:** the same upgrade floor as the loopback
   TLS device cut above. Remove `keyless_until_respawned`, its boot call and
   `calls_gateway_over_tls`. Keep the capability: it costs nothing.
+- **Status:** `active`.
+- **Investigation:** none.
+
+### The upgrade build runs in place
+
+- **Added:** 2026-12-29
+- **Lives in:** the `ENGINE_BUILD_ONLY` branch of `launch_from_source_store` and
+  `say_relaunch_needed` in `scripts/lib/source_store.sh`, with their tests in
+  `source_store_test.sh`.
+- **Impermanent because:** an engine from before the source store starts the new
+  `web-dev.sh --engine-build` and expects the binaries in the checkout's
+  `.launch/`. So that one build runs in place while the checkout has no store.
+  Once a store exists, the call fails with a text that asks for a relaunch, and
+  the old engine shows it in its toast.
+- **Removal / resolution condition:** the same upgrade floor as the split of
+  comma-joined GitHub scopes above, at or above the release that ships the
+  source store. Then drop the branch and `say_relaunch_needed`. Keep the row for
+  an agent worktree, which builds in place for its own reasons.
 - **Status:** `active`.
 - **Investigation:** none.
 
@@ -1697,7 +1782,23 @@ outside the retired probe.
     token reads `held_outside`.
   - Delete the `legacy` target in the stop and the `"legacy"` mapping arm.
   - Delete the legacy test.
-- **Status:** active
+- **Status:** removed 2026-12-28. v0.70.0 carries `scripts/build-watch-stop.sh`.
+  A held lock with no start token now reads `held_outside`.
+
+### Retired command post-image sweep
+
+- **Added:** 2026-12-27
+- **Lives in:** `RETIRED_POST_IMAGE_REFS` in
+  `crates/lucidos-core/src/engine/git_ops/checkpoint.rs`, read by
+  `prune_expired_checkpoints`.
+- **Impermanent because:** An older engine wrote a second snapshot per command,
+  for the Undo card. Nothing writes or reads those refs now. Without the sweep
+  they stay in each workspace repository and keep old file content alive.
+- **Removal / resolution condition:** the same upgrade floor as the loopback
+  entry above: the oldest release a user can upgrade from carries ADR 0948.
+  Lucidos records no upgrade floor today. Then delete the constant and its
+  `for-each-ref` argument, and the retention test's two post-image rows.
+- **Status:** active.
 
 ### Legacy attached-event-wait boot sweep
 
@@ -2200,7 +2301,8 @@ outside the retired probe.
 - **Added:** 2026-11-09
 - **Lives in:** `trackAppHeight` and the stored `keyboardBandMemory` in
   `crates/lucidos-app/src/components/layout/MobileSwipeContainer.tsx`, tested by
-  `components/layout/__tests__/keyboard-blind-viewport.test.ts`.
+  `components/layout/__tests__/keyboard-blind-viewport.test.ts` and
+  `keyboard-after-rotation-wake.test.ts` beside it.
 - **Impermanent because:** an installed iOS PWA can launch with a dead visual
   viewport. It reads height 0, then the full screen, and never shrinks for the
   keyboard until a relaunch. The shell keeps the full height and the composer
@@ -2215,24 +2317,41 @@ outside the retired probe.
   every keystroke while Lucidos stayed quiet. Only closing and reopening the
   PWA spawned a healthy `WKWebView`.
 
+  A page that had measured its keyboard can go blind later (2026-12-25). It
+  woke with a 402 by 402 layout viewport on a 402 by 874 screen: one side
+  turned, the other not. Every reading after that was the full 874, with the
+  keys up, until a relaunch. The same wake a day earlier left the keyboard
+  readings healthy, so it is a warning and not proof.
+
   So a zero or negative reading marks the viewport blind, until it next
-  measures a keyboard. Once the page has measured a keyboard, a zero is a
-  wake's transient one and is ignored. While blind, a focused keyboard field
+  measures a keyboard. On iOS a half-turned reading does too
+  (`isHalfTurnedViewport`). Once the page has measured a keyboard, a zero is a
+  wake's transient one and is ignored. A shrink counts as a keyboard only while
+  a keyboard field has focus. The blind state belongs to the page's
+  `visualViewport` object (`viewportTrusts`), so a layout switch that remounts
+  the shell keeps it. While blind, a focused keyboard field
   shrinks the shell by the last measured keyboard. That band is kept per
   orientation in the `lucidos-keyboard-band` storage key. Because a reload
   cannot fix a broken `WKWebView`, `trackAppHeight` shows a persistent
   `ios-blind-viewport` info toast once per session. It fires on a negative
-  reading, or after `KEYBOARD_RISE_GRACE_MS` when a zero reading stays
+  reading, or after `KEYBOARD_RISE_GRACE_MS` when a blind viewport stays
   unshrunk while focused, and clears on recovery or teardown.
+
+  The zero state blinks while typing too, so its toast must stay (2026-12-28,
+  Safari 27.3.1). Two pages with healthy keyboard readings turned to landscape
+  and back through a square reading. Each then read 0 with the keys up. The
+  toast therefore names turning the device as a possible cause.
 
   Who it misses: a hardware keyboard never shrinks the viewport. The latch is
   not gated on platform. So any mobile-layout client used with one gets a
   needless band on each focus after a zero or negative reading, until a
   reload. Only the installed iOS PWA has been seen to report such a reading.
-  A blind state that starts with no zero or negative reading is not detected.
-- **Removal / resolution condition:** when no iPhone launch logs a zero or
-  negative `visualViewport` in its `[Client/safe-area]` lines across a month of
-  use on the oldest iOS we support. Then delete `viewportBlind`, the
+  A blind state that starts with no zero, negative or half-turned reading is
+  not detected.
+- **Removal / resolution condition:** a month of use on the oldest iOS we support,
+  with none of these readings in any iPhone's `[Client/safe-area]` lines: a
+  zero or negative `visualViewport`, or a square `viewport`. Then delete
+  `viewportTrusts`, `isHalfTurnedViewport`, the
   `ios-blind-viewport` notice and timer, the `blindBandPx` field and their
   tests, and drop the storage argument from `keyboardBandMemory`.
   The stored key can stay behind, since nothing else reads it.
@@ -3062,6 +3181,27 @@ outside the retired probe.
 - **Status:** `active`
 - **Investigation:** [ADR 0903](adr/0903-promote-gemini-4-hydrogen.md)
 
+### Packaged journeys tolerate a refused read sighting
+
+- **Added:** 2026-12-24
+- **Lives in:** `tolerated` in `crates/lucidos-app/e2e/packaged/journeys.mjs`.
+  The harness still records each case in `seenConflicts` in its report.
+- **Impermanent because:** a read request can fail to clear by sighting.
+  `ThreadReplySeen` needs the client's `seen_version` to equal the row's
+  `summary_version` exactly. A trigger moves that version on any write to the
+  row. A write the client never sees as an aggregate then refuses the
+  sighting with 409. The journeys hit it once per run.
+- **Removal / resolution condition:** a sighting of the current reply always
+  clears its read request, with a test for a summary write between request and
+  sighting. Then delete the tolerance line and check that a journeys run
+  reports no `seenConflicts`.
+- **Status:** `removed` 2026-12-24. ADR 0933 lets a sighting name its request
+  through `read_request_generation`, so a summary write no longer refuses it.
+  The harness now counts a 409 on a sighting as a refused response, and the
+  client no longer holds back a refused sighting (`refusedSightings`). The
+  `seenConflicts` diagnostic went with the tolerance.
+- **Investigation:** [ADR 0933](adr/0933-read-sighting-names-its-request.md)
+
 ## 2. Model-tolerance measures
 
 A **model-tolerance measure** is a crutch added *only* to compensate for current
@@ -3166,8 +3306,11 @@ condition; fix the condition rather than acting on it.
   The prefix now also gates the parent-notification path. It decides the
   *auto-resume hold* that withholds a child's completion card. The error it
   carries becomes that card's summary if the resume never happens (ADR 0199).
-  Every reader still goes through the one predicate, so the removal condition
-  below reaches all of them.
+  Those readers go through the one predicate. The landing lane reads the same
+  prefix through its own classifier, `model_is_unreachable` in
+  `crates/lucidos-engine/src/engine/model_reachability.rs` (ADR 0953). It
+  prefers a typed status or code, and falls back to the text. It stays separate
+  because its retry has no limit, so it needs a narrower class.
 - **Impermanent because (tolerates):** Claude Code's `result` event exposes no
   structured code for "the upstream connection died mid-response" as distinct
   from "this turn is over and would fail the same way again". The only signal is
@@ -3184,6 +3327,7 @@ condition; fix the condition rather than acting on it.
   stable `subtype` for a stream drop), switch `is_transient_api_failure` to read
   it and keep the prefix only as a fallback for old CC versions, then drop the
   fallback once the minimum supported CC version emits the structured field.
+  Drop the Claude Code text fallback of `model_is_unreachable` with it.
   Verify by sampling recent CC `result` events with `is_error: true` and checking
   every one carries the structured signal.
 - **Status:** active
@@ -3502,6 +3646,9 @@ condition; fix the condition rather than acting on it.
   raw JSON and got no card. A block with no opener now resolves to the one
   offered tool whose schema fits its parameter names, and a dangling `<copy>`
   is closed.
+- **Text arguments:** the tool's schema decides how an argument is read. One
+  that takes only text stays exactly as the model wrote it. A bare `null` is
+  null only where the schema allows null. Every other argument parses as JSON.
 - **Removal / resolution condition:** When the model reliably stops leaking tool
   calls as text. Disable the repair and confirm a sampled batch of chat turns
   shows no `<invoke name=`, `<parameter name=` or `</invoke>` substrings in any
@@ -4040,29 +4187,34 @@ event that retires it.
 
 - **Added:** 2026-08-05. **Widened:** 2026-09-17, to the four other sites that go
   with the same removal.
-- **Lives in:** five live sites, plus the tests that pin them. The row named only
-  the first until the widening, so the rest were invisible to anyone executing the
-  condition below.
-  - `crates/lucidos-core/src/core/credentials.rs`
-    (`CredentialStore::get_email_password`: the
-    `service_name = $1 OR service_name = 'email:' || $1` disjunction and its
-    `ORDER BY (service_name = $1) DESC` preference for the unprefixed row), pinned by
+- **Lives in:** six live sites, plus the tests that pin them.
+  - `crates/lucidos-store/src/core/credentials.rs`
+    (`EMAIL_PASSWORD_ROWS_SQL`: the
+    `service_name = $1 OR service_name = 'email:' || $1` disjunction. In
+    `CredentialStore::get_email_password`, the `ORDER BY (service_name = $1) DESC`
+    preference for the unprefixed row), pinned by
     `migration_strands_an_email_row_whose_bare_name_is_taken`.
+  - `CredentialStore::another_email_password_exists` in the same file. The
+    destination check in `update_credential` calls it, so a new password on one row
+    cannot redirect the password held by the other. Pinned by the two
+    `agent_cannot_redirect_a_mail_password_*` tests and
+    `owner_may_redirect_a_mail_account_through_an_alias_credential` in
+    `crates/lucidos-engine-bin/tests/tools_integration.rs`.
   - `EmailStore::account_name_for_credential`
-    (`crates/lucidos-core/src/core/email.rs`), the `strip_prefix("email:")` that
+    (`crates/lucidos-content/src/core/email.rs`), the `strip_prefix("email:")` that
     resolves a stranded row back to its `email_accounts` name.
-  - its production caller in `crates/lucidos-agents-api/src/api/settings.rs`,
+  - its production caller in `crates/lucidos-api/src/api/settings.rs`,
     `update_credential`, which writes the mailbox's server settings to its
     `email_accounts` row.
   - `move_mailbox_passwords` in
-    `crates/lucidos-core/src/core/secret_store/one_home.rs`, the boot step
+    `crates/lucidos-content/src/core/secret_store/one_home.rs`, the boot step
     that drops `email_accounts.password`. It files a password as
     `email:<account>` when another credential holds the bare name, and logs it.
   - `emailAccountName` in
     `crates/lucidos-app/src/components/credentials/CredentialModal.tsx`, the
     frontend mirror. Without it the edit form's settings fetch 404s on a stranded
     row.
-  - three `account_name_*` cases in `crates/lucidos-core/src/core/email_tests.rs`,
+  - three `account_name_*` cases in `crates/lucidos-content/src/core/email_tests.rs`,
     of which `account_name_strips_a_prefix_the_migration_had_to_leave` is the one
     that asserts the strip.
 - **Impermanent because:** `20260805134838_drop_credential_name_prefixes_use_auth_type.sql`
@@ -4081,8 +4233,11 @@ event that retires it.
   against each live workspace database, expecting zero rows, then drop the `OR` and
   the `ORDER BY` from the query, and drop the stranded-row half of
   `migration_strands_an_email_row_whose_bare_name_is_taken` (keep the half asserting
-  the migration does not clobber the same-named API key). Then take the other four
+  the migration does not clobber the same-named API key). Then take the other five
   sites in the same change:
+  - delete `CredentialStore::another_email_password_exists`, its call in
+    `update_credential` and the three tests that pin it. One row per account
+    leaves no second password to protect.
   - delete `EmailStore::account_name_for_credential` and its three
     `account_name_*` cases.
   - have `update_credential` pass `service_name` straight to
@@ -4091,8 +4246,9 @@ event that retires it.
   - delete `emailAccountName` and pass `existingCred.service_name` to
     `getEmailAccount`.
 
-  Verify with a tree-wide search for `account_name_for_credential` and
-  `emailAccountName`, which must return nothing but this row.
+  Verify with a tree-wide search for `account_name_for_credential`,
+  `another_email_password_exists` and `emailAccountName`. It must return nothing
+  but this row.
 - **Status:** active
 
 ### `oauth:` prefix stripped from a caller-supplied credential name
@@ -4360,7 +4516,9 @@ event that retires it.
   `Ok(s)` unconditionally. The engine suite must then pass with no tool reporting
   success on a failure. The two dependent sites move to a typed `Err` in the same
   change, and their prefix notes go with them.
-- **Status:** active
+- **Status:** removed 2026-12-28. An earlier change deleted the lift. `to_outcome`
+  in `crates/lucidos-tools/src/engine/tools/mod.rs` maps `Ok` to `Ok`, and
+  `scripts/lib/tool_outcome_guard.py` guards against its return.
 
 ### Legacy `data-theme` in app frames
 
@@ -4545,6 +4703,29 @@ event that retires it.
   `signed_claim_headers`, and the tests
   `an_older_a_with_the_operator_header_still_names_its_user` and
   `a_new_a_also_signs_the_operator_header_for_an_older_b`.
+- **Status:** removed 2026-12-28. The rename shipped in v0.59.1, and many
+  releases followed. A gateway on v0.58.0 or older is still served, but its
+  user is no longer recorded.
+- **Investigation:** none.
+
+### Raw browser origin
+
+- **Added:** 2026-12-26
+- **Lives in:** `raw_same_origin` in
+  `crates/lucidos-content/src/core/oauth_callback.rs`, read by
+  `BrowserContext::of_request`.
+- **Impermanent because:** the *browser origin* now reaches the engine under a
+  gateway stamp (ADR 0941). A gateway older than that sends only the raw
+  `Origin`, and an engine with no stamp key cannot verify the stamp. Without the
+  fallback, both would lose the direct https path that works today.
+- **Removal / resolution condition:** both of these hold.
+  - Two releases have shipped since ADR 0941, so every supported gateway stamps
+    the origin.
+  - No engine runs without a stamp key: `Hop::stamp_key` in
+    `crates/lucidos-gateway/src/proxy.rs` is no longer an `Option`.
+
+  Then delete `raw_same_origin` and the test
+  `a_raw_origin_counts_only_from_one_same_origin_browser_request`.
 - **Status:** `active`.
 - **Investigation:** none.
 
@@ -4560,7 +4741,8 @@ event that retires it.
   deprecation in `system-knowhow/js-sdk.md`, and `rg -n 'threads\.people'`
   over `system-knowhow/` and the shipped apps finds only the deprecation line. Then delete the
   alias and its sentence in `system-knowhow/js-sdk.md`.
-- **Status:** `active`.
+- **Status:** removed 2026-12-28. The deprecation shipped in v0.59.1, and many
+  releases followed. The workspace audit finds apps that still call it.
 - **Investigation:** none.
 
 ### User rename wire aliases
@@ -4605,7 +4787,8 @@ event that retires it.
   0688. Then delete the alias, its test, both exceptions rows and the two
   sentences. Run `./scripts/codegen.sh`, and confirm
   `./scripts/check-retired-terms.sh` still passes.
-- **Status:** active.
+- **Status:** removed 2026-12-28. The rename shipped in v0.59.1, and many releases
+  followed.
 
 ### The retired automation-pause aliases for Hold
 
@@ -4623,7 +4806,8 @@ event that retires it.
 - **Removal condition:** the first release after the one that shipped Hold.
   Then a grep for the two retired names over `crates` and `system-knowhow`
   should return only these alias sites. Delete them and flip this row.
-- **Status:** active.
+- **Status:** removed 2026-12-28. Hold shipped in v0.59.1, and many releases
+  followed.
 
 ### The retired `lucidos ask-user-question` command
 
@@ -4640,7 +4824,8 @@ event that retires it.
   ADR 0902. Delete the command, its test and its retired-term exceptions,
   then run `./scripts/codegen.sh` and `./scripts/check-retired-terms.sh`.
   The native hook and HTTP route keep their names.
-- **Status:** active.
+- **Status:** removed 2026-12-28. ADR 0902 shipped in v0.69.0, and v0.70.0
+  followed.
 
 ## 4. Open investigations (parents)
 

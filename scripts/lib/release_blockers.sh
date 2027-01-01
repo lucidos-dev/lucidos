@@ -9,6 +9,34 @@ RELEASE_BLOCKERS_LEDGER_PY="${BASH_SOURCE[0]%/*}"
 [ "$RELEASE_BLOCKERS_LEDGER_PY" != "${BASH_SOURCE[0]}" ] || RELEASE_BLOCKERS_LEDGER_PY=.
 RELEASE_BLOCKERS_LEDGER_PY="$RELEASE_BLOCKERS_LEDGER_PY/release_blockers_ledger.py"
 
+_release_blocker_commit_reverted() {
+    local repo="$1" target="$2" cut="$3" rev
+    while IFS= read -r rev; do
+        [ -n "$rev" ] || continue
+        if ! _release_blocker_commit_reverted "$repo" "$rev" "$cut"; then
+            return 0
+        fi
+    done < <(git -C "$repo" log --format=%H -E --grep="^This reverts commit ${target}([^0-9a-f]|$)" "$target..$cut")
+    return 1
+}
+
+_release_blocker_fix_reverted() {
+    local repo="$1" ref="$2" cut="$3" full_ref merge
+    full_ref="$(git -C "$repo" rev-parse --verify "$ref^{commit}")" || return 1
+    if _release_blocker_commit_reverted "$repo" "$full_ref" "$cut"; then
+        return 0
+    fi
+    while IFS= read -r merge; do
+        [ -n "$merge" ] || continue
+        if ! git -C "$repo" merge-base --is-ancestor "$full_ref" "$merge^1" 2>/dev/null; then
+            if _release_blocker_commit_reverted "$repo" "$merge" "$cut"; then
+                return 0
+            fi
+        fi
+    done < <(git -C "$repo" rev-list --ancestry-path --merges --reverse "$full_ref..$cut")
+    return 1
+}
+
 release_blockers_check() {
     local repo="$1" cut="$2" version="$3" rows line out snapshot root
     local -a roots=()
@@ -66,7 +94,12 @@ ERROR: $id has an unresolved fix"
                     return 1
                 fi
                 if git -C "$repo" merge-base --is-ancestor "$ref" "$cut"; then
-                    status=fixed-in-cut
+                    if _release_blocker_fix_reverted "$repo" "$ref" "$cut"; then
+                        status='fix reverted in this cut'
+                        RELEASE_GATE_OPEN=$((RELEASE_GATE_OPEN + 1))
+                    else
+                        status=fixed-in-cut
+                    fi
                 else
                     status='fix not in this cut'
                     RELEASE_GATE_OPEN=$((RELEASE_GATE_OPEN + 1))

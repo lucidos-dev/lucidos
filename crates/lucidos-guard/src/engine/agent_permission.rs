@@ -13,18 +13,20 @@ use crate::engine::command_guard::{
     TrustedHeads,
 };
 use crate::engine::command_judge::JudgeVerdict;
+use crate::engine::command_permission::floor_concern;
 #[cfg(test)]
 use crate::engine::event_bus::BusEvent;
 use crate::engine::event_bus::EventBus;
 use crate::engine::permission::standing_deny;
 use crate::engine::permission::tool_grants::{self, AnsweredBy};
 use crate::engine::thread_events::permission::JudgeFailureInfo;
+use crate::engine::thread_events::{CardGrant, GrantOffer, OfferWithheld};
 use crate::engine::thread_events::{EventMeta, MessageOrigin, ThreadEvent};
-use crate::engine::thread_events::{GrantOffer, OfferWithheld};
 use crate::engine::trusted_repo_scripts::trusted_repo_scripts;
+use crate::engine::unposted_card::UnpostedCard;
 use crate::llm::tool_names as tn;
 use crate::ports::guard::{
-    canonicalize_standard_file_tool, CanonicalTool, GuardHost, GuardToolRegistry,
+    canonicalize_standard_file_tool, CanonicalTool, CommandKind, GuardHost, GuardToolRegistry,
     FILE_TOOL_NO_BROAD,
 };
 pub use crate::ports::guard::{
@@ -263,14 +265,10 @@ fn coding_agent_file_targets(canonical: CanonicalTool, input: &serde_json::Value
             };
         }
     }
-    for key in ["file_path", "path", "notebook_path", "grant_root"] {
-        if let Some(s) = input.get(key).and_then(|v| v.as_str()) {
-            if !s.is_empty() {
-                return FileTargets::Known(vec![s.to_string()]);
-            }
-        }
+    match crate::engine::coding_command_grants::single_write_target(input) {
+        Some(path) => FileTargets::Known(vec![path.to_string()]),
+        None => FileTargets::Unresolved,
     }
-    FileTargets::Unresolved
 }
 
 /// INVARIANT: True when the command runs in a request `cwd` outside the workspace and
@@ -748,40 +746,39 @@ async fn guard_allows_command_with_paths(
 }
 
 /// INVARIANT: The coding-agent card's own gate, kept for a judge change. It re-reads
-/// the auto-answer consent, so a consent turned off since leaves the card open.
-#[allow(clippy::too_many_arguments)]
+/// the auto-answer consent and script trust, so a consent turned off or a script
+/// edited since leaves the card open.
 fn agent_judge_recheck(
     tool_name: &str,
     canonical: CanonicalTool,
     input: &serde_json::Value,
     workspace_path: &Path,
-    root: &Path,
+    worktree_path: Option<&Path>,
     thread_id: Uuid,
-    trusted: &TrustedHeads,
     paths: &command_guard::SecretPaths,
 ) -> crate::ports::guard::JudgeRecheck {
     let tool_name = tool_name.to_string();
     let input = input.clone();
     let workspace_path = workspace_path.to_path_buf();
-    let root = root.to_path_buf();
-    let trusted = trusted.clone();
+    let worktree_path = worktree_path.map(Path::to_path_buf);
     let paths = paths.clone();
     std::sync::Arc::new(move |host| {
         let tool_name = tool_name.clone();
         let input = input.clone();
         let workspace_path = workspace_path.clone();
-        let root = root.clone();
-        let trusted = trusted.clone();
+        let worktree_path = worktree_path.clone();
         let paths = paths.clone();
         Box::pin(async move {
+            let worktree_path = worktree_path.as_deref();
             let auto_answer = coding_agent_auto_answer(host.pool()).await;
+            let trusted = request_trusted_scripts(canonical, &input, worktree_path).await;
             let gate = guard_allows_command_with_paths(
                 Some(host),
                 &tool_name,
                 canonical,
                 &input,
                 &workspace_path,
-                Some(&root),
+                worktree_path.or(Some(&workspace_path)),
                 thread_id,
                 auto_answer,
                 &trusted,
@@ -922,37 +919,48 @@ fn persisted_allow_covers_at_with_paths(
 }
 
 /// The coding-agent card's own grant check, kept for a standing grant on
-/// another card. It runs both of the card's grant checks again.
+/// another card. It reads script trust and runs both grant checks again.
 fn agent_recheck(
     tool_name: &str,
     input: &serde_json::Value,
-    trusted: TrustedHeads,
-    root: Option<&Path>,
+    workspace_path: &Path,
+    worktree_path: Option<&Path>,
     paths: &command_guard::SecretPaths,
 ) -> crate::ports::guard::GrantRecheck {
     let tool_name = tool_name.to_string();
     let input = input.clone();
-    let root = root.map(Path::to_path_buf);
+    let workspace_path = workspace_path.to_path_buf();
+    let worktree_path = worktree_path.map(Path::to_path_buf);
     let paths = paths.clone();
     std::sync::Arc::new(move |granted, registry| {
-        let root = root.as_deref();
-        session_allow_covers_at_with_paths(
-            Some(registry),
-            &tool_name,
-            &input,
-            &trusted,
-            root,
-            |p| granted.thread.iter().any(|g| g == p),
-            &paths,
-        ) || persisted_allow_covers_at_with_paths(
-            Some(registry),
-            &tool_name,
-            &input,
-            &trusted,
-            root,
-            |p| granted.standing.iter().any(|g| g == p),
-            &paths,
-        )
+        let tool_name = tool_name.clone();
+        let input = input.clone();
+        let workspace_path = workspace_path.clone();
+        let worktree_path = worktree_path.clone();
+        let paths = paths.clone();
+        Box::pin(async move {
+            let worktree_path = worktree_path.as_deref();
+            let canonical = canonicalize_tool(Some(registry), &tool_name);
+            let trusted = request_trusted_scripts(canonical, &input, worktree_path).await;
+            let root = worktree_path.or(Some(&workspace_path));
+            session_allow_covers_at_with_paths(
+                Some(registry),
+                &tool_name,
+                &input,
+                &trusted,
+                root,
+                |p| granted.thread.iter().any(|g| g == p),
+                &paths,
+            ) || persisted_allow_covers_at_with_paths(
+                Some(registry),
+                &tool_name,
+                &input,
+                &trusted,
+                root,
+                |p| granted.standing.iter().any(|g| g == p),
+                &paths,
+            )
+        })
     })
 }
 
@@ -1024,6 +1032,7 @@ fn grant_offer_at_with_paths(
         narrow: offered(AllowScope::Narrow),
         session: offered(AllowScope::Session),
         withheld: None,
+        floor_concern: None,
     }
 }
 
@@ -1047,6 +1056,7 @@ fn without_secret_patterns(offer: GrantOffer) -> GrantOffer {
         narrow: clean(offer.narrow),
         session: clean(offer.session),
         withheld: offer.withheld,
+        floor_concern: offer.floor_concern,
     }
 }
 
@@ -1172,26 +1182,27 @@ pub async fn prompt_coding_agent_permission(
             Err(err) => return blocking_guard_failure_outcome(thread_id, "secret paths", &err),
         }
     };
-    let paths = &paths;
+    let mut paths = paths;
 
     // INVARIANT: Use the session's trusted worktree for the floor's exemption, while
     // retaining the request's cwd.
     let mut unproven_floor = false;
-    if let CommandPayload::Known(command) = coding_agent_command(canonical, &input) {
+    let mut unproven_concern = None;
+    if let CommandPayload::Known(raw_command) = coding_agent_command(canonical, &input) {
         let command = if let Some(cwd) = input
             .get("cwd")
             .or_else(|| input.get("workdir"))
             .and_then(|v| v.as_str())
         {
-            format!("cd {:?} && {}", cwd, command)
+            format!("cd {:?} && {}", cwd, raw_command)
         } else {
-            command.to_string()
+            raw_command.to_string()
         };
-        let root = worktree_path
-            .or(Some(workspace_path))
-            .map(Path::to_path_buf);
-        let catastrophe = match run_blocking_guard(move || {
-            command_guard::catastrophic_reason_for_command_at(&command, root.as_deref())
+        let root = worktree_path.unwrap_or(workspace_path);
+        let catastrophe = match run_blocking_guard({
+            let command = command.clone();
+            let root = root.to_path_buf();
+            move || command_guard::catastrophic_reason_for_command_at(&command, Some(&root))
         })
         .await
         {
@@ -1219,10 +1230,40 @@ pub async fn prompt_coding_agent_permission(
                     reason: Some(reason),
                 };
             }
-            Some(Catastrophe::Unproven(_)) => unproven_floor = true,
+            // INVARIANT: The judge reads the cwd-prefixed form the floor scanned. The
+            // clearance binds the raw command every later floor read receives.
+            Some(Catastrophe::Unproven(_)) => {
+                let concern = floor_concern(CommandKind::Shell, &command, root).await;
+                let clearance = match host {
+                    Some(host)
+                        if crate::engine::command_recheck::judge_policy_allows(host.pool())
+                            .await =>
+                    {
+                        crate::engine::command_judge::judge_floor(
+                            host,
+                            CommandKind::Shell,
+                            &command,
+                            raw_command,
+                            Some(root),
+                            &concern,
+                            thread_id,
+                        )
+                        .await
+                    }
+                    _ => None,
+                };
+                match clearance {
+                    Some(clearance) => paths = paths.with_floor_clearance(clearance),
+                    None => {
+                        unproven_floor = true;
+                        unproven_concern = Some(concern);
+                    }
+                }
+            }
             None => {}
         }
     }
+    let paths = &paths;
 
     // INVARIANT: The owner's standing deny beats every allow below, and the judge.
     let rules_unavailable = if let CommandPayload::Known(command) =
@@ -1334,7 +1375,10 @@ pub async fn prompt_coding_agent_permission(
         };
     } else if unproven_floor {
         (
-            GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction),
+            GrantOffer {
+                floor_concern: unproven_concern,
+                ..GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
+            },
             None,
         )
     } else if rules_unavailable {
@@ -1459,9 +1503,8 @@ pub async fn prompt_coding_agent_permission(
                     canonical,
                     &input,
                     workspace_path,
-                    worktree_path.unwrap_or(workspace_path),
+                    worktree_path,
                     thread_id,
-                    &trusted,
                     paths,
                 );
                 judge = Some((failure, recheck));
@@ -1515,13 +1558,7 @@ pub async fn prompt_coding_agent_permission(
                 }
             }
         };
-        let recheck = agent_recheck(
-            &tool_name,
-            &input,
-            trusted,
-            worktree_path.or(Some(workspace_path)),
-            paths,
-        );
+        let recheck = agent_recheck(&tool_name, &input, workspace_path, worktree_path, paths);
         (offer, Some(recheck))
     };
     let mut answer = park_card_with_registry(
@@ -1638,40 +1675,19 @@ async fn park_card_with_registry(
             grant_offer: Some(offer),
             judge_failure,
         };
-        let mut unposted = UnpostedCard {
-            pending,
-            request_id: Some(request_id),
-        };
+        let unposted = UnpostedCard::new(pending, request_id);
         let meta = card_event_meta(pool, thread_id).await;
         let posted =
             super::card_queue::post_permission_prompt(event_bus, thread_id, request, meta, None)
                 .await;
         match posted {
-            Ok(_) => unposted.request_id = None,
+            Ok(_) => unposted.posted(),
             Err(error) => {
                 crate::log_legacy!("[CCPermission] Could not publish the permission card: {error}")
             }
         }
     }
     rx
-}
-
-struct UnpostedCard<'a> {
-    pending: &'a Mutex<PermissionState>,
-    request_id: Option<String>,
-}
-
-impl Drop for UnpostedCard<'_> {
-    fn drop(&mut self) {
-        let Some(request_id) = self.request_id.take() else {
-            return;
-        };
-        if let Some(entry) = self.pending.lock().unwrap().take(&request_id) {
-            let _ = entry.tx.send(PermissionAnswer::Refused(
-                "Could not show the permission card. Try again later.".into(),
-            ));
-        }
-    }
 }
 
 /// INVARIANT: Record an automatic denial in the thread's timeline, as the ordinary
@@ -1710,8 +1726,13 @@ async fn record_permission_denial(
         grant_offer: None,
         judge_failure: None,
     };
-    let resolved =
-        coding_agent_permission_resolved(request_id, false, Some(reason.to_string()), None, None);
+    let resolved = coding_agent_permission_resolved(
+        request_id,
+        false,
+        Some(reason.to_string()),
+        CardGrant::NotAsked,
+        None,
+    );
     if let Err(e) = event_bus
         .emit_atomically(thread_id, vec![(request, meta.clone()), (resolved, meta)])
         .await
@@ -1756,30 +1777,6 @@ fn outcome_from_permission_recv(
             allowed: false,
             reason: Some(RESTART_INTERRUPT_REASON.to_string()),
         },
-    }
-}
-
-pub async fn record_coding_agent_allow_grant(
-    event_bus: &EventBus,
-    entry: &PermissionEntry,
-    scope: crate::engine::thread_events::AllowScope,
-    answered_by: AnsweredBy,
-) {
-    let Some(pattern) = entry.grant_offer.pattern(scope).map(str::to_string) else {
-        return;
-    };
-    if let Err(e) = tool_grants::record_card_allow(
-        event_bus,
-        GrantFile::CodingAgentTools,
-        entry.thread_id,
-        &entry.request_id,
-        pattern.clone(),
-        scope,
-        answered_by,
-    )
-    .await
-    {
-        crate::log_legacy!("[CCPermission] Failed to record allow pattern {pattern:?}: {e}");
     }
 }
 
@@ -1849,9 +1846,21 @@ pub async fn resolve_coding_agent_permission(
     let reason = blocked.or_else(|| (!allowed).then(|| DENIAL_REASON.to_string()));
     let persist_scope =
         persist_scope.filter(|scope| allowed && entry.grant_offer.pattern(*scope).is_some());
-    if let Some(scope) = persist_scope {
-        record_coding_agent_allow_grant(host.event_bus(), &entry, scope, answered_by.clone()).await;
-    }
+    let grant = match persist_scope {
+        Some(scope) => {
+            tool_grants::save_card_grant(
+                host.event_bus(),
+                GrantFile::CodingAgentTools,
+                entry.thread_id,
+                &request_id,
+                entry.grant_offer.pattern(scope).map(str::to_string),
+                scope,
+                answered_by.clone(),
+            )
+            .await
+        }
+        None => CardGrant::NotAsked,
+    };
     let covering = crate::engine::thread_events::CoveringGrant {
         thread_id: entry.thread_id,
         card_id: request_id.clone(),
@@ -1864,7 +1873,7 @@ pub async fn resolve_coding_agent_permission(
         request_id,
         allowed,
         reason,
-        persist_scope,
+        grant,
         standing_deny
             .as_ref()
             .and_then(|result| result.as_ref().ok())
@@ -1879,7 +1888,10 @@ pub async fn resolve_coding_agent_permission(
             "The command was denied. Could not save the standing deny: {error}"
         ));
     }
-    if persist_scope.is_some_and(crate::engine::thread_events::AllowScope::is_standing) {
+    if grant
+        .saved()
+        .is_some_and(crate::engine::thread_events::AllowScope::is_standing)
+    {
         crate::engine::covered_gates::resolve_covered_gates(host, covering, actor).await;
     }
     Ok(true)
@@ -1954,6 +1966,7 @@ async fn allow_waiting_agent_card(
                     allowed: true,
                     reason: Some(reason),
                     persist_scope: None,
+                    unsaved_scope: None,
                     standing_deny: None,
                     covered_by,
                 },
@@ -2711,6 +2724,7 @@ mod tests {
                 narrow: Some("Bash(git:*)".into()),
                 session: Some("command_execution(git:*)".into()),
                 withheld: None,
+                floor_concern: None,
             }
         );
         assert_eq!(
@@ -2724,6 +2738,7 @@ mod tests {
                 narrow: Some("Bash(git:*)".into()),
                 session: Some("Bash(git:*)".into()),
                 withheld: None,
+                floor_concern: None,
             }
         );
         let two = serde_json::json!({ "command": "git push && curl -X POST https://example.com" });
@@ -4068,6 +4083,8 @@ mod tests {
                 (true, "python3 - <<'PY'\nimport os,shutil\nprint(os.environ.get('LUCIDOS_PG_BIN_DIR'))\nprint(shutil.which('pg_ctl'))\nPY"),
                 (true, "cat > fixture.rs <<'EOF'\npg_ctl -D /tmp/lucidos_example stop\nEOF"),
                 (true, "python3 - <<'PY'\nfrom pathlib import Path\nPath('handoff.md').write_text('Use LUCIDOS_PG_BIN_DIR and pg_ctl')\nPY"),
+                (false, "{rm,-rf} /"),
+                (false, "({rm,-rf} ~)"),
                 (false, "dropdb lucidos_example"),
                 (false, "true; bash -c 'psql -c \"DROP DATABASE lucidos_example\"'"),
                 (false, "curl -X DELETE http://localhost/~/api/v1/control/workspaces/example"),
@@ -4090,6 +4107,65 @@ mod tests {
                         outcome.reason.as_deref(),
                         Some(SESSION_ALLOW_REASON | COMMAND_GUARD_ALLOW_REASON)
                     ), "{tool}: {command}: {:?}", outcome.reason);
+                }
+            }
+        }
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn a_broad_grant_never_lifts_the_stop_on_a_workspace_delete() {
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        for folder in [".lucidos", "data"] {
+            std::fs::create_dir_all(workspace.join(folder)).unwrap();
+        }
+        let forms = [
+            "case $x in a) DELETE;; esac",
+            "f() { DELETE; }; f",
+            "eval 'DELETE'",
+            "trap 'DELETE' EXIT",
+            "echo 'DELETE' | sh",
+            "bash <<< 'DELETE'",
+            "for w in x; do (ls) done; if (ls) then DELETE; fi",
+        ];
+        let delete = format!("rm -rf {}", workspace.display());
+        let pending = Mutex::new(PermissionState::default());
+        for tool in ["Bash", "command_execution"] {
+            let thread_id = Uuid::new_v4();
+            seed_cc_thread(&bus, thread_id).await;
+            allow_for_thread(&bus, thread_id, tool).await;
+            for form in forms {
+                for (allowed, inner) in [(false, delete.as_str()), (true, "ls build")] {
+                    let command = form.replace("DELETE", inner);
+                    let outcome = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        prompt_coding_agent_permission(
+                            &pool,
+                            &bus,
+                            &pending,
+                            temp.path(),
+                            None,
+                            None,
+                            CodingAgentPermissionInput {
+                                thread_id,
+                                tool_use_id: Uuid::new_v4().to_string(),
+                                tool_name: tool.into(),
+                                input: serde_json::json!({"command": command, "cwd": temp.path()}),
+                            },
+                        ),
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("{tool}: {command} waits for a card"));
+                    assert_eq!(
+                        outcome.allowed, allowed,
+                        "{tool}: {command}: {:?}",
+                        outcome.reason
+                    );
                 }
             }
         }
@@ -4145,13 +4221,120 @@ mod tests {
             };
             assert_eq!(
                 offer,
-                GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction),
+                GrantOffer {
+                    floor_concern: Some(
+                        "it mentions `lucidos_` together with `pg_ctl`".to_string()
+                    ),
+                    ..GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
+                },
                 "{tool}"
             );
             waiter.abort();
         }
         pool.close().await;
         teardown_test_db(&db_name).await;
+    }
+
+    /// The reported shape: a throwaway Postgres under the worktree, stopped by
+    /// `pg_ctl`, in a script that also names a `lucidos_` crate.
+    const SCRATCH_POSTGRES: &str = "python3 - <<'PY'\nimport subprocess, tempfile\n\
+        import lucidos_gateway_constants\n\
+        with tempfile.TemporaryDirectory(dir='target') as temp:\n    \
+        subprocess.run(['initdb', '-D', temp + '/pg'], check=True)\n    \
+        subprocess.run(['pg_ctl', '-D', temp + '/pg', 'stop'], check=True)\nPY";
+
+    /// The coding-agent outcome for [`SCRATCH_POSTGRES`] under a session grant,
+    /// with the floor judge answering `answer` and the guard and its judge set to
+    /// `guard`. `Err` carries the grant offer of the card it raised instead.
+    async fn scratch_postgres_outcome(
+        answer: serde_json::Value,
+        guard: &str,
+    ) -> Result<PermissionPromptOutcome, GrantOffer> {
+        use crate::core::preferences::PreferenceStore;
+        use crate::core::prefs::{COMMAND_GUARD, COMMAND_GUARD_JUDGE};
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        let (pool, db_name) = setup_test_db().await;
+        for key in [COMMAND_GUARD.key(), COMMAND_GUARD_JUDGE.key()] {
+            PreferenceStore::set_row_for_test(&pool, key, guard)
+                .await
+                .unwrap();
+        }
+        let judge = crate::test_host::SwitchableJudge::answering(answer);
+        judge.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        let workspace = tempfile::tempdir().unwrap();
+        let host =
+            TestGuardHost::routing_to(pool.clone(), workspace.path().to_path_buf(), judge.clone());
+        let thread_id = Uuid::new_v4();
+        seed_cc_thread(&host.event_bus, thread_id).await;
+        allow_for_thread(&host.event_bus, thread_id, "Bash").await;
+        let pending = host.pending_agent_permission().clone();
+        let waiter = tokio::spawn({
+            let (host, pending) = (host.clone(), pending.clone());
+            async move {
+                prompt_coding_agent_permission(
+                    host.pool(),
+                    &host.event_bus,
+                    &pending,
+                    host.workspace_path(),
+                    None,
+                    Some(host.as_ref()),
+                    CodingAgentPermissionInput {
+                        thread_id,
+                        tool_use_id: "scratch".into(),
+                        tool_name: "Bash".into(),
+                        input: serde_json::json!({ "command": SCRATCH_POSTGRES }),
+                    },
+                )
+                .await
+            }
+        });
+        let result = tokio::select! {
+            outcome = waiter => Ok(outcome.unwrap()),
+            request_id = await_canonical_request(&pending) => {
+                let state = pending.lock().unwrap();
+                Err(state.by_dedup_key[&state.by_request_id[&request_id]].grant_offer.clone())
+            }
+        };
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+        result
+    }
+
+    #[tokio::test]
+    async fn a_cleared_floor_match_is_covered_by_the_session_grant() {
+        assert!(matches!(
+            crate::engine::command_guard::tool_catastrophe(tn::RUN_BASH, SCRATCH_POSTGRES, None),
+            Some(Catastrophe::Unproven(_))
+        ));
+        let outcome = scratch_postgres_outcome(serde_json::json!({ "workspace": 0.05 }), "true")
+            .await
+            .expect("a cleared command under a session grant runs without a card");
+        assert!(outcome.allowed, "{:?}", outcome.reason);
+        assert_eq!(outcome.reason.as_deref(), Some(SESSION_ALLOW_REASON));
+    }
+
+    #[tokio::test]
+    async fn an_uncleared_floor_match_still_cards_past_the_session_grant() {
+        for (answer, guard) in [
+            (serde_json::json!({ "workspace": 0.2 }), "true"),
+            (serde_json::json!({ "workspace": 0.9 }), "true"),
+            (serde_json::json!({ "workspace": { "no": 0.1 } }), "true"),
+            (serde_json::json!({ "workspace": 0.05 }), "false"),
+        ] {
+            let Err(offer) = scratch_postgres_outcome(answer.clone(), guard).await else {
+                panic!("an unsure judge or an off guard leaves the card: {answer} {guard}");
+            };
+            assert_eq!(
+                offer,
+                GrantOffer {
+                    floor_concern: Some(
+                        "it mentions `lucidos_` together with `pg_ctl`".to_string()
+                    ),
+                    ..GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
+                },
+                "{answer} {guard}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4244,22 +4427,34 @@ mod tests {
         seed_cc_thread(&bus, thread_id).await;
         allow_for_thread(&bus, thread_id, "Bash").await;
         for tool in ["Bash", "command_execution"] {
-            let outcome = prompt_coding_agent_permission(
-                &pool,
-                &bus,
-                &pending,
-                temp.path(),
-                None,
-                None,
-                CodingAgentPermissionInput {
-                    thread_id,
-                    tool_use_id: tool.to_string(),
-                    tool_name: tool.to_string(),
-                    input: serde_json::json!({"command": "rm -rf protected", "cwd": temp.path()}),
-                },
-            )
-            .await;
-            assert!(!outcome.allowed, "{tool}");
+            for command in [
+                "rm -rf protected",
+                "rm -rf {protected,old}",
+                "for w in old protected; do rm -rf ./$w; done",
+                "f() { rm -rf \"$1\"; }; f protected",
+                "run() { \"$@\"; }; run rm -rf protected",
+            ] {
+                let outcome = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    prompt_coding_agent_permission(
+                        &pool,
+                        &bus,
+                        &pending,
+                        temp.path(),
+                        None,
+                        None,
+                        CodingAgentPermissionInput {
+                            thread_id,
+                            tool_use_id: format!("{tool}: {command}"),
+                            tool_name: tool.to_string(),
+                            input: serde_json::json!({"command": command, "cwd": temp.path()}),
+                        },
+                    ),
+                )
+                .await
+                .expect("a refused command never waits for a card");
+                assert!(!outcome.allowed, "{tool}: {command}");
+            }
         }
         let worktree = temp.path().join("own-worktree");
         let gitdir = temp.path().join("git-admin");
@@ -4278,6 +4473,29 @@ mod tests {
                 input: serde_json::json!({"command": format!("rm -rf {}", worktree.display()), "cwd": worktree})
             }).await;
         assert!(outcome.allowed, "the session's own worktree is exempt");
+        for command in [
+            "f() { rm -rf \"$1\"; }; f build",
+            "run() { \"$@\"; }; run rm -rf build",
+        ] {
+            let outcome = prompt_coding_agent_permission(
+                &pool,
+                &bus,
+                &pending,
+                temp.path(),
+                Some(&worktree),
+                None,
+                CodingAgentPermissionInput {
+                    thread_id,
+                    tool_use_id: command.into(),
+                    tool_name: "Bash".into(),
+                    input: serde_json::json!({"command": command, "cwd": worktree}),
+                },
+            );
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), outcome)
+                .await
+                .expect("a harmless command never waits for a card");
+            assert!(outcome.allowed, "{command}");
+        }
         assert!(root.exists());
         pool.close().await;
         teardown_test_db(&db_name).await;
@@ -5072,7 +5290,7 @@ mod tests {
             request_id,
             true,
             None,
-            None,
+            CardGrant::NotAsked,
             None,
             EventMeta::NONE,
             "test",
@@ -5551,6 +5769,121 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
+    struct LowercaseWriteRegistry;
+
+    impl GuardToolRegistry for LowercaseWriteRegistry {
+        fn canonicalize_tool_name(&self, raw_tool: &str) -> CanonicalTool {
+            match raw_tool {
+                "edit" => CanonicalTool::FileWrite,
+                _ => BuiltinToolRegistry.canonicalize_tool_name(raw_tool),
+            }
+        }
+
+        fn allows_broad_grant(&self, tool_name: &str) -> bool {
+            tool_name != "edit" && BuiltinToolRegistry.allows_broad_grant(tool_name)
+        }
+
+        fn protected_path_markers(&self) -> Vec<&'static str> {
+            BuiltinToolRegistry.protected_path_markers()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_thread_grant_on_one_written_path_still_cards_a_second_path() {
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let f = worktree_fixture();
+        let granted = under(&f.outside, "notes.md");
+        let others = [
+            under(&f.outside, "other.md"),
+            under(&f.root, ".git/hooks/pre-commit"),
+        ];
+
+        for tool in ["Edit", "edit", "MultiEdit"] {
+            for other in &others {
+                let pending = Arc::new(Mutex::new(PermissionState::default()));
+                let thread_id = Uuid::new_v4();
+                seed_cc_thread(&bus, thread_id).await;
+                let pattern = grant_offer_at_with_paths(
+                    Some(&LowercaseWriteRegistry),
+                    tool,
+                    &serde_json::json!({ "file_path": granted }),
+                    &TrustedHeads::NONE,
+                    Some(&f.root),
+                    &command_guard::SecretPaths::conservative(),
+                )
+                .session
+                .expect("a write card offers a thread grant");
+                allow_for_thread(&bus, thread_id, &pattern).await;
+
+                let prompt = |path: &str| {
+                    let (pool, bus, pending) = (pool.clone(), bus.clone(), pending.clone());
+                    let (root, path) = (f.root.clone(), path.to_string());
+                    tokio::spawn(async move {
+                        super::prompt_coding_agent_permission(
+                            PermissionPromptContext {
+                                pool: &pool,
+                                event_bus: &bus,
+                                pending: &pending,
+                                workspace_path: Path::new("/ws"),
+                                worktree_path: Some(&root),
+                                registry: &LowercaseWriteRegistry,
+                                host: None,
+                            },
+                            CodingAgentPermissionInput {
+                                thread_id,
+                                tool_use_id: format!("write-{path}"),
+                                tool_name: tool.to_string(),
+                                input: serde_json::json!({ "file_path": path }),
+                            },
+                        )
+                        .await
+                    })
+                };
+
+                let repeat =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), prompt(&granted))
+                        .await
+                        .expect("the granted path must not wait for a card")
+                        .expect("task ok");
+                assert!(repeat.allowed, "{tool}");
+                assert_eq!(
+                    repeat.reason.as_deref(),
+                    Some(SESSION_ALLOW_REASON),
+                    "{tool}"
+                );
+
+                let mut waiter = prompt(other);
+                tokio::select! {
+                    outcome = &mut waiter => {
+                        let outcome = outcome.expect("task ok");
+                        panic!(
+                            "{tool}: the grant {pattern:?} answered {other} without a card: {:?}",
+                            outcome.reason
+                        );
+                    }
+                    _ = await_canonical_request(&pending) => {}
+                }
+                waiter.abort();
+            }
+        }
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[test]
+    fn a_bare_standing_line_covers_no_file_write() {
+        let input = serde_json::json!({ "file_path": "/home/u/notes.md" });
+        for tool in ["Edit", "Write", "MultiEdit"] {
+            assert!(
+                !persisted_allow_covers(tool, &input, &TrustedHeads::NONE, |p| p == tool),
+                "{tool}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_withdrawn_card_never_tells_the_agent_the_user_denied() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -5670,6 +6003,7 @@ mod tests {
                 allowed,
                 reason: None,
                 persist_scope,
+                unsaved_scope: None,
                 standing_deny: None,
                 covered_by: None,
             },
@@ -5768,6 +6102,7 @@ mod tests {
                 allowed: true,
                 reason: None,
                 persist_scope: Some(AllowScope::Session),
+                unsaved_scope: None,
                 standing_deny: None,
                 covered_by: None,
             },
@@ -6418,9 +6753,8 @@ mod tests {
             canonicalize_tool(None, CODEX_COMMAND_TOOL),
             &serde_json::json!({ "command": "git status" }),
             workspace.path(),
-            worktree.path(),
+            Some(worktree.path()),
             thread_id,
-            &TrustedHeads::NONE,
             &command_guard::SecretPaths::conservative(),
         );
         let recheck_state = Arc::new(BlockingTestState {

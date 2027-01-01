@@ -5,12 +5,12 @@ use uuid::Uuid;
 
 use super::event_bus::{BusEvent, EventBus};
 use super::handoff_history::{
-    advisory_calls_per_unit, advisory_fresh_tokens_median, thread_repo_sql, HistoryKey,
+    advisory_calls_per_unit, advisory_fresh_tokens_median, thread_repo_sql, HistoryKey, FRESH_CALL,
 };
-use super::switch_estimate::{cache_remaining, CacheRemaining};
+use super::switch_estimate::{cache_remaining, last_cache_write, CacheRemaining};
 use super::thread_events::{EventMeta, MessageOrigin, ThreadEvent};
 use crate::engine::handoff_state::ThreadContext;
-use crate::llm::model_prices::{price_of, ModelPrice};
+use crate::llm::model_prices::{price_of, CacheShares, ModelPrice};
 use crate::runtime::intelligence_ladder::{IntelligenceLadder, IntelligenceRung};
 
 use crate::engine::thread_events::HANDOFF_FLOOR_TOKENS;
@@ -105,6 +105,11 @@ pub async fn cache_warmth(pool: &PgPool, thread_id: Uuid) -> Result<CacheWarmth,
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct HandoffEstimate {
     pub pays: bool,
+    /// The work left would cross the *context ceiling*, and a fresh session
+    /// would finish it below. `pays` includes it.
+    pub reaches_ceiling: bool,
+    /// The largest context that never pays.
+    pub floor_tokens: u64,
     pub warmth: CacheWarmth,
     pub units_left: u32,
     pub calls_per_unit: f64,
@@ -115,33 +120,115 @@ pub struct HandoffEstimate {
 }
 
 #[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CeilingForecast {
+    pub ceiling: u64,
+    pub growth_per_call: f64,
+}
+
+impl CeilingForecast {
+    fn crosses(&self, start: f64, calls_left: f64) -> bool {
+        (start + calls_left * self.growth_per_call).round() > self.ceiling as f64
+    }
+
+    fn only_a_fresh_session_finishes(
+        &self,
+        context_tokens: u64,
+        fresh_tokens: f64,
+        calls_left: f64,
+    ) -> bool {
+        self.crosses(context_tokens as f64, calls_left) && !self.crosses(fresh_tokens, calls_left)
+    }
+}
+
+async fn ceiling_forecast(
+    pool: &PgPool,
+    thread_id: Uuid,
+) -> Result<Option<CeilingForecast>, sqlx::Error> {
+    let window = crate::engine::handoff_state::session_reading(pool, thread_id)
+        .await?
+        .window;
+    let Some(ceiling) = crate::engine::context_ceiling::ceiling_of(pool, thread_id)
+        .await?
+        .effective(window)
+    else {
+        return Ok(None);
+    };
+    let growth = crate::engine::handoff_state::session_growth(pool, thread_id, FRESH_CALL).await?;
+    Ok(growth.map(|growth_per_call| CeilingForecast {
+        ceiling,
+        growth_per_call,
+    }))
+}
+
+/// INVARIANT: What one token costs this session, in USD.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SessionRates {
+    write: f64,
+    read: f64,
+    output: f64,
+}
+
+impl SessionRates {
+    #[doc(hidden)]
+    pub fn new(price: &ModelPrice, write_share: f64) -> Self {
+        let input = price.input / 1e6;
+        Self {
+            write: input * write_share,
+            read: input * price.cache.read,
+            output: price.output / 1e6,
+        }
+    }
+}
+
+/// INVARIANT: A session that reports no cache write is billed plain input for the
+/// tokens it adds, so its write share is one.
+async fn session_write_share(
+    pool: &PgPool,
+    thread_id: Uuid,
+    cache: CacheShares,
+) -> Result<f64, sqlx::Error> {
+    Ok(last_cache_write(pool, thread_id)
+        .await?
+        .map_or(1.0, |write| write.ttl.write_share(cache)))
+}
+
+#[doc(hidden)]
 pub fn estimate(
     context_tokens: u64,
-    price: &ModelPrice,
+    rates: &SessionRates,
     units_left: u32,
     calls_per_unit: f64,
     fresh_tokens: f64,
     warmth: CacheWarmth,
+    forecast: Option<CeilingForecast>,
 ) -> HandoffEstimate {
     let calls_left = f64::from(units_left) * calls_per_unit;
-    let per_token = |share: f64| price.input * share / 1e6;
     let saved_per_call = (context_tokens as f64 - fresh_tokens).max(0.0);
-    let mut saving_usd = calls_left * saved_per_call * per_token(price.cache.read);
-    let mut cost_usd = fresh_tokens * per_token(price.cache.write_5m);
+    let mut saving_usd = calls_left * saved_per_call * rates.read;
+    let mut cost_usd = fresh_tokens * rates.write;
     match warmth {
         CacheWarmth::Warm => {
-            cost_usd += context_tokens as f64 * per_token(price.cache.read)
-                + NARRATIVE_OUTPUT_TOKENS * price.output / 1e6;
+            cost_usd += context_tokens as f64 * rates.read + NARRATIVE_OUTPUT_TOKENS * rates.output;
         }
         CacheWarmth::Cold => {
-            saving_usd += context_tokens as f64 * per_token(price.cache.write_5m);
+            saving_usd += context_tokens as f64 * rates.write;
         }
         // INVARIANT: Neither a narrative turn's warm read nor a cold rewrite can be
         // claimed, so only the calls left weigh. The handoff takes the brief.
         CacheWarmth::Unknown => {}
     }
+    let above_floor = context_tokens > HANDOFF_FLOOR_TOKENS;
+    let reaches_ceiling = above_floor
+        && saving_usd > 0.0
+        && forecast.is_some_and(|f| {
+            f.only_a_fresh_session_finishes(context_tokens, fresh_tokens, calls_left)
+        });
     HandoffEstimate {
-        pays: context_tokens > HANDOFF_FLOOR_TOKENS && saving_usd > cost_usd,
+        pays: reaches_ceiling || (above_floor && saving_usd > cost_usd),
+        reaches_ceiling,
+        floor_tokens: HANDOFF_FLOOR_TOKENS,
         warmth,
         units_left,
         calls_per_unit,
@@ -242,12 +329,24 @@ impl FloorRungs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StayReason {
+    SmallContext,
+    CostsMore,
+    OpenChange,
+    AlreadyHandedOff,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HandoffVerdict {
     pub name: CheckpointName,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<CheckpointProgress>,
     pub pays: Option<bool>,
+    /// INVARIANT: Present exactly when `pays` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stay_reason: Option<StayReason>,
     pub estimate: Option<HandoffEstimate>,
     pub past_ceiling: bool,
     #[serde(flatten)]
@@ -278,11 +377,19 @@ async fn verdict_from(
     offered: FloorRungs,
 ) -> Result<HandoffVerdict, sqlx::Error> {
     let context = crate::engine::handoff_state::thread_context(pool, thread_id).await?;
-    let eligible = context.can_hand_off && !holds_open_change(pool, thread_id).await?;
+    let blocked = if !context.can_hand_off {
+        Some(StayReason::AlreadyHandedOff)
+    } else if holds_open_change(pool, thread_id).await? {
+        Some(StayReason::OpenChange)
+    } else {
+        None
+    };
+    let eligible = blocked.is_none();
     let unknown = HandoffVerdict {
         name: run.name.clone(),
         progress: run.progress,
         pays: None,
+        stay_reason: None,
         estimate: None,
         past_ceiling: super::context_ceiling::checkpoint_past_ceiling(pool, thread_id).await?,
         rungs: if eligible {
@@ -298,14 +405,22 @@ async fn verdict_from(
     ) else {
         return Ok(unknown);
     };
-    let (inputs, warmth) = tokio::try_join!(
+    let (inputs, warmth, forecast) = tokio::try_join!(
         estimate_inputs(pool, thread_id, run.name.as_str(), readings),
         cache_warmth(pool, thread_id),
+        ceiling_forecast(pool, thread_id),
     )?;
-    let mut estimate = inputs.estimate(run.units_left(), warmth);
+    let mut estimate = inputs.estimate(run.units_left(), warmth, forecast);
     estimate.pays &= eligible;
+    estimate.reaches_ceiling &= eligible;
+    let unpaid = if inputs.context_tokens > HANDOFF_FLOOR_TOKENS {
+        StayReason::CostsMore
+    } else {
+        StayReason::SmallContext
+    };
     Ok(HandoffVerdict {
         pays: Some(estimate.pays),
+        stay_reason: (!estimate.pays).then(|| blocked.unwrap_or(unpaid)),
         estimate: Some(estimate),
         ..unknown
     })
@@ -313,20 +428,26 @@ async fn verdict_from(
 
 struct EstimateInputs {
     context_tokens: u64,
-    price: ModelPrice,
+    rates: SessionRates,
     calls_per_unit: f64,
     fresh_tokens: f64,
 }
 
 impl EstimateInputs {
-    fn estimate(&self, units_left: u32, warmth: CacheWarmth) -> HandoffEstimate {
+    fn estimate(
+        &self,
+        units_left: u32,
+        warmth: CacheWarmth,
+        forecast: Option<CeilingForecast>,
+    ) -> HandoffEstimate {
         estimate(
             self.context_tokens,
-            &self.price,
+            &self.rates,
             units_left,
             self.calls_per_unit,
             self.fresh_tokens,
             warmth,
+            forecast,
         )
     }
 }
@@ -369,11 +490,14 @@ async fn estimate_inputs(
         };
         advisory_calls_per_unit(pool, key, readings.context_tokens).await
     };
-    let (calls_per_unit, fresh_tokens) =
-        tokio::try_join!(calls_per_unit, advisory_fresh_tokens_median(pool))?;
+    let (calls_per_unit, fresh_tokens, write_share) = tokio::try_join!(
+        calls_per_unit,
+        advisory_fresh_tokens_median(pool),
+        session_write_share(pool, thread_id, readings.price.cache),
+    )?;
     Ok(EstimateInputs {
         context_tokens: readings.context_tokens,
-        price: readings.price,
+        rates: SessionRates::new(&readings.price, write_share),
         calls_per_unit: calls_per_unit.unwrap_or(CALLS_PER_UNIT_FALLBACK),
         fresh_tokens: fresh_tokens.unwrap_or(FRESH_TOKENS_FALLBACK),
     })
@@ -430,7 +554,7 @@ pub async fn card_verdict(
         eligible,
         cache_state,
     )?;
-    let shows = |warmth| eligible && inputs.estimate(1, warmth).pays;
+    let shows = |warmth| eligible && inputs.estimate(1, warmth, None).pays;
     Ok(Some(CardVerdict {
         warm: shows(CacheWarmth::Warm),
         cold: shows(after_warm),

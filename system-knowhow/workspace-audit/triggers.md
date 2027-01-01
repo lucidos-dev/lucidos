@@ -13,6 +13,8 @@ the report. This file carries its scan, its checks and its fixes.
 Command permission events may carry a decision trace.
 That optional payload does not change event names or triggerability.
 Coding-agent subscriptions still use the same event names and wire channel.
+An automated trigger cannot approve OAuth history repair. Check that any trigger
+handling a refused projection checkpoint replays rather than retrying a repair.
 The `coding_agent` value belongs to the persisted thread summary source.
 For managed binary subscriptions, use the persisted events in
 `system-knowhow/thread-events/thread-lifecycle.md` § Managed coding agent updates report as system events.
@@ -28,11 +30,15 @@ A workspace move does not change its trigger subscriptions or workspace address.
 `SessionStarted` may report a fresh session after an owner-approved move. See
 `system-knowhow/thread-events/chat-agentic-loop-2.md` § Resume / continuation.
 
-`lucidos.ui.preferSize` stores browser-local widget size hints and writes no thread event, so triggers cannot subscribe to them. `DashboardArranged` accepts `tall` alongside the other widget tile sizes.
+`lucidos.ui.preferSize` and automatic video sizing store hints in the browser. Neither writes a thread event, so triggers cannot subscribe to these hints. `DashboardArranged` accepts `tall` alongside the other widget tile sizes.
 
 `ChildReportTakeOffered` marks a withdrawn mid-turn take before the CLI acknowledges it. Look for `ChildReportTaken`, `CodingAgentInputRead`, or `QueuedMessageRemoved` to tell that the report settled.
 
 Prompt and watchdog question retirement writes `UserQuestionAnswered` (`Superseded` or `Canceled`) before `CodingAgentPromptSent` or `ContinuationRequested`, without changing trigger event names or subscriptions.
+
+A device Stop on a parked card writes no `ContinuationRequested` for the waiting reports.
+An automatic resume queued over a standing Stop settles as `ResponseCanceled` with cause `user_stop` under the system actor.
+A trigger on `ResponseCanceled` should not read that system event as a second owner Stop.
 
 A trigger for a prepared card's decision subscribes to the bound domain event,
 not `QuestionCardPrepared`. The prepare event means only that the card was

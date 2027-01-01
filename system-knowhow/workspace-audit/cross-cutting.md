@@ -15,6 +15,10 @@ Standalone app tabs run sandboxed without shell permission authority.
 Use `lucidos approvals confirm` when a browser needs out-of-band confirmation.
 Prepared question cards also require agent attestation, but grant no permission.
 A standalone script or app cannot prepare a card for another thread.
+Flag instructions that prepare a replacement card after a delivery failure.
+Check the retry rule in [the CLI reference](../lucidos-cli.md#lucidos-prepare-question).
+OAuth history repair needs a separate verified-device permission for each mode.
+Do not treat a dry-run result as proof that the history is clear of retired values.
 
 `run_coding_agent` accepts `reasoning_effort: "persistent"` only for Codex with `gpt-6.3-astra`. Other backends, models, and `run_thread` reject it.
 

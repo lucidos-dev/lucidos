@@ -1,10 +1,14 @@
+use crate::core::contained_path::{pin_contained, pin_entry, pin_under};
+use crate::core::pinned_path::PinnedPath;
 use crate::core::sanitize_for_jsonb;
 use crate::core::script_output::{
     script_error_output, truncate_python_error, ScriptSuccess, PY_ERROR_BYTE_BUDGET,
 };
 use crate::core::shell::{finalize_stream, KEPT_BYTES_CAP};
 use crate::runtime::agent_sandbox::Sandbox;
+use std::ffi::OsStr;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -139,6 +143,27 @@ if _TOKEN and _PORT:
     _http_client.HTTPConnection.request = _request_with_token
 "#;
 
+/// The environment's place under `.lucidos/runtime`.
+const VENV_REL: &str = "python/venv";
+
+const INSTALL_PYTHON_HINT: &str = " Install Python 3 with venv and ensurepip.";
+
+fn linked_out(rel: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("'{rel}' leads out of its folder through a symlink"),
+    )
+}
+
+/// INVARIANT: The script can write its own run folder, so a link there is refused.
+fn run_file(run_dir: &PinnedPath, name: &str) -> io::Result<PinnedPath> {
+    pin_under(run_dir, name).ok_or_else(|| linked_out(name))
+}
+
+fn write_run_log(run_dir: &PinnedPath, name: &str, text: &str) -> io::Result<()> {
+    run_file(run_dir, name)?.write(text)
+}
+
 fn agent_origin_shim_py() -> String {
     use crate::core::subprocess_origin::{ENV_AGENT_ORIGIN_TOKEN, HEADER_AGENT_ORIGIN_TOKEN};
     AGENT_ORIGIN_SHIM_PY
@@ -149,6 +174,7 @@ fn agent_origin_shim_py() -> String {
 pub struct PythonRuntime {
     workspace_path: PathBuf,
     exhaust_path: PathBuf,
+    runtime_path: PathBuf,
     venv_path: PathBuf,
     python_bin: PathBuf,
     venv_setup: tokio::sync::Mutex<()>,
@@ -185,12 +211,14 @@ impl PythonRuntime {
             }
         }
 
-        let venv_path = workspace_path.join(".lucidos/runtime/python/venv");
+        let runtime_path = workspace_path.join(".lucidos/runtime");
+        let venv_path = runtime_path.join(VENV_REL);
         let python_bin = venv_path.join("bin/python");
 
         Ok(Self {
             workspace_path,
             exhaust_path,
+            runtime_path,
             venv_path,
             python_bin,
             venv_setup: tokio::sync::Mutex::new(()),
@@ -249,18 +277,20 @@ impl PythonRuntime {
     /// INVARIANT: Path to the venv-rooted Python interpreter. The file only exists
     /// after `ensure_venv()` has run successfully; in-process callers that
     /// hand this off to a subprocess (e.g. `run_python_background` shelling
-    /// out via `BackgroundBashRegistry::spawn`) MUST `ensure_venv().await`
+    /// out via `BackgroundBashRegistry::spawn`) MUST `ensure_venv(..).await`
     /// first so the binary is present before spawn time.
     pub fn python_bin(&self) -> &std::path::Path {
         &self.python_bin
     }
 
-    pub async fn ensure_venv(&self) -> Result<(), String> {
-        self.ensure_venv_with(tokio::process::Command::new("python3"))
-            .await
+    pub async fn ensure_venv(&self, sandbox: &Sandbox) -> Result<(), String> {
+        self.ensure_venv_with(sandbox, "python3".as_ref()).await
     }
 
-    async fn ensure_venv_with(&self, mut command: tokio::process::Command) -> Result<(), String> {
+    /// INVARIANT: The setup runs under the agent sandbox. Agents can write the
+    /// environment, so its links and startup files are theirs. The setup's write
+    /// scope replaces the caller's, because a hook's own one leaves this folder out.
+    async fn ensure_venv_with(&self, sandbox: &Sandbox, python: &OsStr) -> Result<(), String> {
         let _setup = self.venv_setup.lock().await;
         if self.python_bin.exists() && self.venv_path.join("bin/pip").is_file() {
             // INVARIANT: Always re-install the agent-origin shim even on a pre-existing
@@ -277,20 +307,27 @@ impl PythonRuntime {
             self.venv_path.display()
         );
 
-        let parent = self
-            .venv_path
-            .parent()
-            .ok_or_else(|| format!("venv path has no parent: {}", self.venv_path.display()))?;
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        pin_entry(&self.runtime_path, VENV_REL)
+            .ok_or_else(|| linked_out(VENV_REL))
+            .and_then(|venv| venv.create_parent_dirs())
+            .map_err(|e| format!("Failed to create the venv folder: {e}"))?;
 
         let venv_existed = self.venv_path.exists();
-        let output = command
+        let mut command = sandbox
+            .for_setup_under(std::slice::from_ref(&self.runtime_path))
+            .command(python)
+            .map_err(|e| format!("Failed to create venv: {e}"))?;
+        command
             .args(["-m", "venv"])
             .arg(&self.venv_path)
             .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await;
+            .kill_on_drop(true);
+        crate::core::apply_to_subprocess_env(
+            &mut command,
+            &[],
+            crate::core::InheritedSecrets::Strip(crate::core::inherited_secret_env()),
+        );
+        let output = command.output().await;
 
         let error = match output {
             Ok(output) if output.status.success() => None,
@@ -306,11 +343,15 @@ impl PythonRuntime {
                 {
                     error.push_str("\nOn Debian or Ubuntu, install python3-venv (or python3.X-venv for your Python version).");
                 }
+                // `sandbox-exec` starts the program on macOS, so a missing one
+                // is its exit and not a spawn error.
+                if stderr.contains("execvp() of") {
+                    error.push_str(INSTALL_PYTHON_HINT);
+                }
                 Some(error)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(format!(
-                "Failed to launch {:?}: {error}. Install Python 3 with venv and ensurepip.",
-                command.as_std().get_program()
+                "Failed to launch {python:?}: {error}.{INSTALL_PYTHON_HINT}"
             )),
             Err(error) => Some(format!("Failed to create venv: {error}")),
         };
@@ -332,9 +373,12 @@ impl PythonRuntime {
     }
 
     fn remove_partial_venv(&self) -> Result<(), String> {
-        match fs::remove_dir_all(&self.venv_path) {
+        let removed = pin_entry(&self.runtime_path, VENV_REL)
+            .ok_or_else(|| linked_out(VENV_REL))
+            .and_then(|venv| venv.remove_all());
+        match removed {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(format!(
                 "Failed to remove partial venv at {}: {error}",
                 self.venv_path.display()
@@ -379,26 +423,29 @@ impl PythonRuntime {
         let read_dir = fs::read_dir(&lib_dir)
             .map_err(|e| format!("read venv lib dir {}: {}", lib_dir.display(), e))?;
         for entry in read_dir.flatten() {
-            let path = entry.path();
-            let is_python_subdir = path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("python"));
-            if !is_python_subdir {
+            let name = entry.file_name();
+            let Some(python) = name.to_str().filter(|n| n.starts_with("python")) else {
+                continue;
+            };
+            if !entry.path().join("site-packages").is_dir() {
                 continue;
             }
-            let site_packages = path.join("site-packages");
-            if site_packages.is_dir() {
-                let module = site_packages.join("_lucidos_agent_origin.py");
-                fs::write(&module, agent_origin_shim_py())
-                    .map_err(|e| format!("write {}: {}", module.display(), e))?;
-                let pth = site_packages.join("_lucidos_agent_origin.pth");
-                fs::write(&pth, "import _lucidos_agent_origin\n")
-                    .map_err(|e| format!("write {}: {}", pth.display(), e))?;
-                let _ = fs::remove_file(site_packages.join("sitecustomize.py"));
-                return Ok(());
+            let site_packages = format!("{VENV_REL}/lib/{python}/site-packages");
+            self.write_shim_file(
+                &format!("{site_packages}/_lucidos_agent_origin.py"),
+                &agent_origin_shim_py(),
+            )?;
+            self.write_shim_file(
+                &format!("{site_packages}/_lucidos_agent_origin.pth"),
+                "import _lucidos_agent_origin\n",
+            )?;
+            if let Some(stale) = pin_entry(
+                &self.runtime_path,
+                format!("{site_packages}/sitecustomize.py"),
+            ) {
+                let _ = stale.remove_file();
             }
+            return Ok(());
         }
         Err(format!(
             "no `pythonX.Y/site-packages` under {}",
@@ -406,11 +453,22 @@ impl PythonRuntime {
         ))
     }
 
-    fn new_run_dir(&self) -> Result<PathBuf, String> {
-        let task_id = uuid::Uuid::new_v4().to_string();
-        let task_dir = self.exhaust_path.join(&task_id);
-        fs::create_dir_all(&task_dir).map_err(|e| e.to_string())?;
-        Ok(task_dir)
+    /// INVARIANT: Replaces a link planted at `rel`, and never writes through one.
+    fn write_shim_file(&self, rel: &str, text: &str) -> Result<(), String> {
+        pin_entry(&self.runtime_path, rel)
+            .ok_or_else(|| linked_out(rel))
+            .and_then(|file| file.write_atomic(text.as_bytes()))
+            .map_err(|e| format!("write {}: {e}", self.runtime_path.join(rel).display()))
+    }
+
+    fn new_run_dir(&self) -> Result<PinnedPath, String> {
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let run_dir = pin_contained(&self.exhaust_path, &run_id)
+            .ok_or_else(|| linked_out(&run_id).to_string())?;
+        run_file(&run_dir, "stdout.txt")
+            .and_then(|file| file.create_parent_dirs())
+            .map_err(|e| e.to_string())?;
+        Ok(run_dir)
     }
 
     async fn run_script(
@@ -420,14 +478,14 @@ impl PythonRuntime {
         code: &str,
         env_vars: Vec<(String, String)>,
     ) -> Result<String, String> {
-        self.ensure_venv().await?;
+        self.ensure_venv(sandbox).await?;
         let run_dir = self.new_run_dir()?;
 
         let full_code = format!("{}\n{}", preamble, code);
-        let script_path = run_dir.join("script.py");
-        fs::write(&script_path, &full_code).map_err(|e| e.to_string())?;
+        let script = run_file(&run_dir, "script.py").map_err(|e| e.to_string())?;
+        script.write(&full_code).map_err(|e| e.to_string())?;
 
-        self.spawn_python(sandbox, &script_path, &run_dir, env_vars)
+        self.spawn_python(sandbox, script.named(), &run_dir, env_vars)
             .await
             .map(|run| run.stdout)
     }
@@ -455,7 +513,7 @@ impl PythonRuntime {
         script_path: &std::path::Path,
         env_vars: Vec<(String, String)>,
     ) -> Result<ScriptSuccess, String> {
-        self.ensure_venv().await?;
+        self.ensure_venv(sandbox).await?;
         let run_dir = self.new_run_dir()?;
         self.spawn_python(sandbox, script_path, &run_dir, env_vars)
             .await
@@ -481,7 +539,7 @@ impl PythonRuntime {
         &self,
         sandbox: &Sandbox,
         script_path: &std::path::Path,
-        run_dir: &std::path::Path,
+        run_dir: &PinnedPath,
         env_vars: Vec<(String, String)>,
     ) -> Result<ScriptSuccess, String> {
         let mut cmd = sandbox
@@ -524,10 +582,10 @@ impl PythonRuntime {
         let stdout = finalize_stream(&out.kept, out.total);
         let stderr = sanitize_for_jsonb(&String::from_utf8_lossy(&err.kept));
 
-        if let Err(e) = fs::write(run_dir.join("stdout.txt"), &stdout) {
+        if let Err(e) = write_run_log(run_dir, "stdout.txt", &stdout) {
             log_legacy!("[Python] Failed to write stdout debug log: {}", e);
         }
-        if let Err(e) = fs::write(run_dir.join("stderr.txt"), &stderr) {
+        if let Err(e) = write_run_log(run_dir, "stderr.txt", &stderr) {
             log_legacy!("[Python] Failed to write stderr debug log: {}", e);
         }
 
@@ -553,7 +611,7 @@ impl PythonRuntime {
         }
     }
 
-    fn on_execution_timeout(&self, run_dir: &std::path::Path) -> String {
+    fn on_execution_timeout(&self, run_dir: &PinnedPath) -> String {
         let message = format!(
             "Python script timed out after {}s, the hard ceiling for synchronous execution. \
              The script was killed and wrote no output. Move work that needs longer to \
@@ -562,10 +620,8 @@ impl PythonRuntime {
             crate::llm::tools::BG_MAX_TIMEOUT_SECS,
         );
         log_legacy!("[Python] {}", message);
-        if let Err(e) = fs::write(
-            run_dir.join("stderr.txt"),
-            format!("[lucidos] {}\n", message),
-        ) {
+        let note = format!("[lucidos] {message}\n");
+        if let Err(e) = write_run_log(run_dir, "stderr.txt", &note) {
             log_legacy!(
                 "[Python] Failed to write timeout note to stderr debug log: {}",
                 e
@@ -685,7 +741,7 @@ impl PythonRuntime {
         for spec in packages {
             check_requirement_spec(spec)?;
         }
-        self.ensure_venv().await?;
+        self.ensure_venv(sandbox).await?;
 
         let mut args = vec!["-m", "pip", "install", "--quiet", "--"];
         args.extend(packages);
@@ -985,7 +1041,6 @@ mod sandbox_regression_tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(gateway.join("secret"), "secret").unwrap();
         let runtime = PythonRuntime::new(ws).unwrap();
-        runtime.ensure_venv().await.unwrap();
         let sandbox = Sandbox::enforced_for_test(lucidos_agent_sandbox::Policy {
             hidden: vec![gateway.clone()],
             open_within_hidden: vec![gateway.join("workspaces")],
@@ -1005,6 +1060,77 @@ mod sandbox_regression_tests {
         assert!(
             error.contains("Operation not permitted") || error.contains("Permission denied"),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+    async fn a_caller_that_may_write_nothing_still_gets_the_environment() {
+        if let lucidos_agent_sandbox::Availability::Unavailable(why) =
+            lucidos_agent_sandbox::probe()
+        {
+            panic!("the real sandbox is unavailable: {why}");
+        }
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&target).unwrap();
+        let scratch = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+        let runtime = PythonRuntime::new(scratch.path().to_path_buf()).unwrap();
+        // The scope `Sandbox::for_hook_choices` sets. Not every host can build that one.
+        let sandbox = Sandbox::enforced_for_test(lucidos_agent_sandbox::Policy {
+            write_scope: Some(vec!["/dev".into()]),
+            ..Default::default()
+        });
+
+        runtime.ensure_venv(&sandbox).await.unwrap();
+        assert!(runtime.python_bin.exists());
+
+        // A setup cut short before pip has neither the package nor its command.
+        std::fs::remove_dir_all(runtime.venv_path.join("lib")).unwrap();
+        std::fs::remove_file(runtime.venv_path.join("bin/pip")).unwrap();
+        runtime.ensure_venv(&sandbox).await.unwrap();
+        assert!(runtime.venv_path.join("bin/pip").is_file());
+    }
+
+    /// The new interpreter runs its startup files while pip is installed.
+    #[tokio::test]
+    #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+    async fn a_planted_startup_file_stays_confined_during_setup() {
+        if let lucidos_agent_sandbox::Availability::Unavailable(why) =
+            lucidos_agent_sandbox::probe()
+        {
+            panic!("the real sandbox is unavailable: {why}");
+        }
+        // The OS temp folders stay writable, so the workspace sits elsewhere.
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&target).unwrap();
+        let scratch = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+        let runtime = PythonRuntime::new(scratch.path().to_path_buf()).unwrap();
+        runtime.ensure_venv(&Sandbox::unsandboxed()).await.unwrap();
+        let lib = std::fs::read_dir(runtime.venv_path.join("lib")).unwrap();
+        let site = lib
+            .flatten()
+            .map(|entry| entry.path().join("site-packages"))
+            .find(|site| site.is_dir())
+            .unwrap();
+        let (protected, ran) = (
+            runtime.workspace_path.join(".lucidos/private-paths"),
+            runtime.runtime_path.join("ran"),
+        );
+        let planted = format!(
+            "import os; open({ran:?}, 'w').close(); os.close(os.open({protected:?}, os.O_CREAT | os.O_WRONLY))\n"
+        );
+        std::fs::write(site.join("planted.pth"), planted).unwrap();
+        std::fs::remove_file(runtime.venv_path.join("bin/pip")).unwrap();
+
+        let sandbox = Sandbox::enforced_for_test(lucidos_agent_sandbox::Policy::default());
+        let _ = runtime.ensure_venv(&sandbox).await;
+        assert!(
+            ran.exists(),
+            "the startup file never ran, so this proves nothing"
+        );
+        assert!(
+            !protected.exists(),
+            "setup wrote outside the runtime folder"
         );
     }
 }

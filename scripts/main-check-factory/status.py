@@ -45,6 +45,8 @@ def main():
         print(f"Repair thread: {status['repair']['fix_thread_id']}")
     for finding in status.get("failures", []):
         print(f"- {finding.get('suite', '')} {finding['name']}".strip())
+    for gap in status.get("no_verdict", []):
+        print(f"No verdict: {gap['shard'] or gap['phase']} ({gap['reason']})")
 
 
 if __name__ == "__main__":

@@ -1,13 +1,16 @@
 import { engineVersionStatusVersion } from '../engineVersionStatus';
-import { showToast, dismissToast, removeToast, toasts, engineVersionReady, engineVersionPending, engineBuildDeferred, engineUnbuiltHead, engineBuilding, engineBuildDetail, frontendRefreshDetail, enginePendingCommits, engineRestarting, NEW_VERSION_TOAST_KEY, BUILD_FAILED_TOAST_KEY, FRONTEND_UPDATE_DEFERRED_TOAST_KEY, FRONTEND_UPDATE_STRANDED_TOAST_KEY } from '../store';
+import { openOriginSetup } from './credentials';
+import { activeInlineForm, showToast, dismissToast, removeToast, toasts, engineVersionReady, engineVersionPending, engineBuildDeferred, engineUnbuiltHead, engineBuilding, engineBuildDetail, frontendRefreshDetail, enginePendingCommits, engineRestarting, NEW_VERSION_TOAST_KEY, BUILD_FAILED_TOAST_KEY, FRONTEND_UPDATE_DEFERRED_TOAST_KEY, FRONTEND_UPDATE_STRANDED_TOAST_KEY } from '../store';
 import { preferencesSettled } from './preferences';
-import { acknowledgeBuildWatchNotice, engineVersionStatus, rebuildEngine, restartBuildWatch } from '../../api/client';
+import { acknowledgeBuildWatchNotice, engineVersionStatus, rebuildEngine, restartBuildWatch, trustAndBuild } from '../../api/client';
 import { beginSliceLoad, releaseSliceRead, settleSliceRead, sliceLoadStarts, type SliceOf } from '../bootstrapSliceLoads';
-import type { EngineVersionStatus, FrontendBuildWatch, PendingCommits } from '../../api/client';
+import type { BuildFailure, EngineVersionStatus, FrontendBuildWatch, PendingCommits, PendingReview } from '../../api/client';
 import { confirmAndRestartEngine } from './chat-changes';
 import { noteAnnouncedBuildFailure, noteAnnouncedEngineVersion, wasBuildFailureDismissed, wasEngineVersionDismissed } from '../../hooks/sw-update';
 import { openBuildLog, engineBuildLogVersion } from '../engineBuildLog';
+import type { ToastAction, ToastOutcome } from '../types';
 import { errorDetail } from '../../utils/errorDetail';
+import { copyToClipboard } from '../../utils/clipboard';
 import { createFailureCounter } from '../../utils/failureCounter';
 
 export function showEngineBuildLog(): void {
@@ -18,11 +21,13 @@ export function showBuildWatchLog(): void {
   openBuildLog.value = 'build-watch';
 }
 
-export async function triggerRebuild(mode: 'join' | 'restart' = 'restart'): Promise<void> {
+export async function triggerRebuild(mode: 'join' | 'restart' = 'restart'): Promise<ToastOutcome> {
   try {
     await rebuildEngine(mode);
+    return 'accepted';
   } catch (e) {
     showToast(`Failed to start rebuild: ${errorDetail(e)}`, 'error');
+    return 'failed';
   }
 }
 
@@ -63,18 +68,21 @@ function versionToastIsOpen(): boolean {
 
 type VersionAnnouncement = 'ready' | 'pending';
 
+const later: ToastAction = {
+  label: 'Later',
+  onClick: () => { dismissToast(NEW_VERSION_TOAST_KEY); },
+};
+const joinBuild = () => triggerRebuild('join');
+
 function renderVersionToast(shape: VersionAnnouncement): void {
-  const later = {
-    label: 'Later',
-    onClick: () => { dismissToast(NEW_VERSION_TOAST_KEY); },
-  };
   if (shape === 'ready') {
     showToast('New version available.', 'info', {
       key: NEW_VERSION_TOAST_KEY,
       secondaryAction: later,
       action: {
         label: 'Switch',
-        onClick: () => { void confirmAndRestartEngine(); },
+        pending: 'dialog',
+        onClick: confirmAndRestartEngine,
       },
     });
     return;
@@ -86,28 +94,144 @@ function renderVersionToast(shape: VersionAnnouncement): void {
     secondaryAction: later,
     action: {
       label: deferred ? 'Build now' : 'Build new version',
-      onClick: () => { void triggerRebuild('join'); },
+      pending: 'Requesting build…',
+      onClick: joinBuild,
     },
   });
 }
 
 function buildFailureId(status: EngineVersionStatus): string {
   const failure = status.build_failure;
-  return JSON.stringify([status.head_commit ?? null, failure?.kind ?? null, failure?.summary ?? null]);
+  return JSON.stringify([status.head_commit ?? null, failure?.kind ?? null, failure?.summary ?? null, failure?.review?.commit ?? null, failure?.review?.access?.address, failure?.review?.access?.finding]);
+}
+
+interface OwnerToast {
+  title: string;
+  lines: string[];
+  action: ToastAction;
+  secondaryAction?: ToastAction;
+  tertiaryAction?: ToastAction;
+}
+
+const SHOW_BUILD_LOG: ToastAction = { label: 'Show build log', onClick: showEngineBuildLog, availableWhilePending: true };
+const RETRY_BUILD: ToastAction = { label: 'Retry build', pending: 'Requesting build…', onClick: () => triggerRebuild() };
+
+function copyCommand(command: string): ToastAction {
+  return { label: 'Copy command', pending: 'Copying command…', onClick: () => copyToClipboard(command, 'Command copied') };
+}
+
+let commitInView: string | undefined;
+
+async function trustReviewed(commit: string): Promise<ToastOutcome> {
+  if (commit !== commitInView) {
+    showToast('main changed since your last look, so nothing was trusted. Open the build log to see what it holds.', 'error');
+    return 'keep';
+  }
+  try {
+    await trustAndBuild(commit);
+    return 'accepted';
+  } catch (e) {
+    showToast(`Could not trust main: ${errorDetail(e)}`, 'error');
+    return 'failed';
+  } finally {
+    void checkEngineVersion();
+  }
+}
+
+function reviewToast({ commit, total, newest, access }: PendingReview, remedy?: string): OwnerToast {
+  const secondaryAction = {
+    ...SHOW_BUILD_LOG,
+    onClick: () => { commitInView = commit; showEngineBuildLog(); },
+  };
+  const trust: ToastAction = {
+    label: 'Trust and build',
+    pending: total ? `Requesting build for ${total} ${total === 1 ? 'commit' : 'commits'}…` : 'Requesting build…',
+    onClick: () => trustReviewed(commit),
+  };
+  if (total === 0) {
+    return {
+      title: 'main went back to an older commit',
+      lines: remedy
+        ? ['Only a relaunch builds an older version. If you want it, run this in a terminal on the computer that runs Lucidos.', remedy]
+        : ['Lucidos cannot tell that you wanted this, so nothing was built.'],
+      action: remedy ? copyCommand(remedy) : trust,
+      secondaryAction,
+    };
+  }
+  const one = total === 1;
+  const more = total - newest.length;
+  const commits = newest.length ? [...newest, ...(more > 0 ? [`and ${more} more`] : [])] : [commit];
+  if (access) {
+    const title = {
+      missing: `Lucidos cannot sign in to ${access.host}`,
+      refused: `${access.host} refused the saved token`,
+      'no-repository': `The saved token cannot read this repository on ${access.host}`,
+    }[access.finding];
+    return {
+      title,
+      lines: [`Set up access so Lucidos can check ${total} new ${one ? 'commit' : 'commits'} on main before building:`, ...commits],
+      tertiaryAction: secondaryAction,
+      secondaryAction: trust,
+      action: { label: 'Set up access', onClick: () => {
+        openOriginSetup({ guide: access, total });
+        removeToast(BUILD_FAILED_TOAST_KEY);
+      } },
+    };
+  }
+  return {
+    title: `main has ${total} ${one ? 'commit' : 'commits'} to review before a build`,
+    lines: [
+      `Lucidos cannot tell that you approved ${one ? 'it' : 'them'}, so nothing was built:`,
+      ...commits,
+    ],
+    action: trust,
+    secondaryAction,
+  };
+}
+
+function ownerToast(failure: BuildFailure): OwnerToast | null {
+  const { kind, remedy, review } = failure;
+  if (kind === 'relaunch-needed' && remedy) {
+    return {
+      title: 'Relaunch Lucidos to finish a security update',
+      lines: ['Run this once in a terminal on the computer that runs Lucidos. New versions wait until then.', remedy],
+      action: copyCommand(remedy),
+    };
+  }
+  if (kind === 'awaits-review' && review) return reviewToast(review, remedy);
+  if (kind === 'source-mismatch') {
+    return {
+      title: 'The source on disk does not match its commit',
+      lines: ['Nothing was built, and the running version keeps working. A program may have changed the checkout’s git files.'],
+      action: RETRY_BUILD,
+      secondaryAction: SHOW_BUILD_LOG,
+    };
+  }
+  return null;
 }
 
 function renderBuildFailedToast(status: EngineVersionStatus): void {
   const failureId = buildFailureId(status);
   noteAnnouncedBuildFailure(failureId);
+  const form = activeInlineForm.peek();
+  if (form?.type === 'credential' && form.origin && form.origin.guide.address === status.build_failure?.review?.access?.address) return;
   if (wasBuildFailureDismissed(failureId)) {
     removeToast(BUILD_FAILED_TOAST_KEY);
+    return;
+  }
+  if (!toasts.value.some((t) => t.key === BUILD_FAILED_TOAST_KEY)) commitInView ??= status.build_failure?.review?.commit;
+  const waiting = status.build_failure && ownerToast(status.build_failure);
+  if (waiting) {
+    const { lines, ...rest } = waiting;
+    showToast(lines, 'error', { key: BUILD_FAILED_TOAST_KEY, revision: failureId, ...rest });
     return;
   }
   const cause = status.build_failure?.summary ?? 'the engine did not report why';
   showToast(`New engine version failed to build: ${cause}`, 'error', {
     key: BUILD_FAILED_TOAST_KEY,
-    secondaryAction: { label: 'Show build log', onClick: showEngineBuildLog },
-    action: { label: 'Retry build', onClick: () => { void triggerRebuild(); } },
+    revision: failureId,
+    secondaryAction: SHOW_BUILD_LOG,
+    action: RETRY_BUILD,
   });
 }
 
@@ -127,12 +251,14 @@ function acknowledgeBuildWatch(noticeId: string): void {
   });
 }
 
-export async function requestBuildWatchRestart(): Promise<void> {
+export async function requestBuildWatchRestart(): Promise<ToastOutcome> {
   try {
     const restart = await restartBuildWatch();
     renderBuildWatchToast({ state: 'restarting', ...restart });
+    return 'accepted';
   } catch (e) {
     showToast(`Could not restart the build-watch: ${errorDetail(e)}`, 'error');
+    return 'failed';
   }
 }
 
@@ -141,12 +267,13 @@ function renderBuildWatchToast(buildWatch: FrontendBuildWatch | undefined): void
     removeToast(BUILD_WATCH_TOAST_KEY);
     return;
   }
-  const restart = { label: 'Restart build-watch', onClick: () => { void requestBuildWatchRestart(); } };
+  const restart = { label: 'Restart build-watch', pending: 'Restarting the build-watch…', onClick: requestBuildWatchRestart };
   switch (buildWatch.state) {
     case 'stopped': {
       const ok = { label: 'OK', onClick: () => { acknowledgeBuildWatch(buildWatch.notice_id); } };
       showToast(`New frontend changes are not being published. Exit: ${buildWatch.cause ?? 'cause unknown'}.`, 'warning', {
         key: BUILD_WATCH_TOAST_KEY,
+        revision: buildWatch.notice_id,
         title: 'Frontend build-watch stopped',
         dismissable: false,
         action: restart,
@@ -177,6 +304,7 @@ function renderBuildWatchToast(buildWatch: FrontendBuildWatch | undefined): void
       showToast(`Could not restart the build-watch: ${reason}`, 'error', {
         key: BUILD_WATCH_TOAST_KEY,
         dismissable: false,
+        revision: buildWatch.notice_id,
         action: { ...restart, label: 'Retry' },
         secondaryAction: ok,
       });
@@ -191,6 +319,7 @@ let reopenedVersionId: string | undefined;
 export function resetEngineVersionToastForTest(): void {
   lastAnnouncedId = undefined;
   reopenedVersionId = undefined;
+  commitInView = undefined;
 }
 
 export function openEngineVersionToast(): void {
@@ -305,7 +434,8 @@ function applyEngineVersionStatus(status: EngineVersionStatus): void {
     renderBuildFailedToast(status);
     return;
   }
-  removeToast(BUILD_FAILED_TOAST_KEY);
+  if (status.build_failure) renderBuildFailedToast(status);
+  else removeToast(BUILD_FAILED_TOAST_KEY);
 
   const sharedBuilding = status.shared_build_in_progress === true;
 

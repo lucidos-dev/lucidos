@@ -203,7 +203,9 @@ export function prepareGenerated({ repoRoot, sha, tree, exact = false }) {
       if (found.status !== 0 && exact) throw new Error(`no ${step} rendering of ${sha.slice(0, 7)} in the codegen cache.`);
       if (found.status !== 0) found = cacheDir();
       if (found.status !== 0) throw new Error(`no ${step} rendering of ${sha.slice(0, 7)} or of this tree in the codegen cache. Run: ./scripts/codegen.sh`);
-      cpSync(found.stdout.trim(), tree, { recursive: true, force: false });
+      const cache = found.stdout.trim();
+      const internal = join(cache, '.codegen');
+      cpSync(cache, tree, { recursive: true, force: false, filter: (src) => src !== internal });
     }
   }
   const sdk = join(tree, 'packages/lucidos-sdk');
@@ -239,8 +241,9 @@ export function treeNpm(tree, args, env = process.env) {
   }
 }
 
-export function npmCi(tree) {
-  treeNpm(tree, ['ci', '--ignore-scripts', '--prefer-offline', '--no-audit', '--no-fund']);
+export function npmCi(tree, env = process.env) {
+  treeNpm(tree, ['ci', '--ignore-scripts', '--prefer-offline', '--no-audit', '--no-fund'], env);
+  if (existsSync(join(tree, 'node_modules/esbuild'))) treeNpm(tree, ['rebuild', 'esbuild'], env);
 }
 
 function readBytes(path) {

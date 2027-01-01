@@ -34,7 +34,9 @@ Each opens the root thread. Nobody hears one on a gateway with fewer than two us
 
 **Config change notices (team workspaces only).** A *config change* posts a notification naming who made it: a repository, trigger, MCP server or credential added, changed or removed (`crates/lucidos-engine-boot/src/engine/config_change.rs`). It reaches everyone but the user who made it. A change by an agent, or by a device no user holds, reaches the whole team. A change nobody made posts nothing: an engine write, an identity collapse, a one-shot trigger deleting itself.
 
-Where the event recorded enough to invert it, the tap is `{"kind": "undo-config-change", "event_id": "<uuid>"}`. Tapping it, or **Undo** in the detail, asks to confirm and then calls `POST /api/v1/config-changes/:event_id/undo`. The engine writes the inverse through the same store, as the tapping device, so an undo is a config change of its own. It answers 409 `moved_on` when a later change touched the same thing, or the thing is already gone or already back. So an undo never overwrites someone's later edit. It answers 409 `not_undoable` for:
+Where the event recorded enough to invert it, the tap is `{"kind": "undo-config-change", "event_id": "<uuid>"}`. Tapping it, or **Undo** in the detail, asks to confirm and then calls `POST /api/v1/config-changes/:event_id/undo`. The engine writes the inverse through the same store, as the tapping device, so an undo is a config change of its own. It needs the authority the same change needs when made directly, and answers 403 without it.
+
+It answers 409 `moved_on` when a later change touched the same thing, or the thing is already gone or already back. So an undo never overwrites someone's later edit. It answers 409 `not_undoable` for:
 
 - a credential value change, since a value never reaches an event;
 - an MCP server re-registration or removal, since its old env is sealed and its owned credentials are deleted.

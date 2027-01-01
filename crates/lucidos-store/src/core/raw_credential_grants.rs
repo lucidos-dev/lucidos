@@ -55,6 +55,60 @@ impl TryFrom<GrantRow> for RawCredentialGrant {
 const SELECT_GRANTS: &str = "SELECT id, oauth_provider, subject_kind, app_id, granted_at \
      FROM raw_credential_grants";
 
+/// INVARIANT: The one definition of who put the app under id `$1` and when that
+/// changed. Each row is a stored event that removed the app's manifest, or a
+/// plugin write that shipped it, whose `owner` is that plugin.
+const APP_CHANGES_SQL: &str = "app_changes AS ( \
+     SELECT e.sequence, e.created, \
+            CASE WHEN e.event_type = 'PluginInstalled' AND e.d->'files' ? m.file \
+                 THEN COALESCE(NULLIF(e.d#>>'{manifest,manifest,id}', ''), e.aggregate_id) \
+            END AS owner \
+     FROM (SELECT 'apps/' || $1 AS dir, 'apps/' || $1 || '/manifest.json' AS file) m \
+     CROSS JOIN LATERAL ( \
+         SELECT sequence, created, event_type, aggregate_id, payload, \
+                COALESCE(payload->'data', payload) AS d \
+         FROM events \
+         WHERE event_type IN ('AppDeleted', 'DataFileDeleted', 'PluginInstalled', \
+                              'PluginUninstalled', 'ChangeReverted') \
+     ) e \
+     WHERE CASE e.event_type \
+         WHEN 'AppDeleted' THEN e.d->>'app_id' = $1 \
+         WHEN 'DataFileDeleted' THEN rtrim(e.d->>'path', '/') IN (m.dir, m.file) \
+         WHEN 'PluginUninstalled' THEN e.d->'files_deleted' ? m.file \
+         WHEN 'PluginInstalled' THEN e.d->'files' ? m.file OR e.d->'files_removed' ? m.file \
+         ELSE EXISTS (SELECT 1 FROM changes c \
+                      WHERE c.id::text = e.d->>'change_id' AND 'data/' || m.file = ANY(c.files)) \
+     END)";
+
+/// INVARIANT: When the app that last held `app_id` stopped being there, by stored
+/// events alone. An update by the plugin that owns the app is not an end.
+pub async fn app_last_ended(
+    pool: &PgPool,
+    app_id: &str,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "WITH {APP_CHANGES_SQL}, steps AS ( \
+             SELECT created, owner, lag(owner) OVER (ORDER BY sequence) AS previous_owner \
+             FROM app_changes) \
+         SELECT max(created) FROM steps \
+         WHERE owner IS NULL OR owner IS DISTINCT FROM previous_owner"
+    ))
+    .bind(app_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn app_owning_plugin(pool: &PgPool, app_id: &str) -> Result<Option<String>, sqlx::Error> {
+    let latest: Option<Option<String>> = sqlx::query_scalar(&format!(
+        "WITH {APP_CHANGES_SQL} \
+         SELECT owner FROM app_changes ORDER BY sequence DESC LIMIT 1"
+    ))
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(latest.flatten())
+}
+
 pub struct RawCredentialGrantStore;
 
 impl RawCredentialGrantStore {
@@ -71,14 +125,36 @@ impl RawCredentialGrantStore {
         provider: &str,
         app_id: &str,
     ) -> Result<bool, BoxError> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM raw_credential_grants \
-             WHERE subject_kind = 'app' AND oauth_provider = $1 AND app_id = $2)",
+        let granted_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT granted_at FROM raw_credential_grants \
+             WHERE subject_kind = 'app' AND oauth_provider = $1 AND app_id = $2",
         )
         .bind(provider)
         .bind(app_id)
-        .fetch_one(pool)
-        .await?)
+        .fetch_optional(pool)
+        .await?;
+        let Some(granted_at) = granted_at else {
+            return Ok(false);
+        };
+        Ok(app_last_ended(pool, app_id)
+            .await?
+            .is_none_or(|ended| ended < granted_at))
+    }
+
+    /// INVARIANT: Revokes every grant whose app a stored event has since removed.
+    pub async fn revoke_ended(
+        pool: &PgPool,
+        event_bus: &(impl EventEmitter + ?Sized),
+    ) -> Result<Vec<RawCredentialGrant>, BoxError> {
+        let mut revoked = Vec::new();
+        for grant in Self::list(pool).await? {
+            let GrantSubject::App { app_id } = &grant.subject;
+            let ended = app_last_ended(pool, app_id).await?;
+            if ended.is_some_and(|ended| ended >= grant.granted_at) {
+                revoked.extend(Self::revoke(pool, event_bus, grant.id, None).await?);
+            }
+        }
+        Ok(revoked)
     }
 
     async fn get(pool: &PgPool, id: Uuid) -> Result<Option<RawCredentialGrant>, BoxError> {
@@ -89,11 +165,14 @@ impl RawCredentialGrantStore {
         row.map(RawCredentialGrant::try_from).transpose()
     }
 
+    /// INVARIANT: The grant counts from `asked_at`, or from now when no card asked.
+    /// An app that went after the card was asked is never granted.
     pub async fn grant(
         pool: &PgPool,
         event_bus: &(impl EventEmitter + ?Sized),
         target: &GrantTarget,
         subject: &GrantSubject,
+        asked_at: Option<DateTime<Utc>>,
         actor: Option<MessageOrigin>,
     ) -> Result<Option<RawCredentialGrant>, BoxError> {
         let (GrantTarget::Oauth { provider }, GrantSubject::App { app_id }) = (target, subject)
@@ -103,17 +182,27 @@ impl RawCredentialGrantStore {
                     .into(),
             );
         };
+        let granted_at: DateTime<Utc> =
+            sqlx::query_scalar("SELECT COALESCE($1, clock_timestamp())")
+                .bind(asked_at)
+                .fetch_one(pool)
+                .await?;
+        Self::revoke_ended(pool, event_bus).await?;
+        if app_last_ended(pool, app_id).await? >= Some(granted_at) {
+            return Ok(None);
+        }
         let actor_json = actor.as_ref().map(serde_json::to_value).transpose()?;
         let id: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO raw_credential_grants \
-             (oauth_provider, subject_kind, app_id, actor) \
-             VALUES ($1, 'app', $2, $3) \
+             (oauth_provider, subject_kind, app_id, actor, granted_at) \
+             VALUES ($1, 'app', $2, $3, $4) \
              ON CONFLICT (oauth_provider, app_id) WHERE subject_kind = 'app' DO NOTHING \
              RETURNING id",
         )
         .bind(provider.as_str())
         .bind(app_id.as_str())
         .bind(actor_json)
+        .bind(granted_at)
         .fetch_optional(pool)
         .await?;
         let Some(id) = id else {
@@ -265,7 +354,7 @@ pub async fn inventory(pool: &PgPool, workspace: &Path) -> Result<Vec<RawUse>, B
         let sha256 = handshake_approvals::content_hash(&bytes);
         let handshake_injects = approvals
             .get(&path)
-            .filter(|approval| approval.hash == sha256)
+            .filter(|approval| approval.approves(&bytes))
             .and_then(|approval| approval.injects.as_ref());
         for (target, names) in looked_up_targets(&targets, &mentions) {
             if handshake_injects.is_some_and(|injects| injects.contains(&inject_member(target))) {
@@ -419,7 +508,7 @@ fn workspace_relative(workspace: &Path, path: &Path) -> Option<String> {
                 .to_path_buf()
         }
     };
-    Some(rel.to_string_lossy().replace('\\', "/"))
+    Some(rel.to_string_lossy().into_owned())
 }
 
 /// INVARIANT: Refuses reserved raw environment lookups using metadata only,
@@ -441,4 +530,19 @@ pub async fn raw_lookup_note(
         "Raw credentials are unavailable to scripts and chat commands (raw_credentials_unsupported). {} Use `lucidos proxy --url <url>` for HTTP and the engine mailbox broker for mail. Stored file or command grants cannot enable raw access.",
         names.join(", ")
     )))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_inventory_path_keeps_a_backslash_in_a_file_name() {
+        let ws = tempfile::tempdir().unwrap();
+        let dir = ws.path().join("data/scripts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(r"auth\x.py"), "print(1)").unwrap();
+        let files = inventory_files(ws.path());
+        assert_eq!(files[0].0, r"data/scripts/auth\x.py");
+    }
 }

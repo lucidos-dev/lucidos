@@ -130,6 +130,10 @@ retired-tools miss load_knowhow(id: "triage")
 retired-work-items hit const { items } = await lucidos.workItems.list();
 retired-work-items hit curl -s "$BASE/api/v1/work-items/$id/take"
 retired-work-items miss const roles = await lucidos.threads.people.get(threadId);
+retired-thread-people hit const { items, person } = await lucidos.threads.people.list();
+retired-thread-people hit const api = lucidos.threads?.people
+retired-thread-people miss const { items, user } = await lucidos.threads.users.list();
+retired-thread-people miss const n = threads.peopleCount;
 machine-path hit open("/Users/me/notes.txt")
 machine-path miss open(os.path.expanduser("~/notes.txt"))
 db-defaults hit out = subprocess.run(["psql","-A","-t","-c",sql])

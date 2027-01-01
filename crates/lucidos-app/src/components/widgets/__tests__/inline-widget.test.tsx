@@ -25,10 +25,10 @@ vi.mock('../../../store/actions/dashboards', async (importOriginal) => ({
 }));
 
 let nextSeq = 1;
-function sizeEventArrives(appId: string, size: string): void {
+function sizeEventArrives(appId: string, size: string, params?: { clip: string }): void {
   const thread = threadMap.value.get(THREAD);
   const events = new Map(thread?.events);
-  events.set(nextSeq++, { type: 'InlineWidgetSized', app_id: appId, size } as StoredEvent);
+  events.set(nextSeq++, { type: 'InlineWidgetSized', app_id: appId, size, params } as StoredEvent);
   threadMap.value = new Map([[THREAD, { ...thread, events } as never]]);
 }
 const sizeWidgetCards = vi.fn((instance: { appId: string }, _name: string, size: string) => {
@@ -91,13 +91,13 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   render(null, host);
   host.remove();
   appsById.value = new Map();
   dashboards.value = new Map();
   threadMap.value = new Map();
-  vi.useRealTimers();
 });
 
 const frames = () => host.querySelectorAll<HTMLIFrameElement>('iframe');
@@ -132,6 +132,72 @@ function suggest(size: string): void {
   })));
 }
 
+const shape = vi.hoisted(() => vi.fn());
+vi.mock('../../../api/client/apps', async (original) => ({
+  ...await original<typeof import('../../../api/client/apps')>(), fetchMediaShape: shape,
+}));
+
+describe('video box from the first render', () => {
+  const params = { clip: 'artifacts/film.mov' };
+  const video = (clip = params.clip) => <InlineWidget threadId={THREAD} appId="video" params={{ clip }} />;
+  const load = () => appRead({ id: 'video', sizes: ['medium', 'large', 'tall', 'xl'], params: { clip: { description: 'Video', media: 'video' } } });
+  beforeEach(() => { shape.mockReset(); load(); });
+
+  it('holds both cards through both reads and remembers the first box after poster and remount', async () => {
+    let resolve!: (value: unknown) => void;
+    shape.mockReturnValue(new Promise(done => { resolve = done; }));
+    appsById.value = new Map([['video', { status: 'loading' }]]);
+    act(() => render(<>{video()}{video()}</>, host));
+    expect(box()).toBeNull();
+    act(load);
+    expect(box()).toBeNull();
+    expect(shape).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolve({ width: 1080, height: 1920 });
+      await new Promise(done => setTimeout(done, 0));
+    });
+    expect([...host.querySelectorAll('.widget-box')].map(el => el.getAttribute('data-size'))).toEqual(['tall', 'tall']);
+    act(() => render(null, host));
+    act(() => render(video(), host));
+    act(() => { reportOnScreen?.(true); });
+    suggest('tall');
+    expect(box().dataset.size).toBe('tall');
+    expect(shape).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([[9,16,'tall'],[16,9,'medium'],[4,3,'medium'],[1,1,'medium']])('sizes %s by %s as %s', async (width,height,size) => {
+    shape.mockResolvedValue({ width, height });
+    act(() => render(video(), host));
+    await act(async () => { await new Promise(done => setTimeout(done, 0)); });
+    expect(box().dataset.size).toBe(size);
+  });
+
+  it('skips the probe for a user pick', () => {
+    sizeEventArrives('video', 'large', params);
+    act(() => render(video(), host));
+    expect(box().dataset.size).toBe('large');
+    expect(shape).not.toHaveBeenCalled();
+  });
+
+  it.each(['failure','timeout','https','unknown'])('keeps the poster fallback on %s', async mode => {
+    vi.useFakeTimers();
+    if (mode === 'failure') shape.mockRejectedValue(new Error('unreadable'));
+    else if (mode === 'timeout') shape.mockReturnValue(new Promise(() => {}));
+    else shape.mockResolvedValue(null);
+    act(() => render(video(mode === 'https' ? 'https://example.org/video.mp4' : params.clip), host));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    if (mode === 'https') expect(shape).not.toHaveBeenCalled();
+    if (mode === 'timeout') {
+      expect(box()).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    }
+    expect(box().dataset.size).toBe('medium');
+    act(() => { reportOnScreen?.(true); });
+    suggest('tall');
+    expect(box().dataset.size).toBe('tall');
+  });
+});
+
 describe('InlineWidget', () => {
   it('takes a declared suggestion and remembers it across a remount without saving a user pick', () => {
     appRead({ id: 'flight-picker', sizes: ['medium', 'tall', 'large'] });
@@ -140,6 +206,8 @@ describe('InlineWidget', () => {
     const frame = frames()[0];
     suggest('tall');
     expect(box().dataset.size).toBe('tall');
+    expect(card().style.getPropertyValue('--widget-box-width')).toBe(widgetBoxCss('tall').width);
+    expect(card().style.getPropertyValue('--widget-box-height')).toBe(widgetBoxCss('tall').height);
     expect(frames()[0]).toBe(frame);
     expect(sizeWidgetCards).not.toHaveBeenCalled();
     act(() => { render(null, host); });
@@ -201,12 +269,12 @@ describe('InlineWidget', () => {
     readEmptyDashboard();
     sizeEventArrives('flight-picker', 'tall');
     renderCard();
-    expect(box().dataset.size).toBe('medium');
+    expect(box().dataset.size).toBe('large');
     openMenu();
     act(() => { menuItem('Add to dashboard')!.click(); });
     expect(addToDashboard).toHaveBeenCalledWith(
       'desktop',
-      expect.objectContaining({ appId: 'flight-picker', size: 'medium' }),
+      expect.objectContaining({ appId: 'flight-picker', size: 'large' }),
       'Flight picker',
       'widget',
     );

@@ -7,8 +7,8 @@ import os from 'node:os';
 import { dirname, join } from 'node:path';
 // @ts-expect-error: same
 import { fileURLToPath } from 'node:url';
-import { SOURCE_COMMIT_FILE } from '@lucidos/engine-constants';
-import { readHeadCommit, sourceCommitFile, sourceCommitStamp } from '../../vite/sourceCommitStamp';
+import { SERVED_SDK_DIR, SOURCE_COMMIT_FILE } from '@lucidos/engine-constants';
+import { engineConstant, readHeadCommit, sourceCommitStamp } from '../../vite/sourceCommitStamp';
 
 const SHA = 'a'.repeat(40);
 
@@ -68,9 +68,10 @@ describe('sourceCommitStamp', () => {
   });
 });
 
-describe('sourceCommitFile', () => {
+describe('engineConstant', () => {
   it('reads the same name the generated constants export', () => {
-    expect(sourceCommitFile()).toBe(SOURCE_COMMIT_FILE);
+    expect(engineConstant('SOURCE_COMMIT_FILE')).toBe(SOURCE_COMMIT_FILE);
+    expect(engineConstant('SERVED_SDK_DIR')).toBe(SERVED_SDK_DIR);
   });
 });
 

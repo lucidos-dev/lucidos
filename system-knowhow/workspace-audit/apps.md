@@ -13,6 +13,8 @@ the report. This file carries its scan, its checks and its fixes.
 For an app that derives live state from events, check whether it needs the
 restore-scoped query in the [SDK route reference](../js-sdk/lucidos-apiurl.md).
 Do not treat events from before the last restore as live instructions.
+When auditing app caches, check for copies of event payloads stored before
+redaction. Repairing workspace history does not rewrite an app's cache.
 
 ## Parts
 

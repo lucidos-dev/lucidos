@@ -300,6 +300,12 @@ async fn preview_html_modules_and_hmr_cross_both_gateways() {
                 )
                 .await;
             assert_eq!(response.status(), StatusCode::OK);
+            // INVARIANT: A sandboxed preview has an opaque origin and loads no module (ADR 0828).
+            assert_eq!(
+                response.headers().get(header::CONTENT_SECURITY_POLICY),
+                None
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             assert!(!response
                 .headers()
                 .get_all(header::SET_COOKIE)

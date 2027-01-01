@@ -17,13 +17,20 @@
 use crate::engine::tools::plugins::marketplaces::MarketplacesExt;
 use std::path::Path;
 
-use crate::core::git_auth::GitCredentials;
+use crate::core::apps::{announce_app_created, manifest_app_id};
+use crate::core::contained_path::pin_data_entry;
+use crate::core::git_auth::CloneAccess;
+use crate::core::keep_before_change::{
+    keep_before_change, CommittedChange, KeptBefore, UpcomingChange,
+};
 use crate::core::plugins::{
     check_engine_requirement, check_font_room, compare_versions, detect_conflicts,
     engine_requirement_of, validate_tree, PlannedFile, UpdateDecision, AUTH_MODULES_DIR,
 };
+use crate::core::raw_credential_grants::app_owning_plugin;
 use crate::core::{plugin_media, DATA_DIR};
 use crate::engine::event_bus::{BusEvent, EventBusEmitter, SystemEvent};
+use crate::engine::git_ops::WorkspaceRepoLock;
 use crate::engine::release_notices::running_release;
 use crate::engine::thread_events::agent_tool_actor;
 use crate::engine::thread_events::{
@@ -35,6 +42,7 @@ use crate::triggers::affected::{self, AffectedTrigger};
 use crate::triggers::TriggerConfig;
 
 mod affected_triggers;
+mod containment;
 pub(crate) mod hooks;
 pub(crate) mod marketplaces;
 mod merge;
@@ -48,10 +56,10 @@ use crate::engine::pending_plugins::{
 
 use registry::{
     fetch_remote_manifest, latest_install, not_installed_error, project_installed_plugins,
-    resolve_plugin_query, InstalledPlugins, PluginBaseline, PriorSetup,
+    resolve_plugin_query, InstalledPlugins, PriorSetup,
 };
 use source::{
-    copy_atomic, credentials_for_source, detect_source, fetch_source, git_file_mode, write_atomic,
+    access_for_source, copy_atomic, detect_source, fetch_source, git_file_mode, write_atomic,
     write_atomic_like,
 };
 
@@ -97,9 +105,13 @@ pub(crate) fn check_records_still_match(
     match now {
         Ok(now) => {
             let others = now.recorded_by_others(plugin_id);
-            if now.files.get(plugin_id) == staged.get(plugin_id)
-                && !removals.iter().any(|rel| others.contains(rel.as_str()))
-            {
+            // A trigger belongs to the plugin its definition names, not to
+            // every plugin that recorded the path.
+            let takes_another_plugins_file = removals
+                .iter()
+                .any(|rel| plugin_trigger_slug(rel).is_none() && others.contains(rel.as_str()));
+            let files_now = now.baselines.get(plugin_id).map(|b| &b.files);
+            if files_now == staged.get(plugin_id) && !takes_another_plugins_file {
                 return Ok(());
             }
             Err(
@@ -205,12 +217,15 @@ pub(crate) impl LucidosEngine {
             .await
             .map_err(|e| format!("Error: {e}"))?;
 
-        let response = serde_json::json!({
+        let mut response = serde_json::json!({
             "marketplace": registration.marketplace,
             "marketplaces": registration.marketplaces,
             "created": registration.created,
-            "commit": registration.commit,
+            "commit": registration.saved.commit,
         });
+        if let Some(response) = response.as_object_mut() {
+            response.extend(registration.saved.not_kept.reply_fields());
+        }
 
         serde_json::to_string_pretty(&response)
             .map_err(|e| format!("Error: serialize marketplace registration: {e}"))
@@ -235,6 +250,10 @@ pub(crate) async fn stage_install_request(
     let workspace = engine.workspace_path.clone();
     let pending = engine.pending_installs.clone();
     let source = source_str.to_string();
+    crate::triggers::definition::repair_plugin_trigger_definitions(
+        &workspace,
+        &affected_triggers::snapshot_triggers(engine),
+    );
     // Read every installed plugin up front. The staged plugin's id appears
     // only when the fetched manifest parses, inside the blocking task. So it
     // cannot look up its own install record from in there.
@@ -242,8 +261,8 @@ pub(crate) async fn stage_install_request(
         log_legacy!(@Plugins, "read installed plugins failed: {}", e);
         e.to_string()
     });
-    // The staging body is synchronous, so its credentials are resolved here.
-    let credentials = credentials_for_source(&engine.pool, source_str).await;
+    // The staging body is synchronous, so its clone access is resolved here.
+    let access = access_for_source(&engine.pool, source_str).await;
     let running = running_release();
     let event_hooks = engine.event_hook_catalog.get().cloned();
     let staged = tokio::task::spawn_blocking(move || {
@@ -252,7 +271,7 @@ pub(crate) async fn stage_install_request(
             &pending,
             &source,
             &installed,
-            &credentials,
+            &access,
             &running,
             event_hooks.as_deref(),
         )
@@ -333,13 +352,13 @@ pub(crate) fn prepare_install_request(
     pending_installs: &std::sync::Arc<PendingInstallsMap>,
     source_str: &str,
     installed: &InstalledPluginsRead,
-    credentials: &GitCredentials,
+    access: &CloneAccess,
     running: &Result<semver::Version, String>,
     catalog: Option<&dyn crate::core::event_hooks::EventHooks>,
 ) -> Result<String, String> {
     let source = detect_source(source_str).map_err(|e| format!("Error: {e}"))?;
     let (scratch, plugin_root, source_type) =
-        fetch_source(workspace_path, &source, credentials).map_err(|e| format!("Error: {e}"))?;
+        fetch_source(workspace_path, &source, access).map_err(|e| format!("Error: {e}"))?;
     let (manifest, mut planned) = validate_tree(&plugin_root).map_err(|e| format!("Error: {e}"))?;
     check_engine_requirement(&manifest.raw, running).map_err(|mismatch| {
         format!(
@@ -365,7 +384,7 @@ pub(crate) fn prepare_install_request(
                     workspace_path,
                     &manifest.id,
                     &plugin_hooks,
-                    &installed.files,
+                    &installed.recorded_files(),
                     &[],
                 )
             });
@@ -396,15 +415,15 @@ pub(crate) fn prepare_install_request(
     );
 
     let plan = match installed {
-        Ok(installed) => match installed.files.get(&manifest.id) {
-            Some(recorded) => merge::plan_update(
+        Ok(installed) => match installed.baselines.get(&manifest.id) {
+            Some(baseline) => merge::plan_update(
                 workspace_path,
-                recorded,
-                installed.baselines.get(&manifest.id),
+                &manifest.id,
+                baseline,
                 &planned,
                 &installed.recorded_by_others(&manifest.id),
             ),
-            None => UpdatePlan::default(),
+            None => merge::watch_planned(workspace_path, &planned),
         },
         Err(e) if !overwrites.is_empty() => {
             return Err(format!(
@@ -414,8 +433,10 @@ pub(crate) fn prepare_install_request(
                 manifest.id, e
             ));
         }
-        Err(_) => UpdatePlan::default(),
+        Err(_) => merge::watch_planned(workspace_path, &planned),
     };
+    containment::check_install(workspace_path, &manifest.id, &manifest.version, &plan)
+        .map_err(|e| format!("Error: {e}"))?;
 
     let preview = serde_json::json!({
         "install_id": install_id,
@@ -452,7 +473,10 @@ pub(crate) fn prepare_install_request(
         hooks: plugin_hooks,
         prior_hooks,
         plan,
-        recorded_files: installed.as_ref().ok().map(|i| i.files.clone()),
+        recorded_files: installed
+            .as_ref()
+            .ok()
+            .map(InstalledPlugins::recorded_files),
         created_at: chrono::Utc::now(),
     };
 
@@ -546,7 +570,7 @@ pub(crate) async fn prepare_uninstall_plugin(
         .hooks()
         .map_err(|e| format!("Error: read installed hooks: {e}"))?;
 
-    Ok(prepare_uninstall_request(
+    prepare_uninstall_request(
         workspace_path,
         pending_uninstalls,
         &id,
@@ -554,7 +578,7 @@ pub(crate) async fn prepare_uninstall_plugin(
         name,
         files,
         hooks,
-    ))
+    )
 }
 
 const PENDING_UNINSTALL_TTL_SECS: i64 = 60 * 60;
@@ -570,7 +594,7 @@ pub(crate) fn prepare_uninstall_request(
     name: &str,
     recorded_files: Vec<String>,
     hooks: Vec<crate::engine::pending_plugins::PluginHook>,
-) -> String {
+) -> Result<String, String> {
     let data_dir = workspace_path.join(DATA_DIR);
     let mut files_present = Vec::new();
     let mut files_missing = Vec::new();
@@ -588,6 +612,8 @@ pub(crate) fn prepare_uninstall_request(
             files_missing.push(rel.clone());
         }
     }
+    containment::check_uninstall(workspace_path, id, &files_present)
+        .map_err(|e| format!("Error: {e}"))?;
 
     let uninstall_id = uuid::Uuid::new_v4().to_string();
 
@@ -616,7 +642,7 @@ pub(crate) fn prepare_uninstall_request(
         .expect("pending_uninstalls mutex poisoned")
         .insert(uninstall_id, pending);
 
-    format!("{PLUGIN_UNINSTALL_REQUEST_PREFIX}{}", preview)
+    Ok(format!("{PLUGIN_UNINSTALL_REQUEST_PREFIX}{preview}"))
 }
 
 fn sweep_stale_pending_uninstalls(map: &std::sync::Arc<PendingUninstallsMap>) {
@@ -703,7 +729,7 @@ pub async fn confirm_pending_uninstall(
         // `change_ops::apply_change` (which also takes this lock) never observes
         // a half-written repo, and so this commit can't race a concurrent
         // write_file/edit_file commit. Mirrors the install confirm flow.
-        let _repo_guard = engine.lock_workspace_repo().await;
+        let held = engine.lock_workspace_repo().await;
         let installed = project_installed_plugins(&engine.pool)
             .await
             .map_err(|e| e.to_string())?;
@@ -723,10 +749,10 @@ pub async fn confirm_pending_uninstall(
                 .chain(&pending.files_missing)
                 .collect::<std::collections::BTreeSet<_>>();
             let current = installed
-                .files
+                .baselines
                 .get(&pending.plugin_id)
                 .into_iter()
-                .flatten()
+                .flat_map(|baseline| &baseline.files)
                 .collect();
             if reviewed != current
                 || installed
@@ -742,6 +768,7 @@ pub async fn confirm_pending_uninstall(
         }
         let hook_events = hooks::removed(&pending.hooks, &[], actor.clone());
         uninstall_with_bus(
+            &held,
             &engine.workspace_path,
             &engine.event_bus,
             &pending,
@@ -807,6 +834,7 @@ pub(crate) async fn cancel_pending_uninstall_with_bus(
 /// payload without standing up the engine. `triggers` is every trigger, for
 /// reporting the ones a deleted file leaves without their knowhow.
 pub(crate) async fn uninstall_with_bus(
+    held: &WorkspaceRepoLock,
     workspace_path: &Path,
     bus: &dyn EventBusEmitter,
     pending: &PendingUninstall,
@@ -818,7 +846,14 @@ pub(crate) async fn uninstall_with_bus(
         workspace_path,
         pending.files_present.iter().map(String::as_str),
     )?;
+    containment::check_uninstall(workspace_path, &pending.plugin_id, &pending.files_present)?;
     let data_dir = workspace_path.join(DATA_DIR);
+    let files = pending
+        .files_present
+        .iter()
+        .map(String::as_str)
+        .filter(|rel| is_safe_data_path(rel));
+    let kept = keep_plugin_files(held, workspace_path, files, UpcomingChange::Delete).await?;
 
     let mut files_deleted = Vec::with_capacity(pending.files_present.len());
     let mut files_missing_now: Vec<String> = pending.files_missing.clone();
@@ -911,6 +946,7 @@ pub(crate) async fn uninstall_with_bus(
         (d, n) => summary.push_str(&format!(" ({d} files removed, {n} already gone).")),
     }
     summary.push_str(&media_note.unwrap_or_default());
+    summary.push_str(&not_kept_note(kept));
 
     Ok(ConfirmedUninstall {
         summary,
@@ -920,16 +956,40 @@ pub(crate) async fn uninstall_with_bus(
     })
 }
 
+/// Commits what is at these paths before the first of them changes. A
+/// `trigger.toml` is left out: the engine generates it, and the trigger itself
+/// is the record (ADR 0019).
+async fn keep_plugin_files<'held>(
+    held: &'held WorkspaceRepoLock,
+    workspace_path: &Path,
+    files: impl Iterator<Item = &str>,
+    change: UpcomingChange,
+) -> Result<KeptBefore<'held>, String> {
+    let data_dir = workspace_path.join(DATA_DIR);
+    let targets = files
+        .filter(|rel| plugin_trigger_slug(rel).is_none())
+        .map(|rel| {
+            pin_data_entry(&data_dir, rel)
+                .ok_or_else(|| format!("'{DATA_DIR}/{rel}' leads out of its folder through a link"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    keep_before_change(workspace_path, held, &targets, change)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn not_kept_note(kept: KeptBefore<'_>) -> String {
+    let note = kept.into_not_kept().note();
+    note.map(|note| format!(" {note}")).unwrap_or_default()
+}
+
 /// What a confirmed install does with the user's local edits: the merged bytes
 /// to put on disk, the saved-aside copies to commit, and the per-outcome lists
-/// to report. Default (every list empty) is a fresh install, or an update over
-/// a plugin nobody has edited, and behaves exactly as the flow always has.
-#[derive(Default)]
+/// to report. Every list is empty on a fresh install, or on an update over a
+/// plugin nobody has edited.
 pub(crate) struct LocalChangeWrites {
     merged: Vec<(String, Vec<u8>)>,
-    /// `data/`-relative copies of discarded edits, written before the
-    /// overwrite and committed with the merge.
-    saved_aside: Vec<String>,
+    saved: merge::SavedCopies,
     conflicted: Vec<String>,
     replaced: Vec<String>,
     restored: Vec<String>,
@@ -938,10 +998,14 @@ pub(crate) struct LocalChangeWrites {
 }
 
 impl LocalChangeWrites {
-    fn from_resolved(resolved: &[ResolvedChange<'_>], saved_aside: Vec<String>) -> Self {
+    fn new(resolved: &[ResolvedChange<'_>], saved: merge::SavedCopies) -> Self {
         let mut writes = Self {
-            saved_aside,
-            ..Default::default()
+            merged: Vec::new(),
+            saved,
+            conflicted: Vec::new(),
+            replaced: Vec::new(),
+            restored: Vec::new(),
+            removed: Vec::new(),
         };
         for change in resolved {
             let path = change.data_relative().to_string();
@@ -962,16 +1026,59 @@ impl LocalChangeWrites {
         writes
     }
 
-    fn is_empty(&self) -> bool {
-        self.merged.is_empty()
-            && self.conflicted.is_empty()
-            && self.replaced.is_empty()
-            && self.restored.is_empty()
-            && self.removed.is_empty()
+    /// INVARIANT: Called right before `rel` is replaced or removed. An edit that
+    /// landed after [`UpdatePlan::detect_drift`] is saved instead of lost.
+    fn keep_late_edit(
+        &mut self,
+        workspace_path: &Path,
+        plan: &UpdatePlan,
+        rel: &str,
+        dropped: bool,
+    ) -> Result<(), String> {
+        let live = workspace_path.join(DATA_DIR).join(rel);
+        if plan.is_as_reviewed(workspace_path, rel) || !live.is_file() {
+            return Ok(());
+        }
+        self.saved.save(rel, None)?;
+        self.merged.retain(|(path, _)| path != rel);
+        for list in [
+            &mut self.conflicted,
+            &mut self.replaced,
+            &mut self.restored,
+            &mut self.removed,
+        ] {
+            list.retain(|path| path != rel);
+        }
+        let list = if dropped {
+            &mut self.removed
+        } else {
+            &mut self.replaced
+        };
+        list.push(rel.to_string());
+        Ok(())
     }
 
     fn merged_paths(&self) -> Vec<String> {
         self.merged.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    /// `None` when the install met no local edit.
+    fn into_report(self, commit: Option<String>) -> Option<LocalChangeReport> {
+        let report = LocalChangeReport {
+            merged: self.merged_paths(),
+            conflicted: self.conflicted,
+            replaced: self.replaced,
+            restored: self.restored,
+            removed: self.removed,
+            saved_paths: self.saved.paths().to_vec(),
+            commit,
+        };
+        let untouched = report.merged.is_empty()
+            && report.conflicted.is_empty()
+            && report.replaced.is_empty()
+            && report.restored.is_empty()
+            && report.removed.is_empty();
+        (!untouched).then_some(report)
     }
 }
 
@@ -1004,21 +1111,24 @@ async fn write_plugin_trigger(
 /// Re-sync a plugin's auto-registered triggers to its shipped `trigger.toml`
 /// set (ADR 0019). Matched by `(plugin_id, slug)`:
 /// - a declared slug that already exists → `TriggerUpdated` (re-stamps the
-///   definition; omits `paused` so a user's pause survives);
+///   definition; omits what the user owns: pause, schedule, group and grants);
 /// - a new declared slug → `TriggerCreated` (event-driven, live immediately);
 /// - an existing plugin trigger whose slug is no longer declared → `TriggerDeleted`.
 ///
 /// On a fresh install `existing` is empty (pure creates); on update it diffs.
 /// The scheduler subscriber turns these into registrations + the on-disk
 /// projection. Best-effort throughout.
+///
+/// INVARIANT: The definitions come from the staged `plugin_root`, never from the
+/// live files. What is registered here is what the next update compares with, so
+/// a user's edit read back from disk would be recorded as shipped.
 async fn resync_plugin_triggers(
     engine: &LucidosEngine,
     plugin_id: &str,
+    plugin_root: &Path,
     installed_files: &[String],
     actor: Option<MessageOrigin>,
 ) {
-    let data_dir = engine.workspace_path.join(DATA_DIR);
-
     // Declared = the plugin's shipped trigger.toml files, parsed, with a stable
     // resolved slug (author slug, else derived from name).
     let mut resolved: Vec<(String, crate::triggers::definition::TriggerDefinition)> = Vec::new();
@@ -1033,8 +1143,7 @@ async fn resync_plugin_triggers(
             continue;
         };
         let slug = dir_slug.to_string();
-        let abs = data_dir.join(rel);
-        let text = match std::fs::read_to_string(&abs) {
+        let text = match std::fs::read_to_string(plugin_root.join(rel)) {
             Ok(t) => t,
             Err(e) => {
                 log_legacy!("[Plugins] read trigger {} failed: {}", rel, e);
@@ -1075,25 +1184,48 @@ async fn resync_plugin_triggers(
     // the diff, AND the slugs owned by ANY OTHER trigger (user or another plugin)
     // so we never auto-register onto a slug that's already taken — that would
     // clobber a shared data/triggers/<slug>/ projection + per-trigger knowhow dir.
-    let (existing, foreign_slugs): (Vec<(String, String)>, std::collections::HashSet<String>) = {
+    let (existing, foreign): (
+        Vec<(String, String)>,
+        std::collections::HashMap<String, TriggerConfig>,
+    ) = {
         let configs = engine.trigger_configs.read().unwrap();
         let mut existing = Vec::new();
-        let mut foreign = std::collections::HashSet::new();
+        let mut foreign = std::collections::HashMap::new();
         for c in configs.values() {
             if c.plugin_id.as_deref() == Some(plugin_id) {
                 existing.push((c.id.clone(), c.slug.clone()));
             } else {
-                foreign.insert(c.slug.clone());
+                foreign.insert(c.slug.clone(), c.clone());
             }
         }
         (existing, foreign)
     };
-    let declared_slugs: std::collections::HashSet<&str> =
-        resolved.iter().map(|(s, _)| s.as_str()).collect();
+    // From the file list, so a definition that cannot be read never deletes the
+    // trigger it declares.
+    let declared_slugs: std::collections::HashSet<&str> = installed_files
+        .iter()
+        .filter_map(|rel| plugin_trigger_slug(rel))
+        .collect();
+
+    // INVARIANT: Deletions come first. On a case-insensitive disk, a folder renamed
+    // only in case is one folder, and a later delete would take the new file.
+    for (existing_id, slug) in &existing {
+        if !declared_slugs.contains(slug.as_str()) {
+            write_plugin_trigger(
+                engine,
+                TriggerWrite::Deleted,
+                existing_id,
+                serde_json::json!({ "trigger_id": existing_id }),
+                actor.clone(),
+                "plugin resync",
+            )
+            .await;
+        }
+    }
 
     for (slug, def) in &resolved {
         if let Some((existing_id, _)) = existing.iter().find(|(_, s)| s == slug) {
-            let payload = def.to_trigger_payload(existing_id, plugin_id);
+            let payload = def.to_plugin_update_payload(existing_id, plugin_id);
             write_plugin_trigger(
                 engine,
                 TriggerWrite::Updated,
@@ -1103,9 +1235,11 @@ async fn resync_plugin_triggers(
                 "plugin resync",
             )
             .await;
-        } else if foreign_slugs.contains(slug) {
-            // Slug already belongs to a user trigger or another plugin — refuse
-            // to hijack it. The plugin's other triggers still register.
+        } else if let Some(owner) = foreign.get(slug) {
+            // Slug already belongs to a user trigger or another plugin, so
+            // refuse to hijack it. The plugin's other triggers still register.
+            // The copy step wrote the shipped file over the owner's.
+            crate::triggers::definition::write_trigger_definition(&engine.workspace_path, owner);
             log_legacy!(
                 "[Plugins] skip plugin '{}' trigger '{}' — slug already in use by another trigger",
                 plugin_id,
@@ -1122,19 +1256,6 @@ async fn resync_plugin_triggers(
                 payload,
                 actor.clone(),
                 "plugin auto-register",
-            )
-            .await;
-        }
-    }
-    for (existing_id, slug) in &existing {
-        if !declared_slugs.contains(slug.as_str()) {
-            write_plugin_trigger(
-                engine,
-                TriggerWrite::Deleted,
-                existing_id,
-                serde_json::json!({ "trigger_id": existing_id }),
-                actor.clone(),
-                "plugin resync",
             )
             .await;
         }
@@ -1227,20 +1348,9 @@ pub async fn confirm_pending_install(
     let occasion = setup_occasion(&pending.setup, prior.as_ref());
     let setup_thread_id = occasion.as_ref().map(|_| uuid::Uuid::new_v4());
 
-    let (write, local_changes) = {
-        let _repo_guard = engine.lock_workspace_repo().await;
+    let write = {
+        let held = engine.lock_workspace_repo().await;
 
-        // The panel stated an outcome per edited or removed file. If one of
-        // those moved since, the staged plan describes content that is gone,
-        // and acting on it would clobber the newer edit unseen.
-        if let Some(path) = pending.plan.detect_drift(&engine.workspace_path) {
-            return Err(format!(
-                "'{}' changed after you reviewed this update. Run the update \
-                 again to see what it would do now.",
-                path
-            ));
-        }
-        let removals = pending.plan.removes();
         let records_now = project_installed_plugins(&engine.pool)
             .await
             .map_err(|e| e.to_string());
@@ -1248,7 +1358,7 @@ pub async fn confirm_pending_install(
             &pending.plugin_id,
             pending.recorded_files.as_ref(),
             &records_now,
-            &removals,
+            &pending.plan.removes(),
         )?;
         let current_hooks = records_now
             .as_ref()
@@ -1271,7 +1381,7 @@ pub async fn confirm_pending_install(
                 &engine.workspace_path,
                 &pending.plugin_id,
                 &pending.hooks,
-                &installed.files,
+                &installed.recorded_files(),
                 &armed,
             )?;
             Some(hooks::Install {
@@ -1282,47 +1392,25 @@ pub async fn confirm_pending_install(
                 armed,
             })
         };
-        let resolved = pending.plan.resolve(keep_local_changes);
-        // Before a single byte is overwritten, so a failure past this point
-        // cannot take the user's work with it.
-        let saved_aside = merge::save_discarded(
-            &engine.workspace_path,
-            &pending.plugin_id,
-            &pending.plugin_version,
-            &resolved,
-        )?;
-        let writes = LocalChangeWrites::from_resolved(&resolved, saved_aside);
-        // Built before the writer consumes `writes`; the commit sha is the one
-        // field only the writer can supply, so it is filled in afterwards.
-        let mut report = (!writes.is_empty()).then(|| LocalChangeReport {
-            merged: writes.merged_paths(),
-            conflicted: writes.conflicted.clone(),
-            replaced: writes.replaced.clone(),
-            restored: writes.restored.clone(),
-            removed: writes.removed.clone(),
-            saved_paths: writes.saved_aside.clone(),
-            commit: None,
-        });
-
-        let write = install_from_unpacked_with_bus(
+        install_from_unpacked_with_bus(
+            &held,
             &engine.workspace_path,
             &engine.event_bus,
             &pending.plugin_root,
             InstallContext {
                 actor: actor.clone(),
                 setup_thread_id,
-                local: writes,
-                removals,
+                reviewed: Some(Reviewed {
+                    plan: &pending.plan,
+                    keep_local_changes,
+                }),
                 hook_install,
                 triggers: affected_triggers::snapshot_triggers(engine),
+                pool: Some(&engine.pool),
                 ..InstallContext::plain(pending.source_type, true)
             },
         )
-        .await?;
-        if let Some(report) = report.as_mut() {
-            report.commit = write.local_changes_commit.clone();
-        }
-        (write, report)
+        .await?
     };
     let InstallWrite {
         summary,
@@ -1330,7 +1418,7 @@ pub async fn confirm_pending_install(
         installed_files,
         removed_files,
         affected_triggers,
-        ..
+        local_changes,
     } = write;
 
     announce_local_changes(engine, &pending, local_changes.as_ref(), actor.clone()).await;
@@ -1346,7 +1434,14 @@ pub async fn confirm_pending_install(
     // stamped with the plugin id. On an update this re-syncs against the prior
     // version's set (add/update/remove by slug). They go live immediately; the
     // user already saw the trigger.toml files in the confirm panel's file list.
-    resync_plugin_triggers(engine, &pending.plugin_id, &installed_files, actor.clone()).await;
+    resync_plugin_triggers(
+        engine,
+        &pending.plugin_id,
+        &pending.plugin_root,
+        &installed_files,
+        actor.clone(),
+    )
+    .await;
 
     // A plugin author's `setup` field is "ask the user / wire this up" work —
     // inert until an agent runs it. Spawn a Lucidos Agent thread so setup
@@ -1466,17 +1561,14 @@ pub async fn propose_local_patch_upstream(
         .to_string();
     let version = installed.version().unwrap_or("unknown").to_string();
     let plugin_name = installed.name().unwrap_or(&id).to_string();
-    let baseline = PluginBaseline {
-        commit,
-        files: installed.files(),
-    };
-
-    let patch = merge::local_patch(&engine.workspace_path, &baseline).ok_or_else(|| {
-        format!(
-            "'{}' has no local changes to propose (nothing differs from v{})",
-            plugin_name, version
-        )
-    })?;
+    let patch = merge::local_patch(&engine.workspace_path, &commit, &installed.files())
+        .ok_or_else(|| {
+            format!(
+                "'{}' has no changes to send to its author: no file that can be sent \
+                 differs from v{}. Changes to a trigger cannot be sent.",
+                plugin_name, version
+            )
+        })?;
 
     let patch_path = format!(
         "{}/{}/proposed-v{}.patch",
@@ -1484,19 +1576,15 @@ pub async fn propose_local_patch_upstream(
         id,
         version
     );
-    let commit_sha = {
-        let _repo_guard = engine.lock_workspace_repo().await;
-        write_atomic(
-            patch.as_bytes(),
-            &engine.workspace_path.join(DATA_DIR).join(&patch_path),
-        )?;
-        crate::core::commit_data_paths_added(
-            &engine.workspace_path,
-            std::slice::from_ref(&patch_path),
-            &format!("Patch to propose upstream: {} v{}", id, version),
-        )
-        .map_err(|e| format!("commit proposed patch: {}", e))?
-    };
+    let message = format!("Patch to propose upstream: {} v{}", id, version);
+    let saved = write_upstream_patch(
+        &engine.lock_workspace_repo().await,
+        &engine.workspace_path,
+        &patch_path,
+        &patch,
+        &message,
+    )
+    .await?;
 
     if let Some(artifact_path) = patch_path.strip_prefix("artifacts/") {
         engine
@@ -1505,7 +1593,7 @@ pub async fn propose_local_patch_upstream(
                 BusEvent::System(SystemEvent::artifact_change(
                     false,
                     artifact_path.to_string(),
-                    commit_sha,
+                    saved.commit,
                     Some("plugin_upstream_patch".to_string()),
                     // Written before the thread that proposes it exists.
                     None,
@@ -1529,7 +1617,25 @@ pub async fn propose_local_patch_upstream(
     Ok(ProposedUpstream {
         patch_path,
         thread_id,
+        not_kept: saved.not_kept,
     })
+}
+
+async fn write_upstream_patch(
+    held: &WorkspaceRepoLock,
+    workspace_path: &Path,
+    patch_path: &str,
+    patch: &str,
+    message: &str,
+) -> Result<CommittedChange, String> {
+    let live = containment::inside_data(&workspace_path.join(DATA_DIR), patch_path)?;
+    let files = std::iter::once(patch_path);
+    let kept = keep_plugin_files(held, workspace_path, files, UpcomingChange::Replace).await?;
+    write_atomic(patch.as_bytes(), &live)?;
+    let paths = [patch_path.to_string()];
+    let commit = crate::core::commit_data_paths_added(workspace_path, &paths, message)
+        .map_err(|e| format!("commit proposed patch: {}", e))?;
+    Ok(kept.finish(commit))
 }
 
 /// The Thread Queue request for an upstream-patch thread. A `SubThread` for the
@@ -1775,6 +1881,10 @@ fn plugin_trigger_slug(data_relative: &str) -> Option<&str> {
     }
 }
 
+fn plugin_trigger_path(slug: &str) -> String {
+    format!("triggers/{slug}/trigger.toml")
+}
+
 /// Reject install if any shipped `trigger.toml` declares a cron `schedule` (or
 /// fails to parse). Plugins ship event-driven triggers only (ADR 0019). Reads
 /// from the staged `plugin_root` (via each `PlannedFile.source`), so it runs
@@ -1800,6 +1910,12 @@ fn validate_plugin_triggers_event_driven(planned: &[PlannedFile]) -> Result<(), 
     Ok(())
 }
 
+/// What the user confirmed: the staged plan, and the panel's keep control.
+pub(crate) struct Reviewed<'a> {
+    pub(crate) plan: &'a UpdatePlan,
+    pub(crate) keep_local_changes: bool,
+}
+
 /// Everything about one install write except the content itself: where it came
 /// from, who asked for it, and what to do with the user's local edits.
 pub(crate) struct InstallContext<'a> {
@@ -1814,17 +1930,16 @@ pub(crate) struct InstallContext<'a> {
     /// `PluginInstalled` payload so the Plugins panel card's Setup-to-Open
     /// state survives reloads. `None` when the plugin shipped no `setup`.
     pub(crate) setup_thread_id: Option<uuid::Uuid>,
-    /// What to do with files the user has locally edited. Default (all empty)
-    /// writes every path straight from the staged tree, as a fresh install and
-    /// every pre-merge caller always did.
-    pub(crate) local: LocalChangeWrites,
-    /// `data/`-relative paths the previous version shipped and this one
-    /// dropped, deleted after the writes. Edited ones are already saved aside.
-    pub(crate) removals: Vec<String>,
+    /// `None` writes every path straight from the staged tree and removes
+    /// nothing.
+    pub(crate) reviewed: Option<Reviewed<'a>>,
     hook_install: Option<hooks::Install<'a>>,
     /// Every trigger, for reporting the ones a removal leaves without their
     /// knowhow. Empty when nothing is removed.
     pub(crate) triggers: Vec<TriggerConfig>,
+    /// Where the install reads which apps the plugin already owns. `None` counts
+    /// it as owning none.
+    pub(crate) pool: Option<&'a sqlx::PgPool>,
 }
 
 impl InstallContext<'_> {
@@ -1836,10 +1951,10 @@ impl InstallContext<'_> {
             overwrite,
             actor: None,
             setup_thread_id: None,
-            local: LocalChangeWrites::default(),
-            removals: Vec::new(),
+            reviewed: None,
             hook_install: None,
             triggers: Vec::new(),
+            pool: None,
         }
     }
 }
@@ -1855,34 +1970,130 @@ pub(crate) struct InstallWrite {
     /// Every `data/`-relative path deleted because this version dropped it.
     pub(crate) removed_files: Vec<String>,
     pub(crate) affected_triggers: Vec<AffectedTrigger>,
-    /// The second commit, recording the merged working tree plus any
-    /// saved-aside copies. `None` when the install met no local edits.
-    pub(crate) local_changes_commit: Option<String>,
+    /// `None` when the install met no local edits. Its `commit` is the second
+    /// commit, holding the merged working tree plus any saved-aside copies.
+    pub(crate) local_changes: Option<LocalChangeReport>,
 }
 
-fn remove_dropped_files(data_dir: &Path, removals: &[String]) -> Result<Vec<String>, String> {
-    let mut removed = Vec::with_capacity(removals.len());
-    for rel in removals.iter().filter(|rel| update_may_remove(rel)) {
-        match std::fs::remove_file(data_dir.join(rel)) {
+fn write_shipped_files(
+    workspace_path: &Path,
+    planned: &[PlannedFile],
+    plan: &UpdatePlan,
+    local: &mut LocalChangeWrites,
+    written: &mut Vec<String>,
+) -> Result<(), String> {
+    let data_dir = workspace_path.join(DATA_DIR);
+    for PlannedFile {
+        source,
+        data_relative,
+    } in planned
+    {
+        let dst = data_dir.join(data_relative);
+        local
+            .keep_late_edit(workspace_path, plan, data_relative, false)
+            .and_then(|()| {
+                let merged = local.merged.iter().find(|(path, _)| path == data_relative);
+                match merged {
+                    Some((_, bytes)) => write_atomic_like(bytes, &dst, source),
+                    None => copy_atomic(source, &dst),
+                }
+            })
+            .map_err(|e| {
+                format!(
+                    "extract failed at {} (some files may have already been written): {}",
+                    data_relative, e
+                )
+            })?;
+        written.push(data_relative.clone());
+    }
+    Ok(())
+}
+
+/// The shipped apps this write puts in place of nothing, or of an app that is not
+/// the plugin's own.
+async fn apps_not_owned(
+    workspace_path: &Path,
+    pool: Option<&sqlx::PgPool>,
+    plugin_id: &str,
+    planned: &[PlannedFile],
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut apps = std::collections::BTreeSet::new();
+    for file in planned {
+        let Some(id) = manifest_app_id(&file.data_relative) else {
+            continue;
+        };
+        let present = workspace_path
+            .join(DATA_DIR)
+            .join(&file.data_relative)
+            .exists();
+        let owner = match pool {
+            Some(pool) if present => app_owning_plugin(pool, id)
+                .await
+                .map_err(|e| format!("read which plugin owns app '{id}': {e}"))?,
+            _ => None,
+        };
+        if owner.as_deref() != Some(plugin_id) {
+            apps.insert(id.to_string());
+        }
+    }
+    Ok(apps)
+}
+
+/// Deletes what the new version dropped. A dropped `trigger.toml` only has a
+/// late edit saved here: the trigger resync deletes the trigger and its file.
+///
+/// INVARIANT: A dropped path can name a file just written, such as a folder
+/// renamed only in case on a case-insensitive disk. That one is left alone.
+fn remove_dropped_files(
+    workspace_path: &Path,
+    plan: &UpdatePlan,
+    written: &[String],
+    local: &mut LocalChangeWrites,
+) -> Result<Vec<String>, String> {
+    let data_dir = workspace_path.join(DATA_DIR);
+    let failed =
+        |rel: &str, e: String| format!("remove {rel} (the new files are already written): {e}");
+    let mut removed = Vec::new();
+    for rel in plan.removes().iter().filter(|rel| is_safe_data_path(rel)) {
+        let live = data_dir.join(rel);
+        if written
+            .iter()
+            .any(|w| is_one_file(&live, &data_dir.join(w)))
+        {
+            continue;
+        }
+        local
+            .keep_late_edit(workspace_path, plan, rel, true)
+            .map_err(|e| failed(rel, e))?;
+        if !update_may_remove(rel) {
+            continue;
+        }
+        match std::fs::remove_file(&live) {
             Ok(()) => {
-                prune_empty_parents(data_dir, rel);
+                prune_empty_parents(&data_dir, rel);
                 removed.push(rel.clone());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "remove {} (the new files are already written): {}",
-                    rel, e
-                ))
-            }
+            Err(e) => return Err(failed(rel, e.to_string())),
         }
     }
     Ok(removed)
 }
 
+/// Whether two paths name one directory entry's file. A final link is itself.
+fn is_one_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |path: &Path| {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    };
+    id(a).is_some_and(|a| Some(a) == id(b))
+}
+
 /// Install a plugin from an already-unpacked directory. Pure orchestration:
 /// takes the workspace path and an event bus, so tests can inject a mock.
 pub(crate) async fn install_from_unpacked_with_bus(
+    held: &WorkspaceRepoLock,
     workspace_path: &Path,
     bus: &dyn EventBusEmitter,
     plugin_root: &Path,
@@ -1893,13 +2104,22 @@ pub(crate) async fn install_from_unpacked_with_bus(
         overwrite,
         actor,
         setup_thread_id,
-        local,
-        removals,
+        reviewed,
         hook_install,
         triggers,
+        pool,
     } = ctx;
     let (manifest, planned) = validate_tree(plugin_root).map_err(|e| e.to_string())?;
     let data_dir = workspace_path.join(DATA_DIR);
+    let unreviewed;
+    let (plan, keep_local_changes) = match reviewed {
+        Some(reviewed) => (reviewed.plan, reviewed.keep_local_changes),
+        None => {
+            unreviewed = merge::watch_planned(workspace_path, &planned);
+            (&unreviewed, true)
+        }
+    };
+    let removals = plan.removes();
     if let Some(install) = &hook_install {
         let staged = hooks::inspect(
             &plugin_root.join(crate::core::event_hooks::HOOKS_DIR),
@@ -1940,33 +2160,43 @@ pub(crate) async fn install_from_unpacked_with_bus(
         ));
     }
 
-    // Conflict scan ran against the same data_dir snapshot, so a partial
-    // write here means a real disk failure (out-of-space, permissions).
-    let mut installed_files: Vec<String> = Vec::with_capacity(planned.len());
-    for PlannedFile {
-        source,
-        data_relative,
-    } in &planned
-    {
-        let dst = data_dir.join(data_relative);
-        let merged = local
-            .merged
-            .iter()
-            .find(|(path, _)| path == data_relative)
-            .map(|(_, bytes)| bytes);
-        let write = match merged {
-            Some(bytes) => write_atomic_like(bytes, &dst, source),
-            None => copy_atomic(source, &dst),
-        };
-        write.map_err(|e| {
-            format!(
-                "extract failed at {} (some files may have already been written): {}",
-                data_relative, e
-            )
-        })?;
-        installed_files.push(data_relative.clone());
+    // INVARIANT: The last refusals. Nothing before them touches the disk, so a
+    // refused confirm leaves no saved copy behind.
+    containment::check_install(workspace_path, &manifest.id, &manifest.version, plan)?;
+    if let Some(path) = plan.detect_drift(workspace_path) {
+        return Err(format!(
+            "'{path}' changed after you reviewed this plugin. Run the install or \
+             update again to see what it would do now."
+        ));
     }
-    let removed_files = remove_dropped_files(&data_dir, &removals)?;
+    // The update plan already merges or saves aside every path it lists.
+    let unplanned = planned
+        .iter()
+        .map(|file| file.data_relative.as_str())
+        .chain(removals.iter().map(String::as_str))
+        .filter(|rel| is_safe_data_path(rel))
+        .filter(|rel| !plan.changes.iter().any(|c| c.data_relative == *rel));
+    let kept = keep_plugin_files(held, workspace_path, unplanned, UpcomingChange::Replace).await?;
+    let resolved = plan.resolve(keep_local_changes);
+    let saved = merge::save_discarded(workspace_path, &manifest.id, &manifest.version, &resolved)?;
+    let mut local = LocalChangeWrites::new(&resolved, saved);
+
+    let new_apps = apps_not_owned(workspace_path, pool, &manifest.id, &planned).await?;
+    let mut installed_files = Vec::with_capacity(planned.len());
+    let extracted = write_shipped_files(
+        workspace_path,
+        &planned,
+        plan,
+        &mut local,
+        &mut installed_files,
+    );
+    for id in installed_files.iter().filter_map(|f| manifest_app_id(f)) {
+        if new_apps.contains(id) {
+            announce_app_created(bus, workspace_path, id, actor.clone()).await;
+        }
+    }
+    extracted?;
+    let removed_files = remove_dropped_files(workspace_path, plan, &installed_files, &mut local)?;
     let affected = affected::affected_triggers(&removed_files, &triggers, &manifest.id);
 
     let upstream_bytes = |data_relative: &String| -> Result<(String, Vec<u8>, u32), String> {
@@ -1998,7 +2228,7 @@ pub(crate) async fn install_from_unpacked_with_bus(
     // Second commit: the merged working tree and the saved-aside copies, so
     // `git status` is clean and the kept patch has a commit of its own.
     let mut local_paths = local.merged_paths();
-    local_paths.extend(local.saved_aside.iter().cloned());
+    local_paths.extend(local.saved.paths().iter().cloned());
     let local_changes_commit = if local_paths.is_empty() {
         None
     } else {
@@ -2088,6 +2318,7 @@ pub(crate) async fn install_from_unpacked_with_bus(
         removed_note,
         media_note.unwrap_or_default()
     );
+    result.push_str(&not_kept_note(kept));
     if !unarmed_hooks.is_empty() {
         result.push_str(&format!(
             " Review these hooks in Settings > Event Hooks to arm their installed content: {}.",
@@ -2100,7 +2331,7 @@ pub(crate) async fn install_from_unpacked_with_bus(
         installed_files,
         removed_files,
         affected_triggers: affected,
-        local_changes_commit,
+        local_changes: local.into_report(local_changes_commit),
     })
 }
 
@@ -2140,6 +2371,10 @@ mod helpers;
 #[cfg(test)]
 #[path = "../plugins_tests/source_detection.rs"]
 mod source_detection_tests;
+
+#[cfg(test)]
+#[path = "../plugins_tests/app_creation.rs"]
+mod app_creation_tests;
 
 #[cfg(test)]
 #[path = "../plugins_tests/install.rs"]

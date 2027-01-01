@@ -1,8 +1,12 @@
 use super::*;
-use crate::llm::model_prices::CacheShares;
 
-fn opus() -> ModelPrice {
-    price_of("claude-opus-5-5").expect("priced")
+fn five_minute_rates(model: &str) -> SessionRates {
+    let price = price_of(model).expect("priced");
+    SessionRates::new(&price, price.cache.write_5m)
+}
+
+fn opus() -> SessionRates {
+    five_minute_rates("claude-opus-5-5")
 }
 
 #[test]
@@ -58,6 +62,7 @@ fn the_floor_holds_at_any_call_count() {
         10_000.0,
         10_000.0,
         CacheWarmth::Warm,
+        None,
     );
     assert!(!at_floor.pays);
     assert!(
@@ -71,7 +76,8 @@ fn the_floor_holds_at_any_call_count() {
             1,
             10_000.0,
             10_000.0,
-            CacheWarmth::Warm
+            CacheWarmth::Warm,
+            None
         )
         .pays
     );
@@ -79,56 +85,201 @@ fn the_floor_holds_at_any_call_count() {
 
 #[test]
 fn calls_left_are_units_times_calls_per_unit() {
-    let reading = estimate(200_000, &opus(), 3, 30.0, 60_000.0, CacheWarmth::Warm);
+    let reading = estimate(200_000, &opus(), 3, 30.0, 60_000.0, CacheWarmth::Warm, None);
     assert_eq!(reading.calls_left, 90.0);
     assert_eq!(reading.units_left, 3);
     assert_eq!(reading.calls_per_unit, 30.0);
     assert!(
-        !estimate(400_000, &opus(), 0, 30.0, 60_000.0, CacheWarmth::Warm).pays,
+        !estimate(400_000, &opus(), 0, 30.0, 60_000.0, CacheWarmth::Warm, None).pays,
         "no units left"
     );
 }
 
 #[test]
 fn the_saving_weighs_the_gap_to_a_fresh_context() {
-    assert!(!estimate(272_000, &opus(), 1, 21.0, 220_000.0, CacheWarmth::Warm).pays);
-    assert!(estimate(272_000, &opus(), 1, 38.0, 116_000.0, CacheWarmth::Warm).pays);
-    let smaller_than_fresh = estimate(110_000, &opus(), 1, 21.0, 116_000.0, CacheWarmth::Warm);
+    assert!(
+        !estimate(
+            272_000,
+            &opus(),
+            1,
+            21.0,
+            220_000.0,
+            CacheWarmth::Warm,
+            None
+        )
+        .pays
+    );
+    assert!(
+        estimate(
+            272_000,
+            &opus(),
+            1,
+            38.0,
+            116_000.0,
+            CacheWarmth::Warm,
+            None
+        )
+        .pays
+    );
+    let smaller_than_fresh = estimate(
+        110_000,
+        &opus(),
+        1,
+        21.0,
+        116_000.0,
+        CacheWarmth::Warm,
+        None,
+    );
     assert_eq!(smaller_than_fresh.saving_usd, 0.0);
     assert!(!smaller_than_fresh.pays);
 }
 
 #[test]
 fn a_cheaper_read_share_needs_more_calls() {
-    let fable = price_of("claude-fable-5-1").expect("priced");
-    assert!(estimate(150_000, &opus(), 1, 40.0, 60_000.0, CacheWarmth::Warm).pays);
-    assert!(!estimate(150_000, &fable, 1, 40.0, 60_000.0, CacheWarmth::Warm).pays);
+    let fable = five_minute_rates("claude-fable-5-1");
+    assert!(estimate(150_000, &opus(), 1, 40.0, 60_000.0, CacheWarmth::Warm, None).pays);
+    assert!(!estimate(150_000, &fable, 1, 40.0, 60_000.0, CacheWarmth::Warm, None).pays);
 }
 
-fn round_price() -> ModelPrice {
-    let mut price = opus();
-    price.input = 1e6;
-    price.output = 1e6;
-    price.cache = CacheShares {
-        read: 0.1,
-        write_5m: 1.0,
-        write_1h: 1.0,
-        write_12h: 1.0,
+const CEILING: u64 = 300_000;
+
+fn forecast(growth_per_call: f64) -> Option<CeilingForecast> {
+    Some(CeilingForecast {
+        ceiling: CEILING,
+        growth_per_call,
+    })
+}
+
+#[test]
+fn the_forecast_pays_only_when_a_fresh_session_finishes_the_work() {
+    let cases = [
+        ("the build crosses once", 260_000, 60_000.0, 6_000.0, true),
+        (
+            "a small context, long work",
+            110_000,
+            100_000.0,
+            19_000.0,
+            false,
+        ),
+        (
+            "an exact fit never crosses",
+            260_000,
+            60_000.0,
+            1_000.0,
+            false,
+        ),
+        ("one token over crosses", 260_001, 60_000.0, 1_000.0, true),
+        (
+            "a fresh session crosses by one token",
+            260_000,
+            60_001.0,
+            6_000.0,
+            false,
+        ),
+        (
+            "both cross, and staying crosses once more",
+            260_000,
+            60_000.0,
+            12_000.0,
+            false,
+        ),
+        (
+            "a fresh session at the ceiling",
+            310_000,
+            300_000.0,
+            6_000.0,
+            false,
+        ),
+        (
+            "at the floor",
+            HANDOFF_FLOOR_TOKENS,
+            60_000.0,
+            6_000.0,
+            false,
+        ),
+    ];
+    for (case, context, fresh, growth, reaches) in cases {
+        let at = |forecast| {
+            estimate(
+                context,
+                &opus(),
+                1,
+                40.0,
+                fresh,
+                CacheWarmth::Warm,
+                forecast,
+            )
+        };
+        let forecasted = at(forecast(growth));
+        assert_eq!(forecasted.reaches_ceiling, reaches, "{case}");
+        assert_eq!(forecasted.pays, reaches || at(None).pays, "{case}");
+        assert!(!at(None).reaches_ceiling, "{case}: no forecast");
+    }
+}
+
+#[test]
+fn two_readings_a_few_calls_apart_forecast_the_same() {
+    let reaches = |context: u64, growth_per_call| {
+        estimate(
+            context,
+            &opus(),
+            4,
+            CALLS_PER_UNIT_FALLBACK,
+            132_497.5,
+            CacheWarmth::Warm,
+            forecast(growth_per_call),
+        )
+        .reaches_ceiling
     };
-    price.flex = None;
-    price.long = None;
-    price
+    let first = reaches(159_960, (159_960.0 - 44_855.0) / 16.0);
+    let second = reaches(165_742, (165_742.0 - 44_855.0) / 17.0);
+    assert_eq!(first, second);
+    assert!(!first, "a fresh session would cross the ceiling too");
+}
+
+#[test]
+fn a_fractional_growth_rate_still_fits_exactly() {
+    let forecast = CeilingForecast {
+        ceiling: CEILING,
+        growth_per_call: 73_750.0 / 9.0,
+    };
+    assert!(!forecast.crosses(226_250.0, 9.0), "an exact fit");
+    assert!(forecast.crosses(226_251.0, 9.0), "one token over");
+}
+
+#[test]
+fn a_forecast_with_no_saving_never_pays() {
+    let none_left = estimate(
+        310_000,
+        &opus(),
+        0,
+        40.0,
+        60_000.0,
+        CacheWarmth::Warm,
+        forecast(6_000.0),
+    );
+    assert_eq!(none_left.saving_usd, 0.0);
+    assert!(!none_left.pays);
+}
+
+fn round_rates() -> SessionRates {
+    SessionRates {
+        write: 1.0,
+        read: 0.1,
+        output: 1.0,
+    }
 }
 
 #[test]
 fn a_warm_handoff_prices_the_narrative_turn() {
     let warm = estimate(
         200_000,
-        &round_price(),
+        &round_rates(),
         1,
         10.0,
         50_000.0,
         CacheWarmth::Warm,
+        None,
     );
     assert_eq!(warm.saving_usd, 10.0 * 150_000.0 * 0.1);
     assert_eq!(
@@ -143,11 +294,12 @@ fn a_warm_handoff_prices_the_narrative_turn() {
 fn a_cold_handoff_saves_the_rewrite_of_staying() {
     let cold = estimate(
         200_000,
-        &round_price(),
+        &round_rates(),
         1,
         10.0,
         50_000.0,
         CacheWarmth::Cold,
+        None,
     );
     assert_eq!(cold.saving_usd, 10.0 * 150_000.0 * 0.1 + 200_000.0);
     assert_eq!(cold.cost_usd, 50_000.0);
@@ -156,7 +308,7 @@ fn a_cold_handoff_saves_the_rewrite_of_staying() {
 
 #[test]
 fn the_same_context_pays_cold_and_not_warm() {
-    let few = |warmth| estimate(200_000, &round_price(), 1, 4.0, 50_000.0, warmth);
+    let few = |warmth| estimate(200_000, &round_rates(), 1, 4.0, 50_000.0, warmth, None);
     assert!(!few(CacheWarmth::Warm).pays, "60k saved against 74k spent");
     assert!(few(CacheWarmth::Cold).pays, "260k saved against 50k spent");
 }
@@ -364,7 +516,10 @@ fn a_refused_model_is_never_a_floor_or_risk_rung() {
 
 mod db {
     use super::super::*;
+    use crate::engine::context_ceiling::ContextCeiling;
     use crate::engine::event_bus::EventBus;
+    use crate::engine::handoff_state::session_growth;
+    use crate::test_support::context_ceiling_fixture::{insert, set};
     use crate::test_support::{seed_coding_thread, setup_test_db, teardown_test_db};
 
     include!("handoff_estimate_capture_test.rs");
@@ -391,6 +546,165 @@ mod db {
             CALLS_PER_UNIT_FALLBACK,
             "no history reads the default"
         );
+
+        teardown_test_db(&db).await;
+    }
+
+    async fn capture(pool: &PgPool, thread: Uuid, tokens: u64, cache: serde_json::Value) {
+        let mut usage = serde_json::json!({ "input_tokens": tokens });
+        usage
+            .as_object_mut()
+            .unwrap()
+            .extend(cache.as_object().unwrap().clone());
+        let payload = serde_json::json!({ "model": "claude-fable-5-1", "usage": usage });
+        insert(pool, thread, "ContextCaptured", payload).await;
+    }
+
+    #[tokio::test]
+    async fn a_write_is_priced_at_what_this_session_shows() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let price = price_of("claude-fable-5-1").unwrap();
+        let context = 400_000;
+        for (case, cache, share, warmth) in [
+            (
+                "reports one hour",
+                serde_json::json!({"cache_creation_tokens": 1000, "cache_creation_1h_tokens": 1000}),
+                price.cache.write_1h,
+                CacheWarmth::Warm,
+            ),
+            (
+                "reports five minutes",
+                serde_json::json!({"cache_creation_tokens": 1000, "cache_creation_1h_tokens": 0}),
+                price.cache.write_5m,
+                CacheWarmth::Warm,
+            ),
+            (
+                "asked for one hour",
+                serde_json::json!({"cache_creation_tokens": 1000, "cache_creation_requested_ttl": "1h"}),
+                price.cache.write_1h,
+                CacheWarmth::Warm,
+            ),
+            (
+                "a write with no lifetime",
+                serde_json::json!({"cache_creation_tokens": 1000}),
+                price.cache.write_5m,
+                CacheWarmth::Unknown,
+            ),
+            (
+                "reads and no write",
+                serde_json::json!({"cache_creation_tokens": 0, "cache_read_tokens": 900}),
+                1.0,
+                CacheWarmth::Unknown,
+            ),
+            (
+                "no cache at all",
+                serde_json::json!({}),
+                1.0,
+                CacheWarmth::Cold,
+            ),
+        ] {
+            let thread = seed_coding_thread(&bus, None).await;
+            capture(&pool, thread, context, cache).await;
+            let got = handoff_verdict(&pool, thread, &pre_harden())
+                .await
+                .unwrap()
+                .estimate
+                .unwrap();
+            assert_eq!(got.warmth, warmth, "{case}");
+            let write = |tokens: f64| tokens * price.input * share / 1e6;
+            let narrative = context as f64 * price.input * price.cache.read / 1e6
+                + NARRATIVE_OUTPUT_TOKENS * price.output / 1e6;
+            let per_call = (context as f64 - got.fresh_tokens) * price.input * price.cache.read;
+            let mut cost = write(got.fresh_tokens);
+            let mut saving = got.calls_left * per_call / 1e6;
+            match warmth {
+                CacheWarmth::Warm => cost += narrative,
+                CacheWarmth::Cold => saving += write(context as f64),
+                CacheWarmth::Unknown => {}
+            }
+            assert!((got.cost_usd - cost).abs() < 1e-9, "{case}: {got:?}");
+            assert!((got.saving_usd - saving).abs() < 1e-9, "{case}: {got:?}");
+        }
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn the_card_prices_a_write_at_its_real_lifetime() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        for (written_1h, shows) in [(0, true), (1000, false)] {
+            let thread = seed_coding_thread(&bus, None).await;
+            let cache = serde_json::json!({
+                "cache_creation_tokens": 1000,
+                "cache_creation_1h_tokens": written_1h,
+            });
+            capture(&pool, thread, 180_000, cache).await;
+            let context = crate::engine::handoff_state::thread_context(&pool, thread)
+                .await
+                .unwrap();
+            let card = card_verdict(&pool, thread, &context, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(card.warm, shows, "{written_1h} of 1000 at the 1-hour rate");
+        }
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_verdict_that_does_not_pay_names_its_reason() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let verdict = |thread| {
+            let pool = pool.clone();
+            async move {
+                let verdict = handoff_verdict(&pool, thread, &pre_harden()).await.unwrap();
+                serde_json::to_value(verdict).unwrap()
+            }
+        };
+        let unread = verdict(seed_coding_thread(&bus, None).await).await;
+        assert!(unread["pays"].is_null() && unread.get("stay_reason").is_none());
+
+        for (model, tokens, reason) in [
+            (
+                "claude-opus-5-5",
+                HANDOFF_FLOOR_TOKENS,
+                Some("small-context"),
+            ),
+            ("claude-fable-5-1", 150_000, Some("costs-more")),
+            ("claude-opus-5-5", 400_000, None),
+        ] {
+            let thread = seed_coding_thread(&bus, None).await;
+            calls(&pool, thread, model, tokens).await;
+            let got = verdict(thread).await;
+            assert_eq!(got["pays"], reason.is_none(), "{got}");
+            assert_eq!(
+                got.get("stay_reason").and_then(|r| r.as_str()),
+                reason,
+                "{got}"
+            );
+            assert_eq!(got["estimate"]["floor_tokens"], HANDOFF_FLOOR_TOKENS);
+        }
+
+        let thread = seed_coding_thread(&bus, None).await;
+        calls(&pool, thread, "claude-opus-5-5", 400_000).await;
+        sqlx::query("UPDATE thread_summaries SET apply_in_flight = true WHERE thread_id = $1")
+            .bind(thread)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(verdict(thread).await["stay_reason"], "open-change");
+        let successor = seed_coding_thread(&bus, None).await;
+        sqlx::query("UPDATE thread_summaries SET successor_thread_id = $2 WHERE thread_id = $1")
+            .bind(thread)
+            .bind(successor)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let handed_off = verdict(thread).await;
+        assert_eq!(handed_off["pays"], false);
+        assert_eq!(handed_off["stay_reason"], "already-handed-off");
 
         teardown_test_db(&db).await;
     }
@@ -453,6 +767,135 @@ mod db {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    async fn grow(pool: &PgPool, thread: Uuid, sizes: impl Iterator<Item = u64>, window: u64) {
+        for tokens in sizes {
+            let capture = serde_json::json!({
+                "model": "claude-fable-5-1",
+                "context_window": window,
+                "usage": {"input_tokens": tokens, "cache_creation_tokens": 1000,
+                          "cache_creation_1h_tokens": 0},
+            });
+            insert(pool, thread, "ContextCaptured", capture).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_forecast_reads_the_ceiling_in_force() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let run = pre_harden();
+        let reaches = |thread| {
+            let (pool, run) = (pool.clone(), run.clone());
+            async move {
+                let verdict = handoff_verdict(&pool, thread, &run).await.unwrap();
+                verdict.estimate.unwrap().reaches_ceiling
+            }
+        };
+        let thread = seed_coding_thread(&bus, None).await;
+        grow(
+            &pool,
+            thread,
+            (0..10).map(|n| 206_000 + n * 6_000),
+            1_000_000,
+        )
+        .await;
+        assert!(reaches(thread).await, "the default ceiling");
+        for (ceiling, expected) in [
+            (ContextCeiling::Tokens(600_000), false),
+            (ContextCeiling::WindowShare(40), true),
+            (ContextCeiling::WindowShare(60), false),
+            (ContextCeiling::Off, false),
+        ] {
+            set(&bus, thread, ceiling).await;
+            assert_eq!(reaches(thread).await, expected, "{ceiling:?}");
+        }
+
+        for (window, expected) in [(200_000, true), (1_000_000, false)] {
+            let thread = seed_coding_thread(&bus, None).await;
+            grow(&pool, thread, (0..10).map(|n| 131_000 + n * 1_000), window).await;
+            assert_eq!(reaches(thread).await, expected, "a {window} token window");
+        }
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn the_card_never_reads_the_forecast() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread = seed_coding_thread(&bus, None).await;
+        grow(&pool, thread, (0..10).map(|n| 141_000 + n * 1_000), 200_000).await;
+        let estimate = handoff_verdict(&pool, thread, &pre_harden())
+            .await
+            .unwrap()
+            .estimate
+            .unwrap();
+        assert!(estimate.pays && estimate.reaches_ceiling);
+        assert!(
+            estimate.saving_usd < estimate.cost_usd,
+            "only the ceiling pays"
+        );
+        let context = crate::engine::handoff_state::thread_context(&pool, thread)
+            .await
+            .unwrap();
+        let card = card_verdict(&pool, thread, &context, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!card.warm, "the card reads the cost alone");
+
+        sqlx::query("UPDATE thread_summaries SET apply_in_flight = true WHERE thread_id = $1")
+            .bind(thread)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let applying = handoff_verdict(&pool, thread, &pre_harden())
+            .await
+            .unwrap()
+            .estimate
+            .unwrap();
+        assert!(!applying.pays && !applying.reaches_ceiling);
+
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn growth_reads_this_session_since_its_last_compaction() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread = seed_coding_thread(&bus, None).await;
+        let growth = || async { session_growth(&pool, thread, FRESH_CALL).await.unwrap() };
+        let window = 1_000_000;
+        assert_eq!(growth().await, None, "no captures");
+        grow(&pool, thread, (0..9).map(|n| 50_000 + n * 6_000), window).await;
+        assert_eq!(growth().await, None, "too few captures");
+        let sub_agent = serde_json::json!({
+            "model": "claude-fable-5-1", "parent_tool_use_id": "toolu_a",
+            "usage": {"input_tokens": 900_000},
+        });
+        insert(&pool, thread, "ContextCaptured", sub_agent).await;
+        assert_eq!(growth().await, None, "a sub-agent's capture is not one");
+        grow(&pool, thread, [104_000].into_iter(), window).await;
+        assert_eq!(growth().await, Some(6_000.0));
+
+        let compacted = serde_json::json!({"post_tokens": 40_000});
+        insert(&pool, thread, "CodingAgentCompacted", compacted).await;
+        grow(&pool, thread, (0..9).map(|n| 40_000 + n * 2_000), window).await;
+        assert_eq!(growth().await, None, "too few since the compaction");
+        grow(&pool, thread, [58_000].into_iter(), window).await;
+        assert_eq!(growth().await, Some(2_000.0));
+
+        let handoff = serde_json::json!({"continuity": {"kind": "handoff", "opening": "brief"}});
+        insert(&pool, thread, "SessionStarted", handoff).await;
+        assert_eq!(growth().await, None, "a new session starts over");
+        grow(&pool, thread, (0..10).map(|n| 30_000 + n * 3_000), window).await;
+        assert_eq!(growth().await, Some(3_000.0));
+        grow(&pool, thread, [30_000].into_iter(), window).await;
+        assert_eq!(growth().await, None, "a session that is not growing");
+
+        teardown_test_db(&db).await;
     }
 
     #[tokio::test]
@@ -548,7 +991,7 @@ fn a_cache_with_time_left_is_warm_and_an_unknown_one_is_unknown() {
 
 #[test]
 fn an_unknown_warmth_claims_neither_warm_nor_cold_costs() {
-    let at = |warmth| estimate(200_000, &opus(), 3, 30.0, 60_000.0, warmth);
+    let at = |warmth| estimate(200_000, &opus(), 3, 30.0, 60_000.0, warmth, None);
     let (warm, cold, unknown) = (
         at(CacheWarmth::Warm),
         at(CacheWarmth::Cold),

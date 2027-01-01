@@ -1212,6 +1212,16 @@ fn every_spawn_shape_disallows_the_tools_that_promise_later_work() {
 }
 
 #[test]
+fn a_session_runs_shell_commands_through_bash_alone() {
+    for tool in SHELL_TOOLS {
+        assert_eq!(DISALLOWED_TOOLS.contains(&tool), tool != "Bash", "{tool}");
+    }
+    for tool in ["Monitor", "PowerShell"] {
+        assert!(SHELL_TOOLS.contains(&tool), "{tool}");
+    }
+}
+
+#[test]
 fn the_disallowed_tools_never_name_a_tool_a_session_needs() {
     for needed in [
         "Bash",

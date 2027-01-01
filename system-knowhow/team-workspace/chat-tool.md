@@ -82,6 +82,9 @@ lucidos triggers create --name "Chat outcomes" --slug chat-outcomes \
 
 The bot's own posts come back in the history, and the translation script skips them. So a mirrored question never answers itself.
 
+Both scripts post with `lucidos proxy --single-attempt`, so a message goes out at most once, and every exit but 0 fails the run. Exit 3 means the post may have landed: look in the chat thread before running it again. A copy made before the flag existed lacks it; recopy the script.
+
+
 ## Check it end to end
 
 1. Mention the bot in a channel it serves. Within a minute a thread starts.

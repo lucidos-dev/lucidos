@@ -5,7 +5,7 @@ import { resetKeyboardCloseState } from '../keyboardCloseRelayout';
 import { toasts, engineRestarting } from '../../../store/store';
 
 const BLIND_NOTICE_KEY = 'ios-blind-viewport';
-const BLIND_NOTICE_TEXT = 'iOS display glitch detected. Close and reopen Lucidos if typing flickers.';
+const BLIND_NOTICE_TEXT = 'iOS display glitch detected. Turning the device can cause it. If typing flickers, close and reopen Lucidos.';
 
 const PORTRAIT = { width: 402, height: 874 };
 const KEYS_UP = 478;
@@ -25,7 +25,8 @@ const mountField = () => {
   return field;
 };
 const launch = (vvHeight: number) => {
-  viewport.height = vvHeight;
+  viewport = Object.assign(new EventTarget(), { height: vvHeight, offsetTop: 0 });
+  Object.defineProperty(window, 'visualViewport', { value: viewport, configurable: true });
   teardown = trackAppHeight();
 };
 
@@ -35,8 +36,6 @@ describe('trackAppHeight with a blind visual viewport', () => {
     localStorage.clear();
     toasts.value = [];
     engineRestarting.value = false;
-    viewport = Object.assign(new EventTarget(), { height: PORTRAIT.height, offsetTop: 0 });
-    Object.defineProperty(window, 'visualViewport', { value: viewport, configurable: true });
     Object.defineProperty(window, 'innerWidth', { value: PORTRAIT.width, configurable: true });
     Object.defineProperty(window, 'innerHeight', { value: PORTRAIT.height, configurable: true });
   });
@@ -271,6 +270,7 @@ describe('trackAppHeight with a blind visual viewport', () => {
     resizeViewport(-33554432);
     expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeDefined();
 
+    mountField().focus();
     resizeViewport(KEYS_UP);
     expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeUndefined();
 

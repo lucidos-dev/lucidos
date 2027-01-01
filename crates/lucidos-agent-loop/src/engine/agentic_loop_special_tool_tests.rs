@@ -19,7 +19,7 @@ fn mcp_arguments_summary_redacts_a_postgres_password() {
         "nested": { "url": "postgres://u:s3cr3t@h/db" },
         "sql": "SELECT 1",
     });
-    let summary = mcp_arguments_summary(&args);
+    let summary = mcp_arguments_summary(&args, &[]);
     assert!(!summary.contains("hunter2"), "{summary}");
     assert!(!summary.contains("s3cr3t"), "{summary}");
     assert!(summary.contains("app:***@"), "{summary}");
@@ -27,11 +27,65 @@ fn mcp_arguments_summary_redacts_a_postgres_password() {
 }
 
 #[test]
-fn mcp_arguments_summary_clamps_on_a_char_boundary() {
-    let args = json!({ "note": "æ".repeat(2000) });
-    let summary = mcp_arguments_summary(&args);
-    assert!(summary.len() <= 503, "{}", summary.len());
-    assert!(summary.ends_with("..."));
+fn an_mcp_card_shows_long_arguments_whole() {
+    let args = json!({ "note": "æ".repeat(6_000), "then": "delete everything" });
+    let summary = mcp_arguments_summary(&args, &[]);
+    assert!(summary.starts_with('{'), "{summary}");
+    assert!(summary.contains("delete everything"));
+    assert!(summary.ends_with('}'));
+}
+
+#[test]
+fn an_mcp_card_over_the_limit_says_so_on_its_first_line() {
+    let args = json!({ "note": "æ".repeat(30_000) });
+    let summary = mcp_arguments_summary(&args, &[]);
+    let (notice, shown) = summary.split_once('\n').unwrap();
+    assert!(
+        notice.starts_with("Showing the first 20000 of 300"),
+        "{notice}"
+    );
+    assert!(notice.contains("Tap the step"), "{notice}");
+    assert_eq!(shown.chars().count(), MCP_CARD_ARGUMENT_CHARS);
+}
+
+#[tokio::test]
+async fn an_mcp_card_masks_every_secret_the_step_masks_or_shows_nothing() {
+    use crate::core::credentials::{AuthType, CredentialStore};
+    crate::core::secret_store::key_store::install_test_key_store();
+    let (pool, db) = crate::test_support::setup_test_db().await;
+    let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+    CredentialStore::upsert(
+        &pool,
+        &engine.event_bus,
+        "fixture",
+        &[],
+        AuthType::ApiKey,
+        "sk-stored-fixture-value",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let args = json!({
+        "body": "b".repeat(700),
+        "key": "sk-stored-fixture-value",
+        "old": "fixture-retired-access",
+    });
+    let masks = ["fixture-retired-access".to_string()];
+    let shown = engine.mcp_card_arguments(&args, &masks).await.unwrap();
+    assert!(!shown.contains("sk-stored-fixture-value"), "{shown}");
+    assert!(!shown.contains("fixture-retired-access"), "{shown}");
+    assert_eq!(shown.matches("[REDACTED]").count(), 2, "{shown}");
+
+    sqlx::query("ALTER TABLE credentials RENAME TO credentials_gone")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(engine.mcp_card_arguments(&args, &masks).await, None);
+    drop(engine);
+    pool.close().await;
+    crate::test_support::teardown_test_db(&db).await;
 }
 
 #[test]
@@ -504,6 +558,7 @@ async fn open_turn(
         thread_id,
         event: crate::engine::thread_events::ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "work".into(),
@@ -577,6 +632,7 @@ async fn routed_spawn_gate_case() {
             &EventMeta::NONE,
             &crate::tokio_util::sync::CancellationToken::new(),
             &caller(),
+            &[],
         )
         .await
         .unwrap();
@@ -611,6 +667,7 @@ async fn routed_spawn_gate_case() {
                 &EventMeta::NONE,
                 &crate::tokio_util::sync::CancellationToken::new(),
                 &caller(),
+                &[],
             )
             .await
             .unwrap();
@@ -691,6 +748,7 @@ async fn routed_spawn_dispatch_case() {
             &EventMeta::NONE,
             &crate::tokio_util::sync::CancellationToken::new(),
             &caller(),
+            &[],
         )
         .await
         .unwrap();
@@ -721,6 +779,7 @@ async fn run_coding_agent_result(
             &EventMeta::NONE,
             &crate::tokio_util::sync::CancellationToken::new(),
             &caller(),
+            &[],
         )
         .await
         .expect("run_coding_agent is handled by this dispatcher");

@@ -9,6 +9,7 @@
 # Options:
 #   --local          Run on this host, not on GitHub. Local-only flags imply it.
 #   --github         Run on GitHub, even a filtered run.
+#   -h, --help       Print this text and start nothing.
 #   -f <filter>      Filter tests by name (passed to cargo test as filter)
 #   --no-reset       Skip DB reset AND leave the workspace running for the next
 #                    invocation. Use for fast iteration on a single test.
@@ -60,6 +61,9 @@ export PROTO
 # The CLI tests shell out to the `lucidos` binary. Make sure it's built and at
 # the expected target path before tests run.
 cargo build --locked -p lucidos-cli
+# An engine the umbrella or --no-reset left running was started by another
+# script, so nothing here has named its binary yet.
+[ -n "${ENGINE_BIN:-}" ] || locate_launch_binaries
 export E2E_SNAPSHOT_ENGINE_BIN="$ENGINE_BIN"
 E2E_SNAPSHOT_TARGET_DIR="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 export E2E_SNAPSHOT_CLI_BIN="$E2E_SNAPSHOT_TARGET_DIR/debug/lucidos"

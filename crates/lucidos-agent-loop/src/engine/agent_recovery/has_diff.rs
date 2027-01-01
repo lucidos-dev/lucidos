@@ -66,7 +66,7 @@ pub async fn recover_orphan_cc_permission_requests(
             request_id,
             false,
             Some(crate::engine::agent_permission::RESTART_CLOSED_REASON.to_string()),
-            None,
+            crate::engine::thread_events::CardGrant::NotAsked,
             None,
             EventMeta::NONE,
             "[Recovery] CodingAgentPermissionResolved (orphan)",
@@ -731,6 +731,9 @@ async fn propose_one_held_back_change(
 /// same state the Diff button renders. Uncommitted work in a crashed session's
 /// worktree is in neither surface, and the next real proposal restores the file
 /// list.
+///
+/// Rows reconcile concurrently. Each is its own change, because one branch has
+/// at most one open change (`idx_changes_unique_open_branch`).
 pub async fn reconcile_emptied_changes_on_startup(engine: &crate::engine::LucidosEngine) {
     let started = std::time::Instant::now();
     let pending = match engine.changes().list_pending().await {
@@ -743,13 +746,11 @@ pub async fn reconcile_emptied_changes_on_startup(engine: &crate::engine::Lucido
             return;
         }
     };
-    for change in pending {
-        if change.file_count == 0 && !change.requires_restart {
-            continue;
-        }
-        let Some(thread_id) = change.thread_id else {
-            continue;
-        };
+    let to_check = pending
+        .into_iter()
+        .filter(|change| change.file_count != 0 || change.requires_restart)
+        .filter_map(|change| Some((change.thread_id?, change)));
+    for_each_recovering(to_check, |(thread_id, change)| async move {
         engine
             .reconcile_emptied_pending_change(
                 thread_id,
@@ -757,7 +758,8 @@ pub async fn reconcile_emptied_changes_on_startup(engine: &crate::engine::Lucido
                 &change.branch_name,
             )
             .await;
-    }
+    })
+    .await;
     log_legacy!(
         "[Recovery] emptied-change sweep finished in {}ms",
         started.elapsed().as_millis()

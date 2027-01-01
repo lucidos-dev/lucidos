@@ -61,7 +61,7 @@ impl EventStore {
             .fetch_all(&self.pool)
             .await?;
 
-        Self::rows_to_thread_summaries(rows)
+        self.rows_to_thread_summaries(rows).await
     }
 
     pub async fn get_recent_threads(
@@ -75,7 +75,7 @@ impl EventStore {
             .fetch_all(&self.pool)
             .await?;
 
-        Self::rows_to_thread_summaries(rows)
+        self.rows_to_thread_summaries(rows).await
     }
 
     pub async fn get_older_threads(
@@ -130,7 +130,7 @@ impl EventStore {
         }
         let rows = query.fetch_all(&self.pool).await?;
 
-        Self::rows_to_thread_summaries(rows)
+        self.rows_to_thread_summaries(rows).await
     }
 
     pub async fn get_filter_facets(
@@ -240,7 +240,7 @@ impl EventStore {
             .bind(max_family)
             .fetch_all(&self.pool)
             .await?;
-        Self::rows_to_thread_summaries(rows)
+        self.rows_to_thread_summaries(rows).await
     }
 
     pub async fn get_composing_threads(
@@ -255,7 +255,7 @@ impl EventStore {
         let rows = sqlx::query_as::<_, ThreadRow>(&sql)
             .fetch_all(&self.pool)
             .await?;
-        Self::rows_to_thread_summaries(rows)
+        self.rows_to_thread_summaries(rows).await
     }
 
     pub async fn list_historical_triggers(
@@ -357,7 +357,7 @@ impl EventStore {
             .fetch_all(&self.pool)
             .await?;
 
-        Self::rows_to_thread_summaries(rows)
+        self.rows_to_thread_summaries(rows).await
     }
 
     pub async fn list_thread_summaries(
@@ -384,7 +384,7 @@ impl EventStore {
             .bind(filters.limit)
             .fetch_all(&self.pool)
             .await?;
-        let mut summaries = Self::rows_to_thread_summaries(rows)?;
+        let mut summaries = self.rows_to_thread_summaries(rows).await?;
         // INVARIANT: A parent reads its children here, so each row says what waits below
         // it. Without this an orchestrator's row shows nothing pending while
         // its children hold every change.

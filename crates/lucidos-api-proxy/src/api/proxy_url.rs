@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::api::proxy::{
     browser_proxy_request_allowed, build_target_url, dispatch_scoped,
     forbidden_cross_origin_proxy_response, plaintext_to_a_public_host, redirect_path_within_base,
-    ScopeContext, ScopedPipeline, MAX_PROXY_REQUEST_BYTES,
+    Attempt, ScopeContext, ScopedPipeline, MAX_PROXY_REQUEST_BYTES,
 };
 use crate::api::proxy_cost::{cost_owner, prepare_request, record_model_call};
 use crate::api::proxy_oauth_layer::{DbOAuthTokenSource, OAuthLayer};
@@ -161,9 +161,10 @@ pub(crate) async fn dispatch_url(
     method: Method,
     headers: HeaderMap,
     body: Bytes,
+    attempt: &Attempt,
 ) -> Result<Response, (StatusCode, String)> {
     let target = resolve_url_target(ctx.pool, url, oauth_provider).await?;
-    dispatch_url_target(ctx, target, method, headers, body).await
+    dispatch_url_target(ctx, target, method, headers, body, attempt).await
 }
 
 async fn dispatch_url_target(
@@ -172,10 +173,12 @@ async fn dispatch_url_target(
     method: Method,
     mut headers: HeaderMap,
     body: Bytes,
+    attempt: &Attempt,
 ) -> Result<Response, (StatusCode, String)> {
     let layers = layers_for(ctx.pool, &target).await?;
-    let scoped =
-        ScopedPipeline::bind(ctx, &target.label, target.base_url.clone(), layers, false).await?;
+    let scoped = ScopedPipeline::bind(ctx, &target.label, target.base_url.clone(), layers, false)
+        .await?
+        .with_attempt(attempt.clone());
     let timeout = crate::api::proxy_timeout::resolve(ctx.pool, None).await?;
     let owner = cost_owner(&headers);
     let upstream = target.model_provider.map(Upstream::Direct);
@@ -210,6 +213,30 @@ pub(super) async fn proxy_url_handler(
     Query(query): Query<ProxyUrlQuery>,
     req: axum::extract::Request,
 ) -> Response {
+    proxy_url_inner(state, query, req, &Attempt::Retrying).await
+}
+
+/// INVARIANT: Takes the query as a `Result`, so a malformed one still gets
+/// the outcome header: nothing was sent.
+pub(super) async fn proxy_url_single_attempt_handler(
+    State(state): State<AppState>,
+    query: Result<Query<ProxyUrlQuery>, axum::extract::rejection::QueryRejection>,
+    req: axum::extract::Request,
+) -> Response {
+    let attempt = Attempt::single();
+    let response = match query {
+        Ok(Query(query)) => proxy_url_inner(state, query, req, &attempt).await,
+        Err(rejection) => rejection.into_response(),
+    };
+    attempt.stamp(response)
+}
+
+async fn proxy_url_inner(
+    state: AppState,
+    query: ProxyUrlQuery,
+    req: axum::extract::Request,
+    attempt: &Attempt,
+) -> Response {
     if !browser_proxy_request_allowed(req.headers()) {
         return forbidden_cross_origin_proxy_response();
     }
@@ -227,6 +254,7 @@ pub(super) async fn proxy_url_handler(
         method,
         headers,
         body,
+        attempt,
     )
     .await
     {

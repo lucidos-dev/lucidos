@@ -383,6 +383,7 @@ fn failed_terminal_withholds_at_idle() {
         IdleSession::default(),
         &Some(TerminalKind::Failed {
             error: "stream interrupted".into(),
+            provider_error: None,
         }),
     );
     assert_eq!(write, Some(IdleChangeWrite::Unfinished));
@@ -554,7 +555,8 @@ fn the_result_arm_clears_the_stop_latch_from_the_classified_terminal() {
     assert!(
         squashed(RUN_SRC).contains(
             "let clears = terminal_clears_user_hit_stop(&terminal_kind); \
-             if clears { user_hit_stop = false; redirect_cause = None; }"
+             let terminal_cancel_actor = if clears { user_hit_stop = false; \
+             redirect_cause = None; interrupt_cancel_actor.take() } else { None };"
         ),
         "the Result arm must clear the latch when the terminal clears it"
     );

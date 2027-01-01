@@ -59,6 +59,8 @@ The user clicks **Install** (or **Update**) or **Cancel**. Until they click, no 
 
 Uninstall is symmetric: confirming it deletes the recorded files and commits the deletion (`"Uninstall plugin: <id> v<version>"`) before emitting `PluginUninstalled`.
 
+**Edits nobody committed stay in history.** Before an install replaces a file the plugin did not install, the engine commits the version already there. Uninstall does the same for every file it deletes. If that commit fails, nothing is written or deleted. If Git ignores the file, no copy is kept, and the summary names it.
+
 **Confirming does not close the panel: it becomes a receipt.** It turns into a read-only, timestamped record of what the engine wrote or deleted. It lists any affected triggers under **Triggers to check**, and an install receipt offers **Open app** for each app it installed. The header's back arrow leaves it. It keeps its nav-history row, relabelled "Installed <name>" / "Uninstalled <name>", so Back or a reload still shows what happened. Cancel closes the panel, since nothing happened.
 
 **Setup runs on confirm, but only when there's *new* setup to run.** If the manifest carried a non-empty `setup` field, confirming spawns a **Lucidos Agent setup thread** and navigates the user into it.

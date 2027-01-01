@@ -38,7 +38,49 @@ pub(crate) fn cmd_approve(ws: &Workspace, path: &str) -> Result<(), BoxError> {
         true => println!("Approved {}", approved),
         false => println!("{} was already approved, unchanged", approved),
     }
+    for line in tie_lines(&parsed) {
+        println!("{line}");
+    }
     Ok(())
+}
+
+/// Where the script's token goes and which secrets it receives. An engine that
+/// sends neither field yields no line, rather than a false "not tied".
+fn tie_lines(reply: &serde_json::Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(base_url) = reply.get("base_url") {
+        lines.push(match base_url.as_str() {
+            Some(url) => format!("  Its token goes to: {url}"),
+            None => "  Not tied to a server yet. The first call ties it to the server that \
+                     data/config/apis.json names."
+                .to_string(),
+        });
+    }
+    if let Some(injects) = reply.get("injects") {
+        lines.push(match injects.as_array() {
+            Some(members) => format!(
+                "  It receives: {}",
+                members
+                    .iter()
+                    .filter_map(|member| member.as_str())
+                    .map(secret_label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => "  Not tied to any secrets yet. If data/config/apis.json names some, the \
+                     first call ties it to them."
+                .to_string(),
+        });
+    }
+    lines
+}
+
+fn secret_label(member: &str) -> String {
+    match member.split_once(':') {
+        Some(("c", name)) => format!("credential {name}"),
+        Some(("o", provider)) => format!("connected account {provider}"),
+        _ => member.to_string(),
+    }
 }
 
 fn script_path(ws: &Workspace, path: &str) -> std::path::PathBuf {
@@ -85,6 +127,33 @@ mod tests {
                 "{spelling}"
             );
         }
+    }
+
+    #[test]
+    fn an_approval_names_the_tied_server_and_secrets() {
+        let lines = tie_lines(&serde_json::json!({
+            "base_url": "https://api.example.test",
+            "injects": ["c:comfort-cloud", "o:google"],
+        }));
+        assert_eq!(
+            lines,
+            [
+                "  Its token goes to: https://api.example.test",
+                "  It receives: credential comfort-cloud, connected account google",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_approval_of_an_untied_script_says_the_first_call_ties_it() {
+        let lines = tie_lines(&serde_json::json!({ "base_url": null, "injects": null }));
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| line.contains("first call ties it")));
+    }
+
+    #[test]
+    fn a_reply_without_the_ties_claims_nothing() {
+        assert!(tie_lines(&serde_json::json!({ "approved": true })).is_empty());
     }
 
     #[test]

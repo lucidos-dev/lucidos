@@ -161,6 +161,7 @@ impl ResolvedModelSelection {
             forced_tool: None,
             service_tier: None,
             cache_mode: crate::llm::CacheMode::Implicit,
+            cache_affinity: None,
             generation_rule: crate::llm::model_registry::GenerationRule::AnyGeneration,
         }
     }

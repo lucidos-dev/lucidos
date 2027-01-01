@@ -563,8 +563,10 @@ impl SchedulerManager {
             return;
         }
 
-        let data_dir = self.host.workspace_path().join(crate::core::DATA_DIR);
-        let all_intents = crate::core::IntentStore::load_all(&data_dir);
+        let workspace = self.host.workspace_path();
+        let data_dir = workspace.join(crate::core::DATA_DIR);
+        let access = crate::core::agent_sandbox::FileAccessCheck::for_workspace(workspace);
+        let all_intents = crate::core::IntentStore::load_all(&access, &data_dir);
         let intents_by_name: HashMap<&str, &crate::core::intents::Intent> =
             all_intents.iter().map(|p| (p.name.as_str(), p)).collect();
 

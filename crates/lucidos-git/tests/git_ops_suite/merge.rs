@@ -10,6 +10,66 @@ async fn ff_main_to(
     ff_main_to_locked(&held, repo_root, branch_sha, main_sha).await
 }
 
+async fn pending_sync(repo: &Path) -> (String, String) {
+    commit_file(repo, "state", "old", "seed state").await;
+    let old = sha_of(repo, "main").await;
+    assert!(git_cmd(&["checkout", "-b", "feature"], repo)
+        .await
+        .unwrap()
+        .status
+        .success());
+    commit_file(repo, "state", "merged", "change state").await;
+    let new = sha_of(repo, "feature").await;
+    assert!(git_cmd(&["checkout", "main"], repo)
+        .await
+        .unwrap()
+        .status
+        .success());
+    (old, new)
+}
+
+#[tokio::test]
+async fn sync_race_keeps_unrelated_output_and_refreshes_touch_only_paths() {
+    let (_tmp, repo) = make_test_repo().await;
+    let (old, new) = pending_sync(&repo).await;
+    std::fs::write(repo.join("init.txt"), "script output").unwrap();
+    std::fs::remove_file(repo.join("state")).unwrap();
+    std::fs::write(repo.join("state"), "old").unwrap();
+    ff_main_to(&repo, &new, &old).await.unwrap();
+    assert_eq!(std::fs::read(repo.join("state")).unwrap(), b"merged");
+    assert_eq!(
+        std::fs::read(repo.join("init.txt")).unwrap(),
+        b"script output"
+    );
+    assert!(git_cmd(&["diff", "--cached", "--quiet", &new], &repo)
+        .await
+        .unwrap()
+        .status
+        .success());
+}
+
+#[tokio::test]
+async fn sync_race_refuses_an_overlapping_write_or_deletion_before_moving_main() {
+    for deleted in [false, true] {
+        let (_tmp, repo) = make_test_repo().await;
+        let (old, new) = pending_sync(&repo).await;
+        let file = repo.join("state");
+        if deleted {
+            std::fs::remove_file(&file).unwrap();
+        } else {
+            std::fs::write(&file, "script output").unwrap();
+        }
+        let err = ff_main_to(&repo, &new, &old).await.unwrap_err();
+        assert!(err.to_string().contains("state"), "{err}");
+        assert_eq!(sha_of(&repo, "main").await, old);
+        if deleted {
+            assert!(!file.exists());
+        } else {
+            assert_eq!(std::fs::read(file).unwrap(), b"script output");
+        }
+    }
+}
+
 #[test]
 fn merge_direction_filter_rejects_main_into_branch() {
     let branch = "claude-code/20260325-115419-8fded7";
@@ -882,7 +942,7 @@ async fn lucidos_source_worktree_bases_off_main_not_parked_head() {
         "precondition: parked HEAD must differ from main"
     );
 
-    let base = resolve_worktree_base(&repo, false).await;
+    let base = resolve_worktree_base(&repo, false).await.unwrap();
     assert_eq!(
         base.as_deref(),
         Some("main"),
@@ -927,7 +987,7 @@ async fn lucidos_source_worktree_bases_off_main_not_parked_head() {
 #[tokio::test]
 async fn external_repo_worktree_base_is_none_without_origin() {
     let (_tmp, repo) = make_test_repo().await;
-    let base = resolve_worktree_base(&repo, true).await;
+    let base = resolve_worktree_base(&repo, true).await.unwrap();
     assert_eq!(
         base, None,
         "external repo with no origin remote should branch from HEAD (None)"

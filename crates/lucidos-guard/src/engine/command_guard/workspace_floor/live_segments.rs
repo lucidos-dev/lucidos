@@ -1,8 +1,9 @@
+use super::arguments::View;
 use super::operations::bare_head;
 use crate::engine::command_guard as guard;
 use crate::engine::command_guard::shell_syntax;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Input {
     Shell(String),
     Python(String),
@@ -10,14 +11,18 @@ pub(super) enum Input {
     Data { body: String, written: bool },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct LiveSegment {
     pub(super) text: String,
     pub(super) piped: bool,
     pub(super) backgrounded: bool,
     pub(super) and_chained: bool,
     pub(super) or_chained: bool,
+    /// True when a `;;` ends it, so a `case` takes its next pattern.
+    pub(super) ends_branch: bool,
     pub(super) inputs: Vec<Input>,
+    /// The arguments of the function this runs in, when the guard knows them.
+    pub(super) arguments: Option<View>,
 }
 
 pub(super) fn live_segments(command: &str) -> Option<Vec<LiveSegment>> {
@@ -42,7 +47,9 @@ pub(super) fn live_segments_mode(
             backgrounded: raw.backgrounded,
             and_chained: raw.and_chained,
             or_chained: raw.or_chained,
+            ends_branch: false,
             inputs: Vec::new(),
+            arguments: None,
         };
         for doc in raw.heredocs {
             let mut input = heredoc_input(&seg, &raw.consumer_text, &doc.body);

@@ -77,7 +77,7 @@ pub(super) async fn serve_sdk_prefs_js(
     State(state): State<AppState>,
     Query(query): Query<SdkPrefsQuery>,
 ) -> Response {
-    let Some(script) = SDK_PREFS_JS.read() else {
+    let Some(script) = SDK_PREFS_JS.read(&state) else {
         return SDK_PREFS_JS.missing();
     };
     let Some(device) = query.device.as_deref() else {

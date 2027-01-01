@@ -752,6 +752,78 @@ fn derive_allow_pattern_session_edit_missing_path_returns_none() {
     );
 }
 
+const OTHER_FILE_WRITE_TOOLS: &[&str] =
+    &["edit", "create", "write", "str_replace_editor", "MultiEdit"];
+
+#[test]
+fn derive_allow_pattern_session_scopes_every_file_write_tool_to_its_path() {
+    let input = serde_json::json!({ "file_path": "/tmp/new.txt" });
+    for tool in OTHER_FILE_WRITE_TOOLS {
+        assert_eq!(
+            derive_allow_pattern(tool, &input, AllowScope::Session, &TrustedHeads::NONE),
+            Some(format!("{tool}(/tmp/new.txt)")),
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn derive_allow_pattern_session_file_write_without_a_path_returns_none() {
+    for input in [
+        serde_json::json!({ "old_string": "x" }),
+        serde_json::json!({ "file_path": "" }),
+    ] {
+        for tool in OTHER_FILE_WRITE_TOOLS {
+            assert_eq!(
+                derive_allow_pattern(tool, &input, AllowScope::Session, &TrustedHeads::NONE),
+                None,
+                "{tool} {input}"
+            );
+        }
+    }
+}
+
+#[test]
+fn derive_allow_pattern_session_relative_write_path_returns_none() {
+    for path in ["notes.md", "./notes.md", "../notes.md", "~/notes.md"] {
+        let input = serde_json::json!({ "file_path": path });
+        for tool in OTHER_FILE_WRITE_TOOLS.iter().chain(&["Edit", "Write"]) {
+            assert_eq!(
+                derive_allow_pattern(tool, &input, AllowScope::Session, &TrustedHeads::NONE),
+                None,
+                "{tool} {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn derive_allow_pattern_session_two_different_write_paths_return_none() {
+    let input = serde_json::json!({
+        "file_path": "/tmp/granted.ipynb",
+        "notebook_path": "/tmp/other.ipynb",
+    });
+    for tool in ["Edit", "NotebookEdit"] {
+        assert_eq!(
+            derive_allow_pattern(tool, &input, AllowScope::Session, &TrustedHeads::NONE),
+            None,
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn derive_allow_pattern_broad_returns_none_for_every_file_write_tool() {
+    let input = serde_json::json!({ "file_path": "/tmp/new.txt" });
+    for tool in OTHER_FILE_WRITE_TOOLS {
+        assert_eq!(
+            derive_allow_pattern(tool, &input, AllowScope::Broad, &TrustedHeads::NONE),
+            None,
+            "{tool}"
+        );
+    }
+}
+
 #[test]
 fn derive_allow_pattern_session_bash_reuses_narrow_pattern() {
     let input = serde_json::json!({"command": "git push origin main"});

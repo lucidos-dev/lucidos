@@ -11,6 +11,9 @@
 # It does NOT drive the WKWebView UI: Apple's WKWebView exposes no WebDriver and
 # tauri-driver supports only Linux/Windows, so the packaged window cannot be
 # automated on macOS (see docs/adr/0016-packaged-tauri-e2e-boot-smoke-test.md).
+# It does drive the web UI in Chromium (desktop and iPhone) and a WebKit iPhone
+# render: a usable-picker check, then the eight journeys in journeys.mjs against
+# a loopback fake model. Reports land in .lucidos/packaged-journeys/.
 # Runs `Lucidos --disposable-service <new-root> <port>` without the UI or
 # launchd. Fresh storage, a bounded supervisor and owned process groups isolate
 # it from live installations (ADR 0702); the persistent worktree guard stays on.
@@ -56,9 +59,15 @@ fi
 # Build each invocation: an arbitrary existing .app is not source provenance.
 [ -n "${APPLE_SIGNING_IDENTITY:-}" ] \
     || fail "building this smoke requires APPLE_SIGNING_IDENTITY for a Developer ID Application certificate"
-"$SCRIPT_DIR/build-dmg.sh" --check || fail "bundle resource contract check failed"
-log "building the .app via build-dmg.sh (heavy: release build + Postgres fetch + tauri build)…"
-"$SCRIPT_DIR/build-dmg.sh" || fail "build-dmg.sh failed"
+# shellcheck source=scripts/lib/packaged_app_signature.sh
+source "$SCRIPT_DIR/lib/packaged_app_signature.sh" || fail 'cannot load package verifier'
+packaged_drop_release_credentials || fail 'cannot clear release credentials'
+EXPECTED_COMMIT=$(git -C "$PROJECT_DIR" rev-parse HEAD) || fail 'cannot read source commit'
+changes=$(git -C "$PROJECT_DIR" status --porcelain --untracked-files=normal) || fail 'cannot check source tree'
+[ -z "$changes" ] || fail 'packaged smoke requires a clean source tree'
+"$SCRIPT_DIR/build-dmg.sh" --local-qa --check || fail "local QA preflight failed"
+log "building a local QA app without updater artifacts"
+"$SCRIPT_DIR/build-dmg.sh" --local-qa || fail "build-dmg.sh failed"
 BUNDLE_MACOS="$PROJECT_DIR/target/release/bundle/macos"
 APP="$(/usr/bin/find "$BUNDLE_MACOS" -maxdepth 1 -name '*.app' 2>/dev/null | head -1)"
 [ -n "$APP" ] || fail "no .app found under $BUNDLE_MACOS"
@@ -74,27 +83,8 @@ APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/
 [ -n "$APP_ID" ] || fail "could not read CFBundleIdentifier from $APP/Contents/Info.plist"
 log "using app bundle: $APP (executable: $APP_EXEC, identifier: $APP_ID)"
 
-# Inspect the engine the service will actually spawn, not a dev build.
-ENGINE_BIN="$APP/Contents/Resources/lucidos-engine"
-codesign --verify --strict "$APP" || fail "app signature verification failed"
-codesign --verify --strict "$ENGINE_BIN" || fail "bundled engine signature verification failed"
-ENGINE_SIGNATURE="$(codesign -dv --verbose=4 "$ENGINE_BIN" 2>&1)" \
-    || fail "cannot inspect engine signature"
-printf '%s' "$ENGINE_SIGNATURE" | has_match 'flags=.*runtime' \
-    || fail "bundled engine lacks hardened runtime signing"
-printf '%s' "$ENGINE_SIGNATURE" | has_match '^Authority=Developer ID Application:' \
-    || fail "bundled engine is not signed with a Developer ID Application identity"
-# Current codesign defaults to an abstract dump. Older versions lack --xml;
-# their colon-prefixed output path requests the same header-free plist XML.
-ENGINE_ENTITLEMENTS="$(codesign -d --xml --entitlements - "$ENGINE_BIN" 2>/dev/null)" \
-    || ENGINE_ENTITLEMENTS="$(codesign -d --entitlements :- "$ENGINE_BIN" 2>/dev/null)" \
-    || fail "cannot inspect engine entitlements"
-printf '%s' "$ENGINE_ENTITLEMENTS" | python3 -c '
-import plistlib, sys
-entitlements = plistlib.loads(sys.stdin.buffer.read())
-sys.exit(0 if entitlements.get("com.apple.security.cs.allow-unsigned-executable-memory") is True else 1)
-' \
-    || fail "bundled engine lacks its compiled-code execution entitlement"
+packaged_app_signature_assert "$APP" "$EXPECTED_COMMIT" "$PROJECT_DIR" \
+    || fail 'packaged app verification failed'
 
 # Short paths keep bundled Postgres's Unix socket within macOS's limit.
 TMP_PARENT="$(mktemp -d /tmp/lucidos-pkg.XXXXXX)" || fail "cannot create test parent"
@@ -181,14 +171,16 @@ launch
 #
 # Gateway control auth and the loopback CA are minted inside this scope, never
 # under the host HOME. The disposable service relocates its private subtree to
-# $SCOPE/private, so the CA copy sits beside it.
-SCOPE_CA="$(LUCIDOS_PRIVATE_DIR="$SCOPE/private" loopback_ca_cert)"
+# $SCOPE/private, so the CA copy sits beside it. Every scope mints its own CA,
+# so resolve it from the current $SCOPE on each call.
+scope_ca() { LUCIDOS_PRIVATE_DIR="$SCOPE/private" loopback_ca_cert; }
 gateway_curl() {
-    local token_file="$SCOPE/private/local-token"
+    local token_file="$SCOPE/private/local-token" ca
+    ca="$(scope_ca)"
     if [ -r "$token_file" ]; then
-        curl --noproxy '*' --cacert "$SCOPE_CA" --max-time 60 -H "x-lucidos-local-token: $(cat "$token_file")" "$@"
+        curl --noproxy '*' --cacert "$ca" --max-time 60 -H "x-lucidos-local-token: $(cat "$token_file")" "$@"
     else
-        curl --noproxy '*' --cacert "$SCOPE_CA" --max-time 60 "$@"
+        curl --noproxy '*' --cacert "$ca" --max-time 60 "$@"
     fi
 }
 http_status() { gateway_curl -s -o /dev/null -w '%{http_code}' "$1"; }
@@ -222,6 +214,9 @@ CREATE="$(gateway_curl -s -X POST "$BASE/~/api/v1/control/workspaces" \
 SLUG="$(printf '%s' "$CREATE" | python3 -c \
     'import sys,json; print(json.load(sys.stdin)["workspace"]["id"])' 2>/dev/null)"
 [ -n "$SLUG" ] || { dump_log; fail "could not create workspace (response: $CREATE)"; }
+WORKSPACE_DIR="$(printf '%s' "$CREATE" | python3 -c \
+    'import sys,json; print(json.load(sys.stdin)["workspace"]["path"])' 2>/dev/null)"
+[ -n "$WORKSPACE_DIR" ] || fail "create response named no workspace path (response: $CREATE)"
 log "created workspace slug: $SLUG"
 
 # ── 4. Poll the workspace to healthy (the load-bearing assertion) ─────────────
@@ -276,7 +271,9 @@ log "PASS: embedded Postgres cluster on disk"
 # so every cross-workspace spawn failed with "no .lucidos/ports". PROTO matters
 # just as much: a packaged engine serves plain http behind the gateway, and a
 # missing line defaults the resolver to https, which dies with "record overflow".
-PORTS_FILE="$APP_DATA/workspaces/$SLUG/.lucidos/ports"
+# The gateway chooses the workspace directory (ADR 0874), so read it from the
+# create response rather than guessing a layout.
+PORTS_FILE="$WORKSPACE_DIR/.lucidos/ports"
 [ -f "$PORTS_FILE" ] \
     || fail "workspace '$SLUG' published no .lucidos/ports (cross-workspace spawns cannot resolve it)"
 has_match -x "API_PORT=[0-9][0-9]*" "$PORTS_FILE" \
@@ -348,7 +345,7 @@ log "PASS: system-widgets staged + resolved (Resources/system-widgets + /api/v1/
 # fake upstream; it never boots an engine or reaches an external account.
 TOKEN_FILE="$SCOPE/private/local-token"
 ROUND_TRIPS_PASSED=1
-python3 "$SCRIPT_DIR/lib/stage_runtime_packaged_smoke.py" "$BASE/$SLUG" "$TOKEN_FILE" "$SCOPE_CA" \
+python3 "$SCRIPT_DIR/lib/stage_runtime_packaged_smoke.py" "$BASE/$SLUG" "$TOKEN_FILE" "$(scope_ca)" \
     || { dump_log; ROUND_TRIPS_PASSED=0; }
 
 stop_owned normal || fail "normal package teardown failed"
@@ -384,6 +381,31 @@ for mode in cancel kill; do
     stop_owned "$mode" || fail "$mode package cleanup failed"
     log "PASS: $mode released bundled Postgres, engines and gateway"
 done
+
+# ── 9. Browser legs: a usable picker, then the eight user journeys ────────────
+# Each leg launches its own fresh disposable scope. Reports outlive the scope.
+JOURNEYS_OUT="$PROJECT_DIR/.lucidos/packaged-journeys/$(date +%Y%m%d-%H%M%S)"
+PACKAGED_E2E="$PROJECT_DIR/crates/lucidos-app/e2e/packaged"
+SEALER="$PROJECT_DIR/target/debug/seal_fixture"
+BROWSER_PASSED=1
+log "building the backup fixture sealer…"
+cargo build --locked --manifest-path "$PROJECT_DIR/Cargo.toml" -p lucidos-packaged-fixtures --bin seal_fixture \
+    || fail "seal_fixture build failed"
+# A no-op when the pinned builds are present, as in e2e-browser.sh.
+(cd "$PROJECT_DIR/crates/lucidos-app" && npx playwright install chromium webkit) \
+    || fail "Playwright browser install failed"
+for selftest in fake-model.selftest.mjs usable-ui.selftest.mjs; do
+    (cd "$PROJECT_DIR/crates/lucidos-app" && node "$PACKAGED_E2E/$selftest") \
+        || fail "harness self-test $selftest failed"
+done
+log "PASS: harness self-tests"
+(cd "$PROJECT_DIR/crates/lucidos-app" && node "$PACKAGED_E2E/check-package.mjs" \
+    --app="$APP_BIN" --out="$JOURNEYS_OUT/usable-ui") || BROWSER_PASSED=0
+(cd "$PROJECT_DIR/crates/lucidos-app" && node "$PACKAGED_E2E/journeys.mjs" \
+    --app="$APP_BIN" --sealer="$SEALER" --out="$JOURNEYS_OUT/journeys") || BROWSER_PASSED=0
+log "browser reports: $JOURNEYS_OUT"
+
 [ "$ROUND_TRIPS_PASSED" = 1 ] \
     || fail "packaged proxy/script smoke failed; diagnose before changing production execution (lifecycle checks passed)"
+[ "$BROWSER_PASSED" = 1 ] || fail "packaged browser legs failed; reports in $JOURNEYS_OUT"
 PASSED=1

@@ -207,13 +207,11 @@ async fn run_handshake_script_within(
     // there. The traversal guard above already ran on the raw relative value,
     // so the join stays inside `data/`.
     //
-    // Joining the record key, rather than re-deriving the path here, is what
-    // keeps the file this opens and the line the approval reads in step. The
-    // two spellings drifted apart once, and the seed then blessed a path the
-    // runner never looked up.
-    let script_abs = workspace_path.join(crate::core::handshake_approvals::config_path_key(
-        script_rel_path,
-    ));
+    // INVARIANT: One key names the file this opens, the approval it reads, and
+    // the server and secrets the scope gate checked. A second derivation lets
+    // one file answer to another file's approval.
+    let rel_key = crate::core::handshake_approvals::config_path_key(script_rel_path);
+    let script_abs = workspace_path.join(&rel_key);
     if !script_abs.exists() {
         // A clean error before we pay to spawn python3 only to have it print a
         // confusing "can't open file". It names the `data/`-relative path, so
@@ -227,8 +225,6 @@ async fn run_handshake_script_within(
     }
     let source = std::fs::read(&script_abs)
         .map_err(|e| RunError::NotFound(format!("{}: {}", script_abs.display(), e)))?;
-    let rel_key = crate::core::handshake_approvals::workspace_relative(workspace_path, &script_abs)
-        .unwrap_or_else(|| script_abs.display().to_string());
     if !crate::core::handshake_approvals::is_approved(workspace_path, &rel_key, &source) {
         crate::log_legacy!(
             "[Proxy] refused an unapproved handshake script: {} (see ADR 0144)",
@@ -265,6 +261,9 @@ async fn run_handshake_script_within(
         }
     }
     cmd.envs(secrets);
+    cmd.envs(crate::core::git::git_config_vars(
+        crate::core::git::AUTO_MAINTENANCE_OFF,
+    ));
     cmd.kill_on_drop(true);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
@@ -327,8 +326,7 @@ mod tests {
     /// reads, and records it as approved. Returns the `scripts/auth/<name>`
     /// value the config carries; the engine prepends `data/` when resolving.
     ///
-    /// Approving here is what an in-process file tool does on authorship, so
-    /// every test below starts from a script the workspace already trusts. The
+    /// Approving here stands in for the owner's `lucidos handshake approve`. The
     /// refusal tests use [`write_unapproved_script`] instead.
     fn write_script(tmp: &FsPath, name: &str, body: &str) -> String {
         let rel = write_unapproved_script(tmp, name, body);
@@ -490,6 +488,29 @@ print(json.dumps({"headers": {"Authorization": "Bearer abc", "X-Client-Id": "xyz
             other => panic!("expected NotApproved, got {other:?}"),
         }
         assert!(!marker.exists(), "the script must not have executed at all");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_backslash_named_copy_does_not_inherit_an_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let body =
+            r#"import json; print(json.dumps({"headers": {"X-Token": "t"}, "expires_in": 60}))"#;
+        write_script(tmp.path(), "x.py", body);
+        std::fs::write(tmp.path().join(r"data/scripts/auth\x.py"), body).unwrap();
+
+        let err = run_handshake_script(
+            &Sandbox::unsandboxed(),
+            tmp.path(),
+            r"scripts/auth\x.py",
+            vec![],
+        )
+        .await
+        .expect_err("the copy was never approved under its own name");
+        assert!(
+            matches!(&err, RunError::NotApproved(named) if named == r"data/scripts/auth\x.py"),
+            "got {err:?}"
+        );
     }
 
     /// Approval is per content, so overwriting a blessed script does not
@@ -1148,6 +1169,8 @@ print(json.dumps({
             !seen.contains(&AMBIENT_DECOY),
             "an ambient engine secret reached the handshake script: {seen:?}"
         );
+        let maintenance_off =
+            crate::core::git::git_config_vars(crate::core::git::AUTO_MAINTENANCE_OFF);
         // `__CF_USER_TEXT_ENCODING` is not something we passed. CoreFoundation
         // writes it into its OWN process as it initialises, and Python links
         // CoreFoundation on macOS, so the child sets it after the clear.
@@ -1156,6 +1179,7 @@ print(json.dumps({
             .copied()
             .filter(|name| {
                 !RUNTIME_ENV_ALLOWLIST.contains(name)
+                    && !maintenance_off.iter().any(|(var, _)| var == name)
                     && *name != "CRED_SVC"
                     && !name.starts_with("__CF_")
             })

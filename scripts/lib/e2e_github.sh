@@ -44,6 +44,9 @@ E2E_GITHUB_TESTS_STARTED_MARK="[e2e-github] test jobs started"
 # A run that never produced a verdict: a refused push, a workflow that never
 # started, a cancelled run, a shard with no output. Distinct from 71, 72, 75.
 E2E_GITHUB_NO_VERDICT_EXIT=76
+# Only dispatch-only exposes these to the Factory adapter.
+E2E_GITHUB_PRE_PUSH_EXIT=78
+E2E_GITHUB_SCAN_EXIT=79
 # The main check adds the engine, crates and script suites on Linux and macOS,
 # plus the frontend suite on Linux, to the ordinary e2e suites.
 # shellcheck disable=SC2034 # read by scripts/e2e-github.sh after it sources this
@@ -217,6 +220,24 @@ e2e_github_busy_fallback() {
     exec "$(dirname "${BASH_SOURCE[0]}")/../e2e-github.sh" "$suite" --commit "$sha" ${E2E_ARGS[@]+"${E2E_ARGS[@]}"}
 }
 
+# e2e_answer_help <script> <suite> <arg>...: print the script's own header and
+# exit when an argument before `--` asks for help. To the browser suite, -h
+# means --headed.
+e2e_answer_help() {
+    local script="$1" suite="$2" arg
+    shift 2
+    for arg in "$@"; do
+        case "$suite $arg" in
+            *" --") return 0 ;;
+            "browser -h") ;;
+            *" --help" | *" -h")
+                awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$script"
+                exit 0
+                ;;
+        esac
+    done
+}
+
 # e2e_github_handoff <suite> "$@": GitHub is the default for a whole suite.
 # Replace this process with the driver unless the run must stay here: --local,
 # a filtered run, a local-only flag or variable, an inherited
@@ -232,6 +253,7 @@ e2e_github_busy_fallback() {
 e2e_github_handoff() {
     local suite="$1" arg github="" local_run="" past_dashes="" reason="" env_name lean=""
     shift
+    e2e_answer_help "${BASH_SOURCE[1]}" "$suite" "$@"
     E2E_ARGS=()
     for arg in "$@"; do
         if [ -z "$past_dashes" ]; then
@@ -457,7 +479,7 @@ e2e_github_build_commit() {
     rm -f "$index"
     [ -n "$full_tree" ] || { echo "ERROR: could not add the e2e request to the stripped tree" >&2; return 1; }
 
-    release_tree_scan "$repo" "$full_tree" || return 1
+    release_tree_scan "$repo" "$full_tree" || return "$E2E_GITHUB_SCAN_EXIT"
 
     GIT_AUTHOR_NAME="$E2E_GITHUB_AUTHOR_NAME" GIT_AUTHOR_EMAIL="$E2E_GITHUB_AUTHOR_EMAIL" \
     GIT_COMMITTER_NAME="$E2E_GITHUB_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$E2E_GITHUB_AUTHOR_EMAIL" \
@@ -467,11 +489,16 @@ e2e_github_build_commit() {
 e2e_github_push() {
     local repo="$1" commit="$2" branch="$3"
     e2e_github_is_run_branch "$branch" || { echo "ERROR: refusing to push to '$branch'" >&2; return 1; }
-    local out
-    # GitHub answers every new branch with a pull-request hint; show it only
-    # when the push failed.
-    out="$(release_tree_push "$repo" "$E2E_GITHUB_REMOTE" "$commit" "refs/heads/$branch" 2>&1)" \
-        || { printf '%s\n' "$out" >&2; return 1; }
+    local out rc RELEASE_TREE_PUSH_STAGE=""
+    # Keep GitHub's branch creation hints quiet on success. Classify the
+    # failure inside the subshell where the mirror gate records its stage.
+    out="$(
+        release_tree_push "$repo" "$E2E_GITHUB_REMOTE" "$commit" "refs/heads/$branch" 2>&1 || {
+            [ "$RELEASE_TREE_PUSH_STAGE" != scan ] || return "$E2E_GITHUB_SCAN_EXIT"
+            [ "$RELEASE_TREE_PUSH_STAGE" != preflight ] || return "$E2E_GITHUB_PRE_PUSH_EXIT"
+            return 1
+        }
+    )" || { rc=$?; printf '%s\n' "$out" >&2; return "$rc"; }
 }
 
 e2e_github_delete_branch() {
@@ -995,24 +1022,47 @@ PY
 # build the memory gate refused, or whose warm-up failed, since it tested
 # nothing.
 
-# e2e_github_shard_rc <dir> <id>: the shard's exit code, or the no-verdict code.
+# shellcheck disable=SC2034 # also read by scripts/lib/main_check.sh
+E2E_GITHUB_SHARD_VERDICTS_MARK='── Shard verdicts ──'
+
+# e2e_github_rc_outcome <rc>: classify a settled exit code.
+e2e_github_rc_outcome() {
+    case "$1" in
+        0) echo pass ;;
+        "$E2E_GITHUB_NO_VERDICT_EXIT") echo no-verdict ;;
+        *) echo fail ;;
+    esac
+}
+
+# e2e_github_shard_rc <dir> <id>: print the settled exit code and reason slug.
 # Needs HOST_MEMORY_BUILD_REFUSED_EXIT, which scripts/lib/e2e.sh sources.
 e2e_github_shard_rc() {
-    local rc_file="$1/e2e-out-$2/$2.rc" rc task
-    rc="$(cat "$rc_file" 2>/dev/null)"
+    local artifact="$1/e2e-out-$2" rc task reason
+    if [ ! -d "$artifact" ]; then
+        echo "ERROR: the $2 shard uploaded no artifact, so it produced no verdict." >&2
+        printf '%s missing-artifact\n' "$E2E_GITHUB_NO_VERDICT_EXIT"
+        return
+    fi
+
+    rc="$(cat "$artifact/$2.rc" 2>/dev/null)" || rc=""
     case "$rc" in
-        '' | *[!0-9]*) echo "$E2E_GITHUB_NO_VERDICT_EXIT" ;;
+        '' | *[!0-9]*)
+            echo "ERROR: the $2 shard has no usable exit code, so it produced no verdict." >&2
+            reason=no-exit-code
+            ;;
         "$HOST_MEMORY_BUILD_REFUSED_EXIT")
             echo "ERROR: the $2 shard's build never started (exit $rc), so it tested nothing." >&2
-            echo "$E2E_GITHUB_NO_VERDICT_EXIT"
+            reason=build-refused
             ;;
         "$E2E_WARM_FAILED_EXIT")
-            task="$(sed -n 's/^ERROR: warm-up task \([^ ]*\) .*/\1/p' "$1/e2e-out-$2/$2.log" 2>/dev/null | tail -n 1)"
-            echo "ERROR: the $2 shard's ${task:-warm-up} setup failed (exit $rc), so it tested nothing." >&2
-            echo "$E2E_GITHUB_NO_VERDICT_EXIT"
+            task="$(sed -n 's/^ERROR: warm-up task \([^ ]*\) .*/\1/p' "$artifact/$2.log" 2>/dev/null | tail -n 1)"
+            task="${task:-warm-up}"
+            echo "ERROR: the $2 shard's $task setup failed (exit $rc), so it tested nothing." >&2
+            reason="setup-failed:$task"
             ;;
-        *) echo "$rc" ;;
+        *) printf '%s -\n' "$rc"; return ;;
     esac
+    printf '%s %s\n' "$E2E_GITHUB_NO_VERDICT_EXIT" "$reason"
 }
 
 e2e_github_shard_log() { printf '%s\n' "$1/e2e-out-$2/$2.log"; }
@@ -1033,7 +1083,7 @@ e2e_github_worse_rc() {
 # scripts/lib/e2e.sh.
 e2e_github_report() {
     local dir="$1" entries="$1/e2e-plan/entries"
-    local overall=0 suite project id rc log phase_rc project_rcs=() combined
+    local overall=0 suite project id rc reason log phase_rc project_rcs=() shard_verdicts=() combined
 
     if [ ! -s "$entries" ]; then
         echo "ERROR: the run uploaded no shard plan, so it produced no verdict." >&2
@@ -1047,7 +1097,8 @@ e2e_github_report() {
             echo "══ $id (GitHub) ══"
             log="$(e2e_github_shard_log "$dir" "$id")"
             cat "$log" 2>/dev/null || echo "ERROR: no output from the $id shard"
-            rc="$(e2e_github_shard_rc "$dir" "$id")"
+            read -r rc reason <<<"$(e2e_github_shard_rc "$dir" "$id")"
+            shard_verdicts+=("$id $suite - $(e2e_github_rc_outcome "$rc") $rc $reason")
             echo "── $id exit code: $rc ──"
             overall="$(e2e_github_worse_rc "$overall" "$rc")"
         done <"$entries"
@@ -1062,8 +1113,9 @@ e2e_github_report() {
         while read -r id s p _; do
             [ "$s" = browser ] && [ "$p" = "$project" ] || continue
             log="$(e2e_github_shard_log "$dir" "$id")"
-            cat "$log" 2>/dev/null >>"$combined"
-            rc="$(e2e_github_shard_rc "$dir" "$id")"
+            cat "$log" 2>/dev/null >>"$combined" || :
+            read -r rc reason <<<"$(e2e_github_shard_rc "$dir" "$id")"
+            shard_verdicts+=("$id $s $p $(e2e_github_rc_outcome "$rc") $rc $reason")
             phase_rc="$(e2e_github_worse_rc "$phase_rc" "$rc")"
         done <"$entries"
         cat "$combined"
@@ -1074,8 +1126,11 @@ e2e_github_report() {
     done
 
     if [ "${#project_rcs[@]}" -gt 0 ]; then
-        report_project_exit_codes "$overall" "${project_rcs[@]}"
-        overall=$?
+        report_project_exit_codes "$overall" "${project_rcs[@]}" || overall=$?
+    fi
+    if [ "${#shard_verdicts[@]}" -gt 0 ]; then
+        printf '\n%s\n' "$E2E_GITHUB_SHARD_VERDICTS_MARK"
+        printf '  %s\n' "${shard_verdicts[@]}"
     fi
     return "$overall"
 }

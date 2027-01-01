@@ -1,6 +1,8 @@
 import { useState, useLayoutEffect, useRef } from 'preact/hooks';
 import type { RefObject } from 'preact';
 import { getRemPx } from '../utils/dom';
+import { useFontMetricsResize } from '../components/chat/promptResize';
+import type { ComposerCompact } from './useComposerCompact';
 import { computeFitsInOneRow, contentWidthOf } from './useFitsInOneRow';
 
 export const FOLD_KEY_ATTR = 'data-fold-key';
@@ -48,20 +50,29 @@ export function computePromptCollapse(input: PromptCollapseInput): number {
   return best;
 }
 
+export function leastWidthOf(item: HTMLElement): number {
+  const width = item.getBoundingClientRect().width;
+  const { flexShrink, minWidth } = getComputedStyle(item);
+  const floor = parseFloat(minWidth);
+  return Number(flexShrink) > 0 && floor > 0 ? Math.min(width, floor) : width;
+}
+
 export function usePromptActionCollapse(
   containerRef: RefObject<HTMLElement>,
   memberKeys: readonly string[],
   memberGroups: readonly FoldGroup[],
-  compact = false,
+  compact: ComposerCompact = null,
   gapRem = 0.5,
 ): number {
   const [folded, setFolded] = useState(0);
   const widths = useRef<Map<string, number>>(new Map());
   const keys = memberKeys.join(' ');
+  const [fontMetrics, setFontMetrics] = useState(0);
+  useFontMetricsResize(() => setFontMetrics((n) => n + 1));
   useLayoutEffect(() => {
     widths.current = new Map();
     setFolded(0);
-  }, [keys, compact]);
+  }, [keys, compact, fontMetrics]);
   useLayoutEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -71,7 +82,7 @@ export function usePromptActionCollapse(
       let moreWidth = 0;
       let pinnedClusterCount = 0;
       container.querySelectorAll<HTMLElement>('[data-row-item]').forEach((item) => {
-        const width = item.getBoundingClientRect().width;
+        const width = leastWidthOf(item);
         const key = item.getAttribute(FOLD_KEY_ATTR);
         if (key === '') { moreWidth = width; return; }
         if (key !== null) { seen.set(key, width); return; }
@@ -99,6 +110,6 @@ export function usePromptActionCollapse(
       ro.disconnect();
       mo.disconnect();
     };
-  }, [containerRef, keys, compact, gapRem, memberKeys, memberGroups]);
+  }, [containerRef, keys, compact, fontMetrics, gapRem, memberKeys, memberGroups]);
   return folded;
 }

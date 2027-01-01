@@ -38,7 +38,10 @@ pub fn launch_role(args: impl IntoIterator<Item = OsString>) -> LaunchRole {
     let has = |flag: &str| flags.iter().any(|a| a == OsStr::new(flag));
     if has("--version") || has("-V") {
         LaunchRole::Version
-    } else if has("--disposable-service") || has("--disposable-supervisor") {
+    } else if lucidos_home::disposable::Claim::ALL
+        .into_iter()
+        .any(|claim| has(claim.service_flag()) || has(claim.supervisor_flag()))
+    {
         LaunchRole::DisposableService(flags)
     } else if has("--capture-client-relaunch-log") {
         LaunchRole::CaptureClientRelaunchLog
@@ -88,6 +91,19 @@ mod tests {
             launch_role(argv(&["--disposable-service", "--version"])),
             LaunchRole::Version
         );
+    }
+
+    #[test]
+    fn a_disposable_resume_never_enters_the_persistent_service_or_client() {
+        for flag in ["--disposable-resume", "--disposable-resume-supervisor"] {
+            assert!(
+                matches!(
+                    launch_role(argv(&["--service", flag, "/tmp/run", "5300"])),
+                    LaunchRole::DisposableService(_)
+                ),
+                "{flag}"
+            );
+        }
     }
 
     #[test]

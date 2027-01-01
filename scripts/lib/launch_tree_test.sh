@@ -107,6 +107,21 @@ test_snapshot_is_the_working_tree() {
     if git -C "$TREE" symbolic-ref -q HEAD >/dev/null; then fail "tree HEAD is on a branch"; else pass "tree HEAD is detached"; fi
 }
 
+test_a_flagged_index_entry_never_reaches_the_tree() {
+    echo "test: a planted index entry marked assume-unchanged or skip-worktree stays out"
+    local flag
+    for flag in assume-unchanged skip-worktree; do
+        new_repo
+        echo planted > "$REPO/src/a.txt"
+        git -C "$REPO" add src/a.txt
+        echo one > "$REPO/src/a.txt"
+        git -C "$REPO" update-index "--$flag" src/a.txt
+        launch_tree_ensure "$REPO" "$TREE" || fail "ensure failed"
+        launch_tree_snapshot "$REPO" "$TREE" >/dev/null || fail "snapshot failed"
+        assert_eq one "$(cat "$TREE/src/a.txt")" "$flag: the tree holds the file on disk"
+    done
+}
+
 test_live_edits_after_the_snapshot_stay_out() {
     echo "test: a live edit or commit after the snapshot never reaches the tree"
     new_repo
@@ -171,6 +186,15 @@ test_versions_are_seeded_once() {
     launch_tree_seed_versions "$REPO" "$TREE"
     assert_eq 2026.01.01.3 "$(cat "$TREE/crates/engine/VERSION" 2>/dev/null)" "VERSION seeded"
     assert_eq abc "$(cat "$TREE/crates/engine/.version_stamp" 2>/dev/null)" "stamp seeded"
+    rm "$TREE/crates/engine/VERSION" "$TREE/crates/engine/.version_stamp"
+    # shellcheck disable=SC2016 # the planted text must stay unexpanded
+    printf '2026.01.01.3\n$(planted)\n' > "$REPO/crates/engine/VERSION"
+    launch_tree_seed_versions "$REPO" "$TREE"
+    if [ -e "$TREE/crates/engine/VERSION" ]; then fail "planted VERSION seeded"; else pass "only a version is seeded"; fi
+    echo 2026.01.01.3 > "$REPO/crates/engine/VERSION"
+    echo planted > "$REPO/crates/engine/.version_stamp"
+    launch_tree_seed_versions "$REPO" "$TREE"
+    if [ -e "$TREE/crates/engine/.version_stamp" ]; then fail "planted stamp seeded"; else pass "only a commit id is a stamp"; fi
     echo 2026.02.02.1 > "$TREE/crates/engine/VERSION"
     launch_tree_seed_versions "$REPO" "$TREE"
     assert_eq 2026.02.02.1 "$(cat "$TREE/crates/engine/VERSION")" "the tree's own VERSION wins later"
@@ -186,7 +210,7 @@ test_exec_in_snapshots_then_runs_inside() {
     launch_tree_ensure "$REPO" "$TREE" || fail "ensure failed"
     echo fresh > "$REPO/src/a.txt"
     local out
-    out="$(launch_tree_exec_in "$REPO" "$TREE" 1 sh -c 'pwd -P; cat src/a.txt' 2>/dev/null)"
+    out="$(launch_tree_exec_in "$REPO" "$TREE" snapshot sh -c 'pwd -P; cat src/a.txt' 2>/dev/null)"
     assert_eq "$TREE"$'\n'fresh "$out" "runs in the snapshot"
     assert_eq 2026.01.01.3 "$(cat "$TREE/crates/engine/VERSION" 2>/dev/null)" "the snapshot seeds VERSION"
     echo later > "$REPO/src/a.txt"
@@ -203,7 +227,7 @@ test_lock_waits_and_never_leaks_to_children() {
     channel_open 3 "$SANDBOX/waiting-$_REPO_SEQ"
     (
         _flock_waiting() { echo waiting >&3; }
-        launch_tree_locked "$REPO" touch "$SANDBOX/ran-$_REPO_SEQ"
+        launch_tree_locked "$lock" touch "$SANDBOX/ran-$_REPO_SEQ"
     ) &
     local waiter=$! _
     read -r _ <&3
@@ -218,7 +242,7 @@ test_lock_waits_and_never_leaks_to_children() {
         sleep 300 &
         child_pid=$!
     }
-    launch_tree_locked "$REPO" spawn_daemon
+    launch_tree_locked "$lock" spawn_daemon
     if free_for_others "$lock"; then pass "a surviving child does not hold the lock"; else fail "child inherited the lock"; fi
     kill "$child_pid" 2>/dev/null
     wait "$child_pid" 2>/dev/null
@@ -233,7 +257,7 @@ test_killed_build_frees_the_lock() {
     mkfifo "$SANDBOX/never-$_REPO_SEQ"
     bash -c 'source "$1/launch_tree.sh"; never="$3"
         body() { echo inside >&3; exec 4<>"$never"; read -r _ <&4; }
-        launch_tree_locked "$2" body' _ "$SCRIPT_DIR" "$REPO" "$SANDBOX/never-$_REPO_SEQ" &
+        launch_tree_locked "$2" body' _ "$SCRIPT_DIR" "$lock" "$SANDBOX/never-$_REPO_SEQ" &
     shell_pid=$!
     read -r _ <&3
     channel_close 3
@@ -251,6 +275,7 @@ test_wanted_only_in_a_primary_tree
 test_switch_turns_the_launch_tree_off
 test_killed_build_frees_the_lock
 test_snapshot_is_the_working_tree
+test_a_flagged_index_entry_never_reaches_the_tree
 test_live_edits_after_the_snapshot_stay_out
 test_unchanged_files_keep_their_mtime
 test_ensure_recreates_a_wiped_tree

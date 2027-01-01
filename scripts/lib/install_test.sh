@@ -24,7 +24,7 @@ bash "$SCRIPT_DIR/headless_tarball_test.sh" || exit 1
 # Sandbox env-as-flag inputs a live dev workspace exports (its engine carries
 # LUCIDOS_TLS_CERT/KEY for https serving) so they can't leak into the installer
 # subprocesses under test.
-unset LUCIDOS_TLS_CERT LUCIDOS_TLS_KEY LUCIDOS_BIND
+unset LUCIDOS_TLS_CERT LUCIDOS_TLS_KEY LUCIDOS_BIND LUCIDOS_GATEWAY_DATA
 
 # Pure libs (release_staging for sha256, used by headless_tarball_emit to build the
 # fake artifact; the rest are what install.sh + install_common share).
@@ -36,6 +36,10 @@ source "$SCRIPT_DIR/headless_tarball.sh"
 source "$SCRIPT_DIR/stage_runtime.sh"
 # shellcheck source=scripts/lib/install_common.sh
 source "$SCRIPT_DIR/install_common.sh"
+
+# install.sh records each install in the private subtree. Never the real one here.
+LUCIDOS_PRIVATE_DIR="$(mktemp -d)/private"
+export LUCIDOS_PRIVATE_DIR
 
 PASS=0
 FAIL=0
@@ -405,6 +409,10 @@ for n in "${NAMES[@]}"; do
 done
 if [ -x "$RUNTIME/lucidos-gateway" ]; then pass "lucidos-gateway is executable"; else fail "gateway not executable"; fi
 if [ -L "$PREFIX/runtime/current" ]; then pass "current symlink created"; else fail "current symlink missing"; fi
+want_record="prefix=$(cd "$PREFIX" && pwd -P)
+data=$PREFIX/default"
+got_record="$(cat "$LUCIDOS_PRIVATE_DIR"/installs/* 2>&1)"
+if [ "$got_record" = "$want_record" ]; then pass "recorded the install for the agent sandbox"; else fail "wrong install record: $got_record"; fi
 
 echo ""
 echo "test: --no-launch did NOT start anything (prints how to start)"
@@ -1630,7 +1638,173 @@ for KEEP_OS in Darwin Linux; do
     else
         fail "the refused re-run still wrote network.toml"
     fi
-    rm -rf "$FB" "$PREFIX" "$FAKEHOME" "$CERTS"
+    # The service starts in another folder, so it needs full paths.
+    WORK="$(mktemp -d)"; : > "$WORK/host.crt"; : > "$WORK/host.key"
+    in_work() {   # <LUCIDOS_GATEWAY_DATA> <install.sh args...>
+        local data="$1"; shift
+        (cd "$WORK" && PATH="$FB:$PATH" HOME="$FAKEHOME" XDG_CONFIG_HOME='' LUCIDOS_GATEWAY_DATA="$data" \
+            LUCIDOS_HEALTH_TIMEOUT=1 OPENAI_API_KEY='' VERTEX_PROJECT_ID='' VERTEX_REGION='' LUCIDOS_BIND='' \
+            LUCIDOS_TLS_CERT='' LUCIDOS_TLS_KEY='' LUCIDOS_NO_TLS='' LUCIDOS_NO_PROVIDER_KEYS='' \
+            bash "$INSTALL" --from-tarball "$TARBALL" "$@" 2>&1)
+    }
+    RELUNIT="$(dirname "$UNIT")/$(basename "$UNIT" | sed 's/keep/rel/')"
+    out="$(in_work mydata --prefix pfx --name rel --port 59262 --tls-cert host.crt --tls-key ./host.key)"
+    now="$(cat "$RELUNIT" 2>/dev/null)"
+    missing=""
+    for want in "$WORK/host.crt" "$WORK/host.key" "$WORK/mydata/fastembed" "$WORK/pfx/runtime/current/lucidos-gateway"; do
+        has "$now" "$want" || missing="$missing $want"
+    done
+    if [ -n "$now" ] && [ -z "$missing" ]; then
+        pass "relative flags and LUCIDOS_GATEWAY_DATA reach the unit as full paths"
+    else
+        fail "the unit lacks:$missing: $out $now"
+    fi
+    if [ -x "$WORK/pfx/runtime/current/lucidos-gateway" ]; then
+        pass "a relative --prefix leaves a working runtime/current"
+    else
+        fail "runtime/current dangles: $(readlink "$WORK/pfx/runtime/current")"
+    fi
+
+    out="$(in_work '' --prefix pfx --name rel --no-launch --tls-cert gone.crt --tls-key host.key)"; rc=$?
+    if [ $rc -ne 0 ] && has "$out" "file not found: $WORK/gone.crt"; then
+        pass "a missing relative cert is refused by its full path"
+    else
+        fail "expected a refusal naming $WORK/gone.crt (rc=$rc): $out"
+    fi
+
+    # An older installer wrote the flags as typed. The files exist here, so only
+    # the relative form can be what stops the run.
+    sed "s|$WORK/host|host|" "$RELUNIT" > "$RELUNIT.new"; mv "$RELUNIT.new" "$RELUNIT"
+    before="$(cat "$RELUNIT")"
+    out="$(in_work mydata --prefix pfx --name rel)"; rc=$?
+    if [ $rc -ne 0 ] && has "$out" "--tls-cert" && has "$out" "host.crt" && [ "$(cat "$RELUNIT")" = "$before" ]; then
+        pass "a unit that holds a relative TLS pair is refused, unchanged"
+    else
+        fail "expected a refusal for the relative TLS pair (rc=$rc): $out"
+    fi
+    in_work mydata --prefix pfx --name rel --tls-cert host.crt --tls-key host.key >/dev/null
+    if has "$(cat "$RELUNIT")" "$WORK/host.crt"; then
+        pass "passing the pair again repairs that unit"
+    else
+        fail "the unit still holds a relative pair: $(cat "$RELUNIT")"
+    fi
+
+    # A custom data folder: the unit is the only record of it.
+    MNT="$(cd "$(mktemp -d)" && pwd -P)"
+    DEF="$(dirname "$UNIT")/$(basename "$UNIT" | sed 's/keep/default/')"
+    fresh_home() { rm -rf "$FAKEHOME"; mkdir -p "$FAKEHOME"; rm -f "$FB/loaded"; }
+    re_run() {   # <LUCIDOS_GATEWAY_DATA> <LUCIDOS_PREFIX> <install.sh args...>
+        local data="$1" pfx="$2"; shift 2
+        PATH="$FB:$PATH" HOME="$FAKEHOME" XDG_CONFIG_HOME='' LUCIDOS_GATEWAY_DATA="$data" LUCIDOS_PREFIX="$pfx" \
+            LUCIDOS_INSTANCE='' LUCIDOS_PORT='' LUCIDOS_HEALTH_TIMEOUT=1 OPENAI_API_KEY='' VERTEX_PROJECT_ID='' \
+            VERTEX_REGION='' LUCIDOS_BIND='' LUCIDOS_NO_TLS='' LUCIDOS_NO_PROVIDER_KEYS='' \
+            bash "$INSTALL" --from-tarball "$TARBALL" "$@" 2>&1
+    }
+    unchanged() {   # <before> <label> <output>
+        if [ -n "$1" ] && [ "$(cat "$DEF" 2>/dev/null)" = "$1" ]; then
+            pass "$2"
+        else
+            fail "$2: $(diff <(printf '%s\n' "$1") "$DEF" 2>&1): $3"
+        fi
+    }
+    make_unreadable() {   # <variable>, by a hand edit the reader cannot parse
+        if [ "$KEEP_OS" = Darwin ]; then
+            sed "s|<key>$1</key>|& <!-- edited -->|" "$DEF" > "$DEF.new"
+        else
+            sed "s|^Environment=\"\\($1=.*\\)\"\$|Environment=\\1|" "$DEF" > "$DEF.new"
+        fi
+        mv "$DEF.new" "$DEF"
+    }
+
+    fresh_home
+    CUSTOM="$MNT/data/My & 100% \"files\""; PFX="$MNT/pfx"
+    re_run "$CUSTOM" "$PFX" --port 59263 >/dev/null
+    first="$(cat "$DEF" 2>/dev/null)"
+    out="$(re_run '' "$PFX")"
+    unchanged "$first" "a bare re-run keeps the custom data folder and port" "$out"
+    if has "$out" "Keeping the data folder $CUSTOM"; then
+        pass "the re-run names the folder it keeps"
+    else
+        fail "no mention of the kept folder: $out"
+    fi
+    out="$(re_run '' '')"
+    unchanged "$first" "a re-run without --prefix keeps the prefix too" "$out"
+    if [ ! -e "$FAKEHOME/.lucidos/runtime" ]; then
+        pass "no runtime lands in the default prefix"
+    else
+        fail "a second runtime was extracted: $out"
+    fi
+    out="$(re_run '' '' --prefix "$MNT/pfx2")"; now="$(cat "$DEF")"
+    if has "$now" "$MNT/pfx2/runtime/current" && has "$now" 59263 && has "$out" "Keeping the data folder $CUSTOM"; then
+        pass "--prefix moves the runtime and leaves the data folder"
+    else
+        fail "--prefix: $out $now"
+    fi
+    re_run "$MNT/moved" '' >/dev/null; now="$(cat "$DEF")"
+    if has "$now" "$MNT/moved/fastembed" && ! has "$now" "My "; then
+        pass "LUCIDOS_GATEWAY_DATA on this run moves the instance"
+    else
+        fail "the explicit folder did not win: $now"
+    fi
+
+    # An older Settings card guesses the name and prefix from the data folder.
+    for BASE in lucidos My_Data; do
+        fresh_home
+        re_run "$MNT/guess/$BASE" '' --port 59264 >/dev/null
+        first="$(cat "$DEF")"; : > "$FB/loaded"
+        out="$(re_run '' '' --name "$BASE" --prefix "$MNT/guess")"; rc=$?
+        if [ $rc -ne 0 ] && has "$out" "belongs to instance 'default'" && has "$out" "sh -s -- --name default" \
+            && [ ! -e "$MNT/guess/runtime" ] && [ "$(find "$(dirname "$DEF")" -type f | wc -l)" -eq 1 ] && [ -f "$FB/loaded" ]; then
+            pass "an old Settings command for '$BASE' stops and prints the right one"
+        else
+            fail "expected a refusal that changes nothing (rc=$rc): $out"
+        fi
+        unchanged "$first" "the owner's unit is untouched" "$out"
+    done
+    ln -s "$MNT/guess" "$MNT/link"
+    out="$(re_run "$MNT/link/My_Data" '' --name other)"; rc=$?
+    if [ $rc -ne 0 ] && has "$out" "belongs to instance 'default'"; then
+        pass "a symlink to an owned folder is refused"
+    else
+        fail "symlinked folder (rc=$rc): $out"
+    fi
+    # An install that already ran the wrong command has two services on one folder.
+    TWIN="$(dirname "$UNIT")/$(basename "$UNIT" | sed 's/keep/twin/')"
+    cp "$DEF" "$TWIN"
+    out="$(re_run '' '')"; rc=$?
+    if [ $rc -ne 0 ] && has "$out" "--name twin"; then
+        pass "two services on one folder stop the run and name the one to remove"
+    else
+        fail "expected a way out of a shared folder (rc=$rc): $out"
+    fi
+
+    for VAR in LUCIDOS_GATEWAY_DATA LUCIDOS_ENGINE_BIN; do
+        fresh_home
+        re_run "$MNT/bad" "$PFX" --port 59265 >/dev/null
+        make_unreadable "$VAR"; first="$(cat "$DEF")"
+        out="$(re_run '' '')"; rc=$?
+        if [ $rc -ne 0 ] && has "$out" "$DEF" && has "$out" "$VAR"; then
+            pass "an unreadable $VAR stops the run"
+        else
+            fail "expected a refusal for $VAR (rc=$rc): $out"
+        fi
+        unchanged "$first" "and changes nothing" "$out"
+        re_run "$MNT/bad" '' --prefix "$PFX" >/dev/null
+        if [ "$(cat "$DEF")" != "$first" ] && has "$(cat "$DEF")" "$MNT/bad/fastembed"; then
+            pass "naming both on the run gets past it"
+        else
+            fail "naming the values did not repair the unit"
+        fi
+    done
+    sed "s|$MNT/bad|bad|; s|$PFX|pfx|" "$DEF" > "$DEF.new"; mv "$DEF.new" "$DEF"
+    out="$(re_run '' '')"; rc=$?
+    if [ $rc -ne 0 ] && has "$out" "relative"; then
+        pass "a relative path in the unit stops the run"
+    else
+        fail "relative unit path (rc=$rc): $out"
+    fi
+    rm -rf "$MNT"
+    rm -rf "$FB" "$PREFIX" "$FAKEHOME" "$CERTS" "$WORK"
 done
 rm -rf "$REL"
 

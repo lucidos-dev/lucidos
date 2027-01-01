@@ -8,7 +8,7 @@ import {
   type ArchiveAllPreflight,
 } from '../../api/threads';
 import { showConfirm, showToast } from '../store';
-import type { ToastAction } from '../types';
+import type { ToastAction, ToastOutcome } from '../types';
 import { errorDetail } from '../../utils/errorDetail';
 import { CHANGE_TO_RESOLVE, WAITING_FOR_ANSWER } from './blockerCopy';
 import { ARCHIVE_ALL_MAX_IDS, ARCHIVE_ALL_PINNED_SUB_THREAD, ARCHIVE_ALL_SAME_FAMILY } from '@lucidos/engine-constants';
@@ -152,17 +152,19 @@ async function runArchiveAll(): Promise<void> {
 }
 
 export function undoAction(batch: string[]): ToastAction {
-  return { label: 'Undo', onClick: () => void undoArchiveAll(batch), deliberate: true };
+  return { label: 'Undo', pending: 'Restoring threads…', onClick: () => undoArchiveAll(batch), deliberate: true };
 }
 
-async function undoArchiveAll(batch: string[]): Promise<void> {
+async function undoArchiveAll(batch: string[]): Promise<ToastOutcome> {
   try {
     let restored = 0;
     for (const ids of idBatches(batch)) {
       restored += (await unarchiveThreads(ids)).unarchived.length;
     }
     showToast(`Restored ${plural(restored, 'thread', 'threads')} to Current.`, 'info');
+    return 'accepted';
   } catch (e) {
     showToast(`Undo failed: ${errorDetail(e)}`, 'error');
+    return 'failed';
   }
 }

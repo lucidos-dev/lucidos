@@ -890,11 +890,12 @@ pub trait MemoryHost: Send + Sync {
     fn pool(&self) -> &PgPool;
     fn event_bus(&self) -> &EventBus;
     fn event_store(&self) -> &EventStore;
-    fn read_artifact_at_commit_string(
+    /// `Ok(None)` when the file at that commit is not UTF-8 text.
+    fn read_artifact_text_at_commit(
         &self,
         path: &str,
         commit: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>;
     fn walk_artifact_history(
         &self,
     ) -> Result<Vec<ArtifactChange>, Box<dyn std::error::Error + Send + Sync>>;
@@ -981,7 +982,7 @@ pub trait MemoryService: Send + Sync {
         &self,
         force: bool,
         re_extract_stale: bool,
-        event_bus: Option<EventBus>,
+        actor: Option<MessageOrigin>,
     );
 
     async fn summarize_artifact(
@@ -999,7 +1000,7 @@ pub trait MemoryService: Send + Sync {
         content: &str,
         src_created_at: DateTime<Utc>,
         context: Option<&str>,
-    ) -> bool;
+    );
 
     async fn correct_memory(
         &self,

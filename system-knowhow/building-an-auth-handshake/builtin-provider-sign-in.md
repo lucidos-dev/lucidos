@@ -84,7 +84,7 @@ Layer shapes (all live in `proxy_pipeline_config::LayerConfig`):
 // api_key (default "Authorization"); `param_name` is required for query_param.
 {"type": "static_credential", "kind": "bearer",      "credential": "openai-key"}
 {"type": "static_credential", "kind": "api_key",     "credential": "k", "header": "X-API-Key"}
-{"type": "static_credential", "kind": "basic",       "credential": "u-and-p"}     // value must be "user:password"
+{"type": "static_credential", "kind": "basic",       "credential": "u-and-p"}     // value is "user:password", encoded when sent
 {"type": "static_credential", "kind": "query_param", "credential": "k", "param_name": "api-key"}
 
 // Script handshake: `script` resolves relative to `data/` (no `..`, no leading
@@ -124,6 +124,12 @@ Layer shapes (all live in `proxy_pipeline_config::LayerConfig`):
 ```
 
 Old single-variant configs (`{"auth": {"type": "bearer", ...}}`) auto-upgrade to the pipeline shape on engine startup, with an `apis.json.bak.<unix>` backup beside the live file (`proxy_migration.rs`). The upgrade runs **per entry**, so a legacy entry beside migrated ones still upgrades. `credential_bundle` is permanently removed: an entry using it is rejected, not upgraded.
+
+Links change what the engine reads and upgrades:
+
+- **`apis.json` links to an ordinary file:** the engine loads it. An upgrade replaces the link with a real file and leaves the target as it was.
+- **`apis.json` links to a file the agent sandbox hides:** the engine refuses it, so every name is rejected.
+- **`data/config` links out of `data/`:** the engine does not upgrade the file, and the startup log says why.
 
 ### A bad entry is rejected, never fatal (ADR 0135)
 
@@ -181,6 +187,10 @@ For login dances. The engine shares one in-memory cache across the workspace's p
   does not inherit its standing. The approve API requires `sha256`, which the
   CLI computes before calling. A rewrite before approval lands invalidates the
   digest; read the changed file and approve again.
+
+  An edit or a delete cancels the approval and keeps the server and the secrets
+  below. A deleted script that comes back needs a new approval and keeps both.
+  The approve command prints them, so the owner sees where the token goes.
 - **A script's token goes to one host, and `apis.json` cannot move it.** No
   stored credential's scope covers a minted token. So the record carries a
   `base_url` column beside the hash (ADR 0144 decision 4). It fills the first
@@ -192,6 +202,9 @@ For login dances. The engine shares one in-memory cache across the workspace's p
   over the API) delivering the token to whoever wrote it. To move a script on
   purpose, or to let a second provider share one, edit the column in
   `<workspace>/.lucidos/approved-handshake-scripts`.
+- **A line Lucidos cannot read blocks every change to that record.** Approving,
+  revoking and the first-call tie then fail, naming the file and the line.
+  Scripts already tied keep running. The owner fixes the line and tries again.
 - **A script is handed one set of secrets, and `apis.json` cannot swap it.**
   `credential` and `oauth_providers` go into the script's environment, never to
   the entry's `base_url`. So the credential's own scope says nothing about them:
@@ -215,7 +228,7 @@ For login dances. The engine shares one in-memory cache across the workspace's p
 
   Transform for `<NAME>`: uppercase the credential's `service_name`, then replace every character outside `A-Z 0-9 _` with `_`. So `comfort-cloud` (password) → `CRED_COMFORT_CLOUD_USERNAME` + `CRED_COMFORT_CLOUD_PASSWORD`; `firebase-web-api-key` (api_key) → `CRED_FIREBASE_WEB_API_KEY`; `email:work` → `CRED_EMAIL_WORK`. The result is always a legal shell identifier. Any credential type works: pick the one that honestly describes the secret.
 - **Optional OAuth env vars.** For each provider in `oauth_providers: ["<name>", ...]`, the engine looks up the connected OAuth account and refreshes an expired access token. It injects `OAUTH_<UPPER>_ACCESS_TOKEN` (always) and `OAUTH_<UPPER>_EMAIL` (when known), with the same name transform. So `["google"]` exposes `OAUTH_GOOGLE_ACCESS_TOKEN`. If the provider is not connected, the layer fails with a 502 naming it, the script never runs, and the message points at `connect_oauth_account`.
-- **The script's whole environment is those credentials plus a fixed runtime allowlist.** It inherits nothing else, so a handshake cannot read the database password or another provider's key. The allowlist is `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and `LUCIDOS_WORKSPACE` (`RUNTIME_ENV_ALLOWLIST` in `api/proxy_script_runner.rs`). So there is no other `LUCIDOS_*` setting, no `DATABASE_URL`, and no provider key. A script needing another value takes it as a credential.
+- **The script's whole environment is those credentials plus a fixed runtime allowlist.** It inherits nothing else, so a handshake cannot read the database password or another provider's key. The allowlist is `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and `LUCIDOS_WORKSPACE` (`RUNTIME_ENV_ALLOWLIST` in `api/proxy_script_runner.rs`). So there is no other `LUCIDOS_*` setting, no `DATABASE_URL`, and no provider key. The engine also adds `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, which turn git's automatic maintenance off. A script needing another value takes it as a credential.
 - **A handshake script gets only `CRED_*` and `OAUTH_*` names, never a credential's custom env var name.** The engine drops custom aliases here and logs the drop. General `run_bash` and `run_python` commands receive no stored value under aliases either. The handshake passes only `CRED_` or `OAUTH_` followed by `A-Z`, `0-9` and `_`. So no name can set a loader hook (`PYTHONPATH`), a proxy (`HTTPS_PROXY`) or a runtime name (`PATH`). Read the canonical `CRED_<NAME>`, which always arrives.
 - **The script is self-contained.** It may import the standard library and
   anything installed for `python3`, but not a module beside it. Its directory is

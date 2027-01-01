@@ -1,5 +1,9 @@
 mod conflict_probe;
+mod sandbox;
 pub use conflict_probe::{predict_merge_into_main, probe_merge, MergeProbe};
+#[cfg(any(test, feature = "test-support"))]
+pub use sandbox::with_git_sandbox;
+pub use sandbox::{guarded_checkout, install_git_sandbox, Opening, ResolvedGit};
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -26,6 +30,7 @@ pub fn canonical_repo_root(repo_root: &Path) -> String {
 }
 
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const WORKTREE_CHECKOUT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// INVARIANT: The git binary the engine launches, resolved once per process.
 ///
@@ -40,12 +45,7 @@ pub(crate) async fn git_program() -> &'static Path {
     static PROGRAM: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
     PROGRAM
         .get_or_init(|| async {
-            let path_git = std::env::var_os("PATH").and_then(|path| {
-                std::env::split_paths(&path)
-                    .map(|dir| dir.join("git"))
-                    .find(|git| git.is_file())
-            });
-            if !is_xcrun_git_shim(path_git.as_deref(), cfg!(target_os = "macos")) {
+            if !is_xcrun_git_shim(git_on_path().as_deref(), cfg!(target_os = "macos")) {
                 return PathBuf::from("git");
             }
             let probe = tokio::process::Command::new("git")
@@ -58,6 +58,13 @@ pub(crate) async fn git_program() -> &'static Path {
             git_program_from_exec_path(exec_path.as_deref())
         })
         .await
+}
+
+pub(super) fn git_on_path() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
 }
 
 /// INVARIANT: Only the `xcrun` shim is bypassed. Another `git` on PATH may be a wrapper
@@ -78,6 +85,7 @@ fn git_program_from_exec_path(stdout: Option<&[u8]>) -> PathBuf {
 /// INVARIANT: Run a git command with the [`GIT_TIMEOUT`] ceiling. Always prepends
 /// `-c core.quotepath=false` so non-ASCII paths come back as raw UTF-8 instead
 /// of git's default `"...\NNN..."` form — every caller treats output as a path.
+/// It also prepends [`AUTO_MAINTENANCE_OFF`] as `-c` pairs.
 pub async fn git_cmd(args: &[&str], dir: &Path) -> Result<std::process::Output, String> {
     git_cmd_env(args, dir, &[]).await
 }
@@ -153,7 +161,12 @@ pub async fn git_cmd_env_timeout(
     envs: &[(&str, &OsStr)],
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    git_cmd_spawn(args, dir, envs, timeout, false).await
+    let call = GitCall {
+        envs,
+        timeout,
+        ..GitCall::default()
+    };
+    git_cmd_call(args, dir, call).await
 }
 
 /// INVARIANT: [`git_cmd`] for a command the engine may SIGKILL the moment it stops
@@ -171,69 +184,173 @@ pub async fn git_cmd_kill_on_timeout(
     args: &[&str],
     dir: &Path,
 ) -> Result<std::process::Output, String> {
-    git_cmd_spawn(args, dir, &[], GIT_TIMEOUT, true).await
+    git_cmd_kill_on_timeout_with(args, dir, GIT_TIMEOUT).await
 }
 
-/// INVARIANT: Run `program`, falling back to PATH's `git` when `program` is gone.
+pub async fn git_cmd_kill_on_timeout_with(
+    args: &[&str],
+    dir: &Path,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let call = GitCall {
+        timeout,
+        kill_on_timeout: true,
+        ..GitCall::default()
+    };
+    git_cmd_call(args, dir, call).await
+}
+
+/// How one git call differs from a plain [`git_cmd`].
+pub struct GitCall<'a> {
+    pub envs: &'a [(&'a str, &'a OsStr)],
+    pub timeout: Duration,
+    pub kill_on_timeout: bool,
+    /// The one folder this call reaches beyond the git sandbox.
+    pub opening: Opening<'a>,
+    /// The sandbox to run under, when the caller resolved it already.
+    pub resolved: Option<&'a ResolvedGit>,
+    /// What git reads. Without it, git shares the engine's own stdin.
+    pub stdin: Option<std::fs::File>,
+    /// Where git writes its output instead of the returned [`std::process::Output`].
+    pub stdout: Option<std::fs::File>,
+    /// Run git in its own process group. A timeout stops the whole group,
+    /// `SIGTERM` first, and dropping the call sends only `SIGTERM`, so git
+    /// can remove its lock files.
+    pub whole_tree: bool,
+}
+
+impl Default for GitCall<'_> {
+    fn default() -> Self {
+        Self {
+            envs: &[],
+            timeout: GIT_TIMEOUT,
+            kill_on_timeout: false,
+            opening: Opening::Nothing,
+            resolved: None,
+            stdin: None,
+            stdout: None,
+            whole_tree: false,
+        }
+    }
+}
+
+/// INVARIANT: Run `program` in the git sandbox, falling back to PATH's `git` when
+/// `program` is gone.
 ///
 /// The resolved binary can vanish under a running engine: a Homebrew upgrade
 /// deletes the versioned keg its exec path named, while PATH's `git` follows
-/// the upgrade.
+/// the upgrade. The check comes first, because a wrapped launch reports a
+/// missing program as an ordinary exit.
 async fn run_git(
     program: &Path,
     args: &[&str],
     dir: &Path,
-    envs: &[(&str, &OsStr)],
-    kill_on_drop: bool,
+    call: GitCall<'_>,
 ) -> std::io::Result<std::process::Output> {
-    let output = |program: &Path| {
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args).current_dir(dir).kill_on_drop(kill_on_drop);
-        // INVARIANT: `git status` refreshes a stale index under `index.lock`. That lock
-        // makes a concurrent `git add` or `git commit` in the same worktree
-        // die. Mandatory locks are unaffected. `git diff` ignores this
-        // setting, so a probe uses the plumbing `diff-files` instead.
-        cmd.env("GIT_OPTIONAL_LOCKS", "0");
-        for (key, value) in envs {
-            cmd.env(key, value);
-        }
-        async move { cmd.output().await }
+    let program = if program.is_absolute() && !program.is_file() {
+        PathBuf::from("git")
+    } else {
+        program.to_path_buf()
     };
-    match output(program).await {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && program != Path::new("git") => {
-            output(Path::new("git")).await
-        }
-        result => result,
+    let sandbox = sandbox::for_call(args, call.opening, call.resolved)
+        .await
+        .map_err(std::io::Error::other)?;
+    let mut cmd = sandbox.command(program)?;
+    cmd.args(args)
+        .current_dir(dir)
+        .kill_on_drop(call.kill_on_timeout);
+    if call.whole_tree {
+        crate::runtime::process_group::isolate_in_process_group(&mut cmd);
+    }
+    // INVARIANT: `git status` refreshes a stale index under `index.lock`. That
+    // lock makes a concurrent `git add` or `git commit` in the same worktree
+    // die. Mandatory locks are unaffected. `git diff` ignores this
+    // setting, so a probe uses the plumbing `diff-files` instead.
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    // INVARIANT: `dir` alone names the repository. A caller that needs one of
+    // these passes it in `envs`.
+    for var in REPOSITORY_SELECTING_VARS {
+        cmd.env_remove(var);
+    }
+    for name in sandbox::withheld_env() {
+        cmd.env_remove(name);
+    }
+    cmd.envs(call.envs.iter().copied());
+    if let Some(stdin) = call.stdin {
+        cmd.stdin(stdin);
+    }
+    cmd.stdout(
+        call.stdout
+            .map_or_else(std::process::Stdio::piped, Into::into),
+    )
+    .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn()?;
+    if call.whole_tree {
+        process_group_wait::wait(child, call.timeout, STOP_GRACE).await
+    } else {
+        child.wait_with_output().await
     }
 }
 
-async fn git_cmd_spawn(
+pub async fn git_cmd_call(
     args: &[&str],
     dir: &Path,
-    envs: &[(&str, &OsStr)],
-    timeout: Duration,
-    kill_on_timeout: bool,
+    call: GitCall<'_>,
 ) -> Result<std::process::Output, String> {
-    let mut full_args: Vec<&str> = Vec::with_capacity(args.len() + 2);
+    let maintenance_off: Vec<String> = AUTO_MAINTENANCE_OFF
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    let mut full_args: Vec<&str> = Vec::with_capacity(args.len() + 2 + 2 * maintenance_off.len());
     full_args.push("-c");
     full_args.push("core.quotepath=false");
+    // INVARIANT: `-c` reaches git before 2.31, which ignores the
+    // `GIT_CONFIG_*` pairs the sandbox adds.
+    for pair in &maintenance_off {
+        full_args.push("-c");
+        full_args.push(pair);
+    }
     full_args.extend_from_slice(args);
-    let run = run_git(git_program().await, &full_args, dir, envs, kill_on_timeout);
-    match tokio::time::timeout(timeout, run).await {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(e)) => Err(format!("git {} failed: {}", args.join(" "), e)),
-        Err(_) => Err(format!(
+    let (timeout, whole_tree) = (call.timeout, call.whole_tree);
+    let run = run_git(git_program().await, &full_args, dir, call);
+    let timed_out = || {
+        format!(
             "git {} timed out after {}s",
             args.join(" "),
             timeout.as_secs()
-        )),
+        )
+    };
+    let finished = if whole_tree {
+        Ok(run.await)
+    } else {
+        tokio::time::timeout(timeout, run).await
+    };
+    match finished {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => Err(timed_out()),
+        Ok(Err(e)) => Err(format!("git {} failed: {}", args.join(" "), e)),
+        Err(_) => Err(timed_out()),
     }
 }
 
 #[cfg(test)]
 mod program_tests;
+#[cfg(test)]
+mod sandbox_tests;
 
-pub use lucidos_events::core::git::{is_plan_file, lands_plan_files_only, needs_hardening};
+use lucidos_events::core::git::REPOSITORY_SELECTING_VARS;
+pub use lucidos_events::core::git::{AUTO_MAINTENANCE_OFF, MAINTENANCE_AUTO};
+pub use lucidos_events::core::git_config_env::{
+    append_git_config, git_config_vars, keep_auto_maintenance_off,
+    keep_auto_maintenance_off_after_clear,
+};
+use lucidos_events::core::process_group_wait;
+
+/// How long git gets to remove its lock files after `SIGTERM`.
+pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+pub use lucidos_events::core::git::{
+    clear_inherited_repository, is_plan_file, lands_plan_files_only, needs_hardening,
+};
 
 pub const LANE_BRANCH_PREFIX: &str = "lane/";
 

@@ -585,6 +585,9 @@ pub fn workspace_archive_name(workspace: &Path) -> &str {
         .unwrap_or("workspace")
 }
 
+/// The full database dump, at the top of an archive.
+const DATABASE_DUMP: &str = "lucidos_backup.dump";
+
 pub async fn restore_archive_into(
     workspace_dir: &Path,
     database_url: &str,
@@ -594,19 +597,20 @@ pub async fn restore_archive_into(
 ) -> Result<Vec<String>, BoxError> {
     pg_tools_preflight(database_url)?;
 
-    let temp_dir = tempfile::tempdir()?;
+    let temp_dir = backup_scratch()?;
     let progress = Arc::new(progress);
 
     let enc_bytes = std::fs::metadata(encrypted_path)?.len();
     let (decrypt_end, decompress_end) = estimate_restore_weights(enc_bytes, 0);
 
-    let (staging_dir, secret_key, bundles) = {
+    let (staging_dir, dump, secret_key, bundles) = {
         let progress = progress.clone();
         let encrypted_path = encrypted_path.to_path_buf();
         let temp_path = temp_dir.path().to_path_buf();
 
         type Staged = (
             PathBuf,
+            Option<PathBuf>,
             Option<lucidos_store::core::secret_store::SecretKey>,
             Option<PathBuf>,
         );
@@ -653,28 +657,29 @@ pub async fn restore_archive_into(
                 std::fs::remove_dir_all(&user_dir_staging)?;
             }
 
-            let key_entry = staging_dir.join(SECRET_STORE_KEY_ENTRY);
-            let secret_key = match std::fs::read_to_string(&key_entry) {
-                Ok(text) => {
+            let secret_key = match own_entry(&staging_dir, SECRET_STORE_KEY_ENTRY)? {
+                Some(key_entry) => {
+                    let text = std::fs::read_to_string(&key_entry)?;
                     std::fs::remove_file(&key_entry)?;
                     Some(lucidos_store::core::secret_store::SecretKey::from_base64(
                         &text,
                     )?)
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
+                None => None,
             };
 
-            let staged_bundles = staging_dir.join(pending_bundles::ARCHIVE_DIR);
-            let bundles = if staged_bundles.exists() {
-                let kept = temp_path.join(pending_bundles::ARCHIVE_DIR);
-                std::fs::rename(&staged_bundles, &kept)?;
-                Some(kept)
-            } else {
-                None
+            let keep_in_scratch = |name: &str| -> Result<Option<PathBuf>, BoxError> {
+                let Some(staged) = own_entry(&staging_dir, name)? else {
+                    return Ok(None);
+                };
+                let kept = temp_path.join(name);
+                std::fs::rename(&staged, &kept)?;
+                Ok(Some(kept))
             };
+            let dump = keep_in_scratch(DATABASE_DUMP)?;
+            let bundles = keep_in_scratch(pending_bundles::ARCHIVE_DIR)?;
 
-            Ok((staging_dir, secret_key, bundles))
+            Ok((staging_dir, dump, secret_key, bundles))
         })
         .await??
     };
@@ -689,41 +694,12 @@ pub async fn restore_archive_into(
         .await??;
     }
 
-    let mut warnings = Vec::new();
-    if let Some(bundles) = bundles {
-        match pending_bundles::restore_bundles(&bundles).await {
-            Ok(problems) => warnings.extend(
-                problems
-                    .into_iter()
-                    .map(|problem| format!("A pending change branch was not restored: {problem}")),
-            ),
-            Err(e) => warnings.push(format!("No pending change branch was restored: {e}")),
-        }
-    }
-    for warning in &warnings {
-        log_legacy!("[Restore] {warning}");
-    }
-
     progress("restoring_db", decompress_end + 1, 100);
-    {
-        let ws_dir = workspace_dir.to_path_buf();
+    if let Some(dump) = dump {
         let database_url = database_url.to_string();
         tokio::task::spawn_blocking(move || -> Result<(), BoxError> {
-            let dump_path = ws_dir.join("lucidos_backup.dump");
-            if dump_path.exists() {
-                terminate_other_connections(&database_url)?;
-                pg_restore(&database_url, &dump_path)?;
-                // INVARIANT: The restore succeeded, so failing it now would be wrong. The
-                // leftover is a full database dump in the workspace root.
-                if let Err(e) = std::fs::remove_file(&dump_path) {
-                    log_legacy!(
-                        "[Backup] Restore done, but {} was not removed: {}",
-                        dump_path.display(),
-                        e
-                    );
-                }
-            }
-            Ok(())
+            terminate_other_connections(&database_url)?;
+            pg_restore(&database_url, &dump)
         })
         .await??;
     }
@@ -743,8 +719,40 @@ pub async fn restore_archive_into(
         }
     }
 
+    // INVARIANT: Git comes last. It can start a program an agent planted, and
+    // that program must not meet a database that is still being restored.
+    let mut warnings = Vec::new();
+    if let Some(bundles) = bundles {
+        match pending_bundles::restore_bundles(&bundles).await {
+            Ok(problems) => warnings.extend(
+                problems
+                    .into_iter()
+                    .map(|problem| format!("A pending change branch was not restored: {problem}")),
+            ),
+            Err(e) => warnings.push(format!("No pending change branch was restored: {e}")),
+        }
+    }
+    for warning in &warnings {
+        log_legacy!("[Restore] {warning}");
+    }
+
     progress("done", 100, 100);
     Ok(warnings)
+}
+
+/// The entry `name` that Lucidos itself put in the unpacked archive, if any.
+///
+/// INVARIANT: A link is refused. The restore would read a file of this machine.
+fn own_entry(staging_dir: &Path, name: &str) -> Result<Option<PathBuf>, BoxError> {
+    let staged = staging_dir.join(name);
+    match std::fs::symlink_metadata(&staged) {
+        Ok(entry) if entry.is_symlink() => {
+            Err(format!("the backup is not usable: its {name} is a link").into())
+        }
+        Ok(_) => Ok(Some(staged)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 const BACKUP_SCRATCH_ENTRY: &str = "tmp";
@@ -1712,7 +1720,7 @@ fn tar_and_compress(
     // INVARIANT: Add the SQL dump at the archive root. Unlike a workspace file, a missing
     // dump is an error: the backup is worthless without it.
     std::fs::metadata(sql_dump)?;
-    append_file(&mut builder, sql_dump, Path::new("lucidos_backup.dump"))?;
+    append_file(&mut builder, sql_dump, Path::new(DATABASE_DUMP))?;
     append_file(&mut builder, secret_key, Path::new(SECRET_STORE_KEY_ENTRY))?;
     if let Some(dir) = pending_dir {
         builder.append_dir_all(pending_bundles::ARCHIVE_DIR, dir)?;

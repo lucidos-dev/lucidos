@@ -96,8 +96,9 @@ fn emit_rejects_missing_summary() {
     );
 }
 
-#[test]
-fn hardened_query_round_trip() {
+#[tokio::test]
+async fn hardened_query_round_trip() {
+    use crate::support::{db_url, insert_session_started, seed_cc_thread_summary, seed_review};
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path();
     let branch = format!("cli-test-{}", unique_marker("hardened"));
@@ -105,7 +106,7 @@ fn hardened_query_round_trip() {
     run_git(repo, &["init", "-q", "-b", "main"]);
     run_git(repo, &["config", "user.email", "test@example.com"]);
     run_git(repo, &["config", "user.name", "test"]);
-    std::fs::write(repo.join("a.txt"), "a").unwrap();
+    std::fs::write(repo.join("guide.md"), "section\n".repeat(69)).unwrap();
     run_git(repo, &["add", "."]);
     run_git(repo, &["commit", "-q", "-m", "first"]);
     run_git(repo, &["checkout", "-q", "-b", &branch]);
@@ -124,6 +125,66 @@ fn hardened_query_round_trip() {
         String::from_utf8_lossy(&out.stdout).trim(),
         "MISSING",
         "fresh branch must report MISSING"
+    );
+
+    let pool = sqlx::PgPool::connect(&db_url()).await.unwrap();
+    let owner = uuid::Uuid::new_v4();
+    seed_cc_thread_summary(&pool, owner, "idle").await;
+    insert_session_started(&pool, owner, &branch).await;
+    for contents in ["fn work() {}", "pub fn work() {}"] {
+        std::fs::write(repo.join("lib.rs"), contents).unwrap();
+        run_git(repo, &["add", "lib.rs"]);
+        run_git(repo, &["commit", "-qm", "implementation"]);
+    }
+    let a = seed_review(repo, owner, "main", "HEAD^", "harden").await;
+    let b = seed_review(repo, owner, &a, "HEAD", "harden").await;
+    run_git(repo, &["mv", "guide.md", "manual.md"]);
+    run_git(repo, &["commit", "-qm", "move documentation"]);
+    let coverage = |args: &[&str]| {
+        let out = lucidos_cmd()
+            .args(["hardened", "coverage"])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let uncovered = coverage(&[]);
+    assert_eq!(uncovered["state"], "uncovered");
+    assert_eq!(uncovered["covered_head"], b);
+    let refused = lucidos_cmd()
+        .args(["hardened", "mark"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("review-coverage-missing") && error.contains(&b),
+        "{error}"
+    );
+    seed_review(repo, owner, "main", "HEAD", "plan").await;
+    assert_eq!(coverage(&["--review-cycle", "plan"])["state"], "uncovered");
+    seed_review(repo, owner, "main", "HEAD", "quality").await;
+    assert_eq!(coverage(&["--review-cycle", "quality"])["state"], "covered");
+    assert_eq!(coverage(&[])["state"], "uncovered");
+    let c = seed_review(repo, owner, &b, "HEAD", "harden").await;
+    let covered = coverage(&[]);
+    assert_eq!(covered["state"], "covered");
+    assert_eq!(covered["covered_head"], c);
+    assert_eq!(
+        covered["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|link| link["event_id"].is_string())
+            .count(),
+        3
     );
 
     let mark = lucidos_cmd()

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+const SHORT_TIMEOUT: Duration = Duration::from_secs(120);
 const BULK_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -59,7 +60,28 @@ fn run(
     Ok(output)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SHORT_TIMEOUT_FOR_TESTS: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Shortens the limit of `cleanup_output` for the rest of this test thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn shorten_timeout_for_test(timeout: Duration) {
+    SHORT_TIMEOUT_FOR_TESTS.set(Some(timeout));
+}
+
+fn short_timeout() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(timeout) = SHORT_TIMEOUT_FOR_TESTS.get() {
+        return timeout;
+    }
+    SHORT_TIMEOUT
+}
+
 pub trait CleanupCommand {
+    /// For quick queries only. Work that grows with the data takes a bulk call.
     fn cleanup_output(&mut self) -> Result<Output, BoxError>;
     fn cleanup_output_to(&mut self, file: File) -> Result<Output, BoxError>;
     fn cleanup_bulk_output(&mut self) -> Result<Output, BoxError>;
@@ -71,7 +93,7 @@ impl CleanupCommand for Command {
     }
 
     fn cleanup_output(&mut self) -> Result<Output, BoxError> {
-        run(self, None, Duration::from_secs(120))
+        run(self, None, short_timeout())
     }
 
     fn cleanup_output_to(&mut self, file: File) -> Result<Output, BoxError> {

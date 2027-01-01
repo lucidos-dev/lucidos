@@ -35,10 +35,12 @@ impl EventBus {
     pub(super) async fn append_diagnostic_signal(
         &self,
         id: Uuid,
-        event: SystemEvent,
+        mut event: SystemEvent,
         depth: u32,
         trigger: Option<String>,
     ) -> Result<Option<EmitResult>, Box<dyn std::error::Error + Send + Sync>> {
+        self.redact_system_ingress(std::slice::from_mut(&mut event))
+            .await?;
         let mut append = self.begin_append().await?;
         // INVARIANT: All fault kinds and the report boundary share this transaction lock,
         // across buses and process restarts. No in-memory counter is authority.

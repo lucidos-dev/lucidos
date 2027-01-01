@@ -84,6 +84,7 @@ pub struct ThreadSummary {
     pub hold: Option<ThreadHoldSummary>,
     pub read_requested: bool,
     pub reply_seen_devices: Vec<String>,
+    pub read_request_generation: i64,
     pub apply_in_flight: bool,
     pub status: ThreadStatus,
     /// INVARIANT: The row's version, one higher after every change to it. A trigger owns
@@ -267,6 +268,7 @@ struct ThreadRow {
     hold: Option<sqlx::types::Json<ThreadHoldSummary>>,
     read_requested: bool,
     reply_seen_devices: Vec<String>,
+    read_request_generation: i64,
     apply_in_flight: bool,
     live_event_wait_count: i64,
     live_event_waits: sqlx::types::Json<Vec<EventWaitSummary>>,
@@ -358,15 +360,37 @@ pub async fn fetch_thread_aggregate<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
+    fetch_thread_row(executor, thread_id)
+        .await?
+        .map(row_to_thread_aggregate)
+        .transpose()
+}
+
+/// Public snapshots take the same credential snapshot for events and titles.
+pub async fn fetch_public_thread_aggregate<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    thread_id: uuid::Uuid,
+    secrets: &[String],
+) -> Result<Option<ThreadAggregate>, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(mut row) = fetch_thread_row(executor, thread_id).await? else {
+        return Ok(None);
+    };
+    row.mask_titles(secrets)?;
+    row_to_thread_aggregate(row).map(Some)
+}
+
+async fn fetch_thread_row<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    thread_id: uuid::Uuid,
+) -> Result<Option<ThreadRow>, sqlx::Error> {
     let sql = format!(
         "SELECT {} FROM thread_summaries t WHERE t.thread_id = $1",
         THREAD_COLS.as_str(),
     );
-    let row: Option<ThreadRow> = sqlx::query_as(&sql)
+    sqlx::query_as(&sql)
         .bind(thread_id)
         .fetch_optional(executor)
-        .await?;
-    row.map(row_to_thread_aggregate).transpose()
+        .await
 }
 
 fn row_to_thread_aggregate(
@@ -398,6 +422,7 @@ fn row_to_thread_aggregate(
         hold: r.hold.map(|hold| hold.0),
         read_requested: r.read_requested,
         reply_seen_devices: r.reply_seen_devices,
+        read_request_generation: r.read_request_generation,
         apply_in_flight: r.apply_in_flight,
         live_event_wait_count: r.live_event_wait_count,
         live_event_waits: r.live_event_waits.0,
@@ -451,7 +476,7 @@ fn thread_cols(alias: &str) -> String {
         "{a}.thread_id::text, {a}.title, {a}.first_message, {a}.source, {a}.initiator, {a}.created_at, {a}.last_activity, \
         {a}.last_user_action, {a}.last_agent_action, \
         {a}.message_count::bigint, {a}.archive_state AS section, {a}.active_children_count::bigint, {a}.awaited_children_count::bigint, {a}.awaited_by_parent, {a}.total_children_count::bigint, \
-        {a}.blocking_descendant_count::bigint, {a}.attention_descendant_count::bigint, {a}.archivable_sub_thread_count::bigint, {a}.is_stopped_child, {a}.hold, {a}.read_requested, {a}.reply_seen_devices, {a}.apply_in_flight, \
+        {a}.blocking_descendant_count::bigint, {a}.attention_descendant_count::bigint, {a}.archivable_sub_thread_count::bigint, {a}.is_stopped_child, {a}.hold, {a}.read_requested, {a}.reply_seen_devices, {a}.read_request_generation, {a}.apply_in_flight, \
         {a}.live_event_wait_count::bigint, {a}.live_event_waits, {a}.cache_keep_alive_status, \
         {a}.status, {a}.summary_version, {a}.coding_agent_change_state, {a}.coding_agent_unproposed_reason, {a}.coding_agent_requires_restart, \
         CASE WHEN {a}.coding_agent_change_state = 'unproposed' AND {a}.coding_agent_unproposed_reason = 'hook_refused' \
@@ -498,15 +523,74 @@ impl EventStore {
             log_legacy!("[ThreadStore] thread_display_title query failed: {}", e);
             None
         });
-        let (title, first_message) = row?;
+        let (mut title, mut first_message) = row?;
+        let masked = async {
+            let secrets = crate::core::credentials::stored_oauth_values(&self.pool).await?;
+            mask_title_sources(&mut title, &mut first_message, &secrets)
+        };
+        if let Err(e) = masked.await {
+            log_legacy!("[ThreadStore] thread_display_title withheld: {}", e);
+            return None;
+        }
         Some(format_display_title(title, first_message))
     }
 
-    fn rows_to_thread_summaries(
+    async fn rows_to_thread_summaries(
+        &self,
         rows: Vec<ThreadRow>,
     ) -> Result<Vec<ThreadSummary>, Box<dyn std::error::Error + Send + Sync>> {
-        rows.into_iter().map(row_to_thread_summary).collect()
+        let secrets = if rows.is_empty() {
+            Vec::new()
+        } else {
+            crate::core::credentials::stored_oauth_values(&self.pool).await?
+        };
+        rows.into_iter()
+            .map(|mut row| {
+                row.mask_titles(&secrets)?;
+                row_to_thread_summary(row)
+            })
+            .collect()
     }
+}
+
+impl ThreadRow {
+    fn mask_titles(&mut self, secrets: &[String]) -> Result<(), sqlx::Error> {
+        mask_title_sources(&mut self.title, &mut self.first_message, secrets)?;
+        for title in [
+            &mut self.parent_thread_title,
+            &mut self.successor_thread_title,
+            &mut self.successor_of_title,
+        ] {
+            mask_optional_title(title, secrets)?;
+        }
+        Ok(())
+    }
+}
+
+fn mask_optional_title(title: &mut Option<String>, secrets: &[String]) -> Result<(), sqlx::Error> {
+    if let Some(text) = title {
+        if let Some(masked) = crate::core::oauth_event_content::mask_text(text, secrets)? {
+            *text = masked;
+        }
+    }
+    Ok(())
+}
+
+fn mask_title_sources(
+    title: &mut Option<String>,
+    first_message: &mut Option<String>,
+    secrets: &[String],
+) -> Result<(), sqlx::Error> {
+    // Mask a fallback before whitespace normalization and truncation can hide
+    // part of the match. Do not touch the stored title or preview.
+    mask_optional_title(
+        if title.is_some() {
+            title
+        } else {
+            first_message
+        },
+        secrets,
+    )
 }
 
 fn row_to_thread_summary(
@@ -538,6 +622,7 @@ fn row_to_thread_summary(
         hold: r.hold.map(|hold| hold.0),
         read_requested: r.read_requested,
         reply_seen_devices: r.reply_seen_devices,
+        read_request_generation: r.read_request_generation,
         apply_in_flight: r.apply_in_flight,
         live_event_wait_count: r.live_event_wait_count,
         live_event_waits: r.live_event_waits.0,
@@ -784,14 +869,6 @@ mod search_tests;
 #[cfg(test)]
 #[path = "../threads_tests/drafts.rs"]
 mod drafts_tests;
-
-#[cfg(test)]
-#[path = "../threads_tests/compose.rs"]
-mod compose_tests;
-
-#[cfg(test)]
-#[path = "../threads_tests/extraction.rs"]
-mod extraction_tests;
 
 #[cfg(test)]
 #[path = "../threads_tests/turn_clock.rs"]

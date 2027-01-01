@@ -1,22 +1,31 @@
-use super::super::helpers::{build_archive, extract_to, fresh_workspace};
-use super::super::{install_from_unpacked_with_bus, InstallContext, LocalChangeWrites, SourceType};
+use super::super::helpers::{
+    build_archive, extract_to, fresh_workspace, only_removals, recorded_only, removing, running,
+};
+use super::super::{
+    confirm_pending_install, install_from_unpacked_with_bus, prepare_install_request,
+    remove_dropped_files, stage_install_request, write_shipped_files, CloneAccess, InstallContext,
+    InstalledPlugins, InstalledPluginsRead, LocalChangeReport, LocalChangeWrites, LucidosEngine,
+    PendingInstallsMap, Reviewed, SourceType, PLUGIN_INSTALL_REQUEST_PREFIX,
+};
 use super::*;
 
 use crate::core::plugins::validate_tree;
 use crate::engine::event_bus::{BusEvent, MockEventBus, SystemEvent};
-use crate::engine::tools::plugins::registry::PluginBaseline;
-use crate::triggers::config::TriggerRun;
-use crate::triggers::definition::TriggerDefinition;
+use crate::engine::thread_events::permission::side_effect::SideEffectCategory;
+use crate::engine::tools::plugins::registry::{PluginBaseline, ShippedTriggers};
+use crate::engine::trigger_writes::TriggerWrite;
+use crate::test_support::{boot_mock_engine, setup_test_db, teardown_test_db};
+use crate::triggers::config::{TriggerConfig, TriggerRun};
+use crate::triggers::definition::{write_trigger_definition, TriggerDefinition};
 use std::path::PathBuf;
+use std::sync::Arc;
+
+fn patch_for(ws: &Path, baseline: &PluginBaseline) -> Option<String> {
+    super::local_patch(ws, baseline.commit.as_deref()?, &baseline.files)
+}
 
 fn plan_for(ws: &Path, baseline: &PluginBaseline, planned: &[PlannedFile]) -> UpdatePlan {
-    super::plan_update(
-        ws,
-        &baseline.files,
-        Some(baseline),
-        planned,
-        &BTreeSet::new(),
-    )
+    super::plan_update(ws, "demo", baseline, planned, &BTreeSet::new())
 }
 
 const MANIFEST_V1: &str = r#"
@@ -94,9 +103,22 @@ fn recorded_install_commit(bus: &MockEventBus) -> String {
 
 fn baseline(bus: &MockEventBus, files: &[&str]) -> PluginBaseline {
     PluginBaseline {
-        commit: recorded_install_commit(bus),
+        commit: Some(recorded_install_commit(bus)),
         files: files.iter().map(|s| s.to_string()).collect(),
+        triggers: shipped_watch(files),
     }
+}
+
+fn shipped_watch(files: &[&str]) -> ShippedTriggers {
+    files
+        .iter()
+        .filter(|rel| **rel == WATCH)
+        .map(|rel| {
+            let mut shipped = TriggerDefinition::from_toml(TRIGGER_TOML).unwrap();
+            shipped.slug = "watch".to_string();
+            (rel.to_string(), shipped.as_registered("demo").unwrap())
+        })
+        .collect()
 }
 
 fn committed_blob(ws: &Path, commit: &str, rel: &str) -> String {
@@ -142,6 +164,7 @@ struct UpdateOutcome {
 async fn install_first(ws: &Path, bus: &MockEventBus, files: &[(&str, &[u8])]) {
     let root = stage(ws, "v1", MANIFEST_V1, files);
     install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         ws,
         bus,
         &root,
@@ -159,58 +182,45 @@ async fn update(
     baseline: &PluginBaseline,
     keep_local_changes: bool,
 ) -> UpdateOutcome {
-    update_over(
-        ws,
-        bus,
-        manifest,
-        files,
-        &baseline.files,
-        Some(baseline),
-        keep_local_changes,
-    )
-    .await
-}
-
-async fn update_over(
-    ws: &Path,
-    bus: &MockEventBus,
-    manifest: &str,
-    files: &[(&str, &[u8])],
-    recorded: &[String],
-    baseline: Option<&PluginBaseline>,
-    keep_local_changes: bool,
-) -> UpdateOutcome {
     let version = crate::core::plugins::parse_manifest(manifest)
         .expect("fixture manifest must parse")
         .version;
     let root = stage(ws, &version, manifest, files);
     let (_, planned) = validate_tree(&root).expect("staged tree must validate");
-    let plan = super::plan_update(ws, recorded, baseline, &planned, &BTreeSet::new());
+    let plan = plan_for(ws, baseline, &planned);
     assert!(
         plan.detect_drift(ws).is_none(),
         "the plan was just built, so nothing can have drifted yet"
     );
-    let resolved = plan.resolve(keep_local_changes);
-    let saved_paths = super::save_discarded(ws, "demo", &version, &resolved).expect("save aside");
-    let writes = LocalChangeWrites::from_resolved(&resolved, saved_paths.clone());
-    let merged = writes.merged_paths();
-    let conflicted = writes.conflicted.clone();
-    let replaced = writes.replaced.clone();
-    let restored = writes.restored.clone();
-    let removed = writes.removed.clone();
     let removes = plan.removes();
     let write = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         ws,
         bus,
         &root,
         InstallContext {
-            local: writes,
-            removals: removes.clone(),
+            reviewed: Some(Reviewed {
+                plan: &plan,
+                keep_local_changes,
+            }),
             ..InstallContext::plain(SourceType::Archive, true)
         },
     )
     .await
     .expect("update must succeed");
+    let (merged, conflicted, replaced, restored, removed, saved_paths) = write
+        .local_changes
+        .map(|r| {
+            (
+                r.merged,
+                r.conflicted,
+                r.replaced,
+                r.restored,
+                r.removed,
+                r.saved_paths,
+            )
+        })
+        .unwrap_or_default();
     UpdateOutcome {
         merged,
         conflicted,
@@ -417,6 +427,7 @@ async fn trigger_projection_is_never_merged() {
 
     let mut edited = TriggerDefinition::from_toml(TRIGGER_TOML).unwrap();
     edited.slug = "watch".to_string();
+    edited.plugin_id = Some("demo".to_string());
     edited.run = TriggerRun::Intent {
         intent: "do something else".to_string(),
     };
@@ -742,21 +753,23 @@ async fn a_merged_file_keeps_the_shipped_executable_bit() {
 
     let (_, planned) = validate_tree(&root).unwrap();
     let plan = plan_for(&ws, &base, &planned);
-    let resolved = plan.resolve(true);
-    let saved = super::save_discarded(&ws, "demo", "2.0.0", &resolved).unwrap();
-    let writes = LocalChangeWrites::from_resolved(&resolved, saved);
-    assert_eq!(writes.merged_paths(), vec!["scripts/run.sh".to_string()]);
-    install_from_unpacked_with_bus(
+    let write = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &ws,
         &bus,
         &root,
         InstallContext {
-            local: writes,
+            reviewed: Some(Reviewed {
+                plan: &plan,
+                keep_local_changes: true,
+            }),
             ..InstallContext::plain(SourceType::Archive, true)
         },
     )
     .await
     .expect("update must succeed");
+    let report = write.local_changes.expect("the merge is reported");
+    assert_eq!(report.merged, ["scripts/run.sh"]);
 
     let mode = std::fs::metadata(data_path(&ws, "scripts/run.sh"))
         .unwrap()
@@ -858,6 +871,436 @@ async fn confirm_refuses_when_local_content_changed_since_staging() {
     );
 }
 
+fn build_source(root: &Path, tag: &str, manifest: &str, files: &[(&str, &[u8])]) -> PathBuf {
+    let dir = root.join("staging").join(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    build_archive(&dir, "v.lucidos-plugin", manifest, files)
+}
+
+fn stage_request(
+    ws: &Path,
+    manifest: &str,
+    files: &[(&str, &[u8])],
+    installed: InstalledPluginsRead,
+) -> Arc<PendingInstallsMap> {
+    let source = build_source(ws, "request", manifest, files);
+    let pending = Arc::new(PendingInstallsMap::default());
+    prepare_install_request(
+        ws,
+        &pending,
+        source.to_str().unwrap(),
+        &installed,
+        &CloneAccess::unconfined(),
+        &running(),
+        None,
+    )
+    .expect("install staged");
+    pending
+}
+
+fn staged_drift(pending: &PendingInstallsMap, ws: &Path) -> Option<String> {
+    let installs = pending.lock().unwrap();
+    assert_eq!(installs.len(), 1, "exactly one staged install");
+    installs.values().next().unwrap().plan.detect_drift(ws)
+}
+
+#[tokio::test]
+async fn confirm_refuses_when_an_unedited_file_changed_since_staging() {
+    let (_tmp, ws) = fresh_workspace();
+    let bus = MockEventBus::new();
+    install_first(&ws, &bus, &[("knowhow/notes.md", NOTES.as_bytes())]).await;
+    let base = baseline(&bus, &["knowhow/notes.md"]);
+
+    let root = stage(
+        &ws,
+        "v2",
+        MANIFEST_V2,
+        &[("knowhow/notes.md", NOTES_V2.as_bytes())],
+    );
+    let (_, planned) = validate_tree(&root).unwrap();
+    let plan = plan_for(&ws, &base, &planned);
+    assert!(
+        plan.preview_json().as_array().unwrap().is_empty(),
+        "an unedited file is no local change, so the panel lists nothing"
+    );
+    assert!(
+        plan.detect_drift(&ws).is_none(),
+        "clean right after staging"
+    );
+
+    write_data(&ws, "knowhow/notes.md", &notes_with_user_section(NOTES));
+    assert_eq!(
+        plan.detect_drift(&ws).as_deref(),
+        Some("knowhow/notes.md"),
+        "a first edit made after staging must stop the confirm"
+    );
+}
+
+#[tokio::test]
+async fn confirm_refuses_when_a_dropped_trigger_was_edited_since_staging() {
+    let (_tmp, ws) = fresh_workspace();
+    let bus = MockEventBus::new();
+    install_first(
+        &ws,
+        &bus,
+        &[
+            ("knowhow/notes.md", NOTES.as_bytes()),
+            ("triggers/watch/trigger.toml", TRIGGER_TOML.as_bytes()),
+        ],
+    )
+    .await;
+    write_trigger_definition(&ws, &registered_watch_trigger());
+    let base = baseline(&bus, &["knowhow/notes.md", "triggers/watch/trigger.toml"]);
+
+    let root = stage(
+        &ws,
+        "v2",
+        MANIFEST_V2,
+        &[("knowhow/notes.md", NOTES.as_bytes())],
+    );
+    let (_, planned) = validate_tree(&root).unwrap();
+    let plan = plan_for(&ws, &base, &planned);
+    assert!(
+        plan.detect_drift(&ws).is_none(),
+        "clean right after staging"
+    );
+
+    let mut edited = registered_watch_trigger();
+    edited.run = TriggerRun::Intent {
+        intent: "do something else".to_string(),
+    };
+    write_trigger_definition(&ws, &edited);
+    assert_eq!(
+        plan.detect_drift(&ws).as_deref(),
+        Some("triggers/watch/trigger.toml"),
+        "the trigger resync would delete an edit the panel never showed"
+    );
+}
+
+#[tokio::test]
+async fn confirm_refuses_when_a_newly_shipped_path_appeared_since_staging() {
+    let (_tmp, ws) = fresh_workspace();
+    let bus = MockEventBus::new();
+    install_first(&ws, &bus, &[("knowhow/notes.md", NOTES.as_bytes())]).await;
+    let base = baseline(&bus, &["knowhow/notes.md"]);
+
+    let root = stage(
+        &ws,
+        "v2",
+        MANIFEST_V2,
+        &[
+            ("knowhow/notes.md", NOTES.as_bytes()),
+            ("knowhow/extra.md", b"shipped in v2\n"),
+        ],
+    );
+    let (_, planned) = validate_tree(&root).unwrap();
+    let plan = plan_for(&ws, &base, &planned);
+    assert!(
+        plan.detect_drift(&ws).is_none(),
+        "a path absent at staging and still absent has not drifted"
+    );
+
+    write_data(&ws, "knowhow/extra.md", "the user's own file\n");
+    assert_eq!(
+        plan.detect_drift(&ws).as_deref(),
+        Some("knowhow/extra.md"),
+        "a file created after staging must stop the confirm"
+    );
+}
+
+#[tokio::test]
+async fn an_update_without_a_baseline_refuses_an_edit_made_since_staging() {
+    let (_tmp, ws) = fresh_workspace();
+    let bus = MockEventBus::new();
+    install_first(&ws, &bus, &[("knowhow/notes.md", NOTES.as_bytes())]).await;
+    let installed = InstalledPlugins {
+        baselines: recorded_only(&[("demo", &["knowhow/notes.md"])]),
+        ..Default::default()
+    };
+
+    let pending = stage_request(
+        &ws,
+        MANIFEST_V2,
+        &[("knowhow/notes.md", NOTES_V2.as_bytes())],
+        Ok(installed),
+    );
+    assert_eq!(staged_drift(&pending, &ws), None, "clean after staging");
+
+    write_data(&ws, "knowhow/notes.md", &notes_with_user_section(NOTES));
+    assert_eq!(
+        staged_drift(&pending, &ws).as_deref(),
+        Some("knowhow/notes.md"),
+        "a record without an install commit still needs the drift check"
+    );
+}
+
+#[test]
+fn a_first_install_refuses_an_overwritten_file_edited_since_staging() {
+    let (_tmp, ws) = fresh_workspace();
+    write_data(&ws, "knowhow/notes.md", "the user's own notes\n");
+
+    let pending = stage_request(
+        &ws,
+        MANIFEST_V1,
+        &[("knowhow/notes.md", NOTES.as_bytes())],
+        Ok(InstalledPlugins::default()),
+    );
+    assert_eq!(
+        staged_drift(&pending, &ws),
+        None,
+        "the listed overwrite is what the user agreed to"
+    );
+
+    write_data(&ws, "knowhow/notes.md", "newer notes\n");
+    assert_eq!(
+        staged_drift(&pending, &ws).as_deref(),
+        Some("knowhow/notes.md"),
+        "the content the user agreed to replace is gone"
+    );
+}
+
+fn assert_first_install_refuses_a_created_file(installed: InstalledPluginsRead) {
+    let (_tmp, ws) = fresh_workspace();
+    let pending = stage_request(
+        &ws,
+        MANIFEST_V1,
+        &[("knowhow/notes.md", NOTES.as_bytes())],
+        installed,
+    );
+    assert_eq!(staged_drift(&pending, &ws), None, "clean after staging");
+
+    write_data(&ws, "knowhow/notes.md", "the user's own notes\n");
+    assert_eq!(
+        staged_drift(&pending, &ws).as_deref(),
+        Some("knowhow/notes.md"),
+        "the panel never listed this file as an overwrite"
+    );
+}
+
+#[test]
+fn a_first_install_refuses_a_file_created_since_staging() {
+    assert_first_install_refuses_a_created_file(Ok(InstalledPlugins::default()));
+}
+
+#[test]
+fn an_install_with_unreadable_records_refuses_a_file_created_since_staging() {
+    assert_first_install_refuses_a_created_file(Err("events are unreadable".to_string()));
+}
+
+async fn stage_on(engine: &LucidosEngine, source: &Path) -> String {
+    let staged = stage_install_request(engine, source.to_str().unwrap())
+        .await
+        .expect("install staged");
+    let preview: serde_json::Value =
+        serde_json::from_str(staged.strip_prefix(PLUGIN_INSTALL_REQUEST_PREFIX).unwrap()).unwrap();
+    preview["install_id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn confirming_an_update_keeps_an_edit_made_since_staging() {
+    let (_pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let ws = workspace.path();
+    let sources = tempfile::tempdir().unwrap();
+    let v1 = build_source(
+        sources.path(),
+        "v1",
+        MANIFEST_V1,
+        &[("knowhow/notes.md", NOTES.as_bytes())],
+    );
+    let v2 = build_source(
+        sources.path(),
+        "v2",
+        MANIFEST_V2,
+        &[("knowhow/notes.md", NOTES_V2.as_bytes())],
+    );
+    let first = stage_on(&engine, &v1).await;
+    confirm_pending_install(&engine, &first, true, false, None)
+        .await
+        .expect("nothing changed since staging, so the install goes through");
+
+    let reviewed = stage_on(&engine, &v2).await;
+    let ours = notes_with_user_section(NOTES);
+    write_data(ws, "knowhow/notes.md", &ours);
+    let result = confirm_pending_install(&engine, &reviewed, true, false, None).await;
+    assert_eq!(
+        read_data(ws, "knowhow/notes.md"),
+        ours,
+        "the confirm must not overwrite an edit the panel never showed"
+    );
+    let Err(error) = result else {
+        panic!("the confirm must refuse");
+    };
+    assert!(error.contains("knowhow/notes.md"), "{error}");
+
+    let again = stage_on(&engine, &v2).await;
+    let outcome = confirm_pending_install(&engine, &again, true, false, None)
+        .await
+        .expect("a fresh staging sees the edit");
+    assert_eq!(
+        outcome.local_changes.expect("the edit is reported").merged,
+        ["knowhow/notes.md"]
+    );
+    assert_eq!(
+        read_data(ws, "knowhow/notes.md"),
+        notes_with_user_section(NOTES_V2)
+    );
+
+    drop(engine);
+    teardown_test_db(&db).await;
+}
+
+const WATCH: &str = "triggers/watch/trigger.toml";
+
+fn registered_watch_trigger() -> TriggerConfig {
+    let mut def = TriggerDefinition::from_toml(TRIGGER_TOML).unwrap();
+    def.slug = "watch".to_string();
+    TriggerConfig::from_created_payload(&def.to_trigger_payload("t1", "demo")).unwrap()
+}
+
+fn watched_trigger_plan(ws: &Path) -> UpdatePlan {
+    let root = stage(ws, "v2", MANIFEST_V2, &[(WATCH, TRIGGER_TOML.as_bytes())]);
+    let (_, planned) = validate_tree(&root).unwrap();
+    super::watch_planned(ws, &planned)
+}
+
+#[test]
+fn the_engines_own_trigger_rewrite_is_not_drift() {
+    let (_tmp, ws) = fresh_workspace();
+    write_data(&ws, WATCH, TRIGGER_TOML);
+    let plan = watched_trigger_plan(&ws);
+
+    let mut config = registered_watch_trigger();
+    write_trigger_definition(&ws, &config);
+    assert_ne!(
+        read_data(&ws, WATCH),
+        TRIGGER_TOML,
+        "test premise: the projection rewrites the bytes"
+    );
+    assert_eq!(plan.detect_drift(&ws), None, "same definition");
+
+    config.coding_agent_grant = true;
+    config.side_effect_grant = vec![SideEffectCategory::Email];
+    write_trigger_definition(&ws, &config);
+    assert_eq!(plan.detect_drift(&ws), None, "an update keeps grants");
+}
+
+type TriggerEdit = fn(&mut TriggerConfig);
+
+#[test]
+fn a_trigger_changed_since_staging_is_drift() {
+    let edits: [(&str, TriggerEdit, Option<&str>); 4] = [
+        (
+            "an intent is overwritten",
+            |c| {
+                c.run = TriggerRun::Intent {
+                    intent: "do something else".to_string(),
+                }
+            },
+            Some(WATCH),
+        ),
+        (
+            "a model is overwritten",
+            |c| c.model = Some("mock".to_string()),
+            Some(WATCH),
+        ),
+        (
+            "a schedule is kept",
+            |c| c.schedule = vec!["0 0 8 * * *".to_string()],
+            None,
+        ),
+        (
+            "a group is kept",
+            |c| c.group_id = Some("g1".to_string()),
+            None,
+        ),
+    ];
+    for (what, edit, drift) in edits {
+        let (_tmp, ws) = fresh_workspace();
+        let mut config = registered_watch_trigger();
+        write_trigger_definition(&ws, &config);
+        let plan = watched_trigger_plan(&ws);
+        assert_eq!(plan.detect_drift(&ws), None, "clean after staging");
+
+        edit(&mut config);
+        write_trigger_definition(&ws, &config);
+        assert_eq!(plan.detect_drift(&ws).as_deref(), drift, "{what}");
+    }
+}
+
+#[test]
+fn a_trigger_removed_since_staging_is_drift() {
+    let (_tmp, ws) = fresh_workspace();
+    write_trigger_definition(&ws, &registered_watch_trigger());
+    let plan = watched_trigger_plan(&ws);
+
+    std::fs::remove_file(data_path(&ws, WATCH)).unwrap();
+    assert_eq!(plan.detect_drift(&ws).as_deref(), Some(WATCH));
+}
+
+#[tokio::test]
+async fn confirming_an_update_keeps_a_trigger_edit_made_since_staging() {
+    let (_pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_mock_engine(&db).await;
+    let sources = tempfile::tempdir().unwrap();
+    let files: &[(&str, &[u8])] = &[(WATCH, TRIGGER_TOML.as_bytes())];
+    let v1 = build_source(sources.path(), "v1", MANIFEST_V1, files);
+    let v2 = build_source(sources.path(), "v2", MANIFEST_V2, files);
+    let v3 = build_source(sources.path(), "v3", MANIFEST_V3, files);
+    let watch_trigger = || {
+        let configs = engine.trigger_configs.read().unwrap();
+        configs
+            .values()
+            .find(|c| c.slug == "watch")
+            .cloned()
+            .expect("the plugin's trigger is registered")
+    };
+
+    let first = stage_on(&engine, &v1).await;
+    confirm_pending_install(&engine, &first, true, false, None)
+        .await
+        .unwrap();
+    let id = watch_trigger().id;
+
+    let reviewed = stage_on(&engine, &v2).await;
+    engine
+        .emit_trigger_write(
+            TriggerWrite::Updated,
+            &id,
+            serde_json::json!({ "trigger_id": id, "paused": true, "coding_agent_grant": true }),
+            None,
+        )
+        .await
+        .unwrap();
+    confirm_pending_install(&engine, &reviewed, true, false, None)
+        .await
+        .expect("a pause and a grant survive an update, so neither refuses it");
+    assert!(watch_trigger().paused);
+    assert!(watch_trigger().coding_agent_grant);
+
+    let reviewed = stage_on(&engine, &v3).await;
+    let edited = TriggerRun::Intent {
+        intent: "do something else".to_string(),
+    };
+    engine
+        .emit_trigger_write(
+            TriggerWrite::Updated,
+            &id,
+            serde_json::json!({ "trigger_id": id, "run": edited }),
+            None,
+        )
+        .await
+        .unwrap();
+    let Err(error) = confirm_pending_install(&engine, &reviewed, true, false, None).await else {
+        panic!("the confirm must refuse");
+    };
+    assert!(error.contains(WATCH), "{error}");
+    assert_eq!(watch_trigger().run, edited);
+
+    drop(engine);
+    teardown_test_db(&db).await;
+}
+
 #[tokio::test]
 async fn proposed_patch_applies_to_the_installed_version() {
     let (_tmp, ws) = fresh_workspace();
@@ -867,7 +1310,7 @@ async fn proposed_patch_applies_to_the_installed_version() {
     write_data(&ws, "knowhow/notes.md", &ours);
     let base = baseline(&bus, &["knowhow/notes.md"]);
 
-    let patch = super::local_patch(&ws, &base).expect("an edited plugin must yield a patch");
+    let patch = patch_for(&ws, &base).expect("an edited plugin must yield a patch");
     assert!(
         patch.contains("data/knowhow/notes.md"),
         "paths must be repo-root relative so git apply lands them: {patch}"
@@ -909,12 +1352,13 @@ async fn nothing_to_propose_without_a_real_local_edit() {
     install_first(&ws, &bus, files).await;
     let base = baseline(&bus, &["knowhow/notes.md", "triggers/watch/trigger.toml"]);
     assert!(
-        super::local_patch(&ws, &base).is_none(),
+        patch_for(&ws, &base).is_none(),
         "a clean install has no patch to offer"
     );
 
     let mut edited = TriggerDefinition::from_toml(TRIGGER_TOML).unwrap();
     edited.slug = "watch".to_string();
+    edited.plugin_id = Some("demo".to_string());
     edited.run = TriggerRun::Intent {
         intent: "do something else".to_string(),
     };
@@ -924,7 +1368,7 @@ async fn nothing_to_propose_without_a_real_local_edit() {
         &edited.to_toml().unwrap(),
     );
     assert!(
-        super::local_patch(&ws, &base).is_none(),
+        patch_for(&ws, &base).is_none(),
         "a trigger projection diff describes the serializer, not the user"
     );
 }
@@ -945,12 +1389,12 @@ async fn a_mode_only_change_proposes_no_patch() {
     )
     .unwrap();
     assert!(
-        super::modification_status_for(&ws, &base.commit, &base.files).modified,
+        super::modification_status_for(&ws, base.commit.as_deref().unwrap(), &base.files).modified,
         "test premise: a chmod alone already reads as modified"
     );
 
     assert!(
-        super::local_patch(&ws, &base).is_none(),
+        patch_for(&ws, &base).is_none(),
         "unchanged content has nothing to propose"
     );
 }
@@ -1157,15 +1601,17 @@ async fn a_legacy_record_saves_every_dropped_file_aside() {
         ],
     )
     .await;
-    let recorded = ["knowhow/notes.md".to_string(), "knowhow/old.md".to_string()];
+    let legacy = PluginBaseline {
+        commit: None,
+        ..baseline(&bus, &["knowhow/notes.md", "knowhow/old.md"])
+    };
 
-    let outcome = update_over(
+    let outcome = update(
         &ws,
         &bus,
         MANIFEST_V2,
         &[("knowhow/notes.md", NOTES_V2.as_bytes())],
-        &recorded,
-        None,
+        &legacy,
         true,
     )
     .await;
@@ -1181,7 +1627,12 @@ async fn a_legacy_record_saves_every_dropped_file_aside() {
     assert_eq!(
         read_data(&ws, "knowhow/notes.md"),
         NOTES_V2,
-        "a shipped file is still plainly replaced"
+        "the new version still wins"
+    );
+    assert_eq!(
+        outcome.replaced,
+        ["knowhow/notes.md"],
+        "no edit can be ruled out, so the old copy is saved"
     );
 }
 
@@ -1203,21 +1654,18 @@ async fn paths_an_update_must_not_delete_are_skipped() {
     std::fs::remove_file(data_path(&ws, "knowhow/gone.md")).unwrap();
     write_data(&ws, "config/secrets.json", "{}");
     std::fs::write(ws.join("outside.md"), "x").unwrap();
-    let recorded: Vec<String> = [
-        "knowhow/notes.md",
-        "knowhow/shared.md",
-        "knowhow/gone.md",
-        "triggers/watch/trigger.toml",
-        "config/secrets.json",
-        "../outside.md",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    let base = PluginBaseline {
-        commit: recorded_install_commit(&bus),
-        files: recorded.clone(),
-    };
+    write_trigger_definition(&ws, &registered_watch_trigger());
+    let base = baseline(
+        &bus,
+        &[
+            "knowhow/notes.md",
+            "knowhow/shared.md",
+            "knowhow/gone.md",
+            "triggers/watch/trigger.toml",
+            "config/secrets.json",
+            "../outside.md",
+        ],
+    );
     let others: BTreeSet<&str> = ["knowhow/shared.md"].into();
 
     let root = stage(
@@ -1227,12 +1675,12 @@ async fn paths_an_update_must_not_delete_are_skipped() {
         &[("knowhow/notes.md", NOTES_V2.as_bytes())],
     );
     let (_, planned) = validate_tree(&root).unwrap();
-    let plan = super::plan_update(&ws, &recorded, Some(&base), &planned, &others);
+    let plan = super::plan_update(&ws, "demo", &base, &planned, &others);
 
-    assert!(
-        plan.removes().is_empty(),
-        "shared, missing, trigger and unsafe paths are all skipped: {:?}",
-        plan.removes()
+    assert_eq!(
+        plan.removes(),
+        [WATCH],
+        "shared, missing and unsafe paths are skipped, and the trigger resync removes the trigger"
     );
     assert!(plan.preview_json().as_array().unwrap().is_empty());
 }
@@ -1262,11 +1710,7 @@ async fn a_dropped_file_the_install_commit_lacks_is_saved_aside() {
     let bus = MockEventBus::new();
     install_first(&ws, &bus, &[("knowhow/notes.md", NOTES.as_bytes())]).await;
     write_data(&ws, "knowhow/uncommitted.md", "only on disk\n");
-    let base = baseline(&bus, &["knowhow/notes.md"]);
-    let recorded = [
-        "knowhow/notes.md".to_string(),
-        "knowhow/uncommitted.md".to_string(),
-    ];
+    let base = baseline(&bus, &["knowhow/notes.md", "knowhow/uncommitted.md"]);
 
     let root = stage(
         &ws,
@@ -1275,7 +1719,7 @@ async fn a_dropped_file_the_install_commit_lacks_is_saved_aside() {
         &[("knowhow/notes.md", NOTES_V2.as_bytes())],
     );
     let (_, planned) = validate_tree(&root).unwrap();
-    let plan = super::plan_update(&ws, &recorded, Some(&base), &planned, &BTreeSet::new());
+    let plan = plan_for(&ws, &base, &planned);
 
     assert_eq!(
         plan.preview_json(),
@@ -1368,13 +1812,15 @@ async fn a_failed_write_deletes_nothing() {
         MANIFEST_V2,
         &[("apps/demo/index.html", b"<h1>v2</h1>\n")],
     );
+    let removals = only_removals(&["knowhow/old.md"]);
 
     let err = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &ws,
         &bus,
         &root,
         InstallContext {
-            removals: vec!["knowhow/old.md".to_string()],
+            reviewed: Some(removing(&removals)),
             ..InstallContext::plain(SourceType::Archive, true)
         },
     )
@@ -1385,6 +1831,104 @@ async fn a_failed_write_deletes_nothing() {
     assert_eq!(read_data(&ws, "knowhow/old.md"), TOPIC);
 }
 
+/// Everything the confirm does up to its last check, then `late_edits`, then the
+/// writes themselves.
+fn write_after_late_edits(
+    ws: &Path,
+    base: &PluginBaseline,
+    root: &Path,
+    late_edits: &[(&str, &str)],
+) -> LocalChangeReport {
+    let (_, planned) = validate_tree(root).unwrap();
+    let plan = plan_for(ws, base, &planned);
+    assert_eq!(plan.detect_drift(ws), None);
+    let resolved = plan.resolve(true);
+    let saved = super::save_discarded(ws, "demo", "2.0.0", &resolved).unwrap();
+    let mut local = LocalChangeWrites::new(&resolved, saved);
+    for (rel, body) in late_edits {
+        write_data(ws, rel, body);
+    }
+    let mut written = Vec::new();
+    write_shipped_files(ws, &planned, &plan, &mut local, &mut written).unwrap();
+    remove_dropped_files(ws, &plan, &written, &mut local).unwrap();
+    local.into_report(None).expect("late edits are reported")
+}
+
+#[tokio::test]
+async fn an_edit_between_the_last_check_and_the_write_is_saved() {
+    const PLAIN: &str = "knowhow/plain.md";
+    const OLD: &str = "knowhow/old.md";
+    const MERGED: &str = "knowhow/notes.md";
+    const SAVED: &str = "artifacts/plugin-local-changes/demo/v2.0.0";
+    let (_tmp, ws) = fresh_workspace();
+    let bus = MockEventBus::new();
+    let v1: &[(&str, &[u8])] = &[
+        (MERGED, NOTES.as_bytes()),
+        (PLAIN, b"plain\n"),
+        (OLD, TOPIC.as_bytes()),
+        (WATCH, TRIGGER_TOML.as_bytes()),
+    ];
+    install_first(&ws, &bus, v1).await;
+    write_trigger_definition(&ws, &registered_watch_trigger());
+    write_data(&ws, MERGED, &notes_with_user_section(NOTES));
+    let base = baseline(&bus, &[MERGED, PLAIN, OLD, WATCH]);
+    let v2: &[(&str, &[u8])] = &[
+        (MERGED, NOTES_V2.as_bytes()),
+        (PLAIN, b"plain, second\n"),
+        (WATCH, TRIGGER_TOML.as_bytes()),
+    ];
+    let root = stage(&ws, "v2", MANIFEST_V2, v2);
+
+    let late_trigger = TRIGGER_TOML.replace("do the thing", "my own words");
+    let late = [
+        (MERGED, "late notes\n"),
+        (PLAIN, "late plain\n"),
+        (OLD, "late old\n"),
+        (WATCH, late_trigger.as_str()),
+    ];
+    let mut report = write_after_late_edits(&ws, &base, &root, &late);
+
+    report.replaced.sort();
+    assert_eq!(report.replaced, [MERGED, PLAIN, WATCH]);
+    assert_eq!(report.removed, [OLD]);
+    assert!(report.merged.is_empty(), "{:?}", report.merged);
+    for (rel, body) in late {
+        let copy = format!("{SAVED}/{rel}");
+        assert_eq!(read_data(&ws, &copy), body);
+        assert!(report.saved_paths.contains(&copy), "{copy}");
+    }
+    assert!(report.saved_paths.contains(&format!("{SAVED}/README.md")));
+    for (rel, body) in v2 {
+        assert_eq!(read_data(&ws, rel).as_bytes(), *body, "{rel}");
+    }
+    assert!(!data_path(&ws, OLD).exists());
+}
+
+#[tokio::test]
+async fn a_late_edit_replaces_the_copy_saved_moments_before() {
+    const NOTE: &str = "knowhow/notes.md";
+    let copy = format!("artifacts/plugin-local-changes/demo/v2.0.0/{NOTE}");
+    let (_tmp, ws) = fresh_workspace();
+    let bus = MockEventBus::new();
+    install_first(&ws, &bus, &[(NOTE, NOTES.as_bytes())]).await;
+    write_data(&ws, NOTE, &NOTES.replace("charlie", "charlie, my way"));
+    let base = baseline(&bus, &[NOTE]);
+    let theirs = NOTES.replace("charlie", "charlie, upstream's way");
+    let root = stage(&ws, "v2", MANIFEST_V2, &[(NOTE, theirs.as_bytes())]);
+
+    let report = write_after_late_edits(&ws, &base, &root, &[(NOTE, "newer\n")]);
+
+    assert_eq!(report.replaced, [NOTE]);
+    assert!(report.conflicted.is_empty());
+    assert_eq!(read_data(&ws, &copy), "newer\n");
+    let patch = format!("{copy}.patch");
+    assert!(!report.saved_paths.contains(&patch));
+    assert!(
+        !data_path(&ws, &patch).exists(),
+        "it described the old copy"
+    );
+}
+
 #[tokio::test]
 async fn confirm_never_removes_an_unsafe_or_trigger_path_even_if_listed() {
     let (_tmp, ws) = fresh_workspace();
@@ -1393,6 +1937,11 @@ async fn confirm_never_removes_an_unsafe_or_trigger_path_even_if_listed() {
     write_data(&ws, "config/secrets.json", "{}");
     write_data(&ws, "triggers/watch/trigger.toml", TRIGGER_TOML);
     std::fs::write(ws.join("outside.md"), "x").unwrap();
+    let removals = only_removals(&[
+        "config/secrets.json",
+        "triggers/watch/trigger.toml",
+        "../outside.md",
+    ]);
     let root = stage(
         &ws,
         "v2",
@@ -1401,15 +1950,12 @@ async fn confirm_never_removes_an_unsafe_or_trigger_path_even_if_listed() {
     );
 
     let write = install_from_unpacked_with_bus(
+        &crate::engine::git_ops::lock_workspace_repo().await,
         &ws,
         &bus,
         &root,
         InstallContext {
-            removals: vec![
-                "config/secrets.json".to_string(),
-                "triggers/watch/trigger.toml".to_string(),
-                "../outside.md".to_string(),
-            ],
+            reviewed: Some(removing(&removals)),
             ..InstallContext::plain(SourceType::Archive, true)
         },
     )
@@ -1421,3 +1967,6 @@ async fn confirm_never_removes_an_unsafe_or_trigger_path_even_if_listed() {
     assert!(data_path(&ws, "triggers/watch/trigger.toml").exists());
     assert!(ws.join("outside.md").exists());
 }
+
+#[path = "trigger_updates.rs"]
+mod trigger_updates;

@@ -40,6 +40,7 @@ lucidos-gateway-stamp = { path = "../lucidos-gateway-stamp" }
 # with no subprocess. It picks a name to print and never touches the auth
 # decision (ADR 0094).
 lucidos-tailscale = { path = "../lucidos-tailscale" }
+lucidos-turn-markers = { path = "../lucidos-turn-markers" }
 # The channel and address rules and gateway routes, so `lucidos update-channel`
 # refuses what the gateway would refuse, before any request.
 lucidos-update-channel = { path = "../lucidos-update-channel" }

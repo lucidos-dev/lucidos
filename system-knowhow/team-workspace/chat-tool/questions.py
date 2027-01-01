@@ -31,7 +31,9 @@ if keyed:
         lines.append("Options: " + ", ".join(f"`{o}`" for o in options if o))
     lines.append(f"Reply in this thread, or <{thread_url(LUCIDOS_URL, thread_id)}|answer in Lucidos>.")
     subprocess.run(
-        ["lucidos", "proxy", PROXY, "/chat.postMessage", "-X", "POST",
+        # A repeat posts a second message: send at most once, and let any
+        # exit but 0 fail the run. Exit 3 means check the thread first.
+        ["lucidos", "proxy", PROXY, "/chat.postMessage", "-X", "POST", "--single-attempt",
          "-H", "Content-Type: application/json; charset=utf-8",
          "-d", json.dumps({"channel": channel, "thread_ts": thread_ts, "text": "\n".join(lines)}),
          "--fail"],

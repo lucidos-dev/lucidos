@@ -1,6 +1,7 @@
 use crate::support::{
     as_stamped_device, base_url, db_url, http_client, register_device, seed_chat_thread_summary,
-    seed_open_card, unattested_user_client, unique_marker, user_client, E2E_DEVICE_ID,
+    seed_open_card, unattested_user_client, unique_marker, user_client, with_pool_room,
+    E2E_DEVICE_ID,
 };
 use lucidos_engine::api_shared::actor::NOT_ATTESTED_AS_OWNER;
 use lucidos_engine::core::prefs;
@@ -47,43 +48,51 @@ async fn a_forged_curl_shaped_request_is_an_unattested_caller() {
     register_device(E2E_DEVICE_ID).await;
     let pool = pool().await;
     let token = lucidos_local_token::read().expect("the engine mints a local token at boot");
-    let forged = unique_marker("forged-origin");
+    let owner = user_client().await;
+    let sender = owner.clone();
+    let (forged_marker, stamped_marker) = (
+        unique_marker("forged-origin"),
+        unique_marker("stamped-origin"),
+    );
 
-    post_chat(
-        http_client()
-            .post(format!("{}/api/v1/chat/stream", base_url()))
-            .header(lucidos_local_token::HEADER_LOCAL_TOKEN, token)
-            .header("x-lucidos-device-id", E2E_DEVICE_ID)
-            .header(
-                lucidos_gateway_stamp::HEADER_GATEWAY_STAMP,
-                format!(
-                    "v1.{}.{}",
-                    lucidos_gateway_stamp::now_unix(),
-                    "0".repeat(64)
+    let (forged_origin, stamped_origin) = with_pool_room(&owner, async move {
+        post_chat(
+            http_client()
+                .post(format!("{}/api/v1/chat/stream", base_url()))
+                .header(lucidos_local_token::HEADER_LOCAL_TOKEN, token)
+                .header("x-lucidos-device-id", E2E_DEVICE_ID)
+                .header(
+                    lucidos_gateway_stamp::HEADER_GATEWAY_STAMP,
+                    format!(
+                        "v1.{}.{}",
+                        lucidos_gateway_stamp::now_unix(),
+                        "0".repeat(64)
+                    ),
                 ),
-            ),
-        json!({
-            "message": format!("Say exactly: \"ok {forged}\""),
-            "mode": "human",
-            "caller_workspace": "dev",
-        }),
-    )
+            json!({
+                "message": format!("Say exactly: \"ok {forged_marker}\""),
+                "mode": "human",
+                "caller_workspace": "dev",
+            }),
+        )
+        .await;
+        let forged_origin = message_origin(&pool, &forged_marker).await;
+        post_chat(
+            sender.post(format!("{}/api/v1/chat/stream", base_url())),
+            json!({ "message": format!("Say exactly: \"ok {stamped_marker}\""), "mode": "human" }),
+        )
+        .await;
+        (forged_origin, message_origin(&pool, &stamped_marker).await)
+    })
     .await;
-    let origin = message_origin(&pool, &forged).await;
+
+    let origin = forged_origin;
     assert_eq!(origin["kind"], "unattested_caller", "{origin}");
     assert_eq!(origin["claimed_device_id"], E2E_DEVICE_ID, "{origin}");
     assert_eq!(origin["claimed_local_token"], true, "{origin}");
     assert_eq!(origin["claimed_workspace"], "dev", "{origin}");
 
-    let stamped = unique_marker("stamped-origin");
-    post_chat(
-        user_client()
-            .await
-            .post(format!("{}/api/v1/chat/stream", base_url())),
-        json!({ "message": format!("Say exactly: \"ok {stamped}\""), "mode": "human" }),
-    )
-    .await;
-    let origin = message_origin(&pool, &stamped).await;
+    let origin = stamped_origin;
     assert_eq!(
         origin["kind"], "device",
         "a stamped device is the device: {origin}"
@@ -98,19 +107,23 @@ async fn a_re_paired_window_sends_as_its_stamped_device_and_is_admitted_at_an_ow
     let new_id = format!("re-paired-{}", Uuid::new_v4().simple());
     let marker = unique_marker("re-paired-origin");
 
-    post_chat(
-        as_stamped_device(
-            http_client().post(format!("{}/api/v1/chat/stream", base_url())),
-            &new_id,
-        ),
-        json!({
-            "message": format!("Say exactly: \"ok {marker}\""),
-            "mode": "human",
-            "device_id": E2E_DEVICE_ID,
-        }),
-    )
+    let (sender_id, events) = (new_id.clone(), pool.clone());
+    let origin = with_pool_room(&user_client().await, async move {
+        post_chat(
+            as_stamped_device(
+                http_client().post(format!("{}/api/v1/chat/stream", base_url())),
+                &sender_id,
+            ),
+            json!({
+                "message": format!("Say exactly: \"ok {marker}\""),
+                "mode": "human",
+                "device_id": E2E_DEVICE_ID,
+            }),
+        )
+        .await;
+        message_origin(&events, &marker).await
+    })
     .await;
-    let origin = message_origin(&pool, &marker).await;
     assert_eq!(origin["kind"], "device", "{origin}");
     assert_eq!(origin["device_id"], new_id.as_str(), "{origin}");
 

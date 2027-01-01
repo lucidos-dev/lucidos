@@ -44,7 +44,7 @@
 # copy the user actually piped in (see the piped branch below). release.sh
 # rewrites this line in the same step that bumps RELEASE; install_test.sh and
 # version_sources_test.sh assert the two match.
-LUCIDOS_DEFAULT_VERSION="0.70.1"
+LUCIDOS_DEFAULT_VERSION="0.71.0"
 # Where a PIPED dash run re-fetches itself from. Pin to the release tag matching
 # LUCIDOS_DEFAULT_VERSION so a piped tag run cannot re-fetch an older copy from
 # main before main advances. A mirror serving this script under its own domain
@@ -109,6 +109,7 @@ set -euo pipefail
 # LUCIDOS_INSTALL_URL are set above the re-exec guard.
 LUCIDOS_VERSION="${LUCIDOS_VERSION:-}"                          # version to download; empty = resolve (RELEASE file when run from a checkout, else the baked default)
 LUCIDOS_RELEASE_BASE_URL="${LUCIDOS_RELEASE_BASE_URL:-}"       # base URL holding lucidos-<version>-<triple>.tar.gz + .sha256; empty = the GitHub Releases default
+LUCIDOS_PREFIX_EXPLICIT="${LUCIDOS_PREFIX:+1}"             # non-empty if the user chose a prefix via env LUCIDOS_PREFIX (or --prefix, set in parse_args)
 LUCIDOS_PREFIX="${LUCIDOS_PREFIX:-$HOME/.lucidos}"             # install home; the runtime extracts to $LUCIDOS_PREFIX/runtime/<stem>/ (SHARED across instances)
 LUCIDOS_INSTANCE_EXPLICIT="${LUCIDOS_INSTANCE:+1}"         # non-empty if the user chose an instance via env LUCIDOS_INSTANCE (or --name, set in parse_args)
 LUCIDOS_INSTANCE="${LUCIDOS_INSTANCE:-default}"             # instance slug (--name); its data lives at $LUCIDOS_PREFIX/<slug>/
@@ -251,6 +252,40 @@ lucidos_private_entry() {
 # gateway_data_dir: $LUCIDOS_GATEWAY_DATA, else the private entry gateway.
 gateway_data_dir() {
     printf '%s\n' "${LUCIDOS_GATEWAY_DATA:-$(lucidos_private_entry gateway)}"
+}
+
+# lucidos_record_install <prefix> <data>: record a headless install, so the
+# agent sandbox protects its runtime. lucidos_installs::records writes the same
+# shape, and a repeat adds no second file.
+lucidos_record_install() {
+    local dir prefix data text name staged newline='
+'
+    prefix="$(cd "$1" && pwd -P)" || return 1
+    data="$(cd "$2" 2>/dev/null && pwd -P)" || data="$2"
+    case "$data" in /*) ;; *) data="$(pwd -P)/$data" ;; esac
+    case "$prefix$data" in *"$newline"*) return 1 ;; esac
+    dir="$(lucidos_private_entry installs)"
+    ensure_storage_root "$(dirname "$dir")" || return 1
+    ensure_storage_root "$dir" || return 1
+    text="prefix=$prefix${newline}data=$data"
+    for name in "$dir"/*; do
+        if [ -f "$name" ] && [ "$(cat "$name")" = "$text" ]; then return 0; fi
+    done
+    staged="$(mktemp "$dir/.install-XXXXXXXX")" || return 1
+    printf '%s\n' "$text" > "$staged" && mv "$staged" "$dir/${staged##*/.}"
+}
+
+# lucidos_forget_install <prefix>: drop every record of <prefix>.
+lucidos_forget_install() {
+    local dir name prefix
+    prefix="$(cd "$1" 2>/dev/null && pwd -P)" || prefix="$1"
+    dir="$(lucidos_private_entry installs)"
+    for name in "$dir"/*; do
+        [ -f "$name" ] || continue
+        if [ "$(sed -n 's/^prefix=//p' "$name")" = "$prefix" ]; then
+            rm -f "$name" || return 1
+        fi
+    done
 }
 
 # ensure_storage_root <dir>: create <dir> and any missing parents owner-only,
@@ -1058,6 +1093,32 @@ service_is_port_number() {
 
 # ── paths ────────────────────────────────────────────────────────────────────
 
+# service_absolute_path <path>: <path> from the root, with no `.` or `..` left.
+# A unit runs in another folder, and systemd wants a normalized
+# WorkingDirectory. A `..` climbs from the real folder, so a symlinked parent
+# works; behind a missing folder it climbs by name. An empty path stays empty,
+# for the callers' `:?` guards.
+service_absolute_path() {
+    local rest="$1" out="" part real
+    [ -n "$rest" ] || return 0
+    service_is_absolute_path "$rest" || rest="$PWD/$rest"
+    while [ -n "$rest" ]; do
+        part="${rest%%/*}"
+        case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+        case "$part" in
+            '' | .) ;;
+            ..)
+                real="$(cd -P "${out:-/}" 2>/dev/null && pwd -P)" || real="$out"
+                out="${real%/*}"
+                ;;
+            *) out="$out/$part" ;;
+        esac
+    done
+    printf '%s' "${out:-/}"
+}
+
+service_is_absolute_path() { case "$1" in /*) return 0 ;; *) return 1 ;; esac; }
+
 # service_instance_data_dir <prefix> <slug> — the per-instance data dir
 # `<prefix>/<slug>` (registry + embedded PG + fastembed + logs + `port` marker).
 # Keyed by slug so two gateways never share a data dir, and (since `gateway` is a
@@ -1374,28 +1435,33 @@ service_systemd_escape_env() {
 }
 
 # service_unit_env_value <manager> <unit-contents> <NAME>: the value the unit
-# sets for NAME ("" when it sets none). Reads back what service_launchd_plist or
-# service_systemd_unit wrote, undoing their escapes, so a value round-trips
-# byte-identical. Decoding runs in awk because bash 5.2 reads `&` in a
-# ${s//pattern/replacement} as the match.
+# sets for NAME, "" when it sets none or in a form no renderer here writes.
+# Reads back what service_launchd_plist or service_systemd_unit wrote, undoing
+# their escapes, so a value round-trips byte-identical. Decoding runs in awk
+# because bash 5.2 reads `&` in a ${s//pattern/replacement} as the match. The
+# Rust twin is unit_env_value in crates/lucidos-installs, tested against this.
 service_unit_env_value() {
     local manager="$1" contents="$2" name="$3"
     case "$manager" in
         launchd)
             printf '%s\n' "$contents" | awk -v k="<key>$name</key>" '
+                { line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line) }
                 found {
-                    sub(/^[[:space:]]*<string>/, ""); sub(/<\/string>[[:space:]]*$/, "")
-                    gsub(/&lt;/, "<"); gsub(/&gt;/, ">"); gsub(/&amp;/, "\\&")
-                    print; exit
+                    if (line !~ /^<string>.*<\/string>$/) exit
+                    sub(/^<string>/, "", line); sub(/<\/string>$/, "", line)
+                    gsub(/&lt;/, "<", line); gsub(/&gt;/, ">", line); gsub(/&amp;/, "\\&", line)
+                    print line; exit
                 }
-                { line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line); if (line == k) found = 1 }'
+                line == k { found = 1 }'
             ;;
         systemd-user)
             printf '%s\n' "$contents" | awk -v p="Environment=\"$name=" '
                 index($0, p) == 1 {
-                    s = substr($0, length(p) + 1); sub(/"$/, "", s); out = ""
+                    s = substr($0, length(p) + 1); out = ""
+                    if (!sub(/"$/, "", s)) exit
                     for (i = 1; i <= length(s); i++) {
                         c = substr(s, i, 1)
+                        if (c == "\"") exit
                         if ((c == "\\" || c == "%") && i < length(s)) { i++; c = substr(s, i, 1) }
                         out = out c
                     }
@@ -1645,18 +1711,133 @@ service_port_in_use() {
     ( exec 3<>"/dev/tcp/127.0.0.1/$port" ) >/dev/null 2>&1
 }
 
-# service_list_instance_names <prefix> — print the slug of every registered
-# instance (the subdirs of <prefix> that carry a `port` marker; `runtime` and
-# other dirs are skipped), one per line.
-service_list_instance_names() {
-    local prefix="${1%/}" entry base
-    [ -d "$prefix" ] || return 0
-    for entry in "$prefix"/*/; do
-        [ -d "$entry" ] || continue
-        [ -f "${entry}port" ] || continue
-        base="$(basename "$entry")"
-        printf '%s\n' "$base"
+# ── the unit as the record of an instance's folders (ADR 0959) ──────────────
+#
+# An instance's data folder and prefix are wherever its unit says. The folder is
+# often <prefix>/<slug>, but LUCIDOS_GATEWAY_DATA puts it anywhere, and only the
+# unit remembers. Units are per user, so they can belong to several prefixes.
+
+# service_same_dir <a> <b>: true if both name one folder, through links too.
+service_same_dir() {
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    [ "${1%/}" = "${2%/}" ] || [ "$1" -ef "$2" ]
+}
+
+# service_unit_files <home> [xdg-config-home]: every installer unit of this
+# user, one "<manager> <slug> <path>" per line.
+service_unit_files() {
+    local file slug
+    for file in "${1%/}/Library/LaunchAgents/com.lucidos.gateway."*.plist; do
+        slug="${file##*/com.lucidos.gateway.}"; slug="${slug%.plist}"
+        if [ -f "$file" ] && service_is_instance_name "$slug"; then printf 'launchd %s %s\n' "$slug" "$file"; fi
     done
+    for file in "$(dirname "$(service_systemd_unit_path "$1" x "${2:-}")")/lucidos-gateway-"*.service; do
+        slug="${file##*/lucidos-gateway-}"; slug="${slug%.service}"
+        if [ -f "$file" ] && service_is_instance_name "$slug"; then printf 'systemd-user %s %s\n' "$slug" "$file"; fi
+    done
+}
+
+# service_read_unit <manager> <path>: read a unit's folders into
+#   SERVICE_UNIT_DATA, SERVICE_UNIT_PREFIX   "" when the unit names none
+#   SERVICE_UNIT_DATA_BAD, SERVICE_UNIT_PREFIX_BAD   why a named one is unusable
+# Each BAD is a phrase that follows the unit's path in a message.
+# shellcheck disable=SC2034 # out-params, read by install.sh and uninstall.sh
+service_read_unit() {
+    local manager="$1" path="$2" contents engine tail=/runtime/current/lucidos-engine
+    SERVICE_UNIT_FILE="$path"
+    SERVICE_UNIT_DATA="" SERVICE_UNIT_PREFIX="" SERVICE_UNIT_DATA_BAD="" SERVICE_UNIT_PREFIX_BAD=""
+    if ! contents="$(cat "$path" 2>/dev/null)"; then
+        SERVICE_UNIT_DATA_BAD="cannot be read"; SERVICE_UNIT_PREFIX_BAD="cannot be read"
+        return 0
+    fi
+    SERVICE_UNIT_DATA="$(service_unit_env_value "$manager" "$contents" LUCIDOS_GATEWAY_DATA)"
+    engine="$(service_unit_env_value "$manager" "$contents" LUCIDOS_ENGINE_BIN)"
+    case "$SERVICE_UNIT_DATA" in
+        /*) SERVICE_UNIT_DATA="$(service_absolute_path "$SERVICE_UNIT_DATA")" ;;
+        '') case "$contents" in *LUCIDOS_GATEWAY_DATA*)
+            SERVICE_UNIT_DATA_BAD="sets LUCIDOS_GATEWAY_DATA in a form this script cannot read" ;; esac ;;
+        *)
+            SERVICE_UNIT_DATA_BAD="names its data folder by a relative path ($SERVICE_UNIT_DATA)"
+            SERVICE_UNIT_DATA="" ;;
+    esac
+    case "$engine" in
+        /*"$tail") SERVICE_UNIT_PREFIX="$(service_absolute_path "${engine%"$tail"}")" ;;
+        '') case "$contents" in *LUCIDOS_ENGINE_BIN*)
+            SERVICE_UNIT_PREFIX_BAD="sets LUCIDOS_ENGINE_BIN in a form this script cannot read" ;; esac ;;
+        /*) SERVICE_UNIT_PREFIX_BAD="sets LUCIDOS_ENGINE_BIN to a path that is not in an install's runtime ($engine)" ;;
+        *) SERVICE_UNIT_PREFIX_BAD="names its runtime by a relative path in LUCIDOS_ENGINE_BIN ($engine)" ;;
+    esac
+}
+
+# service_read_instance_unit <home> <xdg-config-home> <slug>: service_read_unit
+# for the instance's unit. False when it has none.
+service_read_instance_unit() {
+    local manager slug path
+    while read -r manager slug path; do
+        if [ "$slug" = "$3" ] && [ -n "$path" ]; then
+            service_read_unit "$manager" "$path"
+            return 0
+        fi
+    done <<EOF
+$(service_unit_files "$1" "$2")
+EOF
+    return 1
+}
+
+# service_unit_belongs <prefix> <slug>: true if the unit last read belongs to
+# <prefix>. It runs from that prefix's runtime, or its data folder is the
+# prefix's own <slug>.
+service_unit_belongs() {
+    service_same_dir "$SERVICE_UNIT_PREFIX" "$1" \
+        || service_same_dir "$SERVICE_UNIT_DATA" "$(service_instance_data_dir "$1" "$2")"
+}
+
+# service_folder_owner <home> <xdg-config-home> <data> <slug>: the first instance
+# other than <slug> whose service uses <data>, "" when none does. A unit whose
+# folder is unreadable counts when its text holds the path.
+service_folder_owner() {
+    local manager slug path
+    while read -r manager slug path; do
+        [ -n "$path" ] && [ "$slug" != "$4" ] || continue
+        service_read_unit "$manager" "$path"
+        if service_same_dir "$SERVICE_UNIT_DATA" "$3" \
+            || { [ -n "$SERVICE_UNIT_DATA_BAD" ] && grep -qF -- "$3" "$path" 2>/dev/null; }; then
+            printf '%s' "$slug"
+            return 0
+        fi
+    done <<EOF
+$(service_unit_files "$1" "$2")
+EOF
+}
+
+# service_list_instance_names <prefix> [<home> [<xdg-config-home>]]: the slug of
+# every instance of <prefix>, one per line. An instance is a subfolder with a
+# `port` marker. With <home>, it is also a unit that belongs to the prefix, and
+# a subfolder that is another instance's data folder is left out.
+service_list_instance_names() {
+    local prefix="${1%/}" home="${2:-}" xdg="${3:-}" entry base seen=" " manager slug path
+    if [ -d "$prefix" ]; then
+        for entry in "$prefix"/*/; do
+            [ -d "$entry" ] || continue
+            [ -f "${entry}port" ] || continue
+            base="$(basename "$entry")"
+            [ -z "$home" ] || [ -z "$(service_folder_owner "$home" "$xdg" "${entry%/}" "$base")" ] || continue
+            seen="$seen$base "
+            printf '%s\n' "$base"
+        done
+    fi
+    [ -n "$home" ] || return 0
+    while read -r manager slug path; do
+        [ -n "$path" ] || continue
+        case "$seen" in *" $slug "*) continue ;; esac
+        service_read_unit "$manager" "$path"
+        if service_unit_belongs "$prefix" "$slug"; then
+            seen="$seen$slug "
+            printf '%s\n' "$slug"
+        fi
+    done <<EOF
+$(service_unit_files "$home" "$xdg")
+EOF
 }
 
 # service_write_file <path> <content> [mode]: create the parent dir and write
@@ -2302,6 +2483,66 @@ link_current() {
     ln -sfn "$runtime_dir" "$link" 2>/dev/null || ln -sf "$runtime_dir" "$link" 2>/dev/null || true
 }
 
+# settle_folders: decide the instance's prefix and data folder, before anything
+# is downloaded, because the prefix is where the runtime extracts. A value this
+# run names wins, then the one in the instance's unit, then the default. So a
+# bare re-run, or the update command in Settings, keeps a custom folder. Refuses
+# a folder another instance's service uses: two gateways would share a cluster.
+LEFT_DATA=""
+settle_folders() {
+    local owner own_folder="" data prefix="" xdg="${XDG_CONFIG_HOME:-}" default_prefix="$LUCIDOS_PREFIX"
+    if service_is_instance_name "$LUCIDOS_INSTANCE" \
+        && service_read_instance_unit "$HOME" "$xdg" "$LUCIDOS_INSTANCE"; then
+        if [ -n "$SERVICE_UNIT_DATA_BAD" ] && [ -z "$LUCIDOS_GATEWAY_DATA" ]; then
+            die "$SERVICE_UNIT_FILE $SERVICE_UNIT_DATA_BAD.
+       Re-run with LUCIDOS_GATEWAY_DATA=<folder> naming the folder this instance's data is in."
+        fi
+        if [ -n "$SERVICE_UNIT_PREFIX_BAD" ] && [ -z "$LUCIDOS_PREFIX_EXPLICIT" ]; then
+            die "$SERVICE_UNIT_FILE $SERVICE_UNIT_PREFIX_BAD.
+       Re-run with --prefix <folder> naming the folder that holds its runtime/."
+        fi
+        own_folder="$SERVICE_UNIT_DATA" prefix="$SERVICE_UNIT_PREFIX"
+    fi
+    if [ -z "$LUCIDOS_PREFIX_EXPLICIT" ] && [ -n "$prefix" ]; then LUCIDOS_PREFIX="$prefix"; fi
+    data="${LUCIDOS_GATEWAY_DATA:-$own_folder}"
+    # `:?` because --prefix accepts an empty argument.
+    [ -n "$data" ] || data="$(service_instance_data_dir "${LUCIDOS_PREFIX:?}" "$LUCIDOS_INSTANCE")"
+
+    # Before the name check: an older Settings card guesses the name from the
+    # folder, and the guess need not be a valid one.
+    owner="$(service_folder_owner "$HOME" "$xdg" "$data" "$LUCIDOS_INSTANCE")"
+    if [ -n "$owner" ] && service_same_dir "$own_folder" "$data"; then
+        die "The services of '$LUCIDOS_INSTANCE' and '$owner' both use $data.
+       Nothing was changed. Remove one of them first, which keeps the data:
+         curl -fsSL $LUCIDOS_INSTALL_URL | sh -s -- --uninstall --name $owner$(owner_prefix_flag "$owner")
+       Then run this command again."
+    elif [ -n "$owner" ]; then
+        die "The data folder $data belongs to instance '$owner'. Nothing was changed.
+       To update that instance, run:
+         curl -fsSL $LUCIDOS_INSTALL_URL | sh -s -- --name $owner
+       To install a second instance, give it another folder."
+    fi
+    service_is_instance_name "$LUCIDOS_INSTANCE" \
+        || die "--name must be a slug of lowercase letters/digits/dashes and not a reserved name (got '$LUCIDOS_INSTANCE')."
+
+    if [ -z "$LUCIDOS_GATEWAY_DATA" ] && [ -n "$own_folder" ] \
+        && ! service_same_dir "$own_folder" "$(service_instance_data_dir "$LUCIDOS_PREFIX" "$LUCIDOS_INSTANCE")"; then
+        info "Keeping the data folder $data"
+    fi
+    if ! service_same_dir "$LUCIDOS_PREFIX" "$default_prefix"; then
+        info "Keeping the install prefix $LUCIDOS_PREFIX"
+    fi
+    if [ -n "$own_folder" ] && ! service_same_dir "$own_folder" "$data"; then LEFT_DATA="$own_folder"; fi
+    LUCIDOS_GATEWAY_DATA="$data"
+}
+
+# owner_prefix_flag <slug>: " --prefix <dir>" for the prefix that instance's unit
+# runs from, for a command the user pastes.
+owner_prefix_flag() {
+    service_read_instance_unit "$HOME" "${XDG_CONFIG_HOME:-}" "$1" || return 0
+    [ -z "$SERVICE_UNIT_PREFIX" ] || printf ' --prefix %q' "$SERVICE_UNIT_PREFIX"
+}
+
 # ── download install (default mode) ─────────────────────────────────────────
 run_download_install() {
     have curl || die "curl is required for the download path. Install curl, or use --dev to build from source."
@@ -2530,18 +2771,16 @@ EOF
 # graceful degrade when no service manager is available).
 finish_install() {
     local runtime_dir="$1" manager decision
-    service_is_instance_name "$LUCIDOS_INSTANCE" \
-        || die "--name must be a slug of lowercase letters/digits/dashes and not a reserved name (got '$LUCIDOS_INSTANCE')."
     validate_remote_access_flags
     macos_clt_preflight
     verify_runtime_executes "$runtime_dir"
     preflight_runtime_deps
 
     if [ -n "$LUCIDOS_NO_LAUNCH" ]; then
-        # No probing on --no-launch; just resolve the data dir for the message.
+        # No port probing on --no-launch.
         # --bind / --tls-* are validated above but applied only on a real
         # launch/register — --no-launch must not touch machine-global config.
-        [ -n "$LUCIDOS_GATEWAY_DATA" ] || LUCIDOS_GATEWAY_DATA="$(service_instance_data_dir "$LUCIDOS_PREFIX" "$LUCIDOS_INSTANCE")"
+        record_this_install
         print_installed "$runtime_dir"
         return 0
     fi
@@ -2552,6 +2791,7 @@ finish_install() {
     if [ "$decision" = "service" ]; then keep_service_env "$manager"; fi
     apply_bind_config
     resolve_instance
+    record_this_install
     apply_external_address_config
     report_coexisting_app
     trust_local_certificate "$runtime_dir"
@@ -2567,6 +2807,13 @@ finish_install() {
         fi
         launch_runtime "$runtime_dir"
     fi
+}
+
+# record_this_install: name this prefix and data dir to the agent sandbox. Warn,
+# never die: the gateway writes the same record each time it starts.
+record_this_install() {
+    lucidos_record_install "$LUCIDOS_PREFIX" "$LUCIDOS_GATEWAY_DATA" \
+        || warn "Could not record this install. Agents can write its runtime until its gateway starts."
 }
 
 # install_has_gui_session: true when this login is a desktop session, which
@@ -2710,14 +2957,12 @@ print_remote_access_hints() {
     fi
 }
 
-# resolve_instance — resolve LUCIDOS_PORT (the instance's mutable port property)
-# and LUCIDOS_GATEWAY_DATA (the instance data dir) for slug
-# $LUCIDOS_INSTANCE. Idempotent: an existing instance with no pinned port reuses
+# resolve_instance: resolve LUCIDOS_PORT, the mutable port property of instance
+# $LUCIDOS_INSTANCE. settle_folders has set its data dir. Idempotent: an existing instance with no pinned port reuses
 # its recorded port; a pinned --port sets/changes it (fail-closed if a foreigner
 # holds it); a brand-new instance auto-picks the first free port from the default.
 resolve_instance() {
     local data portfile want="$LUCIDOS_PORT" p picked=""
-    [ -n "$LUCIDOS_GATEWAY_DATA" ] || LUCIDOS_GATEWAY_DATA="$(service_instance_data_dir "$LUCIDOS_PREFIX" "$LUCIDOS_INSTANCE")"
     data="$LUCIDOS_GATEWAY_DATA"
     portfile="$(service_instance_port_file "$data")"
 
@@ -2838,6 +3083,10 @@ register_service() {
     fi
 
     stop_running_instance "$manager" "$slug" "$data" "$runtime_root"
+    if [ -n "$LEFT_DATA" ]; then
+        info "Moving this instance to $data. Its old folder stays at $LEFT_DATA"
+        service_stop_embedded_runtime "$LEFT_DATA" "$runtime_root"
+    fi
     step "Registering instance '$slug' as a user service ($manager, port $LUCIDOS_PORT)"
     case "$manager" in
         launchd)      register_launchd "$gateway_bin" "$data" "$env_block" "$mode" "$slug" ;;
@@ -2982,6 +3231,11 @@ keep_service_env() {
 
     case "$names" in LUCIDOS_TLS_CERT*) ;; *) return 0 ;; esac
     if tls_enabled; then
+        if ! service_is_absolute_path "$LUCIDOS_TLS_CERT" || ! service_is_absolute_path "$LUCIDOS_TLS_KEY"; then
+            die "$unit names its TLS pair by relative path ($LUCIDOS_TLS_CERT, $LUCIDOS_TLS_KEY),
+       so the service cannot find it. Re-run with --tls-cert and --tls-key naming
+       the files, or with --no-tls to serve plain http."
+        fi
         [ -r "$LUCIDOS_TLS_CERT" ] && [ -r "$LUCIDOS_TLS_KEY" ] \
             || die "The service serves https with $LUCIDOS_TLS_CERT and $LUCIDOS_TLS_KEY,
        but one of them is gone or unreadable. Re-run with --tls-cert and --tls-key
@@ -3443,6 +3697,7 @@ ensure_docker_running() {
 }
 
 # ── repo ────────────────────────────────────────────────────────────────────
+FRESH_CLONE=""   # 1 once this run cloned the repository
 fetch_repo() {
     # If the installer is being run from inside an existing checkout, use it.
     local self_dir=""
@@ -3473,6 +3728,7 @@ fetch_repo() {
         if [ -n "$LUCIDOS_REF" ]; then
             git -C "$LUCIDOS_HOME" checkout "$LUCIDOS_REF" || die "Could not checkout ref '$LUCIDOS_REF'."
         fi
+        FRESH_CLONE=1
     fi
     ok "Repository ready at $LUCIDOS_HOME"
 }
@@ -3551,11 +3807,18 @@ launch() {
     # so the stack comes up without credentials. Once a real provider is
     # configured a plain restart picks it up.
     cd "$LUCIDOS_HOME"
+    set -- -w "$LUCIDOS_WORKSPACE" --exit-after-ready
+    # No agent has seen a clone this run made, so its source needs no question.
+    # Existing checkouts require explicit consent. Older refs lack --yes.
+    if [ -n "$FRESH_CLONE$SOURCE_YES" ] &&
+        ./scripts/run.sh --help 2>/dev/null | grep -e --yes >/dev/null; then
+        set -- "$@" --yes
+    fi
     if [ "$PROVIDER_MODE" = "mock" ]; then
-        LUCIDOS_MODEL=mock ./scripts/run.sh -w "$LUCIDOS_WORKSPACE" --exit-after-ready \
+        LUCIDOS_MODEL=mock ./scripts/run.sh "$@" \
             || die "scripts/run.sh failed. Check the output above and the engine log under $LUCIDOS_WORKSPACE/.lucidos/engine.log"
     else
-        ./scripts/run.sh -w "$LUCIDOS_WORKSPACE" --exit-after-ready \
+        ./scripts/run.sh "$@" \
             || die "scripts/run.sh failed. Check the output above and the engine log under $LUCIDOS_WORKSPACE/.lucidos/engine.log"
     fi
 }
@@ -3648,6 +3911,7 @@ Modes:
   --dev, --source       build from source: bootstrap toolchain (Rust/Node/Docker/
                         cmake), clone the repo, compile, and launch via run.sh.
                         ALWAYS foreground — --dev never registers a service.
+  --yes                 with --dev, trust and build the checkout as it is without asking.
   --from-tarball PATH   install a LOCAL tarball (offline; e.g. one produced by
                         scripts/build-headless.sh); registers the service too
                         (unless --no-service).
@@ -3674,6 +3938,8 @@ Flags:
                         (default: the GitHub Releases path for v<version>)
   --prefix DIR          install prefix (default: \$HOME/.lucidos). The SHARED runtime
                         extracts to <prefix>/runtime/lucidos-<version>-<triple>/.
+                        A re-run without it keeps the service's prefix. Naming
+                        another one moves the runtime, never the data.
   --port P              the instance's gateway port (default: $LUCIDOS_PORT; auto-picks a
                         free port for a NEW instance if it's taken). Pinning it sets/
                         changes this instance's port.
@@ -3727,7 +3993,8 @@ Environment variables:
   LUCIDOS_NO_LAUNCH=1        same as --no-launch
   LUCIDOS_NO_SERVICE=1       same as --no-service
   LUCIDOS_FROM_SOURCE=1      same as --dev
-  LUCIDOS_GATEWAY_DATA       override the instance data dir (default: <prefix>/<slug>)
+  LUCIDOS_GATEWAY_DATA       the instance's data folder (default: <prefix>/<slug>).
+                             A re-run without it keeps the service's folder
   LUCIDOS_BIND               same as --bind
   LUCIDOS_TLS_CERT           same as --tls-cert
   LUCIDOS_TLS_KEY            same as --tls-key
@@ -3757,13 +4024,15 @@ EOF
 
 # ── argument parsing ────────────────────────────────────────────────────────
 parse_args() {
+    SOURCE_YES=""  # Never take source consent from the environment.
     while [ $# -gt 0 ]; do
         case "$1" in
             --dev|--source)   LUCIDOS_FROM_SOURCE=1; shift ;;
+            --yes)            SOURCE_YES=1; shift ;;
             --from-tarball)   [ $# -ge 2 ] || die "--from-tarball requires a path argument"; LUCIDOS_FROM_TARBALL="$2"; shift 2 ;;
             --version)        [ $# -ge 2 ] || die "--version requires an argument";  LUCIDOS_VERSION="$2"; shift 2 ;;
             --base-url)       [ $# -ge 2 ] || die "--base-url requires an argument"; LUCIDOS_RELEASE_BASE_URL="$2"; shift 2 ;;
-            --prefix)         [ $# -ge 2 ] || die "--prefix requires an argument";   LUCIDOS_PREFIX="$2"; shift 2 ;;
+            --prefix)         [ $# -ge 2 ] || die "--prefix requires an argument";   LUCIDOS_PREFIX="$2"; LUCIDOS_PREFIX_EXPLICIT=1; shift 2 ;;
             --name)           [ $# -ge 2 ] || die "--name requires an argument";     LUCIDOS_INSTANCE="$2"; LUCIDOS_INSTANCE_EXPLICIT=1; shift 2 ;;
             --port)           [ $# -ge 2 ] || die "--port requires an argument";     LUCIDOS_PORT="$2"; LUCIDOS_PORT_EXPLICIT=1; shift 2 ;;
             --bind)           [ $# -ge 2 ] || die "--bind requires an argument";     LUCIDOS_BIND="$2"; shift 2 ;;
@@ -3783,8 +4052,12 @@ parse_args() {
             *) die "unknown argument: $1  (run 'install.sh --help' for usage)" ;;
         esac
     done
-    # The instance data dir is resolved later (it depends on the slug); leave it
-    # empty here unless the user pinned an override via LUCIDOS_GATEWAY_DATA.
+    # These go into the unit, and the service runs in another folder. An unset
+    # LUCIDOS_GATEWAY_DATA stays empty: settle_folders resolves it.
+    LUCIDOS_PREFIX="$(service_absolute_path "$LUCIDOS_PREFIX")"
+    LUCIDOS_GATEWAY_DATA="$(service_absolute_path "$LUCIDOS_GATEWAY_DATA")"
+    LUCIDOS_TLS_CERT="$(service_absolute_path "$LUCIDOS_TLS_CERT")"
+    LUCIDOS_TLS_KEY="$(service_absolute_path "$LUCIDOS_TLS_KEY")"
 }
 
 # ── main ────────────────────────────────────────────────────────────────────
@@ -3804,10 +4077,12 @@ main() {
             "$C_DIM" "$LUCIDOS_REPO_URL" "${LUCIDOS_REF:-<default>}" "$LUCIDOS_HOME" "$LUCIDOS_WORKSPACE" "$C_RESET"
         run_dev_install
     elif [ -n "$LUCIDOS_FROM_TARBALL" ]; then
+        settle_folders
         printf '%smode=from-tarball tarball=%s prefix=%s%s\n\n' \
             "$C_DIM" "$LUCIDOS_FROM_TARBALL" "$LUCIDOS_PREFIX" "$C_RESET"
         run_from_tarball_install
     else
+        settle_folders
         printf '%smode=download prefix=%s%s\n\n' "$C_DIM" "$LUCIDOS_PREFIX" "$C_RESET"
         run_download_install
     fi

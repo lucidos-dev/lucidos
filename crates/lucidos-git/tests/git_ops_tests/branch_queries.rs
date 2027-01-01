@@ -19,7 +19,7 @@ async fn detect_origin_returns_none_for_repo_without_remote() {
         .output()
         .unwrap();
 
-    let result = detect_origin_default_branch(repo_path).await;
+    let result = detect_origin_default_branch(repo_path).await.unwrap();
     assert_eq!(
         result, None,
         "Repo without origin should return None, not a fallback ref"
@@ -64,7 +64,10 @@ async fn detect_origin_keeps_unpushed_commits_on_the_local_default_branch() {
     git_ok(&work, &["checkout", "-q", "-b", "feature"]);
 
     assert_eq!(
-        detect_origin_default_branch(&work).await.as_deref(),
+        detect_origin_default_branch(&work)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("origin/main")
     );
     assert_eq!(
@@ -86,7 +89,7 @@ async fn detect_origin_fast_forwards_a_local_default_branch_that_is_behind() {
     let origin_main = git_ok(&other, &["rev-parse", "HEAD"]);
     git_ok(&work, &["checkout", "-q", "-b", "feature"]);
 
-    detect_origin_default_branch(&work).await;
+    detect_origin_default_branch(&work).await.unwrap();
     assert_eq!(
         git_ok(&work, &["rev-parse", "refs/heads/main"]),
         origin_main
@@ -109,7 +112,7 @@ async fn worktree_creation_succeeds_for_repo_without_remote() {
         .output()
         .unwrap();
 
-    let origin_default = detect_origin_default_branch(repo_path).await;
+    let origin_default = detect_origin_default_branch(repo_path).await.unwrap();
     assert_eq!(origin_default, None);
 
     let wt_dir = tempfile::tempdir().unwrap();

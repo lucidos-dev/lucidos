@@ -43,6 +43,15 @@ test.beforeAll(() => {
   <div class="spacer"></div><div id="modal-select"></div><div class="spacer"></div>
 </dialog>
 <div class="search-field" id="search"><input type="search" class="search-field-input" aria-label="Search"></div>
+<input class="text-input" id="text-input" aria-label="Name" value="Ada">
+<div class="segmented-control" id="segmented" role="group" aria-label="Metric">
+  <button type="button" class="segmented-btn active">Cost</button>
+  <button type="button" class="segmented-btn">Calls</button>
+</div>
+<div class="pill-bar" id="pills" role="group" aria-label="Filter">
+  <button type="button" class="pill-bar-btn active">All</button>
+  <button type="button" class="pill-bar-btn">Open</button>
+</div>
 <div id="controls">
   <button id="bare">Bare</button><button class="save">Save</button>
   <button class="action-btn action-btn-secondary">Action</button><button class="icon-btn">×</button>
@@ -371,8 +380,19 @@ test('serves shared control chrome, search focus, and coarse-pointer touch floor
     for (const selector of ['.action-btn', '.icon-btn:not(.surface-close)', '#fruit', '#bare', '.save']) {
       expect((await app.locator(selector).evaluate(hitBox)).height, selector).toBeGreaterThanOrEqual(36);
     }
-    const actionFace = await app.locator('.action-btn').first().evaluate(hitBox);
-    expect(actionFace.face, 'the .action-btn face keeps its desktop height').toBeLessThan(36);
+    const touchFace = await app.evaluate(() => {
+      const probe = document.createElement('div');
+      probe.style.height = 'var(--touch-control-height)';
+      document.body.append(probe);
+      const height = probe.getBoundingClientRect().height;
+      probe.remove();
+      return height;
+    });
+    expect(touchFace, 'the app frame defines --touch-control-height').toBeGreaterThan(0);
+    for (const selector of ['.action-btn', '#fruit', '#segmented', '#pills .pill-bar-btn', '#search', '#text-input']) {
+      const face = (await app.locator(selector).first().evaluate(hitBox)).face;
+      expect(face, `${selector} takes the shared touch face`).toBeCloseTo(touchFace, 0);
+    }
     const icon = await app.locator('.icon-btn:not(.surface-close)').evaluate(hitBox);
     expect(icon.width, 'the slop grows vertically only').toBeCloseTo(icon.faceWidth, 0);
     for (const selector of ['.surface-back', '.surface-close', '.list-row-add-card']) {

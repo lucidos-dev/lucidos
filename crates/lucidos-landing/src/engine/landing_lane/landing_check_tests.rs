@@ -364,3 +364,75 @@ async fn replay_a_real_merge() {
         std::env::var("LANDING_CHECK_REPLAY_EXPECT").expect("set LANDING_CHECK_REPLAY_EXPECT");
     assert!(format!("{verdict:?}").contains(&expect), "{verdict:?}");
 }
+
+/// Opens for writing each file under `dir` this process has open for writing.
+/// A fork that has not reached its exec holds the same access.
+#[cfg(target_os = "linux")]
+fn hold_open_writes(dir: &Path, held: &mut Vec<std::fs::File>) {
+    let Ok(open) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    for fd in open.flatten() {
+        let Ok(path) = std::fs::read_link(fd.path()) else {
+            continue;
+        };
+        if !path.starts_with(dir) {
+            continue;
+        }
+        let info = Path::new("/proc/self/fdinfo").join(fd.file_name());
+        let writes = std::fs::read_to_string(info).is_ok_and(|info| {
+            info.lines()
+                .find_map(|line| line.strip_prefix("flags:"))
+                .and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok())
+                .is_some_and(|flags| flags & libc::O_ACCMODE != libc::O_RDONLY)
+        });
+        if writes {
+            held.extend(std::fs::OpenOptions::new().write(true).open(&path));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_holding_the_engines_open_writes_does_not_stop_the_check() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let f = fixture().await;
+    // The padding makes the write last long enough to be seen.
+    let launcher = format!(
+        "{}{}",
+        recording_launcher(&f.record, 0),
+        "#\n".repeat(8 << 20)
+    );
+    let snapshot = branch_under_check(&f.repo, &launcher, 0o755).await;
+    let main = advance_main(&f.repo, "m.txt").await;
+    let candidate = merge_commit(&f.repo, &main, &snapshot).await;
+
+    for _ in 0..20 {
+        let done = AtomicBool::new(false);
+        let (verdict, held) = std::thread::scope(|threads| {
+            let holder = threads.spawn(|| {
+                let mut held = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    if held.is_empty() {
+                        hold_open_writes(&f.workspace, &mut held);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                held.len()
+            });
+            let verdict = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(scope(&f).check(&f.repo, &main, &snapshot, &candidate))
+            });
+            done.store(true, Ordering::Relaxed);
+            (verdict, holder.join().unwrap())
+        });
+        assert_eq!(verdict, LandingCheck::Passed);
+        if held > 0 {
+            return;
+        }
+    }
+    panic!("no write by the engine was ever seen open, so the test proved nothing");
+}

@@ -48,12 +48,12 @@ async fn a_prepared_ask_is_refused_unless_it_names_this_threads_request_alone() 
     let request_id = prepare(&bus, thread, create("tour-film-a")).await.unwrap();
 
     let lone = serde_json::json!([{ "question": request_id }]);
-    assert!(prepared_ask(&pool, other, &lone).await.is_err());
+    assert!(prepared_ask(&pool, other, "ask", &lone).await.is_err());
     let crowded = serde_json::json!([{ "question": request_id }, { "question": "And?" }]);
-    assert!(prepared_ask(&pool, thread, &crowded).await.is_err());
+    assert!(prepared_ask(&pool, thread, "ask", &crowded).await.is_err());
     let ordinary = serde_json::json!([{ "question": "Which colour?" }]);
     assert!(matches!(
-        prepared_ask(&pool, thread, &ordinary).await,
+        prepared_ask(&pool, thread, "ask", &ordinary).await,
         Ok(PreparedAsk::Ordinary)
     ));
 
@@ -254,7 +254,7 @@ async fn a_snapshot_restore_ends_every_earlier_grant() {
         .unwrap()
         .is_empty());
     let ask = serde_json::json!([{ "question": old_request }]);
-    assert!(prepared_ask(&pool, thread, &ask).await.is_err());
+    assert!(prepared_ask(&pool, thread, "ask", &ask).await.is_err());
 
     grant(&bus, thread, create("tour-film-c"), ALWAYS_ALLOW_LABEL).await;
     assert!(live_create(&bus, thread, "tour-film-d").await.is_some());
@@ -568,7 +568,8 @@ async fn the_cards_answer_reaches_the_agent_under_its_own_question() {
     let thread = agent_thread(&bus).await;
     let request_id = prepare(&bus, thread, create("tour-film-a")).await.unwrap();
     let ask = serde_json::json!([{ "question": request_id }]);
-    let PreparedAsk::Request { questions, .. } = prepared_ask(&pool, thread, &ask).await.unwrap()
+    let PreparedAsk::Request { questions, .. } =
+        prepared_ask(&pool, thread, "ask", &ask).await.unwrap()
     else {
         panic!("the ask names a prepared request");
     };
@@ -759,7 +760,7 @@ async fn an_engine_card_id_is_not_an_unknown_prepared_request() {
     )
     .await
     .unwrap();
-    let error = prepared_ask(&pool, thread, &serde_json::json!([{"question": id}]))
+    let error = prepared_ask(&pool, thread, "ask", &serde_json::json!([{"question": id}]))
         .await
         .unwrap_err();
     assert_eq!(
@@ -769,6 +770,7 @@ async fn an_engine_card_id_is_not_an_unknown_prepared_request() {
     let error = prepared_ask(
         &pool,
         thread,
+        "ask",
         &serde_json::json!([{"question": "permission-request:missing"}]),
     )
     .await
@@ -995,7 +997,7 @@ async fn trigger_grant_named_folders_reach_the_card_verbatim() {
     let Json(result) = ask(json!([reports, drafts])).await.unwrap();
     let request_id = result["request_id"].as_str().unwrap();
     let PreparedAsk::Request { questions, .. } =
-        prepared_ask(&pool, caller, &json!([{ "question": request_id }]))
+        prepared_ask(&pool, caller, "ask", &json!([{ "question": request_id }]))
             .await
             .unwrap()
     else {

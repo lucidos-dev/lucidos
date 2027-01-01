@@ -73,6 +73,31 @@ describe('built-in video player sizing', () => {
   });
 });
 
+describe('built-in player round buttons', () => {
+  function touchBox(page: string, selector: string) {
+    const css = page.match(/<style>([\s\S]*?)<\/style>/)![1];
+    const box: Record<string, string> = { 'min-height': 'var(--icon-tap-target)' };
+    for (const scope of [css.replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, ''),
+      ...[...css.matchAll(/@media \(pointer: coarse\)\s*\{((?:[^{}]*\{[^{}]*\})*[^{}]*)\}/g)].map(m => m[1])]) {
+      for (const [, selectors, body] of scope.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (!selectors.split(',').map(s => s.trim()).includes(selector)) continue;
+        for (const [, prop, value] of body.matchAll(/([\w-]+):\s*([^;]+);/g)) box[prop] = value.trim();
+      }
+    }
+    return box;
+  }
+
+  it.each([
+    ['video', html, '.play'],
+    ['video', html, '.full'],
+    ['sound', soundHtml, '.play'],
+  ])('keeps the %s player %s round under the touch tap height', (_player, page, selector) => {
+    const box = touchBox(page, selector);
+    expect(box.width).toBe(box.height);
+    expect(box.height).toBe(box['min-height']);
+  });
+});
+
 describe('built-in video player visibility', () => {
   it('lets go of its media offscreen and reloads it at the same position on return', () => {
     const s = setup();

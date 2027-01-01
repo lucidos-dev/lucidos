@@ -8,7 +8,7 @@ const { isPageActive, isInViewport, isReplyEndInViewport, markReadOptimistic, ma
   isInViewport: vi.fn((_id: string) => false),
   isReplyEndInViewport: vi.fn((_threadId: string, _eventId?: string) => false),
   markReadOptimistic: vi.fn((_id: string) => {}),
-  markReplySeen: vi.fn(async (_threadId: string) => {}),
+  markReplySeen: vi.fn(async (_threadId: string, _sighting: unknown) => {}),
 }));
 
 vi.mock('../../utils/pageActive', () => ({ isPageActive }));
@@ -481,7 +481,9 @@ describe('the watch', () => {
   describe('a read request', () => {
     function asked(status: 'idle' | 'running' = 'idle'): void {
       threadMap.value = new Map([
-        ['t-1', makeThreadState('t-1', { meta: { section: 'inbox', status, readRequested: true } })],
+        ['t-1', makeThreadState('t-1', {
+          meta: { section: 'inbox', status, readRequested: true, summaryVersion: 9, readRequestGeneration: 3 },
+        })],
       ]);
     }
 
@@ -505,7 +507,7 @@ describe('the watch', () => {
       vi.setSystemTime(SEEN_DWELL_MS);
       resampleSeenTargets();
       expect(markReplySeen).toHaveBeenCalledTimes(1);
-      expect(markReplySeen).toHaveBeenCalledWith('t-1', expect.any(Number));
+      expect(markReplySeen).toHaveBeenCalledWith('t-1', { summaryVersion: 9, readRequestGeneration: 3 });
     });
 
     it('reports again after a failed report while the reader holds still', async () => {

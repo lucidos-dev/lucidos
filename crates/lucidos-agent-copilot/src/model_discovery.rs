@@ -17,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::auth::{load_copilot_auth, normalized_enterprise_host, CopilotAuth};
+use crate::auth::{load_copilot_auth, CopilotAuth};
 use crate::core::preference_catalog::CODING_AGENT_EFFORTS;
 use crate::llm::coding_agent_models::{AccountPin, CcMenuOption};
+use crate::llm::github_copilot::DEFAULT_GITHUB_DOMAIN;
 use crate::llm::model_registry::ModelRegistry;
 use crate::log_legacy;
 use crate::managed;
@@ -149,8 +150,10 @@ pub enum ModelsSource {
 /// Non-secret account fingerprint derived from `github_copilot_accounts` so
 /// switching GitHub logins or enterprise hosts invalidates cached entitlements.
 pub fn account_key(auth: &CopilotAuth) -> String {
-    let host = normalized_enterprise_host(auth.enterprise_domain.as_deref())
-        .unwrap_or_else(|| "github.com".to_string());
+    let host = auth
+        .enterprise_domain
+        .as_deref()
+        .unwrap_or(DEFAULT_GITHUB_DOMAIN);
     let login = auth
         .github_login
         .as_deref()

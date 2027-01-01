@@ -65,7 +65,7 @@ describe('the scroll chevrons reach past their circle on touch', () => {
     expect(before.has('background'), 'the reach is never painted').toBe(false);
     expect(cssRules(chevronCss).filter(r => r.selector.includes('::before') && /scroll-to-|follow-toggle/.test(r.selector))
       .map(r => r.selector))
-      .toEqual([REACH, BOTTOM_REACH, '.scroll-to-bottom::before', SIDE_BY_SIDE_REACH]);
+      .toEqual([REACH, BOTTOM_REACH, '.scroll-to-bottom::before', SIDE_BY_SIDE_REACH, '.compose-empty .follow-toggle::before', '.scroll-to-top::before']);
   });
 
   it('takes no tap while its chevron is hidden', () => {
@@ -90,6 +90,8 @@ describe('the scroll chevrons reach past their circle on touch', () => {
     const upTop = rule(mobileCss, '.mobile-swipe-pane .scroll-to-top', '@media (--phone-layout)').get('top') ?? '';
     const upGap = rem(/\+ ([\d.]+rem)\)$/.exec(upTop)?.[1]);
     expect(reach()).toBeLessThanOrEqual(upGap);
+    const phoneTop = rule(chevronCss, '.scroll-to-top::before', '@media (--phone-layout)').get('top') ?? '';
+    expect(phoneTop).toBe(`-${upGap}rem`);
   });
 
   it('shares the composer dropdowns bottom gap and side inset', () => {

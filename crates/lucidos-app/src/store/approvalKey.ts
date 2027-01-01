@@ -7,6 +7,7 @@ import { isTauri } from '../utils/platform';
 import { invoke } from '../utils/tauri';
 import { pairingSession, type PairingSession } from '../api/client/pairingSession';
 import { generateP256KeyPair, signP256 } from '../utils/p256Fallback';
+import { inIosShell } from '../utils/iosShell';
 import {
   ApprovalAttestationCancelled,
   ApprovalAttestationError,
@@ -326,6 +327,7 @@ async function authFetchJsonWithTimeout<T>(
 export function canUseWebAuthn(): boolean {
   return (
     typeof window !== 'undefined' &&
+    !inIosShell() &&
     Boolean(window.isSecureContext) &&
     typeof navigator !== 'undefined' &&
     Boolean(navigator.credentials) &&

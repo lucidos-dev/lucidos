@@ -5,12 +5,32 @@ exec python3 - "$@" <<'PY'
 import argparse
 import hashlib
 import json
+from functools import lru_cache
 from pathlib import Path
+import re
 import subprocess
 import sys
 
 EVENT = "ReviewVerdictRecorded"
 REGION_RADIUS = 20
+
+
+@lru_cache(maxsize=None)
+def retained(commit, head):
+    if not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', commit or ''):
+        return False
+    return subprocess.run(['git', '--no-replace-objects', 'merge-base', '--is-ancestor', commit, head],
+                          stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+
+
+def pending_ids(ids, ledger, head):
+    pending = set(ids)
+    if ledger and ledger.is_file():
+        for line in ledger.read_text().splitlines():
+            closed, _, event_id = line.partition(' ')
+            if event_id in pending and retained(closed, head):
+                pending.remove(event_id)
+    return pending
 
 
 def load_rosters(folder):
@@ -38,7 +58,7 @@ def matched(events, expected):
             continue
         if data["family"] != reviewer["coding_agent"] or data["verdict"]["status"] != "reviewed":
             continue
-        accepted.setdefault(child, data)
+        accepted.setdefault(child, dict(data, event_id=row.get("id")))
     return accepted
 
 
@@ -162,32 +182,61 @@ shared = argparse.ArgumentParser(add_help=False)
 shared.add_argument("--spawns", type=Path, required=True, help="folder with numbered spawn replies")
 commands = parser.add_subparsers(dest="action", required=True)
 commands.add_parser("record-rework", parents=[shared]).add_argument("--round", type=int, required=True)
-command = commands.add_parser("decide", parents=[shared])
+evidence = argparse.ArgumentParser(add_help=False, parents=[shared])
+source = evidence.add_mutually_exclusive_group(required=True)
+source.add_argument("--since", help="ISO timestamp before the first spawn in this run")
+source.add_argument("--since-file", type=Path, help="saved timestamp for live verdicts")
+source.add_argument("--events", type=Path, help="offline event fixture; does not publish a decision event")
+command = commands.add_parser("decide", parents=[evidence])
 command.add_argument("--cap", type=int, required=True)
 command.add_argument("--report", type=Path, required=True)
-source = command.add_mutually_exclusive_group(required=True)
-source.add_argument("--since", help="ISO timestamp before the first spawn in this run")
-source.add_argument("--events", type=Path, help="offline event fixture; does not publish a decision event")
+triage = commands.add_parser("check-triage", parents=[evidence])
+triage.add_argument("--event-ids", nargs="+", required=True)
+triage.add_argument("--completed", type=Path)
+triage.add_argument("--head", required=True)
 opts = parser.parse_args()
 try:
+    if opts.action == "check-triage":
+        pending = pending_ids(opts.event_ids, opts.completed, opts.head)
+        if not pending:
+            sys.exit(0)
     rosters = load_rosters(opts.spawns)
     reworks_path = opts.spawns / "reworks.json"
     reworks = load_reworks(reworks_path, rosters)
     if opts.action == "record-rework":
         record_rework(reworks_path, reworks, rosters, opts.round)
         sys.exit(0)
-    if opts.cap < 1:
+    if opts.action == "decide" and opts.cap < 1:
         raise ValueError("cap must be positive")
     resolutions = load_resolutions(opts.spawns / "resolutions.json")
+    if opts.since_file:
+        opts.since = opts.since_file.read_text().strip()
+    if rosters[-1].get('cycle') == 'harden':
+        head = opts.head if opts.action == 'check-triage' else rosters[-1]['head_sha']
+        for disposition in resolutions.values():
+            if disposition['status'] == 'fixed' and not retained(disposition.get('fixed_sha'), head):
+                raise ValueError('the review target must contain each fixed_sha from the harden dispositions')
     expected = {reviewer["thread_id"]: (roster, reviewer) for roster in rosters for reviewer in roster["spawned"]}
     events = json.loads(opts.events.read_text()) if opts.events else query(opts.since, expected)
-    result = decide(rosters, matched(events, expected), resolutions, max(reworks, default=0), opts.cap)
+    verdicts = matched(events, expected)
+    if opts.action == "check-triage":
+        if pending - {v["event_id"] for v in verdicts.values()}:
+            raise ValueError("missing roster for a coverage verdict")
+        for finding in filter(is_blocking, findings_for(verdicts)):
+            if open_finding(finding, resolutions.get(finding["id"])):
+                raise ValueError("review findings still need triage")
+        sys.exit(0)
+    result = decide(rosters, verdicts, resolutions, max(reworks, default=0), opts.cap)
     opts.report.write_text(json.dumps(result, indent=2) + "\n")
     if result["error"]:
         raise ValueError(result["error"])
     decision = result["decision"]
     output = f"{decision} {result['region']}" if result["region"] else decision
     if not opts.events:
+        if decision == "done" and result['cycle'] == 'harden':
+            ids = [v["event_id"] for v in verdicts.values() if v["event_id"]]
+            closed = result['head_sha']
+            (opts.spawns.parent / "triaged").write_text("".join(f"{closed} {event_id}\n" for event_id in ids))
         payload = {k: result[k] for k in ("parent_thread_id", "head_sha", "cycle", "round", "rounds", "cap", "decision", "region")}
         payload["unresolved"] = [f["id"] for f in result["unresolved"]]
         try:
@@ -196,7 +245,7 @@ try:
         except (OSError, subprocess.CalledProcessError) as error:
             print(f"review-rounds: could not emit ReviewRoundDecided: {error}", file=sys.stderr)
     print(output)
-except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError) as error:
+except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
     print(f"review-rounds: {error}", file=sys.stderr)
     sys.exit(1)
 PY

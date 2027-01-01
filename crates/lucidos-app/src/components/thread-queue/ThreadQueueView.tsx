@@ -113,7 +113,7 @@ const POLICY_FIELDS: Array<{ key: keyof CapacityPolicy & string; label: string; 
   { key: 'max_concurrent_per_trigger', label: 'Max concurrent per trigger', min: 0 },
   { key: 'max_queued_per_trigger', label: 'Max queued per trigger', min: 1 },
   { key: 'max_event_trigger_depth', label: 'Max event chain depth', min: 1 },
-  { key: 'max_concurrent_children_per_thread', label: 'Max running children per thread', min: 1 },
+  { key: 'max_concurrent_children_per_thread', label: 'Max concurrent workers per parent thread', min: 1 },
 ];
 
 function CapacityPolicyEditor({ policy }: { policy: CapacityPolicy }) {

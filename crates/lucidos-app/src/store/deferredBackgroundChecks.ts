@@ -17,7 +17,7 @@ export function startDeferredBackgroundChecks() {
     return loading ??= initialize(onDemand).catch((error) => {
       if (stopped) return;
       showToast(`Background checks could not start: ${errorDetail(error)}`, 'error', {
-        key: 'background-checks-startup', action: { label: 'Retry', onClick: () => { void start(true); } },
+        key: 'background-checks-startup', action: { label: 'Retry', pending: 'Starting background checks…', onClick: () => start(true) },
       });
     }).finally(() => { loading = null; });
   };

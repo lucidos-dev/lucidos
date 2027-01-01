@@ -1,7 +1,8 @@
+import { TERMINAL_INPUT_FRAME_BYTES, TERMINAL_INPUT_QUEUE_BYTES } from '@lucidos/engine-constants';
 import { ApiError } from '../api/client/_core';
 import { isTerminalDisabled, type TerminalSize } from '../api/client/terminal';
 import type { TerminalExitCause } from '../generated/thread-event-wire';
-import { encodeClientFrame, parseServerFrame, type ClientFrame } from './frames';
+import { encodeClientFrame, parseServerFrame, type ClientFrame, type InputRefusal } from './frames';
 
 export type ConnectionState =
   | { kind: 'connecting' }
@@ -16,6 +17,7 @@ export interface TerminalSink {
   reset(): void;
   size(size: TerminalSize): void;
   attachments(count: number): void;
+  inputRefused(reason: InputRefusal): void;
   state(state: ConnectionState): void;
 }
 
@@ -73,7 +75,15 @@ export class TerminalConnection {
 
   input(data: string | Uint8Array): void {
     if (this.socket?.readyState !== OPEN) return;
-    this.socket.send(typeof data === 'string' ? inputEncoder.encode(data) : data);
+    const bytes = typeof data === 'string' ? inputEncoder.encode(data) : data;
+    if (bytes.length > TERMINAL_INPUT_QUEUE_BYTES) {
+      this.sink.inputRefused('too-large');
+      return;
+    }
+    if (bytes.length > TERMINAL_INPUT_FRAME_BYTES) this.sendFrame({ type: 'input-batch', bytes: bytes.length });
+    for (let at = 0; at < bytes.length; at += TERMINAL_INPUT_FRAME_BYTES) {
+      this.socket.send(bytes.slice(at, at + TERMINAL_INPUT_FRAME_BYTES));
+    }
   }
 
   resize(size: TerminalSize): void {
@@ -193,6 +203,9 @@ export class TerminalConnection {
         break;
       case 'attachments':
         this.sink.attachments(frame.count);
+        break;
+      case 'input-refused':
+        this.sink.inputRefused(frame.reason);
         break;
       case 'pong':
         this.clearWakeProbe();

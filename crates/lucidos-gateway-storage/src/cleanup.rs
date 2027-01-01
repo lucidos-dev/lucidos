@@ -346,7 +346,7 @@ impl ReviewCache {
     }
 }
 
-pub fn scan(own: Vec<Workspace>, app_data: &Path, peers: Vec<PathBuf>) -> Review {
+pub fn scan(own: Vec<Workspace>, app_data: &Path, peers: Result<Vec<PathBuf>, BoxError>) -> Review {
     let dirs: Vec<_> = own.iter().map(|w| w.resolve_dir(app_data)).collect();
     let mut report = Review {
         scanned_at: Some(chrono::Utc::now()),
@@ -358,7 +358,7 @@ pub fn scan(own: Vec<Workspace>, app_data: &Path, peers: Vec<PathBuf>) -> Review
             .collect(),
         ..Review::default()
     };
-    let registrations = registered_resources(&own, app_data, &peers);
+    let registrations = peers.and_then(|peers| registered_resources(&own, app_data, &peers));
     match &registrations {
         Ok(resources) => report.registered_databases = Some(resources.database_names.clone()),
         Err(e) => report
@@ -609,7 +609,7 @@ mod tests {
     #[test]
     fn unreadable_peer_disables_orphan_rows() {
         let root = tempfile::tempdir().unwrap();
-        let mut report = scan(vec![], root.path(), vec![root.path().join("missing")]);
+        let mut report = scan(vec![], root.path(), Ok(vec![root.path().join("missing")]));
         merge_databases(
             &mut report,
             vec![DatabaseObservation {
@@ -749,7 +749,11 @@ mod tests {
         let mut registry = Registry::default();
         registry.workspaces.push(peer);
         registry.save(&registry_path).unwrap();
-        let report = scan(vec![own.clone()], root.path(), vec![registry_path.clone()]);
+        let report = scan(
+            vec![own.clone()],
+            root.path(),
+            Ok(vec![registry_path.clone()]),
+        );
         let siblings: Vec<_> = report
             .rows
             .iter()
@@ -761,14 +765,18 @@ mod tests {
             std::fs::canonicalize(orphan_dir).unwrap()
         );
         std::fs::remove_file(peer_data.join("alias")).unwrap();
-        let report = scan(vec![own.clone()], root.path(), vec![registry_path.clone()]);
+        let report = scan(
+            vec![own.clone()],
+            root.path(),
+            Ok(vec![registry_path.clone()]),
+        );
         assert_eq!(
             report.rows.iter().filter(|r| r.workspace.is_none()).count(),
             2
         );
         assert!(!report.warnings.iter().any(|w| w.contains("Sibling")));
         std::fs::write(&registry_path, "broken").unwrap();
-        let report = scan(vec![own], root.path(), vec![registry_path]);
+        let report = scan(vec![own], root.path(), Ok(vec![registry_path]));
         assert!(report.rows.iter().all(|r| r.workspace.is_some()));
         assert!(report.registered_databases.is_none());
     }

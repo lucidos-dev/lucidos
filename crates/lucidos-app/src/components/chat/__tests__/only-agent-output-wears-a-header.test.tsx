@@ -103,6 +103,47 @@ describe('a turn the agent did not write', () => {
     expect(card?.querySelector('.event-row-state')?.textContent).toBe('You stopped it');
   });
 
+  it('attributes an agent cancel to the agent, never to "You"', () => {
+    mount(starter({
+      type: 'ResponseCanceled',
+      cause: 'user_stop',
+      actor: { kind: 'api', mode: 'agent', source_thread_id: 'parent-1' },
+    }));
+    const card = host.querySelector('.event-row[data-kind="boundary"]');
+    expect(card?.querySelector('.event-row-subject')?.textContent).toBe('Response canceled');
+    expect(card?.querySelector('.event-row-state')?.textContent).toBe('Stopped by agent');
+  });
+
+  it('attributes an engine cancel to Lucidos, never to "You"', () => {
+    mount(starter({
+      type: 'ResponseCanceled',
+      cause: 'user_stop',
+      actor: { kind: 'system' },
+    }));
+    const card = host.querySelector('.event-row[data-kind="boundary"]');
+    expect(card?.querySelector('.event-row-state')?.textContent).toBe('Stopped by Lucidos');
+  });
+
+  it('attributes an unattested local-token cancel to a local program, never to Lucidos', () => {
+    mount(starter({
+      type: 'ResponseCanceled',
+      cause: 'user_stop',
+      actor: { kind: 'unattested_caller', mode: 'engine', claimed_local_token: true },
+    }));
+    const card = host.querySelector('.event-row[data-kind="boundary"]');
+    expect(card?.querySelector('.event-row-state')?.textContent).toBe('Stopped by a program on this computer');
+  });
+
+  it('qualifies an unattested workspace claim on a cancel card', () => {
+    mount(starter({
+      type: 'ResponseCanceled',
+      cause: 'user_stop',
+      actor: { kind: 'unattested_caller', mode: 'agent', claimed_workspace: 'work2' },
+    }));
+    const card = host.querySelector('.event-row[data-kind="boundary"]');
+    expect(card?.querySelector('.event-row-state')?.textContent).toBe('Stopped by a caller claiming to be workspace "work2"');
+  });
+
   it('reports the work it asked for while the turn runs, then when it ends', () => {
     const hardening = starter({ type: 'MissingHardeningDetected', origin: ENGINE('missing_hardening') });
     mount(hardening, true);

@@ -1,5 +1,11 @@
 # Code-review priors — verified non-bugs
 
+- **A nested Linux sandbox enforces no socket refusals of its own.**
+  The kernel takes one seccomp listener per process, so the outer supervisor answers for the inner command (ADR 0968).
+  The inner policy's file rules still apply, and the outer refusals do too.
+  Re-flag only if an inner start loses an outer refusal, or if an outermost start runs without its supervisor.
+  (`crates/lucidos-agent-sandbox/src/helper/mod.rs`.)
+
 - **Landing delegation designates `another-host` main-check coverage.**
   Phase 4 retired the separate engine main-check preference (ADR 0464).
   `coverage.py` maps `landing_setting == "another-host"` to `another-host`, covering human landing followers and machine-made workspaces (ADR 0868).
@@ -183,6 +189,26 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   Re-flag only if a marker conceals current terminology or a changed identifier.
 
 ## Rust engine
+
+- **Review coverage follows the landing branch, not the default branch.**
+  External repositories can use `master` or another name, but `KeepExternalBranch`
+  skips proposal and Apply (ADR 0001, `external_repo_does_not_propose`).
+  Following `origin/HEAD` here can exempt unlanded commits.
+  Apply fast-forwards literal `main` and builds its merge worktree from it
+  (`change_ops/apply.rs`), so a repository with no local `main` cannot land.
+  Other code reads `default_local_branch` only to compare or spawn.
+  Re-flag if Apply starts landing on the default branch.
+
+- **A failed coverage probe never hides a later proof.** `walk_from_landing_base`
+  records a probe error and keeps walking. It returns the error only when HEAD
+  stays uncovered, so a pruned base on an old verdict cannot block a fresh one.
+  Re-flag if the walk starts returning on the first probe error.
+
+- **An iteration handoff keeps the review parent.** `start_successor_session`
+  starts a new session on the same thread (ADR 0560). `next_review_round`
+  counts that parent's rounds across session boundaries. Old `successor_of`
+  chains still supply review coverage, not a second parent in the run's rosters.
+  Re-flag if handoff starts creating threads again.
 
 - **`now() <> statement_timestamp()` detects an open transaction.** Postgres
   copies the statement timestamp into the transaction start only for an
@@ -860,10 +886,10 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   `curl -H 'Authorization: Bearer …'` would ride through). That one helper is
   the codebase's single boundary scrub for command text, and every surface
   applies exactly it: `ToolCalled.args`, `CommandPermissionRequested.command`,
-  `CommandCheckpointed.command`, and the command-guard trigger-block message
+  and the command-guard trigger-block message
   (`command_permission.rs` `blocked_command_excerpt`). So a new surface showing
   the same command adds no new class of exposure, and a scrubber narrowed to
-  one call site would read as a guarantee the other three don't keep. The
+  one call site would read as a guarantee the others don't keep. The
   block message additionally orders the excerpt LAST so an OS push preview
   shows the summary and the remedy rather than raw command text. Re-flag only
   as a change to `core::redact_postgres_secrets` itself, applied at every
@@ -1186,7 +1212,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
 
   Re-flag if the `Drop` impl is removed, or if a field is added that must be
   torn down in an order `Drop` does not give.
-  (`crates/lucidos-guard/src/mcp/client.rs`.)
+  (`crates/lucidos-mcp/src/mcp/client.rs`.)
 
 - **The rename shipped no alias, no doc line and no migration, and that is the
   decision.** `WorkingUnderstandingWritten` and `ContextKeptOpen` replaced
@@ -1618,13 +1644,13 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   `join_data_contained`. Re-flag only with a root whose missing part sits under
   a link the product does not support. (`core/contained_path.rs`.)
 
-- **The check-then-read window after a containment join gains no privilege.**
-  A reviewer reports that a link swapped in between `join_data_contained` and
-  the `fs::read` is followed. Only a process that can already write the tree
-  can swap it: the agent's shell, which reads `data/.env` directly anyway.
-  Apps write through the data API, which refuses aliases. Re-flag only with a
-  writer that can place a link but cannot read its target. (`core/email.rs`,
-  `api/apps.rs`.)
+- **A file use after a containment check is a hole unless it is pinned.** This
+  entry once said the window gains no privilege. The agent sandbox (ADR 0645)
+  made that untrue: an agent can place a link that it cannot read through. The
+  engine opens such a path through a *pinned path*, which refuses a link swapped
+  in later (ADR 0950). Re-flag only a plain `fs::` call on a path that
+  `join_contained` or `join_data_contained` returned, with no reason listed in
+  `agent_file_use_tests.rs`. (`core/pinned_path.rs`.)
 
 - **The engine's working directory in an MCP launch fingerprint is stable.**
   A reviewer reads `std::env::current_dir()` in the fingerprint as drifting

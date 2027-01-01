@@ -14,6 +14,7 @@ async fn test_fan_out_parent_callback() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do three things".into(),
@@ -40,6 +41,7 @@ async fn test_fan_out_parent_callback() {
             thread_id: cid,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: format!("task {}", i + 1),
@@ -242,6 +244,7 @@ async fn test_fan_out_chat_children_all_report_back() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "research crypto sectors".into(),
@@ -268,6 +271,7 @@ async fn test_fan_out_chat_children_all_report_back() {
             thread_id: cid,
             event: ThreadEvent::MessageReceived {
                 provider: None,
+                reaction_event_id: None,
                 voice_session_id: None,
                 wake_mode: None,
                 text: format!("research sector {}", i + 1),
@@ -351,6 +355,7 @@ async fn test_top_relation_thread_does_not_callback_or_increment_count() {
         thread_id: spawning_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "kick off some research".into(),
@@ -376,6 +381,7 @@ async fn test_top_relation_thread_does_not_callback_or_increment_count() {
         thread_id: top_thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do the research independently".into(),
@@ -452,6 +458,7 @@ async fn test_cc_child_session_ended_without_idle_sends_callback() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "research something".into(),
@@ -477,6 +484,7 @@ async fn test_cc_child_session_ended_without_idle_sends_callback() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do subtask".into(),
@@ -576,6 +584,7 @@ async fn test_cc_child_no_duplicate_callback_after_idle_then_session_ended() {
         thread_id: parent_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "research something".into(),
@@ -601,6 +610,7 @@ async fn test_cc_child_no_duplicate_callback_after_idle_then_session_ended() {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do subtask".into(),
@@ -722,6 +732,7 @@ async fn idle_cc_child(bus: &EventBus, parent_id: Uuid, child_id: Uuid) {
         thread_id: child_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "do subtask".into(),
@@ -1773,11 +1784,25 @@ async fn a_redirect_keeps_the_parent_count_while_the_child_is_between_turns() {
         "no dip: the redirected child is still in flight",
     )
     .await;
+    bus.emit(BusEvent::Thread {
+        thread_id: child_id,
+        event: ThreadEvent::CodingAgentAutoCommitFailed {
+            reason: "the hook rejected the partial edit".into(),
+        },
+        meta: EventMeta {
+            channel: Some(EventChannel::CodingAgent),
+            ..EventMeta::NONE
+        },
+    })
+    .await
+    .unwrap();
     assert_eq!(
         count_completion_cards(&pool, parent_id).await,
         0,
-        "and no card, so the parent is not told its child was canceled"
+        "neither the redirect nor its failed auto-commit completes the child"
     );
+    assert!(read_callback_pending(&pool, child_id).await);
+    assert!(callback_rx.try_recv().is_err());
 
     emit_cc_message_received(&bus, child_id, None, "go the other way").await;
     assert_active_children(&pool, parent_id, 1, "the redirect started").await;
@@ -2045,6 +2070,7 @@ async fn spawn_cc_grandchild_with_change(bus: &EventBus, parent_id: Uuid) -> (Uu
         thread_id,
         event: ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "a milestone".into(),

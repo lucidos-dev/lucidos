@@ -8,6 +8,9 @@ pub const GENERATED_DIRS: [&str; 5] = [APP, STYLES, SDK, DOCS, INTERNAL];
 
 pub const SOURCE_COMMIT_FILE: &str = "source-commit";
 
+/// The folder in a published frontend that holds the SDK scripts of its commit.
+pub const SERVED_SDK_DIR: &str = "sdk";
+
 pub mod command_guard {
     use crate::engine::command_guard as guard;
 

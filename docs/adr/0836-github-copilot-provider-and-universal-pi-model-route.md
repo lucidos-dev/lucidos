@@ -43,7 +43,7 @@ Generalizing Pi's model route by native wire family unlocks Pi for every workspa
 ## Consequences
 
 - Pi unlocks whenever any configured Lucidos provider serves a Pi model (`provider-missing` replaces `vertex-missing`).
-- Users sign in to GitHub Copilot via device flow in Settings -> Providers or `lucidos github-copilot sign-in`, including from phone PWAs and remote gateways.
+- Users sign in to GitHub Copilot via device flow in Settings -> Providers, including from phone PWAs and remote gateways. ADR 0960 withdrew the CLI `sign-in`.
 - Only models already registered in Lucidos's model registry get `GitHubCopilot` routes; new models wait for `update-lucidos-models`.
 - Unconfigured-model errors still name the primary API route, not Copilot.
 - We accept the shared ToS and breakage risk of calling `copilot_internal/v2/token` with Copilot headers: GitHub can change headers, rotate client IDs, or restrict access without notice.

@@ -2892,6 +2892,90 @@ test_a_running_shared_container_keeps_its_published_port() {
     fi
 }
 
+# shellcheck disable=SC2317 # the stubs are called by setup_postgres
+test_setup_postgres_leaves_a_recorded_database_to_the_gateway() {
+    echo "test: setup_postgres neither creates nor imports a database the marker names"
+    local db marker launcher calls want
+    WORKSPACE="$SANDBOX/ws-recorded"
+    mkdir -p "$WORKSPACE/.lucidos"
+    db="$(workspace_database_name)"
+    # marker | launcher | whether the launcher still prepares the database
+    while IFS='|' read -r marker launcher want; do
+        rm -f "$WORKSPACE/.lucidos/database-migrated"
+        [ -z "$marker" ] || echo "$marker" > "$WORKSPACE/.lucidos/database-migrated"
+        calls="$(
+            report_docker_daemon_if_down() { :; }
+            _legacy_postgres_exists() { return 1; }
+            _ensure_shared_postgres_container() { :; }
+            _migrate_workspace_postgres_to_shared_if_needed() { echo import; }
+            _ensure_shared_workspace_database() { echo create; }
+            setup_postgres "$launcher" | tr '\n' ' '
+        )"
+        if [ "$calls" = "$want" ]; then
+            pass "marker '$marker', launcher '$launcher': '$want'"
+        else
+            fail "marker '$marker', launcher '$launcher': '$calls', expected '$want'"
+        fi
+    done <<ROWS
+7/$db|gateway|
+7/$db||import create 
+|gateway|import create 
+$db|gateway|import create 
+7/lucidos|gateway|import create 
+ROWS
+    rm -f "$WORKSPACE/.lucidos/database-migrated"
+    calls="$(
+        tr() { return 1; }
+        : > "$WORKSPACE/.lucidos/database-migrated"
+        report_docker_daemon_if_down() { :; }
+        _legacy_postgres_exists() { return 1; }
+        _ensure_shared_postgres_container() { :; }
+        _migrate_workspace_postgres_to_shared_if_needed() { echo import; }
+        _ensure_shared_workspace_database() { echo create; }
+        setup_postgres gateway 2>/dev/null || echo stopped
+    )"
+    if [ "$calls" = stopped ]; then
+        pass "an unreadable marker stops the launch"
+    else
+        fail "an unreadable marker: '$calls', expected 'stopped'"
+    fi
+}
+
+# shellcheck disable=SC2317 # the stubs are called by the migration
+test_a_launcher_import_records_its_cluster() {
+    echo "test: the launcher's own import records the cluster, or keeps nothing"
+    local answer out rc db
+    WORKSPACE="$SANDBOX/ws-imported"; local PG_NAME=imported
+    db="$(workspace_database_name)"
+    for answer in 7 "" fail; do
+        rm -rf "$WORKSPACE"
+        out="$(
+            _legacy_postgres_exists() { return 0; }
+            _shared_database_exists() { return 1; }
+            _ensure_legacy_postgres_running() { :; }
+            _dump_legacy_postgres_to_file() { : > "$1"; }
+            _create_shared_database() { :; }
+            _drop_shared_database() { echo dropped; }
+            _verify_shared_pg_database() { :; }
+            docker() { :; }
+            shared_pg_psql() { [ "$answer" != fail ] && echo "$answer"; }
+            _migrate_workspace_postgres_to_shared_if_needed 2>&1
+        )"
+        rc=$?
+        if case "$answer" in
+            7) [ "$rc" -eq 0 ] && [ "$(cat "$WORKSPACE/.lucidos/database-migrated")" = "7/$db" ] ;;
+            "") [ "$rc" -eq 0 ] && [ ! -e "$WORKSPACE/.lucidos/database-migrated" ] ;;
+            fail) [ "$rc" -ne 0 ] && [[ "$out" == *dropped* ]] ;;
+        esac; then
+            pass "cluster answer '$answer'"
+        else
+            fail "cluster answer '$answer': exit $rc, $out"
+        fi
+    done
+}
+
+test_setup_postgres_leaves_a_recorded_database_to_the_gateway
+test_a_launcher_import_records_its_cluster
 test_shared_pg_psql_follows_the_external_port
 test_setup_postgres_on_an_external_port_never_calls_docker
 test_a_running_shared_container_keeps_its_published_port

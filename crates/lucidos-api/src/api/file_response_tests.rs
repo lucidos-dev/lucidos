@@ -16,6 +16,10 @@ fn write(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf 
     path
 }
 
+async fn serve(path: &std::path::Path, content_type: &'static str, h: &HeaderMap) -> Response {
+    serve_file(&PinnedPath::resolve(path).unwrap(), content_type, h).await
+}
+
 async fn body_bytes(response: Response) -> Vec<u8> {
     axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -32,7 +36,7 @@ async fn a_full_read_advertises_ranges_and_carries_validators() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "note.md", b"# hello");
 
-    let response = serve_file(&path, "text/plain", &HeaderMap::new()).await;
+    let response = serve(&path, "text/plain", &HeaderMap::new()).await;
 
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
@@ -59,7 +63,7 @@ async fn a_mid_file_range_serves_only_that_slice() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "clip.mp4", ALPHABET);
 
-    let response = serve_file(
+    let response = serve(
         &path,
         "video/mp4",
         &headers(&[(header::RANGE, "bytes=5-9")]),
@@ -87,7 +91,7 @@ async fn an_open_ended_range_runs_to_the_last_byte() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "clip.mp4", ALPHABET);
 
-    let response = serve_file(
+    let response = serve(
         &path,
         "video/mp4",
         &headers(&[(header::RANGE, "bytes=20-")]),
@@ -107,7 +111,7 @@ async fn a_suffix_range_serves_the_tail() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "clip.mp4", ALPHABET);
 
-    let response = serve_file(&path, "video/mp4", &headers(&[(header::RANGE, "bytes=-3")])).await;
+    let response = serve(&path, "video/mp4", &headers(&[(header::RANGE, "bytes=-3")])).await;
 
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
@@ -122,7 +126,7 @@ async fn a_range_past_the_end_is_416_with_the_total_size() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "clip.mp4", ALPHABET);
 
-    let response = serve_file(
+    let response = serve(
         &path,
         "video/mp4",
         &headers(&[(header::RANGE, "bytes=99-200")]),
@@ -142,7 +146,7 @@ async fn a_multi_range_request_falls_back_to_the_full_body() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "clip.mp4", ALPHABET);
 
-    let response = serve_file(
+    let response = serve(
         &path,
         "video/mp4",
         &headers(&[(header::RANGE, "bytes=0-3,10-12")]),
@@ -159,10 +163,10 @@ async fn a_matching_if_none_match_is_304_with_no_body() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "clip.mp4", ALPHABET);
 
-    let first = serve_file(&path, "video/mp4", &HeaderMap::new()).await;
+    let first = serve(&path, "video/mp4", &HeaderMap::new()).await;
     let etag = header_of(&first, header::ETAG).expect("etag");
 
-    let response = serve_file(
+    let response = serve(
         &path,
         "video/mp4",
         &headers(&[(header::IF_NONE_MATCH, &etag)]),
@@ -179,7 +183,7 @@ async fn a_weakened_or_listed_if_none_match_still_hits() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "clip.mp4", ALPHABET);
     let etag = header_of(
-        &serve_file(&path, "video/mp4", &HeaderMap::new()).await,
+        &serve(&path, "video/mp4", &HeaderMap::new()).await,
         header::ETAG,
     )
     .expect("etag");
@@ -189,7 +193,7 @@ async fn a_weakened_or_listed_if_none_match_still_hits() {
         format!("\"stale\", {etag}"),
         "*".into(),
     ] {
-        let response = serve_file(
+        let response = serve(
             &path,
             "video/mp4",
             &headers(&[(header::IF_NONE_MATCH, &value)]),
@@ -204,11 +208,36 @@ async fn a_weakened_or_listed_if_none_match_still_hits() {
 }
 
 #[tokio::test]
+async fn if_modified_since_revalidates_only_without_an_etag_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "note.md", b"note");
+    let first = serve(&path, "text/plain", &HeaderMap::new()).await;
+    let date = header_of(&first, header::LAST_MODIFIED).expect("last-modified");
+    let old = "Mon, 01 Jan 2001 00:00:00 GMT";
+
+    for (sent, expected) in [
+        (vec![(header::IF_MODIFIED_SINCE, &*date)], 304),
+        (vec![(header::IF_MODIFIED_SINCE, old)], 200),
+        (vec![(header::IF_MODIFIED_SINCE, "yesterday")], 200),
+        (
+            vec![
+                (header::IF_MODIFIED_SINCE, &*date),
+                (header::IF_NONE_MATCH, "\"stale\""),
+            ],
+            200,
+        ),
+    ] {
+        let response = serve(&path, "text/plain", &headers(&sent)).await;
+        assert_eq!(response.status().as_u16(), expected, "{sent:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_rewritten_file_gets_a_new_etag() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "clip.mp4", ALPHABET);
     let before = header_of(
-        &serve_file(&path, "video/mp4", &HeaderMap::new()).await,
+        &serve(&path, "video/mp4", &HeaderMap::new()).await,
         header::ETAG,
     )
     .expect("etag");
@@ -216,7 +245,7 @@ async fn a_rewritten_file_gets_a_new_etag() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     std::fs::write(&path, b"rebuilt with different bytes entirely").unwrap();
 
-    let after = serve_file(
+    let after = serve(
         &path,
         "video/mp4",
         &headers(&[(header::IF_NONE_MATCH, &before)]),
@@ -236,7 +265,7 @@ async fn a_stale_if_range_degrades_to_the_full_body() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "clip.mp4", ALPHABET);
 
-    let response = serve_file(
+    let response = serve(
         &path,
         "video/mp4",
         &headers(&[(header::IF_RANGE, "\"26-1\""), (header::RANGE, "bytes=5-9")]),
@@ -252,12 +281,12 @@ async fn a_stale_if_range_degrades_to_the_full_body() {
 async fn a_fresh_if_range_serves_the_slice() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "clip.mp4", ALPHABET);
-    let first = serve_file(&path, "video/mp4", &HeaderMap::new()).await;
+    let first = serve(&path, "video/mp4", &HeaderMap::new()).await;
     let etag = header_of(&first, header::ETAG).expect("etag");
     let modified = header_of(&first, header::LAST_MODIFIED).expect("last-modified");
 
     for validator in [etag, modified] {
-        let response = serve_file(
+        let response = serve(
             &path,
             "video/mp4",
             &headers(&[(header::IF_RANGE, &validator), (header::RANGE, "bytes=5-9")]),
@@ -276,7 +305,7 @@ async fn a_rebuild_mid_request_cannot_change_the_bytes_already_promised() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "clip.mp4", ALPHABET);
 
-    let response = serve_file(&path, "video/mp4", &HeaderMap::new()).await;
+    let response = serve(&path, "video/mp4", &HeaderMap::new()).await;
     assert_eq!(
         header_of(&response, header::CONTENT_LENGTH).as_deref(),
         Some("26")
@@ -301,11 +330,15 @@ async fn a_missing_file_is_404_and_a_directory_is_not_an_empty_200() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("nested")).unwrap();
 
-    let missing = serve_file(&dir.path().join("gone.md"), "text/plain", &HeaderMap::new()).await;
+    let missing = serve(&dir.path().join("gone.md"), "text/plain", &HeaderMap::new()).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
-    let directory = serve_file(&dir.path().join("nested"), "text/plain", &HeaderMap::new()).await;
+    let directory = serve(&dir.path().join("nested"), "text/plain", &HeaderMap::new()).await;
     assert_eq!(directory.status(), StatusCode::NOT_FOUND);
+
+    let file = write(dir.path(), "note.md", b"note");
+    let below = serve(&file.join("index.html"), "text/html", &HeaderMap::new()).await;
+    assert_eq!(below.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -313,7 +346,7 @@ async fn an_empty_file_reads_as_an_empty_200() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "empty.txt", b"");
 
-    let response = serve_file(&path, "text/plain", &HeaderMap::new()).await;
+    let response = serve(&path, "text/plain", &HeaderMap::new()).await;
 
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
@@ -329,10 +362,10 @@ async fn every_byte_of_a_larger_file_survives_the_stream() {
     let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
     let path = write(dir.path(), "big.bin", &bytes);
 
-    let full = serve_file(&path, "application/octet-stream", &HeaderMap::new()).await;
+    let full = serve(&path, "application/octet-stream", &HeaderMap::new()).await;
     assert_eq!(body_bytes(full).await, bytes);
 
-    let slice = serve_file(
+    let slice = serve(
         &path,
         "application/octet-stream",
         &headers(&[(header::RANGE, "bytes=131072-262143")]),

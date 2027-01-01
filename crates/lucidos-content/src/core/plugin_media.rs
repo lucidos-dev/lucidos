@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::apps::{AppKind, AppManifest, APP_ICON_EXTENSIONS, APP_ICON_MAX_BYTES};
+use super::contained_path::pin_under;
 use super::format_byte_size;
+use super::pinned_path::PinnedPath;
 
 pub const MEDIA_DIR: &str = "media";
 pub const README_PATH: &str = "media/README.md";
@@ -345,7 +347,12 @@ pub fn read_index(copy: &Path) -> Option<MediaIndex> {
 }
 
 pub fn load_index(copy: &Path) -> Result<Option<MediaIndex>, String> {
-    let text = match std::fs::read_to_string(copy.join(INDEX_FILE)) {
+    index_in(&PinnedPath::resolve(copy).map_err(|e| e.to_string())?)
+}
+
+fn index_in(copy: &PinnedPath) -> Result<Option<MediaIndex>, String> {
+    let index = pin_under(copy, INDEX_FILE).ok_or("the media index links outside its copy")?;
+    let text = match index.read_to_string() {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
@@ -359,13 +366,15 @@ fn is_plain_path(path: &str) -> bool {
     path.split('/').all(is_folder_name)
 }
 
-pub fn listed_file(copy: &Path, path: &str) -> Option<PathBuf> {
+pub fn listed_file(copy: &Path, path: &str) -> Option<PinnedPath> {
     if !is_plain_path(path) {
         return None;
     }
-    read_index(copy)?
-        .lists(path)
-        .then(|| copy.join(FILES_DIR).join(path))
+    let copy = PinnedPath::resolve(copy).ok()?;
+    if !index_in(&copy).ok().flatten()?.lists(path) {
+        return None;
+    }
+    pin_under(&copy, format!("{FILES_DIR}/{path}"))
 }
 
 pub fn write_copy(media: &ResolvedMedia, copy: &Path) -> std::io::Result<()> {

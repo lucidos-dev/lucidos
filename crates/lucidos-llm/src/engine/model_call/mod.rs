@@ -7,6 +7,7 @@ use crate::engine::thread_events::{ContextProducer, ContextPurpose, EventMeta, T
 use crate::llm::api_usage::ApiUsage;
 use crate::llm::judgment::{Judgment, JudgmentProvider, Question};
 use crate::llm::metered::{self, CallCost, CallFailed, CostSink, Reported};
+use crate::llm::openai_wire::thread_affinity_key;
 use crate::llm::provider::{
     LlmProvider, LlmResponse, Message, ModelSelection, TokenCallback, ToolDefinition,
 };
@@ -33,13 +34,14 @@ impl AuxCapture {
             &messages,
             &tools,
         );
+        let affinity = self.thread_id.map(thread_affinity_key);
         metered::chat(
             self,
             provider,
             request_chars,
             messages,
             tools,
-            selection,
+            selection.with_cache_affinity(affinity.as_deref()),
             system_prompt,
             on_token,
         )
@@ -104,6 +106,7 @@ pub async fn turn_chat<B: ModelCallBus + Clone + 'static>(
 ) -> Result<(LlmResponse, TurnCapture), BoxError> {
     let bus: Arc<dyn ModelCallBus> = Arc::new(bus.clone());
     let slot = TurnSlot::new(bus.clone(), thread_id, meta.clone());
+    let affinity = thread_affinity_key(thread_id);
     // INVARIANT: The turn's row sizes itself from its context sections, so the size
     // the call reports is not read.
     let response = metered::chat(
@@ -112,7 +115,7 @@ pub async fn turn_chat<B: ModelCallBus + Clone + 'static>(
         0,
         messages,
         tools,
-        selection,
+        selection.with_cache_affinity(Some(&affinity)),
         system_prompt,
         on_token,
     )

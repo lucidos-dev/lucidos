@@ -151,18 +151,123 @@ pub(crate) enum AutomaticVerdict {
     HandOff {
         on: HandoffOn,
         risk_rung: Option<OfferedIntelligenceRung>,
-        /// The session is past its *context ceiling*, so it hands off here
-        /// whatever the estimate says.
-        past_ceiling: bool,
+        ceiling: Option<CeilingReason>,
     },
     /// Only the risk rung is offered: carry on unless the change passes one
-    /// of its two tests.
+    /// of its two tests. `stay` is why carrying on is right, when known.
     RiskRungOnly {
         risk_rung: OfferedIntelligenceRung,
+        stay: Option<StayReason>,
     },
-    DoesNotPay,
+    /// `None` when the engine named no reason this CLI knows.
+    DoesNotPay(Option<StayReason>),
     /// The engine answered, but its verdict holds no reading.
     Unknown,
+}
+
+/// Why the engine says staying is right here, with the numbers it sent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum StayReason {
+    SmallContext {
+        context_tokens: u64,
+        floor_tokens: u64,
+    },
+    CostsMore {
+        saving_usd: f64,
+        cost_usd: f64,
+    },
+    OpenChange,
+    AlreadyHandedOff,
+}
+
+impl StayReason {
+    fn parse(body: &serde_json::Value) -> Option<Self> {
+        let handoff = &body["handoff"];
+        let estimate = &handoff["estimate"];
+        match handoff.get("stay_reason")?.as_str()? {
+            "small-context" => Some(Self::SmallContext {
+                context_tokens: body["input_tokens"].as_u64()?,
+                floor_tokens: estimate["floor_tokens"].as_u64()?,
+            }),
+            "costs-more" => Some(Self::CostsMore {
+                saving_usd: estimate["saving_usd"].as_f64()?,
+                cost_usd: estimate["cost_usd"].as_f64()?,
+            }),
+            "open-change" => Some(Self::OpenChange),
+            "already-handed-off" => Some(Self::AlreadyHandedOff),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn describe(reason: Option<Self>) -> String {
+        match reason {
+            None => "the handoff estimate says a fresh session does not pay here".into(),
+            Some(Self::SmallContext {
+                context_tokens,
+                floor_tokens,
+            }) => format!(
+                "this session holds {}k tokens, and Lucidos never recommends a fresh session at \
+                 or under {}k",
+                context_tokens / 1000,
+                floor_tokens / 1000
+            ),
+            Some(Self::CostsMore {
+                saving_usd,
+                cost_usd,
+            }) => format!(
+                "a fresh session saves about ${saving_usd:.2} here and costs about \
+                 ${cost_usd:.2}"
+            ),
+            Some(Self::OpenChange) => {
+                "this thread holds an open change, and a fresh session would start new work on \
+                 its branch"
+                    .into()
+            }
+            Some(Self::AlreadyHandedOff) => "this thread has already handed off".into(),
+        }
+    }
+}
+
+/// Why the *context ceiling* alone makes a handoff due here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CeilingReason {
+    /// The session is past it, whatever the estimate says.
+    Past,
+    /// The work left would cross it, and a fresh session would finish below.
+    Ahead,
+}
+
+impl CeilingReason {
+    /// An engine that sends neither flag reads as no reason.
+    fn parse(handoff: &serde_json::Value) -> Option<Self> {
+        let set = |flag: Option<&serde_json::Value>| flag.and_then(|v| v.as_bool()) == Some(true);
+        if set(handoff.get("past_ceiling")) {
+            Some(Self::Past)
+        } else if set(handoff.get("pays")) && set(handoff["estimate"].get("reaches_ceiling")) {
+            Some(Self::Ahead)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::Past => "This session is past its context ceiling",
+            Self::Ahead => {
+                "The work left would take this session past its context ceiling, and a fresh \
+                 session would finish it below"
+            }
+        }
+    }
+
+    /// What an automatic checkpoint tells the agent first.
+    fn lead(self) -> String {
+        let so = match self {
+            Self::Past => "hand off here whatever the handoff estimate says",
+            Self::Ahead => "hand off here",
+        };
+        format!("{}, so {so}.", self.describe())
+    }
 }
 
 pub(crate) fn parse_verdict(body: &serde_json::Value) -> AutomaticVerdict {
@@ -170,46 +275,39 @@ pub(crate) fn parse_verdict(body: &serde_json::Value) -> AutomaticVerdict {
     let pays = handoff.get("pays").and_then(|v| v.as_bool());
     let floor_rung = parse_offered_intelligence_rung(handoff.get("floor_rung"));
     let risk_rung = parse_offered_intelligence_rung(handoff.get("risk_rung"));
-    let past_ceiling = past_ceiling(handoff);
-    if !past_ceiling && pays != Some(true) && floor_rung.is_none() && risk_rung.is_none() {
+    let ceiling = CeilingReason::parse(handoff);
+    if ceiling.is_none() && pays != Some(true) && floor_rung.is_none() && risk_rung.is_none() {
         return match pays {
-            Some(false) => AutomaticVerdict::DoesNotPay,
+            Some(false) => AutomaticVerdict::DoesNotPay(StayReason::parse(body)),
             _ => AutomaticVerdict::Unknown,
         };
     }
     let usd = |key: &str| handoff["estimate"].get(key).and_then(|v| v.as_f64());
     let on = match (floor_rung, pays) {
         (Some(floor), _) => HandoffOn::FloorRung(floor),
+        (None, _) if ceiling.is_some() => HandoffOn::ThisImplementer {
+            saving_usd: None,
+            cost_usd: None,
+        },
         (None, Some(true)) => HandoffOn::ThisImplementer {
             saving_usd: usd("saving_usd"),
             cost_usd: usd("cost_usd"),
         },
-        (None, _) if past_ceiling => HandoffOn::ThisImplementer {
-            saving_usd: None,
-            cost_usd: None,
-        },
         (None, _) => {
             return risk_rung.map_or(AutomaticVerdict::Unknown, |risk_rung| {
-                AutomaticVerdict::RiskRungOnly { risk_rung }
+                AutomaticVerdict::RiskRungOnly {
+                    risk_rung,
+                    stay: StayReason::parse(body),
+                }
             })
         }
     };
     AutomaticVerdict::HandOff {
         on,
         risk_rung,
-        past_ceiling,
+        ceiling,
     }
 }
-
-/// The engine's `past_ceiling` flag on a checkpoint run's `handoff`. An
-/// engine older than the context ceiling sends none, which reads as false.
-fn past_ceiling(handoff: &serde_json::Value) -> bool {
-    handoff.get("past_ceiling").and_then(|v| v.as_bool()) == Some(true)
-}
-
-/// What a checkpoint run past the context ceiling tells the agent first.
-const PAST_CEILING: &str = "This session is past its context ceiling, so hand off here \
-     whatever the handoff estimate says.";
 
 /// The two tests that send a handoff to the risk rung.
 const RISK_TESTS: &str = "security work (a security or authority boundary, secrets, \
@@ -225,8 +323,8 @@ const HAND_OFF_NOW: &str = "Hand off now and ask nothing: the user has no choice
 pub(crate) fn automatic_text(verdict: &AutomaticVerdict, run: &CheckpointRun) -> String {
     const CARRY_ON: &str = "Carry on in this session and ask nothing:";
     match verdict {
-        AutomaticVerdict::DoesNotPay => {
-            format!("{CARRY_ON} the handoff estimate says a fresh session does not pay here.")
+        AutomaticVerdict::DoesNotPay(reason) => {
+            format!("{CARRY_ON} {}.", StayReason::describe(*reason))
         }
         AutomaticVerdict::Unknown => {
             format!("{CARRY_ON} Lucidos could not estimate a handoff here.")
@@ -234,16 +332,18 @@ pub(crate) fn automatic_text(verdict: &AutomaticVerdict, run: &CheckpointRun) ->
         AutomaticVerdict::HandOff {
             on,
             risk_rung,
-            past_ceiling,
+            ceiling,
         } => {
-            let (lead, floor) = match on {
-                HandoffOn::ThisImplementer { .. } if *past_ceiling => {
-                    (PAST_CEILING.to_string(), None)
-                }
-                HandoffOn::ThisImplementer {
-                    saving_usd,
-                    cost_usd,
-                } => {
+            let ceiling_lead = ceiling.map(CeilingReason::lead);
+            let (lead, floor) = match (on, ceiling_lead) {
+                (HandoffOn::ThisImplementer { .. }, Some(lead)) => (lead, None),
+                (
+                    HandoffOn::ThisImplementer {
+                        saving_usd,
+                        cost_usd,
+                    },
+                    None,
+                ) => {
                     let figures = match (saving_usd, cost_usd) {
                         (Some(saving), Some(cost)) => {
                             format!(" It saves about ${saving:.2} and costs about ${cost:.2}.")
@@ -255,15 +355,11 @@ pub(crate) fn automatic_text(verdict: &AutomaticVerdict, run: &CheckpointRun) ->
                         None,
                     )
                 }
-                HandoffOn::FloorRung(floor) => (
+                (HandoffOn::FloorRung(floor), lead) => (
                     format!(
                         "{}This checkpoint runs on the default floor, and this thread runs \
                          below it: hand off on the floor rung, {}.",
-                        if *past_ceiling {
-                            format!("{PAST_CEILING} ")
-                        } else {
-                            String::new()
-                        },
+                        lead.map_or(String::new(), |lead| format!("{lead} ")),
                         floor.describe()
                     ),
                     Some(floor),
@@ -279,12 +375,15 @@ pub(crate) fn automatic_text(verdict: &AutomaticVerdict, run: &CheckpointRun) ->
             let steps = handoff_steps(run, floor, risk_rung.as_ref());
             format!("{lead}{risk} {HAND_OFF_NOW} {steps}")
         }
-        AutomaticVerdict::RiskRungOnly { risk_rung } => {
+        AutomaticVerdict::RiskRungOnly { risk_rung, stay } => {
             let steps = handoff_steps(run, Some(risk_rung), None);
+            let why = stay.map_or(String::new(), |reason| {
+                format!(" ({})", StayReason::describe(Some(reason)))
+            });
             format!(
-                "Carry on in this session and ask nothing, unless the change is {RISK_TESTS}. \
-                 Then hand off on the risk rung, {}, and say why in one line. {HAND_OFF_NOW} \
-                 {steps}",
+                "Carry on in this session and ask nothing{why}, unless the change is \
+                 {RISK_TESTS}. Then hand off on the risk rung, {}, and say why in one line. \
+                 {HAND_OFF_NOW} {steps}",
                 risk_rung.describe()
             )
         }
@@ -410,7 +509,8 @@ fn offer_for_thread(
                 input_tokens,
                 can_hand_off,
                 pays,
-                past_ceiling,
+                stay_reason,
+                ceiling,
                 implementer,
                 ..
             } => {
@@ -425,7 +525,8 @@ fn offer_for_thread(
                     input_tokens,
                     can_hand_off,
                     pays,
-                    past_ceiling,
+                    stay_reason,
+                    ceiling,
                     implementer,
                     ladder,
                 }
@@ -631,9 +732,11 @@ pub(crate) enum ContextReading {
         /// The handoff estimate says a fresh session pays here. False when
         /// the engine could not make a reading.
         pays: bool,
-        /// The session is past its *context ceiling*, so the card recommends
-        /// a fresh session whatever `pays` says.
-        past_ceiling: bool,
+        /// Why it does not pay. `None` when it pays, or no known reason came.
+        stay_reason: Option<StayReason>,
+        /// The card recommends a fresh session for this reason, whatever
+        /// `pays` says.
+        ceiling: Option<CeilingReason>,
         /// `None` when the engine did not report one.
         implementer: Option<Implementer>,
         /// This thread's intelligence ladder. `None` when it was not read.
@@ -653,7 +756,8 @@ pub(crate) fn parse_reading(body: &serde_json::Value) -> ContextReading {
         input_tokens: body.get("input_tokens").and_then(|v| v.as_u64()),
         can_hand_off: body.get("can_hand_off").and_then(|v| v.as_bool()) == Some(true),
         pays: body["handoff"].get("pays").and_then(|v| v.as_bool()) == Some(true),
-        past_ceiling: past_ceiling(&body["handoff"]),
+        stay_reason: StayReason::parse(body),
+        ceiling: CeilingReason::parse(&body["handoff"]),
         implementer: body.get("implementer").and_then(parse_implementer),
         ladder: None,
     }
@@ -685,7 +789,8 @@ mod tests {
             input_tokens,
             can_hand_off,
             pays,
-            past_ceiling,
+            stay_reason: None,
+            ceiling,
             implementer: Some(implementer),
             ladder: None,
         } = parse_reading(&answer(false.into()))
@@ -695,8 +800,8 @@ mod tests {
         assert_eq!(input_tokens, Some(240_000));
         assert!(can_hand_off);
         assert!(!pays, "a large context the estimate rejects does not pay");
-        assert!(
-            !past_ceiling,
+        assert_eq!(
+            ceiling, None,
             "an engine that sends no flag is under the ceiling"
         );
         let mut past = answer(false.into());
@@ -704,8 +809,18 @@ mod tests {
         assert!(matches!(
             parse_reading(&past),
             ContextReading::Read {
-                past_ceiling: true,
+                ceiling: Some(CeilingReason::Past),
                 pays: false,
+                ..
+            }
+        ));
+        let mut ahead = answer(true.into());
+        ahead["handoff"]["estimate"]["reaches_ceiling"] = true.into();
+        assert!(matches!(
+            parse_reading(&ahead),
+            ContextReading::Read {
+                ceiling: Some(CeilingReason::Ahead),
+                pays: true,
                 ..
             }
         ));
@@ -843,7 +958,7 @@ mod tests {
         assert_eq!(parse_verdict(&body(true.into())), pays());
         assert_eq!(
             parse_verdict(&body(false.into())),
-            AutomaticVerdict::DoesNotPay
+            AutomaticVerdict::DoesNotPay(None)
         );
         assert_eq!(
             parse_verdict(&body(serde_json::Value::Null)),
@@ -853,6 +968,110 @@ mod tests {
             parse_verdict(&serde_json::json!({"input_tokens": 5})),
             AutomaticVerdict::Unknown
         );
+    }
+
+    /// Each reason an engine names for staying, and the words that must say so.
+    const STAY_REASONS: [(&str, &str); 4] = [
+        (
+            "small-context",
+            "his session holds 73k tokens, and Lucidos never recommends a fresh session at or \
+             under 100k",
+        ),
+        (
+            "costs-more",
+            "fresh session saves about $0.20 here and costs about $0.80",
+        ),
+        ("open-change", "his thread holds an open change"),
+        ("already-handed-off", "his thread has already handed off"),
+    ];
+
+    fn staying(reason: Option<&str>) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "input_tokens": 73_400, "can_hand_off": true,
+            "handoff": {
+                "name": "phase-commit", "pays": false,
+                "estimate": {"saving_usd": 0.2, "cost_usd": 0.8, "floor_tokens": 100_000},
+            },
+        });
+        if let Some(reason) = reason {
+            body["handoff"]["stay_reason"] = reason.into();
+        }
+        body
+    }
+
+    #[test]
+    fn carrying_on_names_the_engines_reason() {
+        let text = |body: &serde_json::Value| {
+            automatic_text(&parse_verdict(body), &run("phase-commit", Some("2/5")))
+        };
+        for (reason, words) in STAY_REASONS {
+            let carry_on = text(&staying(Some(reason)));
+            assert!(
+                carry_on.starts_with("Carry on in this session and ask nothing: "),
+                "{carry_on}"
+            );
+            assert!(carry_on.contains(words), "{reason}: {carry_on}");
+            assert!(!carry_on.contains("does not pay"), "{reason}: {carry_on}");
+
+            let mut with_risk_rung = staying(Some(reason));
+            with_risk_rung["handoff"]["risk_rung"] =
+                serde_json::json!({"model": "risk-model", "effort": "high"});
+            let risk_only = text(&with_risk_rung);
+            assert!(
+                risk_only.contains("unless the change is"),
+                "{reason}: {risk_only}"
+            );
+            assert!(risk_only.contains(words), "{reason}: {risk_only}");
+        }
+        let mut no_figures = staying(Some("small-context"));
+        no_figures["handoff"]["estimate"] = serde_json::Value::Null;
+        for body in [staying(None), staying(Some("a-later-reason")), no_figures] {
+            assert_eq!(
+                text(&body),
+                "Carry on in this session and ask nothing: the handoff estimate says a fresh \
+                 session does not pay here."
+            );
+        }
+    }
+
+    #[test]
+    fn the_offered_card_names_the_engines_reason_and_asks_for_a_new_reading() {
+        let ladder = serde_json::json!({
+            "surface": "claude-code",
+            "rungs": [{"model": "m-a", "effort": "low"}],
+            "current": {"model": "m-a", "effort": "low", "position": null},
+        });
+        let card = |body: &serde_json::Value, flags: &str| {
+            let mut reading = parse_reading(body);
+            if let ContextReading::Read { ladder: slot, .. } = &mut reading {
+                *slot = Some(Box::new(
+                    crate::intelligence_ladder::Ladder::parse(&ladder).unwrap(),
+                ));
+            }
+            crate::planned::card_shape(reading, flags)
+        };
+        for flags in ["--at plan-approval --progress 0/3", "--at successor-choice"] {
+            for (reason, words) in STAY_REASONS {
+                let text = card(&staying(Some(reason)), flags);
+                assert!(text.lines().last().unwrap().contains(words), "{text}");
+                assert!(!text.contains("does not pay here"), "{text}");
+            }
+            let text = card(&staying(None), flags);
+            assert!(text.contains("does not pay here"), "{text}");
+            assert!(
+                text.contains(&format!("`lucidos successor offer --ask {flags}`")),
+                "{text}"
+            );
+            assert!(text.contains("just before you ask"), "{text}");
+
+            let mut handed_off = staying(Some("already-handed-off"));
+            handed_off["can_hand_off"] = false.into();
+            let text = card(&handed_off, flags);
+            assert!(
+                text.contains("Offer no handoff: this thread has already handed off."),
+                "{text}"
+            );
+        }
     }
 
     fn checkpoints() -> [CheckpointRun; 2] {
@@ -866,7 +1085,7 @@ mod tests {
                 cost_usd: Some(0.4),
             },
             risk_rung: None,
-            past_ceiling: false,
+            ceiling: None,
         }
     }
 
@@ -903,7 +1122,7 @@ mod tests {
                 AutomaticVerdict::HandOff {
                     on: HandoffOn::FloorRung(rung("floor-model", "e2")),
                     risk_rung: Some(rung("risk-model", "e3")),
-                    past_ceiling: false,
+                    ceiling: None,
                 }
             );
         }
@@ -915,20 +1134,21 @@ mod tests {
                     cost_usd: Some(0.4)
                 },
                 risk_rung: Some(rung("risk-model", "e3")),
-                past_ceiling: false,
+                ceiling: None,
             }
         );
         assert_eq!(
             parse_verdict(&floor_answer(false, false, true)),
             AutomaticVerdict::RiskRungOnly {
                 risk_rung: rung("risk-model", "e3"),
+                stay: None,
             }
         );
         let mut half = floor_answer(false, true, false);
         half["handoff"]["floor_rung"] = serde_json::json!({"model": "floor-model"});
         assert_eq!(
             parse_verdict(&half),
-            AutomaticVerdict::DoesNotPay,
+            AutomaticVerdict::DoesNotPay(None),
             "a rung with no effort is no rung"
         );
     }
@@ -1006,7 +1226,7 @@ mod tests {
         for checkpoint in checkpoints() {
             for verdict in [
                 pays(),
-                AutomaticVerdict::DoesNotPay,
+                AutomaticVerdict::DoesNotPay(None),
                 AutomaticVerdict::Unknown,
             ] {
                 let text = automatic_text(&verdict, &checkpoint);
@@ -1028,7 +1248,10 @@ mod tests {
     #[test]
     fn a_reading_that_does_not_pay_carries_on() {
         for checkpoint in checkpoints() {
-            for verdict in [AutomaticVerdict::DoesNotPay, AutomaticVerdict::Unknown] {
+            for verdict in [
+                AutomaticVerdict::DoesNotPay(None),
+                AutomaticVerdict::Unknown,
+            ] {
                 let text = automatic_text(&verdict, &checkpoint);
                 assert!(text.starts_with("Carry on in this session and ask nothing"));
                 assert!(!text.contains("lucidos successor start"), "{text}");
@@ -1054,6 +1277,29 @@ mod tests {
         }
     }
 
+    /// ADR 0951: a ceiling ahead is the reason given, with no dollar figures
+    /// that would argue against it.
+    #[test]
+    fn a_ceiling_ahead_hands_off_and_names_no_figures() {
+        for floor in [false, true] {
+            let mut answer = floor_answer(true, floor, false);
+            answer["handoff"]["estimate"]["saving_usd"] = 0.2.into();
+            answer["handoff"]["estimate"]["cost_usd"] = 0.8.into();
+            answer["handoff"]["estimate"]["reaches_ceiling"] = true.into();
+            for checkpoint in checkpoints() {
+                let text = automatic_text(&parse_verdict(&answer), &checkpoint);
+                assert!(text.contains("Hand off now and ask nothing"), "{text}");
+                assert!(
+                    text.contains("would take this session past its context ceiling"),
+                    "{text}"
+                );
+                assert!(!text.contains("This session is past"), "{text}");
+                assert!(!text.contains('$'), "{text}");
+                assert_eq!(text.contains("floor-model"), floor, "{text}");
+            }
+        }
+    }
+
     /// ADR 0629: past the context ceiling a checkpoint hands off whatever
     /// `pays` says, on this thread's implementer and with no estimate figures.
     #[test]
@@ -1073,14 +1319,14 @@ mod tests {
                     AutomaticVerdict::HandOff {
                         on: HandoffOn::ThisImplementer { .. },
                         risk_rung: None,
-                        past_ceiling: true,
+                        ceiling: Some(CeilingReason::Past),
                     }
                 ),
                 "{pays}: {verdict:?}"
             );
             for checkpoint in checkpoints() {
                 let text = automatic_text(&verdict, &checkpoint);
-                assert!(text.starts_with(PAST_CEILING), "{text}");
+                assert!(text.starts_with(&CeilingReason::Past.lead()), "{text}");
                 assert!(text.contains("Hand off now and ask nothing"), "{text}");
                 assert!(
                     text.contains(&format!(
@@ -1103,7 +1349,7 @@ mod tests {
         let mut answer = floor_answer(false, true, true);
         answer["handoff"]["past_ceiling"] = true.into();
         let text = automatic_text(&parse_verdict(&answer), &run("pre-harden", None));
-        assert!(text.starts_with(PAST_CEILING), "{text}");
+        assert!(text.starts_with(&CeilingReason::Past.lead()), "{text}");
         assert!(text.contains("hand off on the floor rung"), "{text}");
         assert!(
             text.contains("--coding-agent-model floor-model --reasoning-effort e2`"),
@@ -1125,6 +1371,7 @@ mod tests {
                 model: "own".into(),
                 effort: "medium".into(),
             },
+            stay: None,
         };
         let text = other_backend_text(&body, &verdict);
         assert!(text.contains(
@@ -1135,7 +1382,7 @@ mod tests {
         assert!(
             text.contains("only when the user, the plan or the approval pick named that backend")
         );
-        assert!(other_backend_text(&body, &AutomaticVerdict::DoesNotPay).is_empty());
+        assert!(other_backend_text(&body, &AutomaticVerdict::DoesNotPay(None)).is_empty());
         body["handoff"]["other_backends"] = serde_json::json!([
             {"coding_agent":"pi", "floor_rung":{"model":"model-p","effort":"medium"}},
             {"coding_agent":"unknown-agent", "floor_rung":{"model":"model-u","effort":"low"}}

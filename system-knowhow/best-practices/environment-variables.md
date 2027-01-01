@@ -7,16 +7,25 @@ One part of `system-knowhow/best-practices`, which lists every part.
 
 ## Environment variables: Per-Workspace Config
 
-For environment that must be the **same for every subprocess in this workspace**, define an **environment variable** (Settings → System → Environment Variables). These are DB-backed, non-secret `NAME=value` pairs. The engine injects them as real env vars into every subprocess it spawns: `run_bash`, `run_python`, background tasks, scheduled scripts, triggers, and coding-agent sessions.
+For environment that must be the **same for every subprocess in this workspace**, define an **environment variable** (Settings → System → Environment Variables). These are DB-backed, non-secret `NAME=value` pairs. The engine injects them as real env vars into every agent command: `run_bash`, `run_python`, background tasks, scheduled scripts, triggers, and coding-agent sessions.
 
 Pi strips `GOOGLE_*`, `GEMINI_*`, `VERTEX_*` and `GCLOUD_PROJECT` from its environment.
 A `gcloud` call that relies on those variables may fail in a Pi thread.
 
 - **You (the agent) can list, set and delete them** with the grouped `env_vars` tool (`action: list | set | delete`; `set`/`delete` take `name`, `set` also `value`). The retired `set_environment_variable` name still works as an alias for `set`. The user can also edit them in Settings. Changes take effect on the **next** tool call or agent turn, with **no engine restart**.
-  - Exception: the engine's *own* shell-outs read their vars at startup. For example, the Apply-time `git push` uses `GIT_SSH_COMMAND` / `GH_CONFIG_DIR`. A change reaches the engine's own git on the next restart. Tool and agent subprocesses see it immediately.
+- **Who saved a value decides where it loads.** `env_vars list` marks each value that does not load everywhere.
+  - **The user saved it in Settings:** it loads everywhere. That is agent commands, the thread terminal and Lucidos itself. Lucidos reads its own set at startup, so a change to a name it reads (`GIT_SSH_COMMAND` for the Apply-time `git push`) needs an engine restart.
+  - **You saved it:** it loads in agent commands only. Lucidos and the terminal do not see it, so a proxy or a provider setting you save does not reach the model provider. Ask the user to save it in Settings when Lucidos needs it.
+  - **You saved one of these:** it loads everywhere. They are `LUCIDOS_REPO`, `LUCIDOS_MAX_CONCURRENT_BUILDS`, `LUCIDOS_CACHE_PROBE`, `LUCIDOS_EMBEDDING_MODEL`, `LUCIDOS_EXTRACTION_MODEL`, `LUCIDOS_OPENCODE_FREE`, `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `DISABLE_TELEMETRY` and `CLAUDE_CODE_ENABLE_TELEMETRY`.
+  - **MCP servers** get what agent commands get. A server that holds a credential, or a key Lucidos recognises in a plain value or argument, gets only what Lucidos itself gets. So a value you saved cannot redirect it. A notification names what it lacks. The user saves the value in Settings, then turns the server off and on.
+  - **An agent saved it earlier, under a name that is now the user's:** it is a *held variable* and loads nowhere. The user got a notification. To use it they tap Edit, then Save, in Settings.
 - **Non-secret only.** Values appear in logs, the event store and tool-call payloads, by design. For API keys, tokens or passwords use a **credential** (`request_credential`), reached through the proxy.
-- **Names** are uppercase letters, digits and underscores, not starting with a digit (e.g. `CLAUDE_CODE_USE_VERTEX`, `LUCIDOS_REPO`). Engine-owned names (`CRED_*`, `OAUTH_*`, `PATH`, internal `LUCIDOS_*` like `LUCIDOS_WORKSPACE` and `LUCIDOS_DATABASE_URL`) are rejected. Engine-owned vars always win a collision.
-- **You cannot set a name that loads code**: `BASH_ENV`, `ENV`, `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `GIT_SSH*`, `GIT_CONFIG*`, `HOME`, `GH_CONFIG_DIR` and the other names `run_bash`'s command guard checks. A stored one would run in every later subprocess unchecked. Ask the user to set it in Settings.
+- **Names** are uppercase letters, digits and underscores, not starting with a digit (e.g. `CLAUDE_CODE_USE_VERTEX`, `LUCIDOS_REPO`). Engine-owned names (`CRED_*`, `OAUTH_*`, `PATH`, internal `LUCIDOS_*` like `LUCIDOS_WORKSPACE`, `LUCIDOS_DATABASE_URL`, `LUCIDOS_PG_BIN_DIR` and `LUCIDOS_PRIVATE_DIR`) are rejected for everyone, and an existing row with one is ignored. Engine-owned vars always win a collision.
+- **You cannot set or delete a name that loads code or turns off a check.** Ask the user to change it in Settings.
+  - `BASH_ENV`, `ENV`, `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `GIT_SSH*`, `GIT_CONFIG*`, `HOME`, `GH_CONFIG_DIR` and the other names `run_bash`'s command guard checks. A stored one would run in every later subprocess unchecked.
+  - `EDITOR`, `VISUAL`, `GIT_SEQUENCE_EDITOR`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PROXY_COMMAND` and `GIT_TEMPLATE_DIR`, which make git run code.
+  - `CHROME`, which the engine itself runs.
+  - Every `LUCIDOS_*` name except the six listed above.
 
 The main use is **per-workspace identity**: a `gh` config dir, a Google `gws` config dir and project id, an SSH command. Then `gh` / `git push` from agent subprocesses authenticate as the right account:
 
@@ -41,7 +50,12 @@ Nothing changes for a script or app: it still calls the proxy. When the value ca
 
 **Every secret the user enters is a credential.** A mailbox password is the `email_password` credential. A secret MCP server env value belongs in a credential too: `mcp(action="setup")` takes `{"credential": "<name>"}` as that variable's value. Removing the server deletes a credential named `mcp-<server id>-<VAR>` that no other server names. A credential with any other name stays.
 
-The legacy `data/.env` file is retired. On the next engine startup, any existing `data/.env` moves into the environment-variables store and the file is removed.
+The legacy `data/.env` file is retired. On the next engine startup, Lucidos imports an existing `data/.env` into the environment-variables store. A saved value always wins over the file.
+
+- **Everything was stored:** the file is removed.
+- **Something was not stored** (a comment, an unreadable line, a name Lucidos does not allow, a different value): the file moves to `data/.env.not-imported-<time>`. One notification says what was left out. The file may hold secrets, so do not print it. The user deletes it when done.
+- **A name only the user may set:** the file stays, and one notification asks the user to set that name in Settings → System → Environment Variables.
+- **The file could not be read, or a variable could not be saved:** the file stays, and one notification says why. The next start tries again.
 
 ## Key Rules
 

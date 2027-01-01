@@ -1889,6 +1889,7 @@ async fn seed_thread(bus: &EventBus, thread_id: Uuid) {
         thread_id,
         ThreadEvent::MessageReceived {
             provider: None,
+            reaction_event_id: None,
             voice_session_id: None,
             wake_mode: None,
             text: "start the work".into(),
@@ -2375,6 +2376,7 @@ async fn the_lost_reentry_sweep_skips_a_discarded_thread() {
 fn an_agent_message() -> ThreadEvent {
     ThreadEvent::MessageReceived {
         provider: None,
+        reaction_event_id: None,
         voice_session_id: None,
         wake_mode: None,
         text: "[CHILD THREAD COMPLETED]".into(),

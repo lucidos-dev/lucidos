@@ -7,11 +7,13 @@ One part of `system-knowhow/lucidos-cli`, which lists every part.
 
 ## Subcommands (continued)
 
-### `lucidos proxy <name> [path] [-X METHOD] [-H "Hdr: val"] [-d body | --data-stdin] [-i] [--fail]`
+### `lucidos proxy <name> [path] [-X METHOD] [-H "Hdr: val"] [-d body | --data-stdin] [-i] [--fail] [--single-attempt]`
 
 Also `lucidos proxy --url <absolute-url> [--oauth-provider <name>]` with the same flags.
 
 Call a backend through the engine: an entry in `data/config/apis.json`, a builtin provider proxy (below), or any URL a stored credential or OAuth account covers (`--url`, below). The engine resolves the credential from the workspace's credential store and injects the configured auth header. It strips `Cookie`/`Origin`/`Referer`/`Host` from the forwarded request. It strips every `x-lucidos-*` header and the two `x-forwarded-*` ones the gateway owns with them, so no Lucidos credential reaches the upstream. **The credential value never reaches the script**: not in `argv`, env vars, the request line, nor any log.
+
+**The upstream gets `path` exactly as you encode it.** Percent-encode a value that may hold `/`, `?`, `#` or `%` once: `lucidos proxy gitlab /projects/group%2Frepo`.
 
 The response comes back with an allowlisted set of upstream headers, the same for every caller. `Set-Cookie` and the other headers a browser acts on never arrive, so `--include` cannot read a login cookie. A cookie login belongs in a `script_handshake`, which makes its own requests. The full list is in `system-knowhow/js-sdk/lucidos-media.md` § `lucidos.proxy`.
 
@@ -118,6 +120,29 @@ lucidos proxy sonos /zones --fail
 
 Output is the response body on **stdout**. With `--include`, the status line and headers come first on stdout (curl convention: one stream). With `--fail`, the body is suppressed and a one-line `lucidos proxy: HTTP <code>` summary goes to stderr instead. Transport errors (DNS failure, connection refused, …) print to stderr (`lucidos: ...`) and exit non-zero. Exit codes mirror curl: `0` on success (including 4xx/5xx by default), `22` when `--fail` and the response is 4xx/5xx, `1` on transport failure.
 
+#### A `POST` that must not repeat: `--single-attempt`
+
+An ordinary proxied call can reach the upstream more than once. The engine re-sends the body on a same-origin 307 or 308. It retries once after a 401 when it sent a cached token. Its pooled client replays a request cut off on a reused connection. That is harmless for a read and wrong for a publish, an upload commit or a posted message. Add `--single-attempt` there:
+
+```bash
+lucidos proxy publish /v1/posts -X POST --single-attempt \
+  -H "Content-Type: multipart/form-data; boundary=$BOUNDARY" --data-stdin < body.bin
+```
+
+- **At most one upstream request.** A redirect, 307 and 308 included, comes back as it arrived, with its `Location`. A 401 comes back too, and the engine drops a rejected token from its cache, so the next separate call authenticates afresh. It does not force an OAuth refresh: normal refresh rules still apply, and an account whose token stays rejected needs reconnecting.
+- **`POST` only.** Any other method is refused before anything is sent. So is a path whose `..` or `%2e%2e` segments would leave the route.
+- **The body is opaque.** Build the multipart bytes yourself and pass them with `--data-stdin` and a `Content-Type` header.
+- The engine reports the outcome in the `x-lucidos-single-attempt` response header, and `--include` prints it at every exit: `answered`, `not-sent` or `unknown`.
+
+| Exit | Meaning | What to do |
+|---|---|---|
+| `0` | The upstream answered. Check the HTTP status | Done |
+| `22` | It answered 3xx, 4xx or 5xx, under `--fail` | Read the status |
+| `1` | Nothing was sent, including on an engine without this support | Safe to repeat |
+| `3` | Unknown: the request may have reached the upstream, or its reply could not be written out | Check the upstream before repeating |
+
+It does not detect a duplicate across two separate calls, and an upstream or a middlebox past the engine can still repeat a request. It uses the routes `POST /api/v1/proxy-single-attempt/<name>[/<path>]` and `POST /api/v1/proxy-url-single-attempt?url=…`, which only the CLI and other non-app callers reach.
+
 #### Timeouts
 
 The engine waits **30 seconds** on the upstream by default, then answers `504 upstream timeout`. The wait covers the whole reply: the proxy reads a streamed body in full before it answers, so a long streamed model call is cut at the same point. Two settings raise it, and both accept 1 to 600 seconds:
@@ -144,7 +169,7 @@ A `script_handshake` proxy looks the same to the caller (`lucidos proxy comfort-
 
 `lucidos proxy --url <absolute-url>` sends what `http_request` would send to that URL, picked by the same rule:
 
-- the stored credential whose scope covers the URL, the narrowest when several do;
+- the stored credential whose scope covers the URL, the narrowest when several do. Only the types `api_key`, `bearer`, `basic` and `password` are sent. A `secret` or `email_password` never is, even with a base URL;
 - the connected OAuth account whose token that host accepts, which outranks a stored credential sent in the same header. A host accepts tokens only from its own provider (GitHub, Google, Microsoft, Dropbox, Spotify). An account's provider is read from its OAuth client's `token_url`, never from its name.
 
 **Two accounts on one provider are never picked between silently.** With `google` and a dedicated `gyoutube` both on Google's endpoints, a Google URL answers 400 and lists both. Name one with `--oauth-provider <name>`. A named account must be connected and its provider must own the URL's host, or the call answers 400 saying why.
@@ -211,7 +236,17 @@ lucidos handshake list
 
 lucidos handshake approve scripts/auth/comfort-cloud.py
 # Approved data/scripts/auth/comfort-cloud.py
+#   Its token goes to: https://accsmart.example.com
+#   It receives: credential comfort-cloud
 ```
+
+The two lines under the path are what the script is tied to. For a script that
+is not tied yet, they say that the first call ties it. An edit or a delete keeps
+both ties, so approving again never moves a script to another server.
+
+`approve` fails when the record has a line Lucidos cannot read. The message names
+the file and the line, and the record stays as it was. Fix the line, then
+approve again.
 
 `approve` records the file as it stands now, so it has to run after the edit.
 Any spelling of the path works: the `apis.json` value, the workspace-relative
@@ -219,8 +254,12 @@ form, or an absolute path inside the workspace.
 
 **There is no button for this, deliberately.** The route refuses a
 browser-shaped caller. An app UI shares the shell's origin, so a button would
-let it approve a script it wrote itself. Revoking is a line deleted from
-`<workspace>/.lucidos/approved-handshake-scripts`.
+let it approve a script it wrote itself.
+
+To revoke a script by hand, set its hash to 64 zeros in
+`<workspace>/.lucidos/approved-handshake-scripts`. That keeps its server and
+secrets. Deleting the line forgets both, so the next approval ties the script
+to whatever `apis.json` names by then.
 
 Each line there reads `<sha256>  <base_url>  <injects>  <path>`. `base_url` is
 the one host the script's minted token may be sent to. `injects` is the set of
@@ -270,6 +309,9 @@ lucidos credentials set-base-urls --name binance-key \
 # binance-key now covers https://api.binance.com, https://fapi.binance.com
 ```
 
+Base URLs on a `secret` limit where a signer may use it. They never make the
+proxy send it. Save a token that belongs in a header as `api_key` or `bearer`.
+
 `set-base-urls` **replaces** the whole set, so pass every host the credential
 should reach. To widen one, run `list`, then `set-base-urls` with the old hosts
 plus the new one.
@@ -302,70 +344,3 @@ the proxy gate.
 **Adding, rotating and deleting a credential are not here.** The secret itself
 belongs in Settings (or the agent's `request_credential`), which is where a
 person enters it. This command reads and moves the scope only.
-
-### `lucidos claude-gateway status [--json]` / `sign-in [--url <U>]` / `sign-out`
-
-Sign Lucidos in to a *Claude gateway*: the Anthropic Messages API that an
-organisation runs behind its own sign-in. Settings → Providers does the
-same through the same routes, so a sign-in started here shows there too.
-
-```bash
-lucidos claude-gateway sign-in --url https://gateway.example
-# Open https://gateway.example/device?user_code=ABCD-EFGH and enter the code ABCD-EFGH.
-# Waiting for approval. Press Ctrl-C to stop waiting; the sign-in keeps running.
-# Signed in to https://gateway.example.
-
-lucidos claude-gateway status
-# Gateway URL: https://gateway.example
-# Signed in to https://gateway.example as user@example.com.
-# Your organisation's gateway collects usage telemetry for your account: model, tokens, cost and timing per thread, never content.
-
-lucidos claude-gateway sign-out
-# Signed out of the Claude gateway.
-```
-
-- `--url` sets the `claude_gateway_url` preference first. It must be an
-  `https` origin with no path. A URL that names another gateway signs out of
-  the old one. The URL is the owner's to set: from an agent's own process,
-  `--url` answers 403.
-- The person approves the code on the gateway's page, on any device. The code
-  expires after the time the gateway sets, often ten minutes.
-- The engine keeps the tokens and refreshes them. No command prints one.
-- `status --json` prints the engine's own answer from
-  `GET /api/v1/providers/claude-gateway`: `url`, `account`, `sign_in`,
-  `sign_in_again`, `telemetry` and `suggested_url`.
-- `suggested_url` is the gateway Claude Code's managed settings name on this
-  machine (`forceLoginGatewayUrl`). Nothing signs in to it until a person runs
-  `sign-in --url` with it, or confirms it in Settings.
-- `sign_in_again` is true when the gateway rejected the stored sign-in and none
-  has been made since. Run `sign-in` again.
-- `telemetry` is true when the gateway's managed settings turn on usage
-  telemetry, and the engine's environment does not opt out
-  (`CLAUDE_CODE_ENABLE_TELEMETRY=0` or `DISABLE_TELEMETRY=1`). The plain status
-  then prints the telemetry line above. Each record holds the model, the token
-  counts, the cost and the timing of one call. It also names the thread, and
-  the account's email and id when the token carries them. Never a prompt or a
-  reply. The
-  policy may send records to its own collector instead of the gateway.
-- The managed settings can also limit the models: a non-empty `availableModels`
-  list replaces what the gateway's model listing offers.
-- `sign-out` also asks the gateway to revoke both tokens, when its discovery
-  document names a revocation endpoint on the same origin.
-- Starting is `POST /api/v1/providers/claude-gateway/sign-in` with a JSON body,
-  `{}` or `{"url": "<U>"}`. Stopping is
-  `POST /api/v1/providers/claude-gateway/sign-out`. Both need a person's
-  credential, and an app cannot reach either.
-
-
-### `lucidos migrate-claude-profile`
-
-Run this once on the Linux engine host as the user who runs Lucidos. Stop
-Claude Code processes using the default profile first. The command moves
-`~/.claude` into `~/.claude-state/profile` and keeps the original path as a
-relative symlink. Credentials, settings, and saved sessions move together.
-
-This lets a confined Claude Code process create both OAuth renewal locks
-without write access to the home directory itself. A repeat run recognizes
-the completed migration. The command refuses conflicting profiles, concurrent
-migrations, and relative links whose targets might change after the move.
-Custom `CLAUDE_CONFIG_DIR` paths are outside the scope of this command.

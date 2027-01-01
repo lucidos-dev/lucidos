@@ -61,13 +61,3 @@ export const users = {
     return change(threadId, 'unwatch');
   },
 };
-
-/** `threads.users` as apps written before the user rename call it: `list()`
- *  also names the caller `person`. See
- *  docs/temporary-measures.md, "SDK threadPeople alias". */
-export const people = {
-  ...users,
-  list(): Promise<ThreadUsersList & { person: UserRef | null }> {
-    return users.list().then((list) => ({ ...list, person: list.user }));
-  },
-};

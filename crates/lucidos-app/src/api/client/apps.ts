@@ -17,6 +17,12 @@ export async function fetchWorkspaces(): Promise<{ workspaces: WorkspaceInfo[] }
   return json(`${API}/workspaces`);
 }
 
+export interface MediaShape { width: number; height: number }
+
+export function fetchMediaShape(path: string, signal: AbortSignal): Promise<MediaShape | null> {
+  return json(`${API}/media/shape?path=${encodeURIComponent(path)}`, { signal });
+}
+
 export function listArtifacts(): Promise<ArtifactsResponse> {
   return lucidos.data.list().then(files => ({
     artifacts: files,

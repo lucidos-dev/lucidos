@@ -50,6 +50,39 @@ mod tests {
     }
 
     #[test]
+    fn a_late_failure_reads_as_the_failure_it_replaces() {
+        let late = |stage: &str| {
+            event(
+                "SupersededRunFailed",
+                json!({ "error": "x", "agent_exit": { "stage": stage, "code": 1 } }),
+            )
+        };
+        let owed = |failure: Row| {
+            owed_input_from(
+                &[user_says("second"), failure, user_says("first")],
+                Owed::FailedStarts,
+            )
+            .map(|u| u.text)
+        };
+        assert_eq!(owed(late("startup")), Some("first\n\nsecond".into()));
+        assert_eq!(owed(late("mid_turn")), Some("second".into()));
+    }
+
+    #[test]
+    fn a_late_failure_hides_no_message_sent_after_its_run_started() {
+        let starter = user_says("old");
+        let late = event(
+            "SupersededRunFailed",
+            json!({ "error": "x", "request_event_id": starter.0 }),
+        );
+        let newest_first = vec![late, user_says("new"), starter, user_says("older")];
+        assert_eq!(
+            owed_input_from(&newest_first, Owed::FailedStarts).map(|u| u.text),
+            Some("new".into())
+        );
+    }
+
+    #[test]
     fn it_survives_a_second_start_failure_on_a_retry() {
         let newest_first = vec![start_failure(), start_failure(), user_says("first request")];
         assert_eq!(
@@ -130,6 +163,34 @@ mod tests {
             user_says("was read"),
         ];
         assert_eq!(owed_input_from(&newest_first, Owed::FailedStarts), None);
+    }
+
+    #[test]
+    fn owed_input_from_replays_only_engine_work_openings_and_human_messages() {
+        for (reason, owed) in [
+            ("successor_session", true),
+            ("merge_conflict", true),
+            ("missing_hardening", false),
+        ] {
+            let opening = event(
+                "MessageReceived",
+                json!({
+                    "text": "Finish the merge", "mode": "engine",
+                    "origin": {"kind": "engine", "reason": {"kind": reason}}
+                }),
+            );
+            let rows = [start_failure(), user_says("please continue"), opening];
+            let input = owed_input_from(&rows, Owed::FailedStarts).unwrap();
+            assert_eq!(
+                input.text,
+                if owed {
+                    "Finish the merge\n\nplease continue"
+                } else {
+                    "please continue"
+                },
+                "{reason}"
+            );
+        }
     }
 
     #[test]

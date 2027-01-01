@@ -356,18 +356,11 @@ impl EmailAttachment {
         relative_paths: &[String],
     ) -> Result<Vec<Self>, String> {
         let validated = Self::validate_paths(relative_paths)?;
-        let data_dir = workspace_path.join(super::DATA_DIR);
         let mut attachments = Vec::new();
         for v in validated {
-            let full_path = super::contained_path::join_data_contained(&data_dir, &v.rel_path)
-                .ok_or_else(|| {
-                    format!(
-                        "Invalid attachment path '{}': it resolves outside its data/ \
-                         subdirectory through a symlink",
-                        v.rel_path
-                    )
-                })?;
-            let data = std::fs::read(&full_path)
+            let data = super::data_access::pin_data_read(workspace_path, &v.rel_path)
+                .map_err(|e| format!("Invalid attachment path: {e}"))?
+                .read()
                 .map_err(|e| format!("Failed to read attachment '{}': {}", v.rel_path, e))?;
             let mime_type = mime_type_from_extension(&v.filename);
             attachments.push(EmailAttachment {

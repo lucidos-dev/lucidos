@@ -1,7 +1,10 @@
 use super::*;
-use crate::core::contained_path::join_data_contained;
+use crate::core::data_access::pin_data_read;
 use crate::core::data_prefixes::MUTABLE_PREFIXES;
+use crate::core::keep_before_change::{CommittedChange, NotKept};
+use crate::core::pinned_path::PinnedPath;
 use crate::core::repository_lock::{WorkspaceRepoLock, MAIN_LOCKS};
+use crate::engine::ports::tools::EditTarget;
 use crate::engine::tools::files::DataFileEditExt;
 use lucidos_gateway_constants::{DATA_MUTATION_REPO_WAIT, WORKSPACE_REPO_BUSY};
 use std::sync::LazyLock;
@@ -56,18 +59,25 @@ fn validate_data_path_mutate(path: &str) -> Result<(), (StatusCode, String)> {
     Ok(())
 }
 
+/// INVARIANT: The rule judges the path that will be opened. Resolving `path`
+/// again here could see a different file.
 fn validate_resolved_read(
     data_dir: &std::path::Path,
     path: &str,
+    pinned: &PinnedPath,
 ) -> Result<(), (StatusCode, String)> {
-    let real = crate::core::data_prefixes::resolved_data_path(data_dir, path)
-        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
-    validate_data_path_read(&real).map_err(|_| {
-        (
-            StatusCode::FORBIDDEN,
-            format!("'{path}' resolves outside the readable data tree through a symlink"),
-        )
-    })
+    let readable = data_dir
+        .canonicalize()
+        .ok()
+        .and_then(|root| pinned.real().strip_prefix(root).ok()?.to_str())
+        .is_some_and(|real| validate_data_path_read(real).is_ok());
+    if readable {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        format!("'{path}' resolves outside the readable data tree through a symlink"),
+    ))
 }
 
 fn validate_resolved_mutation(
@@ -97,54 +107,63 @@ fn data_mount_target(uri_path: &str) -> Option<String> {
     Some(rel.to_string())
 }
 
-pub(super) fn static_mount(data_dir: std::path::PathBuf) -> axum::routing::MethodRouter {
-    get(move |req: axum::extract::Request| serve_workspace_data(data_dir.clone(), req))
+pub(super) fn static_mount(workspace: std::path::PathBuf) -> axum::routing::MethodRouter {
+    get(move |uri: Uri, headers: HeaderMap| {
+        let workspace = workspace.clone();
+        async move { serve_workspace_data(&workspace, &uri, &headers).await }
+    })
+}
+
+/// A link out of its tree reads as missing.
+pub(super) fn resolve_data_read(
+    workspace: &std::path::Path,
+    path: &str,
+) -> Result<PinnedPath, (StatusCode, String)> {
+    validate_data_path_read(path)?;
+    let pinned = pin_data_read(workspace, path).map_err(|e| {
+        log_legacy!("[data] refused {path}: {e}");
+        (StatusCode::NOT_FOUND, "File not found".to_string())
+    })?;
+    validate_resolved_read(&workspace.join(crate::core::DATA_DIR), path, &pinned)?;
+    Ok(pinned)
 }
 
 async fn serve_workspace_data(
-    data_dir: std::path::PathBuf,
-    req: axum::extract::Request,
+    workspace: &std::path::Path,
+    uri: &Uri,
+    headers: &HeaderMap,
 ) -> Response {
-    let is_directory = req.uri().path().ends_with('/');
-    let served = data_mount_target(req.uri().path()).filter(|rel| {
+    let is_directory = uri.path().ends_with('/');
+    let served = data_mount_target(uri.path()).and_then(|rel| {
         let file = if is_directory {
             format!("{rel}/index.html")
         } else {
-            rel.clone()
+            rel
         };
-        join_data_contained(&data_dir, &file).is_some()
+        resolve_data_read(workspace, &file).ok()
     });
-    let Some(rel) = served else {
-        log_legacy!("[data] refused {} on the /data mount", req.uri().path());
+    let Some(file) = served else {
+        log_legacy!("[data] refused {} on the /data mount", uri.path());
         return StatusCode::NOT_FOUND.into_response();
     };
-    let served = if is_directory {
-        format!("{rel}/index.html")
-    } else {
-        rel.clone()
-    };
-    if let Err((_, why)) = validate_resolved_read(&data_dir, &served) {
-        log_legacy!(
-            "[data] refused {} on the /data mount: {}",
-            req.uri().path(),
-            why
-        );
-        return StatusCode::NOT_FOUND.into_response();
+    if !is_directory && file.real().is_dir() {
+        return redirect_into_folder(uri);
     }
-    match ServeDir::new(&data_dir).oneshot(req).await {
-        Ok(resp) => {
-            let path_type = if is_directory {
-                "text/html"
-            } else {
-                content_type_for_ext(&extension_of(&rel))
-            };
-            super::file_response::sandbox_documents(resp.map(axum::body::Body::new), path_type)
-        }
-        Err(e) => {
-            log_legacy!("[data] ServeDir failed: {}", e);
-            StatusCode::NOT_FOUND.into_response()
-        }
-    }
+    let content_type = mime_guess::from_path(file.named())
+        .first_raw()
+        .unwrap_or("application/octet-stream");
+    super::file_response::sandbox_documents(
+        super::file_response::serve_file(&file, content_type, headers).await,
+        content_type,
+    )
+}
+
+/// INVARIANT: The target is relative. This handler sees its URL without the
+/// `/data` prefix, or the workspace prefix a gateway put before that.
+fn redirect_into_folder(uri: &Uri) -> Response {
+    let name = uri.path().rsplit('/').next().unwrap_or_default();
+    let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    axum::response::Redirect::temporary(&format!("./{name}/{query}")).into_response()
 }
 
 fn make_artifact_manager(
@@ -265,40 +284,37 @@ fn walkdir(
     Ok(result)
 }
 
+fn resolve_system_knowhow_read(
+    state: &AppState,
+    path: &str,
+    rel: &str,
+) -> Result<PinnedPath, (StatusCode, String)> {
+    validate_data_path_read(path)?;
+    let missing = |why: &str| (StatusCode::NOT_FOUND, why.to_string());
+    let dir = state
+        .engine
+        .system_knowhow_dir()
+        .ok_or_else(|| missing("System knowhow not available"))?;
+    crate::core::contained_path::pin_contained(dir, rel).ok_or_else(|| missing("File not found"))
+}
+
 pub(super) async fn read_data(
     State(state): State<AppState>,
     Path(path): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err((code, msg)) = validate_data_path_read(&path) {
-        return (code, msg).into_response();
-    }
-
-    let file_path =
-        if let Some(rel) = path.strip_prefix(crate::core::knowhow::SYSTEM_KNOWHOW_PREFIX) {
-            let Some(dir) = state.engine.system_knowhow_dir() else {
-                return (StatusCode::NOT_FOUND, "System knowhow not available").into_response();
-            };
-            crate::core::contained_path::join_contained(dir, rel)
-        } else {
-            // INVARIANT: A link out of its tree reads as missing, as on the `/data` mount.
-            let data_dir = state.workspace_path.join(crate::core::DATA_DIR);
-            let contained = join_data_contained(&data_dir, &path);
-            if contained.is_some() {
-                if let Err((code, msg)) = validate_resolved_read(&data_dir, &path) {
-                    return (code, msg).into_response();
-                }
-            }
-            contained
-        };
-    let Some(file_path) = file_path else {
-        log_legacy!("[data] refused {path}: it resolves outside its tree through a symlink");
-        return (StatusCode::NOT_FOUND, "File not found").into_response();
+    let served = match path.strip_prefix(crate::core::knowhow::SYSTEM_KNOWHOW_PREFIX) {
+        Some(rel) => resolve_system_knowhow_read(&state, &path, rel),
+        None => resolve_data_read(&state.workspace_path, &path),
+    };
+    let file = match served {
+        Ok(file) => file,
+        Err(refused) => return refused.into_response(),
     };
     let content_type = content_type_for_ext(&extension_of(&path));
 
     super::file_response::sandbox_documents(
-        super::file_response::serve_file(&file_path, content_type, &headers).await,
+        super::file_response::serve_file(&file, content_type, &headers).await,
         content_type,
     )
 }
@@ -311,6 +327,19 @@ fn extension_of(path: &str) -> String {
         .to_lowercase()
 }
 
+/// `previous_version_kept` appears only when an old version was lost.
+fn saved_reply(path: &str, saved: &CommittedChange) -> serde_json::Value {
+    let mut reply = serde_json::json!({ "success": true, "path": path, "commit": saved.commit });
+    say_what_was_not_kept(&mut reply, &saved.not_kept);
+    reply
+}
+
+fn say_what_was_not_kept(reply: &mut serde_json::Value, not_kept: &NotKept) {
+    if let Some(reply) = reply.as_object_mut() {
+        reply.extend(not_kept.reply_fields());
+    }
+}
+
 async fn write_artifact_data(
     held: &crate::engine::git_ops::WorkspaceRepoLock,
     am: &ArtifactManager,
@@ -319,8 +348,8 @@ async fn write_artifact_data(
     artifact_path: &str,
     body: &[u8],
     announcement: crate::core::WriteAnnouncement,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let commit = am
+) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
+    let saved = am
         .write_and_commit(
             held,
             event_bus,
@@ -331,7 +360,7 @@ async fn write_artifact_data(
         )
         .await?;
     profile_cache.artifact_written(artifact_path, body).await;
-    Ok(commit)
+    Ok(saved)
 }
 
 async fn delete_artifact_data(
@@ -340,8 +369,8 @@ async fn delete_artifact_data(
     event_bus: &crate::engine::event_bus::EventBus,
     profile_cache: &crate::engine::user_profile::UserProfileCache,
     artifact_path: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let commit = am
+) -> Result<CommittedChange, Box<dyn std::error::Error + Send + Sync>> {
+    let saved = am
         .delete_and_commit(
             held,
             event_bus,
@@ -350,7 +379,7 @@ async fn delete_artifact_data(
         )
         .await?;
     profile_cache.artifact_deleted(artifact_path).await;
-    Ok(commit)
+    Ok(saved)
 }
 
 fn workspace_repo_busy() -> ApiError {
@@ -426,11 +455,10 @@ pub(super) async fn write_data(
         )
         .await
         {
-            Ok(commit) => (
-                Some(commit.clone()),
-                Json(serde_json::json!({ "success": true, "path": path, "commit": commit }))
-                    .into_response(),
-            ),
+            Ok(saved) => {
+                let reply = saved_reply(&path, &saved);
+                (Some(saved.commit), Json(reply).into_response())
+            }
             Err(e) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -440,18 +468,48 @@ pub(super) async fn write_data(
             }
         }
     } else {
-        let file_path = data_dir.join(&path);
-        if let Some(parent) = file_path.parent() {
-            if let Err(e) = tokio::fs::create_dir_all(parent).await {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": format!("Failed to create directory: {}", e) }))).into_response();
-            }
+        let new_app = crate::core::apps::manifest_app_id(&path)
+            .filter(|id| !state.app_manager.app_exists(id));
+        let refused = |e: std::io::Error| {
+            let code = match e.kind() {
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput => {
+                    StatusCode::FORBIDDEN
+                }
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            let error = format!("Failed to write file: {}", e);
+            (code, Json(serde_json::json!({ "error": error }))).into_response()
+        };
+        let target = match crate::core::data_access::pin_data_write(&state.workspace_path, &path) {
+            Ok(target) => target,
+            Err(e) => return refused(e),
+        };
+        let kept = match crate::core::keep_before_change::keep_before_change(
+            &state.workspace_path,
+            &held,
+            std::slice::from_ref(&target),
+            crate::core::keep_before_change::UpcomingChange::Replace,
+        )
+        .await
+        {
+            Ok(kept) => kept,
+            Err(e) => return ApiError::internal(e.to_string()).into_response(),
+        };
+        let bytes = body.clone();
+        let written = tokio::task::spawn_blocking(move || target.write(&bytes))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(e) = written {
+            return refused(e);
         }
-        if let Err(e) = tokio::fs::write(&file_path, &body).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Failed to write file: {}", e) })),
+        if let Some(app_id) = new_app {
+            crate::core::apps::announce_app_created(
+                &state.engine.event_bus,
+                &state.workspace_path,
+                app_id,
+                Some(actor.clone()),
             )
-                .into_response();
+            .await;
         }
 
         match am
@@ -459,10 +517,10 @@ pub(super) async fn write_data(
             .await
         {
             Ok(commit) => {
-                let mut reply =
-                    serde_json::json!({ "success": true, "path": path, "commit": commit });
+                let saved = kept.finish(commit);
+                let mut reply = saved_reply(&path, &saved);
                 with_knowhow_size_warning(&mut reply, &path, body.len() as u64);
-                (Some(commit), Json(reply).into_response())
+                (Some(saved.commit), Json(reply).into_response())
             }
             // INVARIANT: The file is on disk but the git commit failed — that's a genuine
             // failure, not a no-op: `commit_index` creates an (even empty)
@@ -544,11 +602,10 @@ pub(super) async fn delete_data(
         )
         .await
         {
-            Ok(commit) => (
-                Some(commit.clone()),
-                Json(serde_json::json!({ "success": true, "path": path, "commit": commit }))
-                    .into_response(),
-            ),
+            Ok(saved) => {
+                let reply = saved_reply(&path, &saved);
+                (Some(saved.commit), Json(reply).into_response())
+            }
             Err(e) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -567,11 +624,10 @@ pub(super) async fn delete_data(
             )
             .await
         {
-            Ok(commit) => (
-                Some(commit.clone()),
-                Json(serde_json::json!({ "success": true, "path": path, "commit": commit }))
-                    .into_response(),
-            ),
+            Ok(saved) => {
+                let reply = saved_reply(&path, &saved);
+                (Some(saved.commit), Json(reply).into_response())
+            }
             Err(e) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -679,8 +735,10 @@ pub(super) async fn edit_data(
     // surfaces the failed op to the caller.
     let mut completed: usize = 0;
     let mut failure: Option<(StatusCode, String)> = None;
+    let mut not_kept = NotKept::default();
+    let mut warning: Option<String> = None;
     for op in &body.operations {
-        if let Err(e) = state
+        let edited = state
             .engine
             .edit_file_at_path(crate::engine::tools::files::EditFileArgs {
                 raw_path: &body.path,
@@ -702,17 +760,25 @@ pub(super) async fn edit_data(
                 commit: None,
                 message: None,
             })
-            .await
-        {
-            let status = if e.starts_with("Failed to") {
-                StatusCode::INTERNAL_SERVER_ERROR
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            failure = Some((status, e));
-            break;
-        }
-        completed += 1;
+            .await;
+        let e = match edited {
+            Ok(edit) => {
+                if let EditTarget::Workspace { not_kept: lost, .. } = edit.target {
+                    not_kept = lost;
+                }
+                warning = edit.warning.or(warning);
+                completed += 1;
+                continue;
+            }
+            Err(e) => e,
+        };
+        let status = if e.starts_with("Failed to") {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        failure = Some((status, e));
+        break;
     }
 
     if completed > 0 {
@@ -733,9 +799,19 @@ pub(super) async fn edit_data(
     }
 
     if let Some((status, e)) = failure {
-        return (status, Json(serde_json::json!({ "error": e }))).into_response();
+        let error = match warning {
+            Some(warning) => format!("{e}. {warning}"),
+            None => e,
+        };
+        let mut reply = serde_json::json!({ "error": error });
+        say_what_was_not_kept(&mut reply, &not_kept);
+        return (status, Json(reply)).into_response();
     }
     let mut reply = serde_json::json!({ "success": true });
+    say_what_was_not_kept(&mut reply, &not_kept);
+    if let Some(warning) = warning {
+        reply["warning"] = serde_json::Value::String(warning);
+    }
     if let Ok(meta) = tokio::fs::metadata(data_dir.join(&body.path)).await {
         with_knowhow_size_warning(&mut reply, &body.path, meta.len());
     }
@@ -763,6 +839,7 @@ pub(super) async fn upload_data(
 /// body".
 pub(super) fn router() -> Router<AppState> {
     Router::new()
+        .route("/media/shape", get(super::media_shape::shape))
         .route("/data", get(list_data))
         .route("/data/edit", post(edit_data))
         .route("/data/upload", post(upload_data))
@@ -822,20 +899,24 @@ mod tests {
     fn a_read_through_a_symlink_must_land_on_a_readable_file() {
         let ws = tempfile::tempdir().unwrap();
         let data = data_dir_with_links(ws.path());
+        let judge = |path: &str| {
+            let pinned = PinnedPath::resolve(data.join(path)).unwrap();
+            validate_resolved_read(&data, path, &pinned)
+        };
 
         for path in [
             "artifacts/real.md",
             "artifacts/alias.md",
             "artifacts/new.md",
         ] {
-            assert!(validate_resolved_read(&data, path).is_ok(), "{path}");
+            assert!(judge(path).is_ok(), "{path}");
         }
         for path in [
             "artifacts/env",
             "artifacts/file-out",
             "artifacts/dir-out/secret.txt",
         ] {
-            let (code, _) = validate_resolved_read(&data, path).unwrap_err();
+            let (code, _) = judge(path).unwrap_err();
             assert_eq!(code, StatusCode::FORBIDDEN, "{path}");
         }
     }
@@ -902,8 +983,8 @@ mod tests {
         use tower::ServiceExt;
 
         let ws = tempfile::tempdir().unwrap();
-        let data = data_dir_with_links(ws.path());
-        let app = Router::new().nest_service("/data", static_mount(data));
+        data_dir_with_links(ws.path());
+        let app = Router::new().nest_service("/data", static_mount(ws.path().to_path_buf()));
 
         let get_status = |path: &'static str| {
             let app = app.clone();
@@ -975,12 +1056,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_mount_gates_serve_dir_and_not_just_the_predicate() {
+    async fn the_mount_gates_the_request_and_not_just_the_predicate() {
         use tower::ServiceExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        touch(tmp.path(), "artifacts/ok.md");
-        touch(tmp.path(), "blobs/ab/secret.png");
+        touch(tmp.path(), "data/artifacts/ok.md");
+        touch(tmp.path(), "data/blobs/ab/secret.png");
         let app = Router::new().nest_service("/data", static_mount(tmp.path().to_path_buf()));
 
         let get_status = |path: &'static str| {
@@ -1014,7 +1095,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        let data = tmp.path();
+        let data = &tmp.path().join("data");
         touch(outside.path(), "secret.txt");
         touch(outside.path(), "site/index.html");
         touch(data, ".env");
@@ -1031,7 +1112,7 @@ mod tests {
             data.join("artifacts/alias.md"),
         )
         .unwrap();
-        let app = Router::new().nest_service("/data", static_mount(data.to_path_buf()));
+        let app = Router::new().nest_service("/data", static_mount(tmp.path().to_path_buf()));
 
         for (path, expected) in [
             ("/data/artifacts/ok.md", StatusCode::OK),
@@ -1061,8 +1142,8 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        touch(tmp.path(), "artifacts/page.html");
-        touch(tmp.path(), "artifacts/note.md");
+        touch(tmp.path(), "data/artifacts/page.html");
+        touch(tmp.path(), "data/artifacts/note.md");
         let app = Router::new().nest_service("/data", static_mount(tmp.path().to_path_buf()));
 
         let csp_of = |path: &'static str| {
@@ -1097,8 +1178,8 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        touch(tmp.path(), "artifacts/page.html");
-        touch(tmp.path(), "artifacts/site/index.html");
+        touch(tmp.path(), "data/artifacts/page.html");
+        touch(tmp.path(), "data/artifacts/site/index.html");
         let app = Router::new().nest_service("/data", static_mount(tmp.path().to_path_buf()));
 
         for path in ["/data/artifacts/page.html", "/data/artifacts/site/"] {
@@ -1543,5 +1624,364 @@ mod tests {
         let on_disk =
             std::fs::read(dir.path().join(crate::core::ARTIFACTS_DIR).join("pic.png")).unwrap();
         assert_eq!(on_disk, bytes);
+    }
+
+    /// Every route that serves a workspace file, against a folder swapped for a
+    /// link between the check and the read.
+    #[tokio::test]
+    async fn no_served_file_follows_a_folder_swapped_for_a_link() {
+        use crate::api::permission_requests::tests::permission_test_state;
+        use crate::test_support::{boot_mock_engine, in_engine_child, setup_test_db};
+        use tower::ServiceExt;
+        if !in_engine_child(
+            "api::data_api::tests::no_served_file_follows_a_folder_swapped_for_a_link",
+        )
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, workspace) = boot_mock_engine(&db).await;
+        let root = workspace.path().to_path_buf();
+        let state = permission_test_state(engine, root.clone()).await;
+        let app = Router::new()
+            .nest_service("/data", static_mount(root.clone()))
+            .nest("/api", router())
+            .nest("/app", crate::api::apps::ui_router())
+            .with_state(state);
+        let get = |uri: &'static str| {
+            let request = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        for (uri, folder, file) in [
+            ("/data/artifacts/a/note.md", "artifacts/a", "note.md"),
+            ("/data/artifacts/a/", "artifacts/a", "index.html"),
+            ("/api/data/knowhow/a/note.md", "knowhow/a", "note.md"),
+            (
+                "/api/media/shape?path=artifacts/a/note.md",
+                "artifacts/a",
+                "note.md",
+            ),
+            ("/app/todo/", "apps/todo", "index.html"),
+            ("/app/todo/note.md", "apps/todo", "note.md"),
+            ("/app/todo/artifacts/a/note.md", "artifacts/a", "note.md"),
+        ] {
+            let folder = root.join("data").join(folder);
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(&folder).unwrap();
+            for name in ["note.md", "index.html"] {
+                std::fs::write(folder.join(name), "ordinary words").unwrap();
+                std::fs::write(outside.path().join(name), "hidden words").unwrap();
+            }
+            let (status, before) = get(uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {before}");
+
+            let aside = root.join("aside");
+            let (link, moved) = (folder.clone(), aside.clone());
+            let target = outside.path().to_path_buf();
+            crate::core::pinned_path::swap_hook::before_next_use(&folder.join(file), move || {
+                std::fs::rename(&link, moved).unwrap();
+                std::os::unix::fs::symlink(target, link).unwrap();
+            });
+            let (status, after) = get(uri).await;
+
+            assert!(folder.is_symlink(), "{uri}: the swap never ran");
+            assert!(!status.is_success(), "{uri}: {status}");
+            assert!(!after.contains("hidden words"), "{uri} leaked: {after}");
+            std::fs::remove_file(&folder).unwrap();
+            std::fs::rename(&aside, &folder).unwrap();
+        }
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn the_mount_types_ranges_and_redirects_as_a_file_server_does() {
+        use axum::http::header;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        for file in [
+            "auth-modules/sign.wasm",
+            "artifacts/note.md",
+            "artifacts/raw",
+        ] {
+            touch(tmp.path(), &format!("data/{file}"));
+        }
+        touch(tmp.path(), "data/artifacts/my site/index.html");
+        let app = Router::new().nest_service("/data", static_mount(tmp.path().to_path_buf()));
+        let send = |method: &'static str, uri: &'static str, range: Option<&'static str>| {
+            let mut request = axum::http::Request::builder().method(method).uri(uri);
+            if let Some(range) = range {
+                request = request.header(header::RANGE, range);
+            }
+            let request = request.body(axum::body::Body::empty()).unwrap();
+            app.clone().oneshot(request)
+        };
+        let named = |response: &Response, name: header::HeaderName| {
+            let value = response.headers().get(name)?;
+            Some(value.to_str().unwrap().to_string())
+        };
+
+        for (uri, expected) in [
+            ("/data/auth-modules/sign.wasm", "application/wasm"),
+            ("/data/artifacts/note.md", "text/markdown"),
+            ("/data/artifacts/raw", "application/octet-stream"),
+            ("/data/artifacts/my%20site/", "text/html"),
+        ] {
+            let response = send("GET", uri, None).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let content_type = named(&response, header::CONTENT_TYPE);
+            assert_eq!(content_type.as_deref(), Some(expected), "{uri}");
+        }
+
+        let part = send("GET", "/data/artifacts/note.md", Some("bytes=0-0"));
+        assert_eq!(part.await.unwrap().status(), StatusCode::PARTIAL_CONTENT);
+
+        let head = send("HEAD", "/data/artifacts/note.md", None).await.unwrap();
+        assert_eq!(named(&head, header::CONTENT_LENGTH).as_deref(), Some("1"));
+
+        let folder = send("GET", "/data/artifacts/my%20site?v=2", None);
+        let folder = folder.await.unwrap();
+        assert_eq!(folder.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            named(&folder, header::LOCATION).as_deref(),
+            Some("./my%20site/?v=2")
+        );
+
+        let below_a_file = send("GET", "/data/artifacts/note.md/", None).await.unwrap();
+        assert_eq!(below_a_file.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn no_data_write_or_delete_reaches_inside_git() {
+        use crate::api::permission_requests::tests::{agent_headers, permission_test_state};
+        use crate::test_support::{boot_mock_engine, in_engine_child, setup_test_db};
+        if !in_engine_child("api::data_api::tests::no_data_write_or_delete_reaches_inside_git")
+            .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, workspace) = boot_mock_engine(&db).await;
+        let state = permission_test_state(engine, workspace.path().to_path_buf()).await;
+        let repo = workspace.path().join("data/artifacts/repo");
+        let config = repo.join(".git/config");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(&config, "[core]").unwrap();
+        std::os::unix::fs::symlink(".git", repo.join("linked")).unwrap();
+
+        for inside in ["artifacts/repo/.git/config", "artifacts/repo/linked/config"] {
+            let path = || Path(inside.to_string());
+            let body = axum::body::Bytes::from("planted");
+            let headers = || agent_headers(None);
+            let written = write_data(State(state.clone()), path(), headers(), body).await;
+            assert!(!written.status().is_success(), "write {inside}");
+            let deleted = delete_data(State(state.clone()), path(), headers()).await;
+            assert!(!deleted.status().is_success(), "delete {inside}");
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), "[core]");
+        }
+        let body = axum::body::Bytes::from("target/");
+        let ignore = Path("artifacts/repo/.gitignore".to_string());
+        let written = write_data(State(state.clone()), ignore, agent_headers(None), body).await;
+        assert_eq!(written.status(), StatusCode::OK);
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_put_that_makes_an_app_appear_announces_it_even_if_the_commit_fails() {
+        use crate::api::permission_requests::tests::{agent_headers, permission_test_state};
+        use crate::engine::event_bus::{BusEvent, SystemEvent};
+        use crate::test_support::{boot_mock_engine, in_engine_child, setup_test_db};
+        if !in_engine_child(
+            "api::data_api::tests::a_put_that_makes_an_app_appear_announces_it_even_if_the_commit_fails",
+        )
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, workspace) = boot_mock_engine(&db).await;
+        let mut rx = engine.event_bus.subscribe();
+        let state = permission_test_state(engine, workspace.path().to_path_buf()).await;
+        let put = |id: &str| {
+            write_data(
+                State(state.clone()),
+                Path(format!("apps/{id}/manifest.json")),
+                agent_headers(None),
+                axum::body::Bytes::from(r#"{"name":"Clock","description":""}"#),
+            )
+        };
+        assert_eq!(put("clock").await.status(), StatusCode::OK);
+        assert_eq!(put("clock").await.status(), StatusCode::OK);
+        std::fs::write(workspace.path().join(".git/index.lock"), "").unwrap();
+        assert_eq!(
+            put("timer").await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        let mut created = Vec::new();
+        while let Ok(emitted) = rx.try_recv() {
+            if let BusEvent::System(SystemEvent::AppCreated { app_id, .. }) = emitted.typed {
+                created.push(app_id);
+            }
+        }
+        assert_eq!(created, ["clock", "timer"], "an edit announces nothing");
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn no_data_write_or_delete_follows_a_folder_swapped_for_a_link() {
+        use crate::api::permission_requests::tests::{agent_headers, permission_test_state};
+        use crate::test_support::{boot_mock_engine, in_engine_child, setup_test_db};
+        if !in_engine_child(
+            "api::data_api::tests::no_data_write_or_delete_follows_a_folder_swapped_for_a_link",
+        )
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, workspace) = boot_mock_engine(&db).await;
+        let state = permission_test_state(engine, workspace.path().to_path_buf()).await;
+        let path = || Path("knowhow/sub/note.md".to_string());
+        let write = |text: &'static str| {
+            write_data(
+                State(state.clone()),
+                path(),
+                agent_headers(None),
+                axum::body::Bytes::from(text),
+            )
+        };
+        assert_eq!(write("first").await.status(), StatusCode::OK);
+
+        let folder = workspace.path().join("data/knowhow/sub");
+        let aside = folder.with_extension("aside");
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("note.md");
+        std::fs::write(&victim, "keep me").unwrap();
+        for delete in [false, true] {
+            let (link, moved) = (folder.clone(), aside.clone());
+            let target = outside.path().to_path_buf();
+            crate::core::pinned_path::swap_hook::before_next_use(
+                &folder.join("note.md"),
+                move || {
+                    std::fs::rename(&link, moved).unwrap();
+                    std::os::unix::fs::symlink(target, link).unwrap();
+                },
+            );
+            let response = match delete {
+                true => delete_data(State(state.clone()), path(), agent_headers(None)).await,
+                false => write("planted").await,
+            };
+
+            assert!(folder.is_symlink(), "delete={delete}: the swap never ran");
+            assert!(!response.status().is_success(), "delete={delete}");
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+            std::fs::remove_file(&folder).unwrap();
+            std::fs::rename(&aside, &folder).unwrap();
+        }
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    /// An app's files outside `artifacts/`, and one artifact.
+    const KEPT_PATHS: [&str; 2] = ["knowhow/note.md", "artifacts/note.md"];
+
+    async fn answer(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_data_write_or_delete_keeps_the_old_version_or_changes_nothing() {
+        use crate::api::permission_requests::tests::{agent_headers, permission_test_state};
+        use crate::test_support::{
+            boot_mock_engine, commit_count, git_history, in_engine_child, setup_test_db,
+        };
+        if !in_engine_child(
+            "api::data_api::tests::a_data_write_or_delete_keeps_the_old_version_or_changes_nothing",
+        )
+        .await
+        {
+            return;
+        }
+        let (_pool, db) = setup_test_db().await;
+        let (engine, workspace) = boot_mock_engine(&db).await;
+        let ws = workspace.path();
+        let state = permission_test_state(engine, ws.to_path_buf()).await;
+        let act = |path: &str, delete: bool| {
+            let (state, path) = (State(state.clone()), Path(path.to_string()));
+            async move {
+                let headers = agent_headers(None);
+                answer(match delete {
+                    true => delete_data(state, path, headers).await,
+                    false => write_data(state, path, headers, "new".into()).await,
+                })
+                .await
+            }
+        };
+        let edit = |path: &str, text: &str| {
+            let file = ws.join("data").join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+
+        for path in KEPT_PATHS {
+            for delete in [false, true] {
+                let text = format!("an uncommitted edit, delete={delete}");
+                edit(path, &text);
+                let (status, reply) = act(path, delete).await;
+                assert_eq!(status, StatusCode::OK, "{reply}");
+                assert!(reply.get("previous_version_kept").is_none(), "{reply}");
+                let texts = git_history(ws, &format!("data/{path}"));
+                assert!(texts.contains(&text), "{path} lost it: {texts:?}");
+            }
+            act(path, false).await;
+            let before = commit_count(ws);
+            act(path, false).await;
+            assert_eq!(commit_count(ws), before + 1, "{path}");
+        }
+
+        std::fs::write(ws.join("data/.gitignore"), "*.secret.md\n").unwrap();
+        for path in ["knowhow/a.secret.md", "artifacts/a.secret.md"] {
+            for delete in [false, true] {
+                edit(path, "the user's secret");
+                let (status, reply) = act(path, delete).await;
+                assert_eq!(status, StatusCode::OK, "{reply}");
+                assert_eq!(reply["previous_version_kept"], false, "{reply}");
+                assert!(reply["note"].as_str().unwrap().contains(path), "{reply}");
+                assert!(git_history(ws, &format!("data/{path}")).is_empty());
+            }
+        }
+
+        std::fs::write(ws.join(".git/index.lock"), "").unwrap();
+        for path in KEPT_PATHS {
+            edit(path, "still here");
+            for delete in [false, true] {
+                let (status, reply) = act(path, delete).await;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+                assert!(
+                    reply["error"].as_str().unwrap().contains("Nothing was "),
+                    "{reply}"
+                );
+                let now = std::fs::read_to_string(ws.join("data").join(path)).unwrap();
+                assert_eq!(now, "still here", "{path} delete={delete}");
+            }
+        }
+        crate::test_support::teardown_test_db(&db).await;
     }
 }

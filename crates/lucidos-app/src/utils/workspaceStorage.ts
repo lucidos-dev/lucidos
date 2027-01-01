@@ -63,6 +63,22 @@ export function scopedKeys(storage: Storage, ws: string | null, peer: string | n
 
 let installedScope: { ws: string | null; peer: string | null } = { ws: null, peer: null };
 
+const SCOPE_PREFIX_RE = /^(?:preview:)?(?:peer:[^:]+:)?(?:ws:[^:]+:)?/;
+
+export function removeScopedKeysMatching(storage: Storage, predicate: (key: string) => boolean): void {
+  const remove = rawRemovers.get(Object.getPrototypeOf(storage)) ?? storage.removeItem;
+  const toRemove: string[] = [];
+  for (let index = 0; index < storage.length; index++) {
+    const raw = storage.key(index);
+    if (raw === null) continue;
+    const bare = raw.replace(SCOPE_PREFIX_RE, '');
+    if (predicate(bare)) toRemove.push(raw);
+  }
+  for (const raw of toRemove) {
+    remove.call(storage, raw);
+  }
+}
+
 export function shellStorageKeys(storage: Storage): string[] {
   return scopedKeys(storage, installedScope.ws, installedScope.peer)
     .filter((key) => !key.startsWith(APP_STORAGE_ROOT));

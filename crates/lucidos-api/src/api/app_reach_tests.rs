@@ -85,6 +85,19 @@ fn host_log_transfer_routes_are_agent_only() {
 }
 
 #[test]
+fn single_attempt_proxy_routes_are_agent_only() {
+    for route in [
+        "/proxy-single-attempt/:name",
+        "/proxy-single-attempt/:name/",
+        "/proxy-single-attempt/:name/*path",
+        "/proxy-url-single-attempt",
+    ] {
+        assert_eq!(entry_for(route), Some((Reach::Agent, &[][..])));
+        assert!(!app_may_call(route, "POST"), "an app frame reaches {route}");
+    }
+}
+
+#[test]
 fn review_capabilities_is_host_only() {
     let path = "/review/capabilities";
     assert_eq!(entry_for(path), Some((Reach::Host, &[][..])));
@@ -123,7 +136,6 @@ fn the_deliberate_omissions_stay_denied() {
         ("/command-permission/consent", "POST"),
         ("/mcp/consent", "POST"),
         ("/mcp/auto-approve", "PUT"),
-        ("/command-checkpoint/undo", "POST"),
         ("/credential-value", "GET"),
         ("/credential-reveal-token", "POST"),
         ("/voice/ticket", "POST"),
@@ -160,6 +172,7 @@ fn the_deliberate_omissions_stay_denied() {
         ("/changes/:id/apply", "POST"),
         ("/changes/apply-all", "POST"),
         ("/claude-code/control", "POST"),
+        ("/engine/origin-access", "POST"),
         ("/engine/rebuild", "POST"),
         ("/engine/build-log", "GET"),
         ("/engine/build-watch/ack", "POST"),

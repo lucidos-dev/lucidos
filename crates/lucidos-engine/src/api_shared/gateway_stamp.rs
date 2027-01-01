@@ -1,5 +1,6 @@
 use std::sync::OnceLock;
 
+use lucidos_gateway_constants::{HEADER_BROWSER_ORIGIN, HEADER_BROWSER_ORIGIN_STAMP};
 use lucidos_gateway_stamp::remote_start::RemoteStart;
 use lucidos_gateway_stamp::{
     Claim, StampKey, ENV_STAMP_KEY_ON_STDIN, ENV_STARTED_BY_GATEWAY, HEADER_CALLER_THREAD,
@@ -112,6 +113,14 @@ fn checked_at() -> u64 {
 
 pub fn device_is_stamped(headers: &axum::http::HeaderMap, device_id: &str) -> bool {
     stamped_by(AUTHORITY.get(), headers, device_id)
+}
+
+/// The browser origin the gateway stamped for `device_id`, or `None` when the
+/// stamp does not verify.
+pub fn browser_origin<'h>(headers: &'h axum::http::HeaderMap, device_id: &str) -> Option<&'h str> {
+    AUTHORITY
+        .get()?
+        .browser_origin(headers, device_id, checked_at())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +392,27 @@ impl StampAuthority {
         )
     }
 
+    fn browser_origin<'h>(
+        &self,
+        headers: &'h axum::http::HeaderMap,
+        device_id: &str,
+        now_unix: u64,
+    ) -> Option<&'h str> {
+        let origin = header(headers, HEADER_BROWSER_ORIGIN)?;
+        let claim = Claim::BrowserOrigin {
+            workspace_id: &self.workspace_id,
+            device_id,
+            origin,
+        };
+        self.key
+            .verify(
+                header(headers, HEADER_BROWSER_ORIGIN_STAMP)?,
+                claim,
+                now_unix,
+            )
+            .then_some(origin)
+    }
+
     fn workspace_call_verdict(
         &self,
         headers: &axum::http::HeaderMap,
@@ -495,6 +525,21 @@ pub mod test_support {
         headers
     }
 
+    pub fn insert_stamped_origin(
+        headers: &mut axum::http::HeaderMap,
+        device_id: &str,
+        origin: &str,
+    ) {
+        let authority = authority();
+        let stamp = authority.key.sign_now(Claim::BrowserOrigin {
+            workspace_id: &authority.workspace_id,
+            device_id,
+            origin,
+        });
+        headers.insert(HEADER_BROWSER_ORIGIN, origin.parse().unwrap());
+        headers.insert(HEADER_BROWSER_ORIGIN_STAMP, stamp.parse().unwrap());
+    }
+
     pub fn insert_owner_approval_stamp(
         headers: &mut axum::http::HeaderMap,
         device_id: &str,
@@ -599,6 +644,44 @@ mod tests {
             verify_owner_approval(&valid, "device-1", &mutated),
             OwnerApprovalVerification::Invalid
         );
+    }
+
+    #[test]
+    fn a_browser_origin_counts_only_under_its_own_stamp() {
+        let mut headers = stamped_device_headers("phone");
+        assert_eq!(browser_origin(&headers, "phone"), None);
+        headers.insert(
+            HEADER_BROWSER_ORIGIN,
+            "https://evil.example".parse().unwrap(),
+        );
+        assert_eq!(browser_origin(&headers, "phone"), None, "no stamp");
+        headers.insert(
+            HEADER_BROWSER_ORIGIN_STAMP,
+            stamp_for("phone").parse().unwrap(),
+        );
+        assert_eq!(
+            browser_origin(&headers, "phone"),
+            None,
+            "a device stamp vouches for no origin"
+        );
+        insert_stamped_origin(&mut headers, "phone", "https://host.example");
+        assert_eq!(
+            browser_origin(&headers, "phone"),
+            Some("https://host.example")
+        );
+        assert_eq!(browser_origin(&headers, "laptop"), None);
+        let other_engine = StampAuthority {
+            key: StampKey::read_handover("ab".repeat(32).as_bytes()).unwrap(),
+            workspace_id: "other".into(),
+            operation_nonces: Default::default(),
+        };
+        let now = lucidos_gateway_stamp::now_unix();
+        assert_eq!(other_engine.browser_origin(&headers, "phone", now), None);
+        headers.insert(
+            HEADER_BROWSER_ORIGIN,
+            "https://evil.example".parse().unwrap(),
+        );
+        assert_eq!(browser_origin(&headers, "phone"), None, "a swapped value");
     }
 
     #[test]

@@ -47,7 +47,13 @@ fn generated_result_always_emits_idle() {
 fn cc_error_classifies_as_failed() {
     let err = "Stream interrupted: connection reset".to_string();
     let (terminal, emit_idle) = classify_result(false, None, false, Some(err.clone()), false);
-    assert_eq!(terminal, TerminalKind::Failed { error: err });
+    assert_eq!(
+        terminal,
+        TerminalKind::Failed {
+            error: err,
+            provider_error: None
+        }
+    );
     assert!(
         emit_idle,
         "Failed Result is still a turn boundary — must emit CodingAgentIdled \
@@ -92,6 +98,7 @@ fn empty_text_classifies_as_failed_with_empty_response_error() {
         terminal,
         TerminalKind::Failed {
             error: EMPTY_RESPONSE_ERROR.to_string(),
+            provider_error: None
         }
     );
     assert!(
@@ -105,7 +112,13 @@ fn empty_text_classifies_as_failed_with_empty_response_error() {
 fn cc_error_wins_over_empty_text() {
     let err = "rate_limit_error".to_string();
     let (terminal, _) = classify_result(false, None, false, Some(err.clone()), true);
-    assert_eq!(terminal, TerminalKind::Failed { error: err });
+    assert_eq!(
+        terminal,
+        TerminalKind::Failed {
+            error: err,
+            provider_error: None
+        }
+    );
 }
 
 #[test]
@@ -198,7 +211,8 @@ fn an_unrequested_interrupt_fails_unless_the_user_stopped() {
     assert_eq!(
         unrequested,
         TerminalKind::Failed {
-            error: err().unwrap()
+            error: err().unwrap(),
+            provider_error: None
         }
     );
     assert!(emit_idle);
@@ -377,7 +391,8 @@ fn oom_killed_turn_still_fails_rather_than_being_skipped() {
         classify_result(false, None, false, None, true),
         (
             TerminalKind::Failed {
-                error: EMPTY_RESPONSE_ERROR.to_string()
+                error: EMPTY_RESPONSE_ERROR.to_string(),
+                provider_error: None
             },
             true
         )
@@ -520,6 +535,7 @@ fn should_auto_commit_on_cleanup_table() {
             false,
             &Some(TerminalKind::Failed {
                 error: "stream interrupted".into(),
+                provider_error: None,
             }),
             false,
             "Failed must NOT auto-commit — half-assed work",
@@ -563,6 +579,7 @@ fn only_a_shutdown_result_leaves_the_worktree_uncommitted() {
     )));
     assert!(result_auto_commits(&TerminalKind::Failed {
         error: "stream interrupted".into(),
+        provider_error: None
     }));
 }
 
@@ -596,6 +613,7 @@ fn conflict_resolution_cleanup_only_applies_clean_generated_turns() {
     for terminal in [
         Some(TerminalKind::Failed {
             error: "api dropped".to_string(),
+            provider_error: None,
         }),
         Some(TerminalKind::Aborted(AbortCause::EngineShutdown)),
         None,
@@ -613,6 +631,7 @@ fn conflict_resolution_cleanup_only_applies_clean_generated_turns() {
 #[test]
 fn a_lane_thread_run_completes_fails_or_hands_off_like_a_merge_fix() {
     use crate::engine::landing_lane::LaneThreadEnd;
+    use crate::engine::thread_events::AbortCause;
 
     assert_eq!(
         lane_thread_end(false, &Some(TerminalKind::Generated), false, false, None),
@@ -628,15 +647,24 @@ fn a_lane_thread_run_completes_fails_or_hands_off_like_a_merge_fix() {
         lane_thread_end(
             false,
             &Some(TerminalKind::Failed {
-                error: "boom".into()
+                error: "boom".into(),
+                provider_error: None
             }),
             false,
             false,
             None
         ),
-        Some(LaneThreadEnd::Failed(
-            "The lane thread ended without finishing its merges.".into()
-        ))
+        Some(LaneThreadEnd::Stopped)
+    );
+    assert_eq!(
+        lane_thread_end(
+            false,
+            &Some(TerminalKind::Aborted(AbortCause::ProcessKilled)),
+            false,
+            false,
+            None
+        ),
+        Some(LaneThreadEnd::Stopped)
     );
     assert_eq!(
         lane_thread_end(true, &None, true, false, None),
@@ -652,6 +680,87 @@ fn a_lane_thread_run_completes_fails_or_hands_off_like_a_merge_fix() {
         lane_thread_end(false, &Some(TerminalKind::Generated), false, true, None),
         None,
         "a clean turn ending with a starting successor hands the batch on"
+    );
+}
+
+#[test]
+fn a_lane_turn_that_could_not_reach_the_model_waits() {
+    use crate::engine::landing_lane::LaneThreadEnd;
+    use crate::engine::thread_events::ProviderError;
+
+    let end = |text: &str, code: Option<(&str, Option<u16>)>| {
+        let typed = code.map(|(code, status)| ProviderError {
+            code: code.into(),
+            detail: None,
+            status,
+        });
+        let (kind, _) = classify_result(false, None, false, Some(text.into()), false);
+        let kind = Some(kind.with_provider_error(typed));
+        lane_thread_end(false, &kind, false, false, None).expect("the lane is answered")
+    };
+    let startup = lane_run_terminal(
+        None,
+        &SafetyNetAction::EmitFailed {
+            error: "Sign-in required".into(),
+            agent_exit: crate::engine::thread_events::CodingAgentExit {
+                stage: crate::engine::thread_events::CodingAgentExitStage::Startup,
+                code: Some(1),
+            },
+        },
+    );
+    let mid_turn = Some(TerminalKind::Failed {
+        error: "API Error: 401".into(),
+        provider_error: None,
+    });
+    for terminal in [startup, mid_turn, None] {
+        assert_eq!(
+            lane_thread_end(true, &terminal, false, false, None),
+            Some(LaneThreadEnd::Stopped)
+        );
+        assert_eq!(lane_thread_end(true, &terminal, true, false, None), None);
+        assert_eq!(lane_thread_end(true, &terminal, false, true, None), None);
+    }
+    let refused = "API Error: Connection refused (ECONNREFUSED)";
+    let http = "http_connection_failed";
+    for (text, code) in [
+        (refused, None),
+        ("unfamiliar text", Some(("connection_failed", None))),
+        ("unfamiliar text", Some((http, Some(502)))),
+    ] {
+        assert_eq!(
+            end(text, code),
+            LaneThreadEnd::ModelUnreachable(text.into()),
+            "{code:?}"
+        );
+    }
+    for code in [
+        ("model_not_found", None),
+        (http, Some(401)),
+        (http, Some(429)),
+    ] {
+        assert_eq!(end(refused, Some(code)), LaneThreadEnd::Stopped, "{code:?}");
+    }
+}
+
+#[test]
+fn an_agent_that_exited_with_words_answers_the_lane_with_them() {
+    let words = "Couldn't load settings from Cloud gateway https://gateway.example. \
+         Check your network connection, or sign in again with /login.";
+    let exit = SafetyNetAction::EmitFailed {
+        error: words.into(),
+        agent_exit: crate::engine::thread_events::CodingAgentExit {
+            stage: crate::engine::thread_events::CodingAgentExitStage::Startup,
+            code: Some(1),
+        },
+    };
+    let terminal = lane_run_terminal(None, &exit);
+    assert_eq!(
+        lane_thread_end(false, &terminal, false, false, None),
+        Some(crate::engine::landing_lane::LaneThreadEnd::ModelUnreachable(words.into()))
+    );
+    assert_eq!(
+        lane_run_terminal(Some(TerminalKind::Generated), &SafetyNetAction::Nothing),
+        Some(TerminalKind::Generated)
     );
 }
 
@@ -728,6 +837,7 @@ fn conflict_resolution_hands_off_when_continuation_pending() {
             true,
             Some(TerminalKind::Failed {
                 error: "killed".to_string(),
+                provider_error: None,
             }),
         ),
         (false, Some(TerminalKind::Aborted(AbortCause::SafetyNet))),
@@ -894,7 +1004,8 @@ fn terminal_clears_user_hit_stop_for_cancel_and_abort_only() {
     )));
     assert!(!terminal_clears_user_hit_stop(&TerminalKind::Generated));
     assert!(!terminal_clears_user_hit_stop(&TerminalKind::Failed {
-        error: "x".to_string()
+        error: "x".to_string(),
+        provider_error: None
     }));
 }
 
@@ -1087,7 +1198,8 @@ fn context_ceiling_turn_ends_settle_debt_by_kind() {
     assert_eq!(
         ceiling_turn_end(
             Some(&TerminalKind::Failed {
-                error: "failure".into()
+                error: "failure".into(),
+                provider_error: None
             }),
             false
         ),

@@ -141,6 +141,16 @@ const MIRRORING_TIMERS: Array<{ file: string; expr: RegExp; what: string }> = [
     what: 'asks whether an arrived row is on screen once its roll has landed',
   },
   {
+    file: '../reactions.ts',
+    expr: /scaledDurationMs\(PULSE_MS\) \+ PULSE_SLACK_MS/,
+    what: 'forgets a reaction pulse once its ring has faded, so a redraw never replays it',
+  },
+  {
+    file: '../../components/chat/ReactionRow.tsx',
+    expr: /scaledDurationMs\(LEAVE_MS\) \+ LEAVE_SLACK_MS/,
+    what: 'keeps a leaving reaction pill mounted through its fade',
+  },
+  {
     file: '../../components/chat/scrollHold.ts',
     expr: /scaledDurationMs\(DISCLOSURE_MAX_MS\) \+ ROLL_SETTLE_SLACK_MS/,
     what: 'holds the pressed turn control still until the rows its toggle rolled have landed',

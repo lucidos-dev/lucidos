@@ -3,6 +3,8 @@
 - **Status**: Accepted
 - **Date**: 2026-10-14
 - **Amends**: [0451](0451-spawn-declares-the-wake-mode.md)
+- **Amended by**: [0942](0942-wake-mode-is-not-readership.md). `no-wake` stays for a result this thread may want,
+  whoever reads it
 - **Amended by**: [0475](0475-any-thread-creates-a-top-thread.md). A
   top-thread needs no owner authority, so the advice applies in every turn.
 

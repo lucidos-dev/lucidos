@@ -358,6 +358,10 @@ impl EventWaitPort for EventWaitServiceImpl {
         self.state.thread_queue.run_now(entry_id, actor).await
     }
 
+    fn queue_withhold(&self, entry_ids: &[Uuid]) -> crate::engine::thread_queue::WithheldEntries {
+        self.state.thread_queue.withhold(entry_ids)
+    }
+
     async fn queue_drop_entry(
         &self,
         entry_id: Uuid,

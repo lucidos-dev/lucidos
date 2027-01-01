@@ -52,6 +52,13 @@ pub struct Append {
     pub(super) ticket: AppendTicket,
 }
 
+impl Append {
+    /// The append's transaction, for writes that must commit with its event.
+    pub fn tx(&mut self) -> &mut Transaction<'static, Postgres> {
+        &mut self.tx
+    }
+}
+
 /// INVARIANT: The event store's **committed horizon**: a sequence at or below which every
 /// events row has committed, or never will. An event-wait watermark is one.
 ///

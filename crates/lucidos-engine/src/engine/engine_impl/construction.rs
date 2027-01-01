@@ -70,7 +70,6 @@ impl LucidosEngine {
                         // drops it when the turn already settled itself.
                         crate::engine::failure_terminator::ensure_failure_terminator_emitted(
                             &engine.event_bus,
-                            engine.pool(),
                             cb.parent_thread_id,
                             cb.child_completed_event_id,
                             None,
@@ -281,6 +280,12 @@ impl LucidosEngine {
             }
             return Err(e.into());
         }
+        crate::core::git::install_git_sandbox(crate::core::agent_sandbox::GitSandbox::new(
+            pool.clone(),
+            workspace_path.clone(),
+            database_url.to_string(),
+            crate::core::database_is_gateway_managed(),
+        ));
         crate::core::snapshot::restore_database::finish_access_after_migrations(&pool).await?;
         crate::core::migration_marker::record_migrated(&workspace_path, database_url, &pool).await;
         match crate::core::secret_store::boot::load_workspace_key(&pool, database_url).await {
@@ -419,6 +424,18 @@ impl LucidosEngine {
                     repo_names
                 );
             }
+
+            match crate::core::OAuthStore::split_joined_github_scopes(&pool).await {
+                Ok(0) => {}
+                Ok(n) => log_legacy!(
+                    "[OAuth] Split the comma-joined scopes of {} GitHub account(s)",
+                    n
+                ),
+                Err(e) => log_legacy!(
+                    "[OAuth] Could not split comma-joined GitHub scopes, retrying at the next start: {}",
+                    e
+                ),
+            }
             Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
         };
         let git_discovery = async {
@@ -437,11 +454,12 @@ impl LucidosEngine {
 
         let python_runtime = agent_backend.new_python(workspace_path.clone())?;
 
+        let shipped_from = crate::paths::frontend_tree().unwrap_or_else(|_| repo_root.clone());
         let (system_widgets_dir, system_widgets_warning) = crate::core::resolve_system_widgets_dir(
             std::env::var(crate::core::system_widgets::SYSTEM_WIDGETS_DIR.env_var)
                 .ok()
                 .as_deref(),
-            &repo_root,
+            &shipped_from,
             crate::runtime::is_packaged(),
         );
         if let Some(warning) = &system_widgets_warning {
@@ -496,7 +514,7 @@ impl LucidosEngine {
             std::env::var(crate::core::system_knowhow::SYSTEM_KNOWHOW_DIR.env_var)
                 .ok()
                 .as_deref(),
-            &repo_root,
+            &shipped_from,
             crate::runtime::is_packaged(),
         );
         if let Some(warning) = &system_knowhow_warning {
@@ -898,8 +916,15 @@ impl LucidosEngine {
                 event_wait_service.clone(),
             ),
             pending_apply_actors: pending_apply_actors::PendingApplyActors::default(),
-            machine_made_workspace: crate::core::workspace_origin::is_machine_made(
+            machine_made_workspace: is_machine_made_engine(
+                cfg!(feature = "e2e-test-hooks"),
                 workspace_origin.as_deref(),
+                e2e_isolate_origin_env(),
+            ),
+            origin_isolated: is_origin_isolated(
+                cfg!(feature = "e2e-test-hooks"),
+                workspace_origin.as_deref(),
+                e2e_isolate_origin_env(),
             ),
             follow_main_nudge: tokio::sync::Notify::new(),
             landing_service: std::sync::OnceLock::new(),
@@ -1021,11 +1046,70 @@ pub async fn clear_unretained_temp_merge_state(
     )
 }
 
+pub const E2E_ISOLATE_ORIGIN_ENV: &str = "LUCIDOS_E2E_ISOLATE_ORIGIN";
+
+fn e2e_isolate_origin_env() -> bool {
+    std::env::var_os(E2E_ISOLATE_ORIGIN_ENV)
+        .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+}
+
+/// INVARIANT: Any e2e-test-hooks build, gateway e2e workspace, or harness-flagged
+/// e2e engine is isolated from origin.
+pub fn is_origin_isolated(
+    e2e_test_hooks: bool,
+    workspace_origin: Option<&str>,
+    env_isolate: bool,
+) -> bool {
+    e2e_test_hooks || workspace_origin == Some("e2e") || env_isolate
+}
+
+/// INVARIANT: Origin-isolated e2e engines and machine-made origins never land or
+/// emit factory main-check facts.
+pub fn is_machine_made_engine(
+    e2e_test_hooks: bool,
+    workspace_origin: Option<&str>,
+    env_isolate: bool,
+) -> bool {
+    is_origin_isolated(e2e_test_hooks, workspace_origin, env_isolate)
+        || crate::core::workspace_origin::is_machine_made(workspace_origin)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::configure_engine_pool;
+    use super::{configure_engine_pool, is_machine_made_engine, is_origin_isolated};
     use crate::test_support::{setup_test_db, teardown_test_db};
     use lucidos_core::test_support::test_db_url;
+
+    #[test]
+    fn is_origin_isolated_covers_e2e_hooks_origin_and_env_only() {
+        assert!(is_origin_isolated(true, None, false));
+        assert!(is_origin_isolated(true, Some("user"), false));
+        assert!(is_origin_isolated(false, Some("e2e"), false));
+        assert!(is_origin_isolated(false, Some("unknown"), true));
+        assert!(is_origin_isolated(false, None, true));
+
+        assert!(!is_origin_isolated(false, None, false));
+        assert!(!is_origin_isolated(false, Some("user"), false));
+        assert!(!is_origin_isolated(false, Some("unknown"), false));
+        assert!(!is_origin_isolated(false, Some("agent"), false));
+        assert!(!is_origin_isolated(false, Some("demo"), false));
+        assert!(!is_origin_isolated(false, Some("eval"), false));
+    }
+
+    #[test]
+    fn is_machine_made_engine_covers_e2e_and_machine_made_origins() {
+        assert!(is_machine_made_engine(true, None, false));
+        assert!(is_machine_made_engine(false, None, true));
+        for origin in ["agent", "demo", "eval", "e2e"] {
+            assert!(
+                is_machine_made_engine(false, Some(origin), false),
+                "{origin}"
+            );
+        }
+        assert!(!is_machine_made_engine(false, None, false));
+        assert!(!is_machine_made_engine(false, Some("user"), false));
+        assert!(!is_machine_made_engine(false, Some("unknown"), false));
+    }
 
     #[tokio::test]
     async fn engine_pool_sets_hnsw_ef_search_and_disables_jit() {

@@ -66,7 +66,7 @@ Only the first ChatGPT account may sign in to a workspace again. To switch accou
 See also: *provider*, *preferred provider*.
 
 ### GitHub Copilot provider
-The `github-copilot` *provider*: registered models served on the user's GitHub Copilot subscription (Individual, Business or Enterprise) instead of pay-per-token API keys. Set it up on the GitHub Copilot card under **Settings → Providers**, or with `lucidos github-copilot sign-in`.
+The `github-copilot` *provider*: registered models served on the user's GitHub Copilot subscription (Individual, Business or Enterprise) instead of pay-per-token API keys. Set it up on the GitHub Copilot card under **Settings → Providers**. Only the owner can sign in, and `lucidos github-copilot sign-in` just points there (ADR 0960).
 
 Signing in uses GitHub's device flow and works from desktop, phone PWAs and remote gateways. An optional domain field supports GitHub Enterprise Cloud data-residency hosts (`*.ghe.com`) alongside `github.com`. The engine verifies an active Copilot seat, seals the GitHub OAuth token in the workspace database, and refreshes short-lived Copilot session tokens in memory. No API response, app, script, proxy or coding-agent subprocess receives the token.
 

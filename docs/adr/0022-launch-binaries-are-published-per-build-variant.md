@@ -117,7 +117,7 @@ Three hard blockers, each load-bearing:
   Staging outside the checkout would launder a worktree-built binary straight
   past it.
 - `<workspace>/.lucidos/bin` is already taken: it is where
-  `ensure_workspace_bin_symlink` installs the `lucidos` CLI symlink.
+  `ensure_bin_symlink` installs the `lucidos` CLI symlink.
 
 Keeping the published directory under `target/` preserves all three for free.
 

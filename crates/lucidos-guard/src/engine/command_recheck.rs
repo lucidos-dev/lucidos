@@ -6,8 +6,12 @@
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::engine::command_guard::{self, CommandSite, StaticVerdict, TrustedHeads};
-use crate::engine::command_permission::{action_for_lane, trigger_denies_command, GuardAction};
+use crate::engine::command_guard::{
+    self, CommandSite, SideEffectCategory, StaticVerdict, TrustedHeads,
+};
+use crate::engine::command_permission::{
+    action_for_lane, clear_unproven_floor, trigger_denies_command, GuardAction,
+};
 use crate::engine::event_bus::BusEvent;
 use crate::engine::thread_events::permission::batch::BatchItem;
 use crate::engine::thread_events::permission::{JudgedCommand, RecheckOutcome};
@@ -168,13 +172,33 @@ async fn recheck(host: &dyn GuardHost, run: &ParkedCommand) {
     if !trigger_still_waits_for(host, run) {
         return;
     }
-    let verdict = command_guard::static_classify_with_paths(
-        tool_name,
-        input,
-        CommandSite::Workspace(host.workspace_path()),
-        &TrustedHeads::NONE,
-        &command_guard::SecretPaths::conservative(),
-    );
+    let classify = |paths: &command_guard::SecretPaths| {
+        command_guard::static_classify_with_paths(
+            tool_name,
+            input,
+            CommandSite::Workspace(host.workspace_path()),
+            &TrustedHeads::NONE,
+            paths,
+        )
+    };
+    let conservative = command_guard::SecretPaths::conservative();
+    let mut verdict = classify(&conservative);
+    // INVARIANT: A run the floor judge cleared before its lane judge failed parks with
+    // an `Unproven` floor. Ask the floor judge again, so the recheck reaches the lane.
+    if verdict
+        == StaticVerdict::SettledIrreversible(SideEffectCategory::UnprovenWorkspaceDestruction)
+    {
+        let Some(cleared) =
+            clear_unproven_floor(host, tool_name, input, &conservative, run.thread_id).await
+        else {
+            let reason = "The command guard still can't rule out that this deletes a Lucidos \
+                          workspace or its database."
+                .to_string();
+            record_recheck(host, run, RecheckOutcome::StillFailing { reason }).await;
+            return;
+        };
+        verdict = classify(&cleared);
+    }
     let StaticVerdict::NeedsJudge(judge_input) = verdict else {
         return;
     };

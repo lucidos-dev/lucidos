@@ -1084,6 +1084,36 @@ describe('route rows contribute exactly two grid cells', () => {
     expectTwoCellRows(section({ type: 'ContinuationStarted', branch: '' }), 1);
     expectTwoCellRows(section({ type: 'ResponseAborted', cause: 'engine_shutdown' }), 1);
     expectTwoCellRows(section({ type: 'ResponseCanceled', cause: 'user_stop' }), 1);
+    expectTwoCellRows(section({
+      type: 'ResponseCanceled',
+      cause: 'user_stop',
+      actor: { kind: 'api', mode: 'agent', source_thread_id: 'parent-1' },
+    }), 1);
+    const { body: agentCancelText } = withoutTechnical(renderOriginSection(
+      exch({
+        type: 'ResponseCanceled',
+        cause: 'user_stop',
+        actor: { kind: 'api', mode: 'agent', source_thread_id: 'parent-1' },
+      }),
+      undefined,
+      (id) => (id === 'parent-1' ? 'Fix Factory approval evidence' : undefined),
+    ));
+    expect(agentCancelText).toContain('A script run by the agent in');
+    expect(agentCancelText).toContain('Fix Factory approval evidence');
+    expect(agentCancelText).toContain('An agent stopped the reply while it was running.');
+    expect(agentCancelText).not.toContain('You stopped');
+    const { body: localProgramCancelText } = withoutTechnical(renderOriginSection(
+      exch({
+        type: 'ResponseCanceled',
+        cause: 'user_stop',
+        actor: { kind: 'unattested_caller', mode: 'engine', claimed_local_token: true },
+      }),
+      undefined,
+      () => undefined,
+    ));
+    expect(localProgramCancelText).toContain('A program on this computer');
+    expect(localProgramCancelText).toContain('A program on this computer stopped the reply while it was running.');
+    expect(localProgramCancelText).not.toContain('Lucidos stopped');
     expectTwoCellRows(renderOriginSection(exch(
       {
         type: 'CodingAgentPermissionRequest',

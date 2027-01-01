@@ -4,6 +4,7 @@
 - **Date**: 2026-10-14
 - **Amended by**: [0558](0558-harden-other-model-review.md). "Plus Codex"
   becomes "plus the other model": Claude reviews a Codex run.
+- **Amended by**: [0944](0944-exact-review-coverage.md). Repeat reviews start at the newest covered commit on the first-parent chain.
 
 ## Context
 

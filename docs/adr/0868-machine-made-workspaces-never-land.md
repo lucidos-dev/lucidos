@@ -1,6 +1,6 @@
 # 0868: Machine-made workspaces never land or check main, and one engine per host lands
 
-- **Status**: Accepted
+- **Status**: Accepted, amended by [0984](0984-e2e-origin-isolation.md)
 - **Date**: 2026-12-06
 
 ## Context

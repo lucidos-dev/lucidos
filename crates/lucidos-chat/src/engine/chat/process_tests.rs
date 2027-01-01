@@ -398,6 +398,10 @@ fn system_knowhow_section_is_empty_when_no_summaries_loaded() {
     assert!(build_system_knowhow_section(&[]).is_empty());
 }
 
+fn access_in(dir: &tempfile::TempDir) -> crate::core::agent_sandbox::FileAccessCheck {
+    crate::core::agent_sandbox::FileAccessCheck::for_workspace(dir.path())
+}
+
 #[test]
 fn trigger_knowhow_section_scoped_to_firing_trigger() {
     let tmp = tempfile::tempdir().unwrap();
@@ -410,7 +414,7 @@ fn trigger_knowhow_section_scoped_to_firing_trigger() {
     )
     .unwrap();
 
-    let section = build_trigger_knowhow_section(&triggers_dir, "nightly-build");
+    let section = build_trigger_knowhow_section(&access_in(&tmp), &triggers_dir, "nightly-build");
     assert!(
         section.starts_with("[TRIGGER KNOW-HOW]") && section.ends_with("[END TRIGGER KNOW-HOW]"),
         "trigger thread must see the [TRIGGER KNOW-HOW] block, got: {section}"
@@ -424,7 +428,8 @@ fn trigger_knowhow_section_scoped_to_firing_trigger() {
         "section must use the trigger-scoped id namespace, got: {section}"
     );
 
-    let other = build_trigger_knowhow_section(&triggers_dir, "some-other-trigger");
+    let other =
+        build_trigger_knowhow_section(&access_in(&tmp), &triggers_dir, "some-other-trigger");
     assert!(
         other.is_empty(),
         "other trigger's thread must NOT see this trigger's knowhow, got: {other}"
@@ -436,7 +441,7 @@ fn trigger_knowhow_section_empty_when_no_files() {
     let tmp = tempfile::tempdir().unwrap();
     let triggers_dir = tmp.path().to_path_buf();
     std::fs::create_dir_all(triggers_dir.join("standalone").join("knowhow")).unwrap();
-    let section = build_trigger_knowhow_section(&triggers_dir, "standalone");
+    let section = build_trigger_knowhow_section(&access_in(&tmp), &triggers_dir, "standalone");
     assert!(section.is_empty());
 }
 
@@ -2248,7 +2253,7 @@ fn a_trigger_knowhow_listing_rides_in_the_volatile_text() {
         "---\nname: Orchestration\n---\nHow nightly orchestrates each phase.",
     )
     .unwrap();
-    let listing = build_trigger_knowhow_section(tmp.path(), "nightly-build");
+    let listing = build_trigger_knowhow_section(&access_in(&tmp), tmp.path(), "nightly-build");
     let text = assemble_turn_text(&TurnSections {
         trigger_knowhow: &listing,
         request: "fire",

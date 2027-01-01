@@ -933,6 +933,28 @@ pub const VOICE_ENABLED: Pref<Flag> = Pref::flag(PrefSpec {
     side_effect: PrefSideEffect::None,
 });
 
+pub const REACTIONS_ENABLED: Pref<Flag> = Pref::flag(PrefSpec {
+    key: "reactions_enabled",
+    label: "Emoji reactions (experimental)",
+    access: PrefAccess::Agent,
+    scope: PrefScope::Global,
+    value: PrefValue::Bool,
+    default: PrefDefault::Value("false"),
+    description: "Off by default. When 'true', thread messages show emoji reaction controls and agents can react. Human reactions attach to the next turn's context without waking the agent. With this off, reaction controls stay hidden and reaction endpoints return 403.",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const REACTION_SOUNDS: Pref<Flag> = Pref::flag(PrefSpec {
+    key: "reaction_sounds",
+    label: "Reaction sounds",
+    access: PrefAccess::Agent,
+    scope: PrefScope::Global,
+    value: PrefValue::Bool,
+    default: PrefDefault::Value("true"),
+    description: "Whether an emoji reaction plays a short sound: when the user reacts, and when one arrives live in the thread on screen. It only matters while reactions_enabled is 'true', and nothing plays during a voice call.",
+    side_effect: PrefSideEffect::None,
+});
+
 pub const MODEL_VOICE_TALKER: Pref<Text> = Pref::text(PrefSpec {
     key: "model_voice_talker",
     label: "Voice talker model",
@@ -1239,11 +1261,13 @@ pub const MEMORY_MODULE_WHILE_UNSET: &str = "classic";
 pub const MEMORY_MODULE: Pref<Optional> = Pref::optional(PrefSpec {
     key: "memory_module",
     label: "Memory module",
-    access: PrefAccess::Agent,
+    access: PrefAccess::Human {
+        hint: "Tree memory costs money, so only the user chooses the memory module, in the memory choice or in Settings → System → Memory, which show the cost first",
+    },
     scope: PrefScope::Global,
     value: PrefValue::Enum(&[MEMORY_MODULE_WHILE_UNSET, "tree"]),
     default: PrefDefault::Unset("ask the user; Classic runs meanwhile"),
-    description: "How a turn gets its past. 'classic' is the conversation summariser, memory recall and memory search. It is almost free: on long threads it makes a small summary call now and then. 'tree' is the summary trees. Each turn reads a workspace memory view and a thread memory view, and the agent gets the recall tool (zoom, find, search, date). Tree costs money: a compactor model writes the summaries after each turn. A new workspace asks the user in the memory choice, and runs Classic until they answer. Do not choose for the user: point them at the memory choice or at Settings > System > Memory, which show what Tree costs. Choosing 'tree' starts the compactor, which summarises the workspace once in the background. Turns stay on Classic until the workspace tree and the threads active in the last 7 days are built; older threads fill in after. Applies from the next turn.",
+    description: "How a turn gets its past. 'classic' is the conversation summariser, memory recall and memory search. It is almost free: on long threads it makes a small summary call now and then. 'tree' is the summary trees. Each turn reads a workspace memory view and a thread memory view, and the agent gets the recall tool (zoom, find, search, date). Tree costs money: a compactor model writes the summaries after each turn. A new workspace asks the user in the memory choice, and runs Classic until they answer. Only the user chooses, in the memory choice or in Settings → System → Memory, which show what Tree costs. Choosing 'tree' starts the compactor, which summarises the workspace once in the background. Turns stay on Classic until the workspace tree and the threads active in the last 7 days are built; older threads fill in after. Applies from the next turn.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -2360,6 +2384,8 @@ pub const CATALOG: &[&PrefSpec] = &[
     &REASONING_QUERY_CLASSIFICATION.spec,
     &MODEL_CONVERSATION_SUMMARY.spec,
     &VOICE_ENABLED.spec,
+    &REACTIONS_ENABLED.spec,
+    &REACTION_SOUNDS.spec,
     &MODEL_VOICE_TALKER.spec,
     &MODEL_VOICE_TRANSCRIBER.spec,
     &VOICE_LANGUAGE.spec,

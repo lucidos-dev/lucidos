@@ -51,18 +51,22 @@ lucidos-landing	5	engine
 lucidos-local-token	-2
 lucidos-loopback-ca	-1
 lucidos-loopback-listener	-3
+lucidos-mcp	3	engine
 lucidos-memory	3	engine
 lucidos-owner-lock	-3
+lucidos-packaged-fixtures	8
 lucidos-pg-url	-3
 lucidos-pi-tools	-3
 lucidos-scheduler	3	engine
 lucidos-secret-store	-2
 lucidos-shell-env	-3
 lucidos-snapshot	2	engine
+lucidos-source-store	-2
 lucidos-store	1	engine
 lucidos-stray-signal	-3
 lucidos-tailscale	-3
 lucidos-tools	7	leaf
+lucidos-turn-markers	-3
 lucidos-update-channel	-3
 lucidos-voice	7	leaf
 lucidos-wire	-3

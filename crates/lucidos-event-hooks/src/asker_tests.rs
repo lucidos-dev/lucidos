@@ -5,6 +5,23 @@ use lucidos_core::engine::event_bus::{BusEvent, SystemEvent};
 use lucidos_core::engine::thread_events::EventMeta;
 use serde_json::json;
 
+#[test]
+fn apparmor_hook_choices_refusal_points_to_settings() {
+    use lucidos_core::core::agent_sandbox::{ExactWriteScopeUnavailable, MountNamespaceCause};
+
+    let error = std::io::Error::other(ExactWriteScopeUnavailable::MountNamespaceUnavailable(
+        MountNamespaceCause::AppArmorMissingProfile,
+    ));
+    let message = choices_scope_failure(error);
+    let exe = lucidos_core::paths::published_engine_exe().unwrap();
+    assert!(message.contains(exe.to_str().unwrap()), "{message}");
+    assert!(
+        message.contains("Settings → Permissions → Agent sandbox"),
+        "{message}"
+    );
+    assert!(!message.contains("abi <abi/4.0>"), "{message}");
+}
+
 const SLUG: &str = "gate";
 
 const DEFINITION: &str =
@@ -108,7 +125,8 @@ fn each_answer_maps_to_its_verdict() {
             &definition,
             HookAnswer::Allow {
                 events: vec![],
-                knowhow: None
+                knowhow: None,
+                trace: None
             }
         ),
         HookVerdict::allowed(vec![])

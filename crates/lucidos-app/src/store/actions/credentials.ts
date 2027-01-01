@@ -1,12 +1,13 @@
 import {
   activeInlineForm,
+  type OriginSetup,
   credentials,
   closeInlineForm,
   showToast,
   showConfirm,
 } from '../store';
 import { toFailed, setLoadingIfFresh } from '../types';
-import type { AuthType, CredentialRequest } from '../types';
+import type { AuthType, CredentialRequest, MailDestination } from '../types';
 import {
   listCredentials,
   createCredential,
@@ -32,6 +33,11 @@ export async function loadCredentials(): Promise<void> {
   } catch (error) {
     credentials.value = toFailed(error);
   }
+}
+
+export function openOriginSetup(origin: OriginSetup): void {
+  landOnAccountsWithOverlay({ type: 'form', form: { type: 'credential', origin } });
+  pushNavState();
 }
 
 export function openAddCredential(): void {
@@ -65,6 +71,7 @@ export async function submitRequestedCredential(
   authValue: string,
   envVarName?: string,
   authHeader?: string,
+  mailDestination?: MailDestination,
 ): Promise<boolean> {
   const saved = request.existing_credential_id
     ? await submitCredentialEdit(request.existing_credential_id, {
@@ -82,6 +89,7 @@ export async function submitRequestedCredential(
         authValue,
         envVarName,
         request.form_request_id,
+        mailDestination,
       );
   if (!saved) return false;
   await resumeOAuthConnectAfterCredentialSaved(service);
@@ -114,6 +122,7 @@ export async function submitNewCredential(
   authValue: string,
   envVarName?: string,
   formRequestId?: string,
+  mailDestination?: MailDestination,
 ): Promise<boolean> {
   if (!service) {
     showToast('Service name is required', 'error');
@@ -136,6 +145,7 @@ export async function submitNewCredential(
         auth_value: authValue,
         env_var_name: envVarName?.trim() || undefined,
         form_request_id: formRequestId,
+        mail_destination: mailDestination,
       }),
     'Failed to save credential'
   );

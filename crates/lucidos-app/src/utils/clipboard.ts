@@ -36,14 +36,14 @@ function copyWithSelection(text: string): boolean {
   }
 }
 
-export function copyToClipboard(text: string, copied = 'Copied to clipboard'): void {
+export function copyToClipboard(text: string, copied = 'Copied to clipboard'): void | Promise<void> {
   const clipboard = navigator.clipboard;
   if (!clipboard?.writeText) {
     if (copyWithSelection(text)) showToast(copied, 'success');
     else reportManualCopy();
     return;
   }
-  clipboard.writeText(text).then(
+  return clipboard.writeText(text).then(
     () => showToast(copied, 'success'),
     () => showToast('Failed to copy', 'error'),
   );
