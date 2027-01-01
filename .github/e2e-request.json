@@ -1,0 +1,23 @@
+{
+  "run_id": "20270101-160737-9416",
+  "coverage": false,
+  "suites": [
+    "browser"
+  ],
+  "api_args": [],
+  "browser": {
+    "projects": [
+      "chromium",
+      "mobile",
+      "desktop-webkit",
+      "mobile-webkit"
+    ],
+    "specs": [
+      "transcript-window-fills-the-pane-all.spec.ts"
+    ],
+    "pw_args": [
+      "--grep",
+      "never moves the reader"
+    ]
+  }
+}

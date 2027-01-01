@@ -1,0 +1,22 @@
+{
+  "replies": [
+    { "name": "shell-ready", "message": { "type": "shell-ready", "protocol": 1, "server": "mymac.example.ts.net" } },
+    { "name": "pairing-secret", "message": { "type": "pairing-secret", "secret": "ldp_abcdefghijklmnopqrstuvwxyz" } },
+    { "name": "no-pairing-secret", "message": { "type": "pairing-secret", "secret": null } },
+    { "name": "accepted", "message": { "type": "accepted" } },
+    { "name": "refused", "message": { "type": "refused" } },
+    { "name": "unknown-message", "message": { "type": "unknown-message" } }
+  ],
+  "messages": [
+    { "name": "keyboard-changed", "message": { "type": "keyboard-changed", "height": 336, "duration_ms": 250 } },
+    { "name": "call-interrupted", "message": { "type": "call-interrupted" } }
+  ],
+  "from_a_newer_shell": [
+    {
+      "name": "newer-shell-extra-field",
+      "same_as": "keyboard-changed",
+      "message": { "type": "keyboard-changed", "height": 336, "duration_ms": 250, "from_a_newer_shell": true }
+    },
+    { "name": "newer-shell-message", "same_as": "unknown", "message": { "type": "from-a-newer-shell", "value": 7 } }
+  ]
+}

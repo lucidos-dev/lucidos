@@ -1,0 +1,34 @@
+[package]
+name = "lucidos-source-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The source store of a source install: the repository Lucidos builds from, in
+# the private subtree that agents cannot write. The engine, the gateway and the
+# CLI all need it, so it depends on neither the engine nor its git sandbox. A
+# caller passes its own way to run git in the checkout.
+
+[features]
+# Lets a test's origin be a folder. No shipped binary may enable it.
+test-support = []
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+lucidos-home = { path = "../lucidos-home" }
+lucidos-owner-lock = { path = "../lucidos-owner-lock" }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "rustls-tls-native-roots", "socks", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

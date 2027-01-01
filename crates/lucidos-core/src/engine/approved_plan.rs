@@ -1,0 +1,47 @@
+use uuid::Uuid;
+
+pub const APPROVED_PLAN_REENTRY_TEXT: &str = "The user approved the plan and chose to \
+     build in this session. No source file changed. Start the first phase now. If the user \
+     told you to wait, say so in one line and end the turn.";
+
+pub fn no_source_change(changed_files: Option<&[String]>) -> bool {
+    match changed_files {
+        None => false,
+        Some([]) => true,
+        Some(files) => crate::engine::git_ops::lands_plan_files_only(files),
+    }
+}
+
+/// INVARIANT: Whether the ending turn approved the plan's full scope, left nothing to
+/// wait for, and opened no card. Call it before the turn's own idle is
+/// written, since it counts approvals after the latest idle. An unreadable
+/// answer is no, so a failed read never sends the agent back.
+pub async fn approved_this_turn_and_idle(pool: &sqlx::PgPool, thread_id: Uuid) -> bool {
+    sqlx::query_scalar::<_, bool>(&format!(
+        "SELECT EXISTS (SELECT 1 FROM events \
+           WHERE thread_id = $1 AND event_type = 'PlanApproved' \
+             AND payload->>'kind' = 'implementation' AND payload->>'scope' = 'implement' AND payload->>'inherited_from_event_id' IS NULL \
+             AND sequence > COALESCE((SELECT MAX(sequence) FROM events \
+               WHERE thread_id = $1 AND event_type = 'CodingAgentIdled'), -1)) \
+         AND NOT EXISTS (SELECT 1 FROM events q \
+           WHERE q.thread_id = $1 AND q.event_type = 'UserQuestionAsked' \
+             AND {scope} \
+             AND NOT EXISTS (SELECT 1 FROM events a \
+               WHERE a.thread_id = $1 AND a.event_type = 'UserQuestionAnswered' \
+                 AND a.payload->>'tool_use_id' = q.payload->>'tool_use_id')) \
+         AND NOT {unprompted}",
+        scope = crate::engine::session_scope::in_current_session_sql("$1", "q.sequence"),
+        unprompted = crate::engine::handoff_sql::unprompted_handoff_sql("$1"),
+    ))
+    .bind(thread_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| {
+        crate::log!(
+            "[TurnEnd] Plan approval of {} unreadable: {}",
+            thread_id,
+            lucidos_diagnostic_log::private(&e)
+        );
+        false
+    })
+}

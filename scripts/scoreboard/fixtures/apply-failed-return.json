@@ -1,0 +1,13 @@
+{
+  "description": "A failed Apply returns a change to Ready to land. Arming and dropping standing Apply splits the second wait.",
+  "observed_at": "2026-11-02T12:00:00Z",
+  "events": [
+    {"seq": 1, "at": "2026-11-02T10:00:00Z", "type": "ChangeProposed", "thread": "thread-a", "data": {"change_id": "change-a", "content": "code", "hardened": true}},
+    {"seq": 2, "at": "2026-11-02T10:10:00Z", "type": "ChangeApplyRequested", "thread": "thread-a", "data": {"change_id": "change-a"}},
+    {"seq": 3, "at": "2026-11-02T10:15:00Z", "type": "ChangeApplyFailed", "thread": "thread-a", "data": {"change_id": "change-a"}},
+    {"seq": 4, "at": "2026-11-02T10:18:00Z", "type": "StandingApplyArmed", "thread": "thread-a", "data": {}},
+    {"seq": 5, "at": "2026-11-02T10:23:00Z", "type": "StandingApplyDropped", "thread": "thread-a", "data": {}},
+    {"seq": 6, "at": "2026-11-02T10:25:00Z", "type": "ChangeApplyRequested", "thread": "thread-a", "data": {"change_id": "change-a"}},
+    {"seq": 7, "at": "2026-11-02T10:26:00Z", "type": "ChangeApplied", "thread": "thread-a", "data": {"change_id": "change-a", "content": "code", "requires_restart": false}}
+  ]
+}

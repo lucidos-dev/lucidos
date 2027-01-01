@@ -1,0 +1,13 @@
+[package]
+name = "lucidos-pi-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Shared Pi tool vocabulary and permission-ask normalization, used by
+# `lucidos-agent-pi` and the `lucidos-cli` Pi gate extension. Kept as a
+# low-tier leaf crate so neither `lucidos-core` nor `lucidos-engine` carries
+# Pi-specific tool names.
+
+[dependencies]
+serde_json = "1"

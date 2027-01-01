@@ -1,0 +1,86 @@
+{
+  "merge_gap_secs": 5.0,
+  "cases": [
+    {
+      "name": "a comma clause attaches",
+      "first": "Status",
+      "second": ", please",
+      "gap_secs": 0.4,
+      "same_speaker": true,
+      "merges": true,
+      "joined": "Status, please"
+    },
+    {
+      "name": "a full stop attaches",
+      "first": "Nothing is waiting on you",
+      "second": ".",
+      "gap_secs": 1.0,
+      "same_speaker": true,
+      "merges": true,
+      "joined": "Nothing is waiting on you."
+    },
+    {
+      "name": "a word takes a space",
+      "first": "Still",
+      "second": "in it. I'm pulling the threads.",
+      "gap_secs": 0.2,
+      "same_speaker": true,
+      "merges": true,
+      "joined": "Still in it. I'm pulling the threads."
+    },
+    {
+      "name": "a long pause is two things",
+      "first": "Status",
+      "second": ", please",
+      "gap_secs": 20.0,
+      "same_speaker": true,
+      "merges": false,
+      "joined": "Status, please"
+    },
+    {
+      "name": "two speakers never merge",
+      "first": "What's the status",
+      "second": "Nothing is waiting.",
+      "gap_secs": 0.3,
+      "same_speaker": false,
+      "merges": false,
+      "joined": "What's the status Nothing is waiting."
+    },
+    {
+      "name": "a blank row adds nothing",
+      "first": "Built and notarized.",
+      "second": "   ",
+      "gap_secs": 0.5,
+      "same_speaker": true,
+      "merges": true,
+      "joined": "Built and notarized."
+    },
+    {
+      "name": "the bound itself merges",
+      "first": "Okay",
+      "second": "so what is next?",
+      "gap_secs": 5.0,
+      "same_speaker": true,
+      "merges": true,
+      "joined": "Okay so what is next?"
+    },
+    {
+      "name": "a hair past the bound does not",
+      "first": "Okay",
+      "second": "so what is next?",
+      "gap_secs": 5.001,
+      "same_speaker": true,
+      "merges": false,
+      "joined": "Okay so what is next?"
+    },
+    {
+      "name": "a closing quote attaches",
+      "first": "He said “no",
+      "second": "” and left.",
+      "gap_secs": 0.3,
+      "same_speaker": true,
+      "merges": true,
+      "joined": "He said “no” and left."
+    }
+  ]
+}
