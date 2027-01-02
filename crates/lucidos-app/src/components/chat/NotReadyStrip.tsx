@@ -1,0 +1,168 @@
+import { useRef } from 'preact/hooks';
+import { hardenThread } from '../../api/client';
+import type { ProposalHookRefusal, UnproposedReason } from '../../generated/thread-event-wire';
+import { sendMessage } from '../../store/actions/chatSend';
+import type { ThreadMeta } from '../../store/thread-events';
+import { focusedThreadId, notReadyReason, showToast, threadMap } from '../../store/store';
+import { errorDetail } from '../../utils/errorDetail';
+import { Disclosure } from '../shared/Disclosure';
+import { continueStoppedThread } from './continueStoppedThread';
+
+export const NOT_READY_COPY: Record<StripReason, { label: string; hint: string; detail: string }> = {
+  plan_missing: {
+    label: 'Not ready: needs a plan',
+    hint: 'Ask the agent for an implementation plan, then approve it.',
+    detail:
+      'Lucidos held this work back because its branch has no implementation plan. Ask the agent for a plan and approve it. Its next turn end then proposes the change.',
+  },
+  plan_changed: {
+    label: 'Not ready: plan changed after approval',
+    hint: 'Ask the agent to restore the approved plan text.',
+    detail:
+      'Restoring the approved plan text keeps your approval. If the plan needs to change, the agent can submit the revision for approval.',
+  },
+  plan_unreadable: {
+    label: 'Not ready: plan check failed',
+    hint: 'Ask the agent to retry the plan check.',
+    detail: 'Lucidos could not verify the implementation plan. Ask the agent to retry the check so it can propose the change.',
+  },
+  plan_awaiting_approval: {
+    label: 'Not ready: plan awaits approval',
+    hint: 'Approve the plan, and the agent finishes the work.',
+    detail:
+      'Lucidos held this work back because its implementation plan is not approved yet. Approve the plan, and the agent proposes the change once it finishes.',
+  },
+  plan_only_code: {
+    label: 'Not ready: approved for later',
+    hint: 'Code changes need implementation approval.',
+    detail: 'Only plan files may land. Code changes need implementation approval.',
+  },
+  outside_bound: {
+    label: 'Not ready: outside its fix bound',
+    hint: 'The fix changes files its security marker did not name.',
+    detail:
+      'Lucidos held this work back because the security fix reaches past the files it named. The agent can drop the extra files, name them all, or write a plan for you to approve.',
+  },
+  hardening_missing: {
+    label: 'Not ready: not hardened',
+    hint: 'Harden runs the checks, then the work moves on.',
+    detail:
+      'Harden reviews the work and runs its tests before Lucidos proposes it. An integrated sub-thread instead runs targeted checks and hands the exact checked commit to its parent.',
+  },
+  turn_incomplete: {
+    label: 'Not ready: the turn did not finish',
+    hint: 'Continue resumes it.',
+    detail:
+      'The turn that made this work was stopped or cut short, so Lucidos did not propose it. Continue resumes the turn, and a turn that finishes proposes the change.',
+  },
+  awaiting_landing: {
+    label: 'Not ready: waiting for the landing lane',
+    hint: 'It is proposed once the queued change lands.',
+    detail:
+      'This thread has a change waiting in the landing lane, which lands exactly the commit Apply queued. Lucidos proposes the newer work once that change lands, or its batch fails.',
+  },
+  integrated_into_parent: {
+    label: 'Integrated into its parent',
+    hint: "Its parent's agent merges the checked commit.",
+    detail:
+      'This sub-thread runs targeted checks and hands the exact commit to its parent instead of proposing it here. The thread that lands the combined work reviews and hardens it before Apply.',
+  },
+  hook_refused: {
+    label: 'Not ready: an event hook stopped it',
+    hint: "Ask the agent for the hook's reason. The next turn end asks again.",
+    detail:
+      'An event hook in this workspace refused to let Lucidos propose this work. The agent can read the refusal in the workspace events. Once the problem is fixed, the next turn end asks the hook again.',
+  },
+};
+
+type StripReason = Exclude<UnproposedReason, 'carried_by_successor'>;
+
+function isStripReason(reason: UnproposedReason | null): reason is StripReason {
+  return reason !== null && reason !== 'carried_by_successor';
+}
+
+export function notReadyLabel(reason: StripReason, meta: Pick<ThreadMeta, 'parentThreadTitle'> | undefined): string {
+  if (reason === 'integrated_into_parent' && meta?.parentThreadTitle) return `Integrated into ${meta.parentThreadTitle}`;
+  return NOT_READY_COPY[reason].label;
+}
+
+type Shown = { threadId: string; reason: StripReason; label: string; refusal?: ProposalHookRefusal };
+
+export function NotReadyStrip() {
+  const threadId = focusedThreadId.value;
+  const thread = threadId ? threadMap.value.get(threadId) : undefined;
+  const reason = notReadyReason(thread);
+  const open = isStripReason(reason);
+  const shown = useRef<Shown | null>(null);
+  if (threadId && open) {
+    shown.current = {
+      threadId,
+      reason,
+      label: notReadyLabel(reason, thread?.meta),
+      refusal: reason === 'hook_refused' ? thread?.meta.proposalHookRefusal : undefined,
+    };
+  }
+  const last = shown.current;
+  const action = last?.refusal?.action;
+  return (
+    <Disclosure open={open}>
+      {last && (
+        <div class="not-ready-strip" data-reason={last.reason}>
+          <button
+            class="not-ready-strip-reason"
+            onClick={() => showToast(last.refusal?.reason ?? NOT_READY_COPY[last.reason].detail, 'info', { title: last.label })}
+          >
+            <WarningIcon />
+            <span class="not-ready-strip-text">
+              <span class="not-ready-strip-label">{last.label}</span>
+              <span class="not-ready-strip-hint">{` · ${last.refusal?.reason ?? NOT_READY_COPY[last.reason].hint}`}</span>
+            </span>
+          </button>
+          {last.reason === 'turn_incomplete' && (
+            <button class="action-btn protected-surface" onClick={() => void continueStoppedThread(last.threadId)}>
+              Continue
+            </button>
+          )}
+          {last.reason === 'hardening_missing' && (
+            <button class="action-btn protected-surface" onClick={() => void startHardening(last.threadId)}>
+              Harden
+            </button>
+          )}
+          {action && (
+            <button class="action-btn protected-surface" onClick={() => {
+              if (open && focusedThreadId.value === last.threadId) void sendHookAction(last.threadId, action.prompt);
+            }}>
+              {action.label}
+            </button>
+          )}
+        </div>
+      )}
+    </Disclosure>
+  );
+}
+
+async function sendHookAction(threadId: string, prompt: string): Promise<void> {
+  try {
+    await sendMessage(prompt, undefined, { threadId, focus: false });
+  } catch (err) {
+    showToast(`Failed to send hook action: ${errorDetail(err)}`, 'error');
+  }
+}
+
+async function startHardening(threadId: string): Promise<void> {
+  try {
+    await hardenThread(threadId);
+  } catch (err) {
+    showToast(`Failed to start hardening: ${errorDetail(err)}`, 'error');
+  }
+}
+
+function WarningIcon() {
+  return (
+    <svg class="not-ready-strip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+      <line x1="12" y1="9" x2="12" y2="13" />
+      <line x1="12" y1="17" x2="12.01" y2="17" />
+    </svg>
+  );
+}

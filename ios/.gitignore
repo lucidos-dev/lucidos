@@ -1,0 +1,5 @@
+# XcodeGen writes these from ios/project.yml.
+/Lucidos.xcodeproj
+/App/Info.plist
+
+.build/

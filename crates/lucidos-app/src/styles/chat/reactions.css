@@ -1,0 +1,402 @@
+.reaction-row {
+    --reaction-face: 1.5rem;
+    --reaction-gap: 0.375rem;
+    --reaction-button: var(--reaction-face);
+    --reaction-inset: calc(var(--composer-control-inset) + (var(--scroll-chevron-size) - var(--reaction-button)) / 2);
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--reaction-gap);
+    padding: var(--space-sm) 0 var(--space-xs);
+    margin-right: var(--reaction-inset);
+    width: calc(100% - var(--reaction-inset));
+}
+
+.reaction-row:empty {
+    display: none;
+}
+
+.user-bubble:has(> .reaction-row:not(:empty)) {
+    padding-bottom: 0.35rem;
+}
+
+.user-bubble > .reaction-row {
+    --bubble-row-gap: 0.25rem;
+    width: auto;
+    margin: var(--bubble-row-gap) 0 0;
+    padding: 0;
+    justify-content: flex-end;
+}
+
+.user-bubble > .reaction-row .icon-btn.inline-icon::before {
+    top: calc(-1 * var(--bubble-row-gap));
+    transform: translateX(-50%);
+}
+
+.reaction-row .queued-message-actions {
+    gap: var(--reaction-gap);
+}
+
+.reaction-row .icon-btn.inline-icon {
+    top: 0;
+    width: var(--reaction-button);
+    height: var(--reaction-button);
+    margin: 0;
+    padding: 0;
+    border-radius: var(--radius-round);
+    background: none;
+    color: var(--text-muted);
+    isolation: isolate;
+}
+
+.reaction-row .icon-btn.inline-icon::after {
+    content: '';
+    position: absolute;
+    inset: calc((100% - var(--reaction-face)) / 2);
+    z-index: -1;
+    border-radius: var(--radius-round);
+    transition: background-color var(--duration-fast);
+}
+
+.reaction-row .icon-btn.inline-icon[aria-expanded="true"] {
+    color: var(--accent);
+}
+
+.reaction-row .icon-btn.inline-icon[aria-expanded="true"]::after {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.reaction-row .reaction-chip {
+    --pill-bar-hit-slop: calc((var(--icon-tap-target) - var(--reaction-face)) / 2);
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--reaction-gap);
+    height: var(--reaction-face);
+    padding: 0 var(--space-md);
+    background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+    color: var(--text-secondary);
+    font-size: var(--font-size-sm);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    transition: background-color var(--duration-fast), color var(--duration-fast), scale var(--duration-normal);
+}
+
+.reaction-row .reaction-chip[data-mine] {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: var(--accent);
+}
+
+.reaction-row .reaction-chip:active {
+    scale: 0.96;
+}
+
+.reaction-emoji {
+    display: inline-block;
+    font-weight: 400;
+    line-height: 1;
+    translate: 0 var(--emoji-ink-shift, 0em);
+}
+
+.reaction-chip .reaction-emoji {
+    font-size: var(--font-size-lg);
+}
+
+.reaction-count {
+    display: inline-block;
+    overflow: hidden;
+    height: 1.4em;
+    line-height: 1.4em;
+}
+
+.reaction-count > span {
+    display: block;
+}
+
+.reaction-count > .is-changed {
+    animation: reaction-count-roll calc(0.22s * var(--duration-scale)) ease-out;
+}
+
+.reaction-chip.is-arriving {
+    animation: reaction-chip-in var(--duration-normal) ease-out;
+}
+
+.reaction-chip.is-leaving {
+    animation: reaction-chip-out calc(0.18s * var(--duration-scale)) ease-in forwards;
+}
+
+.reaction-emoji.is-pulsing {
+    animation: reaction-swell calc(0.32s * var(--duration-scale)) ease-out;
+}
+
+.reaction-ring {
+    position: absolute;
+    inset: 0;
+    border-radius: var(--radius-round);
+    pointer-events: none;
+    animation: reaction-ring calc(0.7s * var(--duration-scale)) ease-out;
+}
+
+@keyframes reaction-chip-in {
+    from {
+        opacity: 0;
+        transform: scale(0.92);
+    }
+}
+
+@keyframes reaction-chip-out {
+    to {
+        opacity: 0;
+        transform: scale(0.96);
+    }
+}
+
+@keyframes reaction-count-roll {
+    from {
+        opacity: 0;
+        transform: translateY(35%);
+    }
+}
+
+@keyframes reaction-swell {
+    45% {
+        transform: scale(1.1);
+    }
+}
+
+@keyframes reaction-ring {
+    from {
+        box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 34%, transparent);
+    }
+
+    to {
+        box-shadow: 0 0 0 5px transparent;
+    }
+}
+
+@media (--phone-layout) {
+    .reaction-row .icon-btn.inline-icon::before {
+        left: auto;
+        top: auto;
+        width: auto;
+        height: auto;
+        transform: none;
+        inset: min(0rem, calc((100% - var(--icon-tap-target)) / 2));
+    }
+
+    .reaction-row > :has(+ *) .icon-btn.inline-icon::before,
+    .reaction-row > .icon-btn.inline-icon:has(+ *)::before,
+    .reaction-row .icon-btn.inline-icon:has(+ .icon-btn)::before {
+        right: calc(-0.5 * var(--reaction-gap));
+    }
+
+    .reaction-row > * + * .icon-btn.inline-icon::before,
+    .reaction-row > * + .icon-btn.inline-icon::before,
+    .reaction-row .icon-btn.inline-icon + .icon-btn::before {
+        left: calc(-0.5 * var(--reaction-gap));
+    }
+
+    .user-bubble > .reaction-row :is(.icon-btn.inline-icon, .reaction-chip)::before {
+        top: max(calc(-1 * var(--bubble-row-gap)), calc((100% - var(--icon-tap-target)) / 2));
+        bottom: min(0rem, calc(100% - var(--icon-tap-target) + var(--bubble-row-gap)));
+        transform: none;
+    }
+}
+
+@media (hover: hover) {
+    .reaction-row .reaction-chip:hover {
+        color: var(--text-primary);
+    }
+
+    .reaction-row .icon-btn.inline-icon:hover {
+        color: var(--accent);
+        background: none;
+    }
+
+    .reaction-row .icon-btn.inline-icon:hover::after {
+        background: color-mix(in srgb, var(--accent) 12%, transparent);
+    }
+
+    .response-message-controls .reaction-row .icon-btn.inline-icon:hover::after {
+        background: color-mix(in srgb, var(--accent) 12%, transparent);
+    }
+
+    .reaction-row .queued-message-remove.icon-btn.inline-icon:hover {
+        color: var(--accent-red);
+    }
+
+    .reaction-row .queued-message-remove.icon-btn.inline-icon:hover::after {
+        background: color-mix(in srgb, var(--accent-red) 12%, transparent);
+    }
+}
+
+.response-message-controls {
+    margin-top: var(--space-md);
+}
+
+.disclosure:not(:last-child) > .disclosure-body > .response-message > .response-message-controls {
+    margin-bottom: var(--space-sm);
+}
+
+.response-message-controls .reaction-row {
+    gap: var(--reaction-gap) 0;
+    width: auto;
+    min-height: 1lh;
+    margin: 0;
+    padding: 0;
+}
+
+.response-message-controls .reaction-row .icon-btn.inline-icon {
+    --icon-glyph: var(--icon-size-md);
+    width: var(--reaction-face);
+    height: var(--icon-glyph);
+}
+
+.response-message-controls .reaction-row .icon-btn.inline-icon:not([aria-expanded="true"])::after {
+    background: none;
+}
+
+.response-message-controls .reaction-row .reaction-chip {
+    margin-left: var(--reaction-gap);
+}
+
+@media (--phone-layout) {
+    .response-message-controls .reaction-row {
+        column-gap: var(--reaction-gap);
+    }
+
+    .response-message-controls .reaction-row .icon-btn.inline-icon::before {
+        top: calc(-1 * var(--space-sm));
+        bottom: calc(-1 * var(--space-sm));
+    }
+}
+
+.emoji-picker.surface {
+    --picker-height: min(23.5rem, calc(var(--app-height, 100dvh) - 2rem - var(--safe-area-top)));
+    width: min(21.75rem, var(--anchored-popover-fit));
+    max-height: var(--picker-height);
+    border-width: 0;
+    border-radius: calc(var(--radius-surface) * 1.5);
+    box-shadow: var(--shadow-lg);
+}
+
+@media (forced-colors: active) {
+    .emoji-picker.surface {
+        border-width: 1px;
+    }
+}
+
+.emoji-picker .search-field {
+    --search-field-bg: color-mix(in srgb, var(--text-primary) 7%, transparent);
+    flex: none;
+    min-height: 2.375rem;
+    margin: var(--space-md) var(--space-md) 0.375rem;
+}
+
+.emoji-scroll {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    height: 16.75rem;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0 0.625rem 0.625rem;
+}
+
+.emoji-section-title {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: var(--space-sm) var(--space-xs) var(--space-xs);
+    background: var(--surface-bg);
+    color: var(--text-secondary);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+}
+
+.emoji-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(2.375rem, 1fr));
+}
+
+.emoji-grid .icon-btn {
+    aspect-ratio: 1;
+    padding: 0;
+    justify-content: center;
+    border-radius: calc(var(--radius-surface) * 0.9);
+    font-size: calc(var(--font-size-3xl) * 1.25);
+    font-weight: 400;
+    line-height: 1;
+    transition: scale var(--duration-normal), background-color var(--duration-fast);
+}
+
+.emoji-grid .icon-btn.is-best {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.emoji-grid .icon-btn:active {
+    scale: 0.94;
+}
+
+.emoji-foot {
+    container: emoji-foot / size;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-xs);
+    height: clamp(0px, calc((var(--picker-height) - 12rem) * 999), 2.875rem);
+    overflow: auto hidden;
+    scrollbar-width: none;
+    padding: 0 0.875rem;
+    background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+}
+
+.emoji-foot .icon-btn {
+    width: 2rem;
+    height: 2rem;
+    flex-shrink: 0;
+    padding: 0;
+    justify-content: center;
+    font-size: var(--font-size-2xl);
+    filter: grayscale(1);
+    opacity: 0.55;
+    transition: opacity var(--duration-normal), background-color var(--duration-normal);
+}
+
+@container emoji-foot (max-height: 0px) {
+    .emoji-foot .icon-btn {
+        display: none;
+    }
+}
+
+.emoji-foot .icon-btn[aria-current] {
+    filter: none;
+    opacity: 1;
+    background: color-mix(in srgb, var(--text-primary) 9%, transparent);
+}
+
+.emoji-foot-best {
+    font-size: calc(var(--font-size-3xl) * 1.2);
+}
+
+.emoji-foot-code {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-secondary);
+    font-size: var(--font-size-sm);
+}
+
+@media (hover: hover) {
+    .emoji-grid .icon-btn:hover {
+        scale: 1.08;
+    }
+
+    .emoji-foot .icon-btn:hover {
+        opacity: 1;
+    }
+}

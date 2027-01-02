@@ -1,0 +1,3 @@
+name = "Software Factory plan and hardening rules for the landing lane"
+event_type = "LaneLandingRequested"
+script = "scripts/plan_rule.py"

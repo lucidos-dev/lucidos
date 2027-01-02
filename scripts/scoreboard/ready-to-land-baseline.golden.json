@@ -1,0 +1,841 @@
+{
+  "handoff-reemit": {
+    "stages": {
+      "implementing": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "hardening": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "ready-to-land": {
+        "visits": {
+          "n": 0,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 1
+      }
+    },
+    "lead_time": {
+      "n": 0,
+      "tooFew": true
+    },
+    "waits": {
+      "n": 0,
+      "tooFew": true
+    },
+    "changes": [
+      {
+        "thread": "thread-a",
+        "change_id": "change-a",
+        "end": null,
+        "stage": "ready-to-land",
+        "first_plan_fact": "2026-11-02T09:00:00.000Z",
+        "landed_at": null,
+        "live_at": null,
+        "first_observed_live_at": null,
+        "lead_time_ms": null,
+        "wait_ms": null,
+        "unknown": "not-live",
+        "hardening_ms": 2700000,
+        "unknown_stages": [],
+        "rounds": 2,
+        "waits": {
+          "apply": 1
+        },
+        "classes": {
+          "plan_path": "implementation plan",
+          "phases": "none",
+          "engine_or_frontend": "unknown",
+          "deepest_crate": "unknown",
+          "kind": "unknown",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      }
+    ]
+  },
+  "harden-fails-and-returns": {
+    "stages": {
+      "implementing": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "hardening": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "ready-to-land": {
+        "visits": {
+          "n": 0,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 1
+      }
+    },
+    "lead_time": {
+      "n": 0,
+      "tooFew": true
+    },
+    "waits": {
+      "n": 0,
+      "tooFew": true
+    },
+    "changes": [
+      {
+        "thread": "thread-a",
+        "change_id": "change-a",
+        "end": null,
+        "stage": "ready-to-land",
+        "first_plan_fact": "2026-11-02T09:00:00.000Z",
+        "landed_at": null,
+        "live_at": null,
+        "first_observed_live_at": null,
+        "lead_time_ms": null,
+        "wait_ms": null,
+        "unknown": "not-live",
+        "hardening_ms": 2700000,
+        "unknown_stages": [],
+        "rounds": 2,
+        "waits": {
+          "apply": 1
+        },
+        "classes": {
+          "plan_path": "implementation plan",
+          "phases": "none",
+          "engine_or_frontend": "unknown",
+          "deepest_crate": "unknown",
+          "kind": "unknown",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      }
+    ]
+  },
+  "missing-facts": {
+    "stages": {
+      "planning": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "implementing": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 1,
+        "open": 0
+      },
+      "hardening": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 1,
+        "open": 0
+      },
+      "ready-to-land": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "landed": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 1
+      }
+    },
+    "lead_time": {
+      "n": 0,
+      "tooFew": true
+    },
+    "waits": {
+      "n": 0,
+      "tooFew": true
+    },
+    "changes": [
+      {
+        "thread": "thread-a",
+        "change_id": "change-a",
+        "end": "applied",
+        "stage": "landed",
+        "first_plan_fact": "2026-11-02T09:00:00.000Z",
+        "landed_at": "2026-11-02T13:00:00.000Z",
+        "live_at": null,
+        "first_observed_live_at": null,
+        "lead_time_ms": null,
+        "wait_ms": null,
+        "unknown": "not-live",
+        "hardening_ms": null,
+        "unknown_stages": [
+          "hardening"
+        ],
+        "rounds": 0,
+        "waits": {
+          "plan-approval": 1,
+          "apply": 1
+        },
+        "classes": {
+          "plan_path": "implementation plan",
+          "phases": "none",
+          "engine_or_frontend": "engine",
+          "deepest_crate": "unknown",
+          "kind": "unknown",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      },
+      {
+        "thread": "thread-b",
+        "change_id": "change-b",
+        "end": "applied",
+        "stage": "live",
+        "first_plan_fact": "2026-11-02T09:00:00.000Z",
+        "landed_at": "2026-11-02T12:00:00.000Z",
+        "live_at": "2026-11-02T12:30:00.000Z",
+        "first_observed_live_at": "2026-11-02T12:30:00.000Z",
+        "lead_time_ms": null,
+        "wait_ms": null,
+        "unknown": "unclosed-switch",
+        "hardening_ms": 1200000,
+        "unknown_stages": [],
+        "rounds": 0,
+        "waits": {
+          "apply": 1,
+          "switch": 1
+        },
+        "classes": {
+          "plan_path": "implementation plan",
+          "phases": "none",
+          "engine_or_frontend": "engine",
+          "deepest_crate": "unknown",
+          "kind": "unknown",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      }
+    ]
+  },
+  "no-plan-fact": {
+    "stages": {
+      "implementing": {
+        "visits": {
+          "n": 0,
+          "tooFew": true
+        },
+        "unknown": 1,
+        "open": 0
+      },
+      "hardening": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "ready-to-land": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      }
+    },
+    "lead_time": {
+      "n": 0,
+      "tooFew": true
+    },
+    "waits": {
+      "n": 0,
+      "tooFew": true
+    },
+    "changes": [
+      {
+        "thread": "thread-a",
+        "change_id": "change-a",
+        "end": "applied",
+        "stage": "live",
+        "first_plan_fact": null,
+        "landed_at": "2026-11-02T10:30:00.000Z",
+        "live_at": "2026-11-02T10:30:00.000Z",
+        "first_observed_live_at": null,
+        "lead_time_ms": null,
+        "wait_ms": null,
+        "unknown": "no-plan-fact",
+        "hardening_ms": 720000,
+        "unknown_stages": [
+          "implementing"
+        ],
+        "rounds": 1,
+        "waits": {
+          "apply": 1
+        },
+        "classes": {
+          "plan_path": "none",
+          "phases": "none",
+          "engine_or_frontend": "neither",
+          "deepest_crate": "unknown",
+          "kind": "fix",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      }
+    ]
+  },
+  "other-repository": {
+    "stages": {
+      "planning": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "implementing": {
+        "visits": {
+          "n": 0,
+          "tooFew": true
+        },
+        "unknown": 1,
+        "open": 0
+      },
+      "hardening": {
+        "visits": {
+          "n": 0,
+          "tooFew": true
+        },
+        "unknown": 1,
+        "open": 0
+      },
+      "landing": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "landed": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      }
+    },
+    "lead_time": {
+      "n": 1,
+      "tooFew": true
+    },
+    "waits": {
+      "n": 1,
+      "tooFew": true
+    },
+    "changes": [
+      {
+        "thread": "thread-a",
+        "change_id": "change-a",
+        "end": "applied",
+        "stage": "live",
+        "first_plan_fact": "2026-11-02T09:00:00.000Z",
+        "landed_at": "2026-11-02T10:52:00.000Z",
+        "live_at": "2026-11-02T10:54:00.000Z",
+        "first_observed_live_at": "2026-11-02T10:54:00.000Z",
+        "lead_time_ms": 6240000,
+        "wait_ms": 600000,
+        "unknown": null,
+        "hardening_ms": null,
+        "unknown_stages": [
+          "hardening"
+        ],
+        "rounds": 0,
+        "waits": {
+          "plan-approval": 1
+        },
+        "classes": {
+          "plan_path": "implementation plan",
+          "phases": "none",
+          "engine_or_frontend": "frontend",
+          "deepest_crate": "unknown",
+          "kind": "unknown",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      }
+    ]
+  },
+  "overlapping-waits": {
+    "stages": {
+      "planning": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "implementing": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "hardening": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "ready-to-land": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "landing": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      }
+    },
+    "lead_time": {
+      "n": 1,
+      "tooFew": true
+    },
+    "waits": {
+      "n": 1,
+      "tooFew": true
+    },
+    "changes": [
+      {
+        "thread": "thread-a",
+        "change_id": "change-a",
+        "end": "applied",
+        "stage": "live",
+        "first_plan_fact": "2026-11-02T09:00:00.000Z",
+        "landed_at": "2026-11-02T10:05:00.000Z",
+        "live_at": "2026-11-02T10:05:00.000Z",
+        "first_observed_live_at": null,
+        "lead_time_ms": 2700000,
+        "wait_ms": 1200000,
+        "unknown": null,
+        "hardening_ms": 1200000,
+        "unknown_stages": [],
+        "rounds": 1,
+        "waits": {
+          "plan-approval": 1,
+          "question": 1,
+          "permission": 1
+        },
+        "classes": {
+          "plan_path": "implementation plan",
+          "phases": "none",
+          "engine_or_frontend": "neither",
+          "deepest_crate": "unknown",
+          "kind": "unknown",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      }
+    ]
+  },
+  "plan-only-apply": {
+    "stages": {
+      "designing": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "planning": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "ready-to-build": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "ready-to-land": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      }
+    },
+    "lead_time": {
+      "n": 0,
+      "tooFew": true
+    },
+    "waits": {
+      "n": 0,
+      "tooFew": true
+    },
+    "changes": [
+      {
+        "thread": "thread-a",
+        "change_id": "change-a",
+        "end": "applied",
+        "stage": "ready-to-build",
+        "first_plan_fact": "2026-11-02T09:00:00.000Z",
+        "landed_at": "2026-11-02T09:40:00.000Z",
+        "live_at": null,
+        "first_observed_live_at": null,
+        "lead_time_ms": null,
+        "wait_ms": null,
+        "unknown": "plan-only",
+        "hardening_ms": null,
+        "unknown_stages": [],
+        "rounds": 0,
+        "waits": {
+          "plan-approval": 1,
+          "apply": 1
+        },
+        "classes": {
+          "plan_path": "implementation plan",
+          "phases": "none",
+          "engine_or_frontend": "neither",
+          "deepest_crate": "unknown",
+          "kind": "unknown",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      },
+      {
+        "thread": "thread-b",
+        "change_id": "change-b",
+        "end": "applied",
+        "stage": "planning",
+        "first_plan_fact": "2026-11-02T10:00:00.000Z",
+        "landed_at": "2026-11-02T10:45:00.000Z",
+        "live_at": null,
+        "first_observed_live_at": null,
+        "lead_time_ms": null,
+        "wait_ms": null,
+        "unknown": "plan-only",
+        "hardening_ms": null,
+        "unknown_stages": [],
+        "rounds": 0,
+        "waits": {
+          "plan-approval": 1,
+          "apply": 1
+        },
+        "classes": {
+          "plan_path": "design first",
+          "phases": "none",
+          "engine_or_frontend": "neither",
+          "deepest_crate": "unknown",
+          "kind": "unknown",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      }
+    ]
+  },
+  "rework-after-proposal": {
+    "stages": {
+      "implementing": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "hardening": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "ready-to-land": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      }
+    },
+    "lead_time": {
+      "n": 1,
+      "tooFew": true
+    },
+    "waits": {
+      "n": 1,
+      "tooFew": true
+    },
+    "changes": [
+      {
+        "thread": "thread-a",
+        "change_id": "change-a",
+        "end": "applied",
+        "stage": "live",
+        "first_plan_fact": "2026-11-02T09:10:00.000Z",
+        "landed_at": "2026-11-02T12:05:00.000Z",
+        "live_at": "2026-11-02T12:05:00.000Z",
+        "first_observed_live_at": null,
+        "lead_time_ms": 9600000,
+        "wait_ms": 900000,
+        "unknown": null,
+        "hardening_ms": 2700000,
+        "unknown_stages": [],
+        "rounds": 0,
+        "waits": {
+          "apply": 2
+        },
+        "classes": {
+          "plan_path": "implementation plan",
+          "phases": "none",
+          "engine_or_frontend": "neither",
+          "deepest_crate": "unknown",
+          "kind": "unknown",
+          "agent": "unknown",
+          "started_by": "human"
+        }
+      }
+    ]
+  },
+  "two-changes": {
+    "stages": {
+      "planning": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "implementing": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "hardening": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "ready-to-land": {
+        "visits": {
+          "n": 2,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      }
+    },
+    "lead_time": {
+      "n": 2,
+      "tooFew": true
+    },
+    "waits": {
+      "n": 2,
+      "tooFew": true
+    },
+    "changes": [
+      {
+        "thread": "thread-a",
+        "change_id": "change-1",
+        "end": "applied",
+        "stage": "live",
+        "first_plan_fact": "2026-11-02T09:00:00.000Z",
+        "landed_at": "2026-11-02T10:10:00.000Z",
+        "live_at": "2026-11-02T10:10:00.000Z",
+        "first_observed_live_at": null,
+        "lead_time_ms": 3600000,
+        "wait_ms": 600000,
+        "unknown": null,
+        "hardening_ms": 1200000,
+        "unknown_stages": [],
+        "rounds": 1,
+        "waits": {
+          "apply": 1
+        },
+        "classes": {
+          "plan_path": "implementation plan",
+          "phases": "none",
+          "engine_or_frontend": "neither",
+          "deepest_crate": "unknown",
+          "kind": "unknown",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      },
+      {
+        "thread": "thread-a",
+        "change_id": "change-2",
+        "end": "applied",
+        "stage": "live",
+        "first_plan_fact": "2026-11-02T11:00:00.000Z",
+        "landed_at": "2026-11-02T12:30:00.000Z",
+        "live_at": "2026-11-02T12:30:00.000Z",
+        "first_observed_live_at": null,
+        "lead_time_ms": 4200000,
+        "wait_ms": 1200000,
+        "unknown": null,
+        "hardening_ms": 1200000,
+        "unknown_stages": [],
+        "rounds": 1,
+        "waits": {
+          "apply": 1
+        },
+        "classes": {
+          "plan_path": "implementation plan",
+          "phases": "none",
+          "engine_or_frontend": "neither",
+          "deepest_crate": "unknown",
+          "kind": "unknown",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      }
+    ]
+  },
+  "worked-example": {
+    "stages": {
+      "planning": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "implementing": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "hardening": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "ready-to-land": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      },
+      "landed": {
+        "visits": {
+          "n": 1,
+          "tooFew": true
+        },
+        "unknown": 0,
+        "open": 0
+      }
+    },
+    "lead_time": {
+      "n": 1,
+      "tooFew": true
+    },
+    "waits": {
+      "n": 1,
+      "tooFew": true
+    },
+    "changes": [
+      {
+        "thread": "thread-a",
+        "change_id": "change-a",
+        "end": "applied",
+        "stage": "live",
+        "first_plan_fact": "2026-11-02T09:00:00.000Z",
+        "landed_at": "2026-11-02T11:30:00.000Z",
+        "live_at": "2026-11-02T11:42:00.000Z",
+        "first_observed_live_at": "2026-11-02T11:42:00.000Z",
+        "lead_time_ms": 6000000,
+        "wait_ms": 3720000,
+        "unknown": null,
+        "hardening_ms": 2700000,
+        "unknown_stages": [],
+        "rounds": 1,
+        "waits": {
+          "plan-approval": 1,
+          "question": 1,
+          "apply": 1,
+          "switch": 1
+        },
+        "classes": {
+          "plan_path": "implementation plan",
+          "phases": "none",
+          "engine_or_frontend": "engine",
+          "deepest_crate": "unknown",
+          "kind": "feat",
+          "agent": "unknown",
+          "started_by": "unknown"
+        }
+      }
+    ]
+  }
+}
